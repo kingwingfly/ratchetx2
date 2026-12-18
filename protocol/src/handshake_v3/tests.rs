@@ -695,7 +695,7 @@ fn initial_message_validation_and_carried_digest_invariants() {
     );
 }
 
-#[cfg(all(feature = "serde", feature = "connect"))]
+#[cfg(feature = "serde")]
 #[test]
 fn v3_proto_messages_roundtrip_serde() {
     let f = fixture();

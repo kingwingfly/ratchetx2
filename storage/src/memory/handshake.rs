@@ -2,20 +2,28 @@
 
 use super::{
     AccountCertState, AccountState, AckedInitialEntry, InboxEntry, MemoryStore,
-    check_positive_safe_int, check_safe_int, enforce_acked_initial_cap, prune_expired_initials,
-    prune_expired_superseded,
+    check_positive_safe_int, check_safe_int, enforce_acked_initial_cap,
+    prune_expired_evicted_filter, prune_expired_initials, prune_expired_superseded,
 };
 use crate::{
     ACKED_INITIAL_TOMBSTONE_TTL_MS, ClaimedBundleV3, ClaimedOpkV3, ErrorKind, HandshakeSnapshotV3,
     HandshakeStoreV3, INBOX_TTL_MS, IdentityCertRecord, InitialDispositionV3, InitialMessagePageV3,
-    MAX_LIST_INITIAL_BYTES, ManifestV3View, PublishV3Record, PublishV3Status,
-    RefillPrekeysV3Record, RefillV3Status, RequestedCertV3, Result, StoredInitialMessageV3,
-    SupersededCertRecord, initial_v3_payload_hash,
+    MAX_LIST_INITIAL_BYTES, MIN_LIST_INITIAL_BYTES, ManifestV3View, PublishV3Record,
+    PublishV3Status, RefillPrekeysV3Record, RefillV3Status, RequestedCertV3, Result,
+    StoredInitialMessageV3, SupersededCertRecord, initial_v3_payload_hash,
     rules::{self, CertChange, PublishBase, SpkPlan, ValidatedBatch},
 };
 use pq_identity::{AccountId, MAX_SAFE_INTEGER};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use subtle::ConstantTimeEq;
+
+fn batch_fingerprints(batch: &ValidatedBatch) -> Result<BTreeSet<[u8; 64]>> {
+    batch
+        .remaining_leaves
+        .values()
+        .map(|leaf| rules::fingerprint(&leaf.opk_ek).map(|fp| *fp.as_bytes()))
+        .collect()
+}
 
 fn total_live_opks(batches: &BTreeMap<u64, ValidatedBatch>) -> usize {
     batches.values().map(|b| b.remaining_leaves.len()).sum()
@@ -119,6 +127,11 @@ impl HandshakeStoreV3 for MemoryStore {
                     let previous = a.prev_spk_id;
                     a.spk = spk;
                     a.exhausted.clear();
+                    a.live_opk_fingerprints = batch
+                        .as_deref()
+                        .map(batch_fingerprints)
+                        .transpose()?
+                        .unwrap_or_default();
                     a.opk_batches = batch.into_iter().map(|b| (b.batch_id, *b)).collect();
                     if let Some(inbox) = inner.inboxes.get_mut(&account_id) {
                         inbox.initial_messages.retain(|e| {
@@ -133,6 +146,11 @@ impl HandshakeStoreV3 for MemoryStore {
             let SpkPlan::Install(spk, batch) = plan.spk else {
                 unreachable!("genesis installs an SPK")
             };
+            let live_opk_fingerprints = batch
+                .as_deref()
+                .map(batch_fingerprints)
+                .transpose()?
+                .unwrap_or_default();
             inner.accounts.insert(
                 account_id,
                 AccountState {
@@ -142,6 +160,7 @@ impl HandshakeStoreV3 for MemoryStore {
                     spk,
                     prev_spk_id: None,
                     opk_batches: batch.into_iter().map(|b| (b.batch_id, *b)).collect(),
+                    live_opk_fingerprints,
                     superseded_certs: BTreeMap::new(),
                     exhausted: BTreeMap::new(),
                     claim_timestamps: Vec::new(),
@@ -177,12 +196,6 @@ impl HandshakeStoreV3 for MemoryStore {
         if let Some(r) = a.receipts.get(&stamp.operation_id) {
             return stamp.replay(r.clone()).map(RefillV3Status::Stored);
         }
-        let live = a
-            .opk_batches
-            .values()
-            .flat_map(|b| b.remaining_leaves.values())
-            .map(|leaf| rules::fingerprint(&leaf.opk_ek).map(|fp| *fp.as_bytes()))
-            .collect::<Result<BTreeSet<_>>>()?;
         match rules::refill(
             record,
             &crate::owner::OwnerBase::active(
@@ -193,11 +206,13 @@ impl HandshakeStoreV3 for MemoryStore {
             a.spk.generation,
             &a.spk.spk_ek,
             a.opk_batches.len(),
-            &live,
+            &a.live_opk_fingerprints,
         ) {
             Ok(batch) => {
+                let added_fps = batch_fingerprints(&batch)?;
                 a.cert.max_batch_id = batch.batch_id;
-                let remaining_opks = live.len() + batch.remaining_leaves.len();
+                a.live_opk_fingerprints.extend(added_fps);
+                let remaining_opks = a.live_opk_fingerprints.len();
                 let receipt = owner_refs(a)?.receipt_for(
                     &stamp,
                     Some(batch.descriptor().into()),
@@ -333,18 +348,17 @@ impl HandshakeStoreV3 for MemoryStore {
             return Ok(None);
         };
 
-        let cert = if known_cert_seq == Some(acct.cert.cert_seq) {
-            None
-        } else {
-            Some(acct.cert.cert.clone())
-        };
-
         let window = rules::claim(
             &acct.cert.cert,
             &acct.manifest,
             &acct.claim_timestamps,
             now_ms,
         )?;
+        let cert = if known_cert_seq == Some(acct.cert.cert_seq) {
+            None
+        } else {
+            Some(acct.cert.cert.clone())
+        };
         acct.claim_timestamps.retain(|&t| t > window.cutoff);
 
         let opk = if window.may_pop {
@@ -354,6 +368,9 @@ impl HandshakeStoreV3 for MemoryStore {
                     .remaining_leaves
                     .pop_first()
                     .map(|(leaf_index, leaf)| {
+                        if let Ok(fp) = rules::fingerprint(&leaf.opk_ek) {
+                            acct.live_opk_fingerprints.remove(fp.as_bytes());
+                        }
                         let merkle_proof = batch
                             .tree
                             .proof(leaf_index)
@@ -420,11 +437,13 @@ impl HandshakeStoreV3 for MemoryStore {
             .entry(initial_message.recipient_account_id)
             .or_default();
 
-        // Prune expired rows & expired ACK tombstones BEFORE idempotency lookup.
+        // Prune expired rows, expired ACK tombstones, and expired evicted-tombstone filter BEFORE
+        // idempotency lookup.
         prune_expired_initials(inbox, now_ms, INBOX_TTL_MS);
         inbox
             .acked_initials
             .retain(|_, acked| acked.expires_at_ms > now_ms);
+        prune_expired_evicted_filter(inbox, now_ms);
 
         // Idempotency on `(sender_account_id, handshake_id)` against live rows AND ACK tombstones
         // strictly BEFORE SPK retention & capacity checks.
@@ -458,13 +477,17 @@ impl HandshakeStoreV3 for MemoryStore {
             return Err(ErrorKind::InvalidArgument.into());
         }
 
+        // Fail closed for evicted unexpired ACK tombstones (or a saturated eviction bucket)
+        // regardless of whether the target SPK is still active, while leaving unrelated senders
+        // and fresh handshakes unblocked under normal load.
+        if inbox.evicted_acked_ring.should_reject(
+            &initial_message.sender_account_id,
+            &initial_message.handshake_id,
+        ) {
+            return Ok(InitialDispositionV3::InboxFull);
+        }
+
         if !spk_retained {
-            if inbox
-                .acked_initial_evicted_until_ms
-                .is_some_and(|until| until > now_ms)
-            {
-                return Ok(InitialDispositionV3::InboxFull);
-            }
             return Err(ErrorKind::StaleVersion.into());
         }
 
@@ -502,6 +525,9 @@ impl HandshakeStoreV3 for MemoryStore {
     ) -> Result<InitialMessagePageV3> {
         check_safe_int(after_id)?;
         check_positive_safe_int(now_ms)?;
+        if max_bytes < MIN_LIST_INITIAL_BYTES {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
 
         let mut inner = self.inner.lock();
         let Some(inbox) = inner.inboxes.get_mut(account_id) else {
@@ -570,9 +596,13 @@ impl HandshakeStoreV3 for MemoryStore {
         let Some(inbox) = inner.inboxes.get_mut(account_id) else {
             return Ok(0);
         };
+        // Prune expired initial messages AND expired ACK tombstones under the same lock so ACK
+        // counts and tombstone creation never depend on whether `list_initial_messages_v3` ran first.
+        prune_expired_initials(inbox, now_ms, INBOX_TTL_MS);
         inbox
             .acked_initials
             .retain(|_, acked| acked.expires_at_ms > now_ms);
+        prune_expired_evicted_filter(inbox, now_ms);
 
         let id_set: Option<HashSet<u64>> = (ids.len() > 4).then(|| ids.iter().copied().collect());
         let mut acked_count = 0usize;
@@ -597,7 +627,12 @@ impl HandshakeStoreV3 for MemoryStore {
                 true
             }
         });
-        enforce_acked_initial_cap(inbox, now_ms);
+        enforce_acked_initial_cap(
+            inbox,
+            self.max_acked_initial_tombstones,
+            self.max_evicted_bucket_insertions,
+            now_ms,
+        );
         Ok(acked_count)
     }
 

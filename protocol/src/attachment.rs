@@ -47,6 +47,9 @@ pub const TOKEN_LENGTH: usize = 16;
 
 impl Drop for StartUploadResponse {
     fn drop(&mut self) {
+        // Detach sibling `Bytes` handles first so a zero-copy prost decode from an owned buffer
+        // leaves `upload_token` uniquely owned and wipes it in place.
+        self.id = bytes::Bytes::new();
         crate::zeroize_bytes(&mut self.upload_token);
     }
 }
@@ -55,6 +58,8 @@ impl zeroize::ZeroizeOnDrop for StartUploadResponse {}
 
 impl Drop for PutChunkRequest {
     fn drop(&mut self) {
+        self.id = bytes::Bytes::new();
+        self.data = bytes::Bytes::new();
         crate::zeroize_bytes(&mut self.upload_token);
     }
 }
@@ -63,6 +68,7 @@ impl zeroize::ZeroizeOnDrop for PutChunkRequest {}
 
 impl Drop for DeleteAttachmentRequest {
     fn drop(&mut self) {
+        self.id = bytes::Bytes::new();
         crate::zeroize_bytes(&mut self.token);
     }
 }
@@ -148,6 +154,7 @@ mod server {
     }
 
     /// Builder for [`AttachmentServer`], validating limits at construction.
+    #[must_use]
     #[derive(Debug)]
     pub struct AttachmentServerBuilder<S> {
         store: S,
@@ -273,7 +280,13 @@ mod server {
             }
             let id_res: Result<[u8; ID_LENGTH]> = fixed(&id_bytes);
             drop(id_bytes);
-            let token_hash = <[u8; 32]>::from(Sha256::digest(&upload_token));
+            // Validate length directly and hash the borrowed slice so no unzeroized `[u8; 16]`
+            // stack copy of `upload_token` is ever created.
+            let token_hash = if upload_token.len() == TOKEN_LENGTH {
+                Ok(<[u8; 32]>::from(Sha256::digest(&upload_token)))
+            } else {
+                Err(crate::Error::from(ErrorKind::Malformed))
+            };
             let id = match id_res {
                 Ok(id) => id,
                 Err(e) => {
@@ -302,6 +315,7 @@ mod server {
                     crate::zeroize_bytes(&mut shared_token);
                 }
             }
+            let token_hash = token_hash?;
 
             let attachment = self.attachment(&id).await?;
             if !bool::from(token_hash.ct_eq(&attachment.token_hash)) {
@@ -358,10 +372,15 @@ mod server {
             drop(request);
             let id_res: Result<[u8; ID_LENGTH]> = fixed(&id_bytes);
             drop(id_bytes);
-            let hash = <[u8; 32]>::from(Sha256::digest(&token));
+            let hash = if token.len() == TOKEN_LENGTH {
+                Ok(<[u8; 32]>::from(Sha256::digest(&token)))
+            } else {
+                Err(crate::Error::from(ErrorKind::Malformed))
+            };
             crate::zeroize_bytes(&mut token);
             drop(token);
             let id = id_res?;
+            let hash = hash?;
 
             let attachment = self.attachment(&id).await?;
             let matches = hash.ct_eq(&attachment.token_hash) | hash.ct_eq(&attachment.delete_hash);
@@ -1020,6 +1039,63 @@ mod server {
             assert!(checked.load(Ordering::SeqCst));
             assert!(dropped.load(Ordering::SeqCst));
         }
+
+        #[tokio::test]
+        async fn rejects_wrong_length_tokens_including_empty_delete_token() {
+            let server = AttachmentServer::new(MemoryStore::default());
+            // Deliberately supply SHA-256("") as delete_hash; empty token MUST still be rejected
+            // with `Malformed` rather than deleting the attachment.
+            let empty_hash = Bytes::from(Sha256::digest(b"").to_vec());
+            let started = server
+                .start_upload(StartUploadRequest {
+                    chunks: 1,
+                    delete_hash: empty_hash,
+                })
+                .await
+                .unwrap();
+            for bad_tok in [
+                Bytes::new(),
+                Bytes::from_static(&[1; TOKEN_LENGTH - 1]),
+                Bytes::from_static(&[2; TOKEN_LENGTH + 1]),
+            ] {
+                assert_eq!(
+                    server
+                        .put_chunk(PutChunkRequest {
+                            id: started.id.clone(),
+                            upload_token: bad_tok.clone(),
+                            index: 0,
+                            data: Bytes::from_static(&[0xAA; MIN_CHUNK_SIZE]),
+                        })
+                        .await
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::Malformed
+                );
+                assert_eq!(
+                    server
+                        .delete_attachment(DeleteAttachmentRequest {
+                            id: started.id.clone(),
+                            token: bad_tok,
+                            only_if_incomplete: false,
+                        })
+                        .await
+                        .unwrap_err()
+                        .kind(),
+                    ErrorKind::Malformed
+                );
+            }
+            // Attachment is still intact.
+            assert!(
+                !server
+                    .get_chunk(GetChunkRequest {
+                        id: started.id.clone(),
+                        index: 0,
+                    })
+                    .await
+                    .unwrap()
+                    .uploaded
+            );
+        }
     }
 }
 
@@ -1063,8 +1139,45 @@ mod token_zeroize_tests {
         assert!(static_bytes.is_empty());
 
         // `zeroizing_bytes` wraps an owned buffer cleanly for zero-copy prost decoding.
-        let z = crate::zeroizing_bytes(encoded);
+        let z = crate::zeroizing_bytes(encoded.clone());
         let decoded_z = StartUploadResponse::decode(z).unwrap();
         assert_eq!(decoded_z.upload_token.as_ref(), &[0xBB; TOKEN_LENGTH]);
+
+        // Zero-copy decoded owned `Bytes` buffers sharing one allocation across `id` + `data` +
+        // token MUST detach sibling handles first in `Drop` so the token bytes are wiped in place.
+        let mut owned_start = StartUploadResponse::decode(Bytes::from(encoded)).unwrap();
+        assert!(owned_start.upload_token.clone().try_into_mut().is_err());
+        owned_start.id = Bytes::new();
+        assert!(
+            core::mem::take(&mut owned_start.upload_token)
+                .try_into_mut()
+                .is_ok()
+        );
+
+        let put_encoded = PutChunkRequest {
+            id: Bytes::copy_from_slice(&[0x11; ID_LENGTH]),
+            upload_token: Bytes::copy_from_slice(&[0xBB; TOKEN_LENGTH]),
+            index: 0,
+            data: Bytes::copy_from_slice(&[0xCC; MIN_CHUNK_SIZE]),
+        }
+        .encode_to_vec();
+        let mut owned_put = PutChunkRequest::decode(Bytes::from(put_encoded)).unwrap();
+        owned_put.id = Bytes::new();
+        owned_put.data = Bytes::new();
+        assert!(
+            core::mem::take(&mut owned_put.upload_token)
+                .try_into_mut()
+                .is_ok()
+        );
+
+        let del_encoded = DeleteAttachmentRequest {
+            id: Bytes::copy_from_slice(&[0x11; ID_LENGTH]),
+            token: Bytes::copy_from_slice(&[0xDD; TOKEN_LENGTH]),
+            only_if_incomplete: false,
+        }
+        .encode_to_vec();
+        let mut owned_del = DeleteAttachmentRequest::decode(Bytes::from(del_encoded)).unwrap();
+        owned_del.id = Bytes::new();
+        assert!(core::mem::take(&mut owned_del.token).try_into_mut().is_ok());
     }
 }

@@ -596,8 +596,12 @@ pub struct StoredInitialMessageV3 {
     pub first_header: Bytes,
     /// Encrypted content of Turn-1 message #0 carrying `InitialInnerPayload`.
     pub first_content: Bytes,
-    /// Encoded byte length of this initial message (`<= MAX_INITIAL_MESSAGE_SIZE` = 24 KiB).
-    /// When set to `0` on insert, the store computes and stores the minimum raw byte length.
+    /// Encoded byte length of this initial message:
+    /// - On insertion (`id == 0`, `enqueued_at == 0`), callers supply either `0` or the exact
+    ///   [`body_encoded_len`](Self::body_encoded_len) (`<= MAX_INITIAL_MESSAGE_SIZE` = 24 KiB).
+    /// - On committed/listed rows (`id > 0`, `enqueued_at > 0`), the store records the framed
+    ///   [`listed_encoded_len`](Self::listed_encoded_len) including relay ID, enqueue timestamp,
+    ///   and repeated-field protobuf framing charged against `list_initial_messages_v3` budgets.
     pub byte_len: u32,
 }
 
@@ -622,7 +626,15 @@ impl StoredInitialMessageV3 {
         }
     }
 
-    /// Exact repeated-message entry cost after the relay assigns the ID and time.
+    /// Exact protobuf-encoded length of the unstamped `InitialBodyV3` payload (subject to
+    /// [`MAX_INITIAL_MESSAGE_SIZE`]).
+    #[must_use]
+    pub fn body_encoded_len(&self) -> usize {
+        prost::Message::encoded_len(&self.body())
+    }
+
+    /// Exact repeated-message entry cost after the relay assigns `id` and `enqueued_at`.
+    #[must_use]
     pub fn listed_len(&self, id: u64, enqueued_at: u64) -> u32 {
         prost::encoding::message::encoded_len(
             1,
@@ -633,6 +645,13 @@ impl StoredInitialMessageV3 {
             },
         ) as u32
     }
+
+    /// Exact repeated-message entry cost using this committed row's `id` and `enqueued_at`.
+    #[must_use]
+    pub fn listed_encoded_len(&self) -> u32 {
+        self.listed_len(self.id, self.enqueued_at)
+    }
+
     /// Minimum raw payload byte length across the wire fields of an `InitialMessageV3`
     /// (`sender_account_id[32] + manifest_digest[64] + spk_id[64]` plus variable ciphertext,
     /// encapsulation key, optional OPK, and encrypted first-message fields).
@@ -650,9 +669,7 @@ impl StoredInitialMessageV3 {
             .saturating_add(self.first_content.len())
     }
 
-    /// Validate structural invariants, exact ML-KEM-1024 lengths, deterministic `handshake_id`,
-    /// and `<= MAX_INITIAL_MESSAGE_SIZE` (`24 KiB`), returning the validated `byte_len`.
-    pub fn validate_and_resolve_byte_len(&self) -> Result<u32> {
+    fn validate_body_structure(&self) -> Result<usize> {
         if self.version != V3_PROTOCOL_VERSION {
             return Err(ErrorKind::InvalidArgument.into());
         }
@@ -662,18 +679,46 @@ impl StoredInitialMessageV3 {
         if self.ek_a1.len() != ML_KEM_1024_EK_LENGTH {
             return Err(ErrorKind::InvalidArgument.into());
         }
+        if self.first_header.len() > crate::MAX_HEADER_SIZE {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
         let expected_hid = compute_handshake_id(&self.ct_spk, self.ct_opk.as_deref())?;
         if !bool::from(expected_hid.as_slice().ct_eq(self.handshake_id.as_slice())) {
             return Err(ErrorKind::InvalidArgument.into());
         }
-        let resolved = prost::Message::encoded_len(&self.body());
+        let body_len = self.body_encoded_len();
+        if body_len > MAX_INITIAL_MESSAGE_SIZE {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
+        Ok(body_len)
+    }
+
+    /// Validate insertion-time structural invariants, exact ML-KEM-1024 lengths, 8 KiB header cap,
+    /// deterministic `handshake_id`, and `body_encoded_len() <= MAX_INITIAL_MESSAGE_SIZE` (24 KiB),
+    /// returning the validated body length.
+    pub fn validate_and_resolve_byte_len(&self) -> Result<u32> {
+        let resolved = self.validate_body_structure()?;
         if self.byte_len != 0 && self.byte_len as usize != resolved {
             return Err(ErrorKind::InvalidArgument.into());
         }
-        if resolved > MAX_INITIAL_MESSAGE_SIZE {
+        u32::try_from(resolved).map_err(|_| ErrorKind::InvalidArgument.into())
+    }
+
+    /// Validate a committed/listed row returned from storage, verifying body structure, header and
+    /// body bounds, positive safe `id` and `enqueued_at`, and `byte_len == listed_encoded_len()`.
+    pub fn validate_committed(&self) -> Result<()> {
+        if self.id == 0
+            || self.id > MAX_SAFE_INTEGER
+            || self.enqueued_at == 0
+            || self.enqueued_at > MAX_SAFE_INTEGER
+        {
             return Err(ErrorKind::InvalidArgument.into());
         }
-        u32::try_from(resolved).map_err(|_| ErrorKind::InvalidArgument.into())
+        self.validate_body_structure()?;
+        if self.byte_len != self.listed_encoded_len() {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
+        Ok(())
     }
 }
 

@@ -15,7 +15,7 @@ The services run over plain HTTP with the [Connect protocol](https://connectrpc.
 - **protox** (default): compile the `.proto` files with [protox](https://crates.io/crates/protox); without it, `protoc` must be installed.
 - **serde**: derive `serde::Serialize` and `serde::Deserialize` on the message types.
 - **server**: the servers' logic (`handshake_v3::HandshakeV3Server`, `mailbox_v3::MailboxV3Server`, `attachment::AttachmentServer`, `notify_v3::authenticate_subscription`).
-- **connect**: Connect clients over any HTTP client, and call handling inside any HTTP server (module `connect`); no I/O of its own, so it builds for `wasm32-unknown-unknown`.
+- **connect**: Connect clients over any HTTP client, and call handling inside any HTTP server (module `connect`); no I/O of its own, so it builds for `wasm32-unknown-unknown` (browser applications supply a `getrandom` backend such as `wasm_js`, while check-only library builds can use `--cfg getrandom_backend="custom"`).
 
 
 The initial greeting admits 8,192 application bytes. Its authenticated inner header adds

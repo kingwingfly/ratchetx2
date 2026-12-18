@@ -13,7 +13,6 @@ use core::fmt;
 use bytes::Bytes;
 use pq_identity::OpSecretKey;
 use prost::Message as _;
-use sha2::{Digest, Sha512};
 
 use crate::{
     auth::{AuthContext, impl_signed_request, sign_request},
@@ -31,6 +30,9 @@ mod proto {
 pub use proto::*;
 #[cfg(feature = "server")]
 pub use server::{MailboxV3Limits, MailboxV3Server};
+pub use storage::{
+    WRITE_TOKEN_HASH_DOMAIN, WRITE_TOKEN_HASH_LENGTH, WRITE_TOKEN_LENGTH, hash_write_token,
+};
 
 /// FIPS 204 context of [`FetchSignedV3Request`] signatures.
 pub const FETCH_SIGNED_CONTEXT: &[u8] = b"mailbox.v3/fetch-signed";
@@ -43,24 +45,8 @@ pub const REVOKE_WRITE_TOKEN_CONTEXT: &[u8] = b"mailbox.v3/revoke-write-token";
 
 /// Length of an idempotent [`PushV3Request::client_message_id`].
 pub const CLIENT_MESSAGE_ID_LENGTH: usize = 16;
-/// Length of a deniable write token ([`PushV3Request::write_token`]).
-pub const WRITE_TOKEN_LENGTH: usize = 32;
-/// Length of a [`hash_write_token`] hash.
-pub const WRITE_TOKEN_HASH_LENGTH: usize = 64;
 /// Length of an opaque per-peer slot identifier (`peer_slot_id`).
 pub const PEER_SLOT_ID_LENGTH: usize = 32;
-/// Domain separator of [`hash_write_token`].
-pub const WRITE_TOKEN_HASH_DOMAIN: &[u8] = b"mailbox.v3/write-token\0";
-
-/// The hash a recipient registers for a write token and the relay authorizes pushes by:
-/// `SHA-512("mailbox.v3/write-token\0" || token)` (64 bytes).
-pub fn hash_write_token(token: &[u8; WRITE_TOKEN_LENGTH]) -> [u8; WRITE_TOKEN_HASH_LENGTH] {
-    Sha512::new()
-        .chain_update(WRITE_TOKEN_HASH_DOMAIN)
-        .chain_update(token)
-        .finalize()
-        .into()
-}
 
 /// Decodes a carried initial message from mailbox storage, as encoded with its relay-assigned
 /// `enqueued_at` at push time.
@@ -71,6 +57,21 @@ pub fn decode_carried_initial(bytes: &[u8]) -> Option<InitialBodyV3> {
     let body = InitialBodyV3::decode(bytes).ok()?;
     body.validate().ok()?;
     Some(body)
+}
+
+#[cfg(feature = "server")]
+fn decode_carried_initial_strict(bytes: Bytes) -> Result<InitialBodyV3> {
+    if bytes.len() > crate::limits::MAX_INITIAL_MESSAGE_SIZE {
+        return Err(crate::Error::new(
+            crate::ErrorKind::Storage,
+            "stored carried initial message exceeds MAX_INITIAL_MESSAGE_SIZE",
+        ));
+    }
+    let body = InitialBodyV3::decode(bytes)
+        .map_err(|e| crate::Error::new(crate::ErrorKind::Storage, e))?;
+    body.validate()
+        .map_err(|e| crate::Error::new(crate::ErrorKind::Storage, e))?;
+    Ok(body)
 }
 
 impl Drop for PushV3Request {
@@ -178,16 +179,6 @@ impl_signed_request!(
     }
 );
 
-fn auth_fields(auth: &AuthContext) -> Result<(String, Bytes, u64, u64)> {
-    auth.check()?;
-    Ok((
-        auth.audience.clone(),
-        Bytes::copy_from_slice(auth.account_id.as_bytes()),
-        auth.cert_seq,
-        auth.timestamp,
-    ))
-}
-
 impl FetchSignedV3Request {
     /// A fetch of at most `limit` messages (0 for the maximum) within `max_bytes` (0 for the
     /// maximum) after `after_sequence`, deleting every message up to `ack_up_to_sequence` first
@@ -202,7 +193,7 @@ impl FetchSignedV3Request {
     ) -> Result<Self> {
         check_safe_integer(after_sequence)?;
         check_safe_integer(ack_up_to_sequence)?;
-        let (audience, account_id, cert_seq, timestamp) = auth_fields(auth)?;
+        let (audience, account_id, cert_seq, timestamp) = auth.fields()?;
         let mut request = Self {
             audience,
             account_id,
@@ -223,7 +214,7 @@ impl AckMessagesV3Request {
     /// A deletion of every message up to `up_to_sequence`, signed by `signer` as `auth` says.
     pub fn sign(signer: &OpSecretKey, auth: &AuthContext, up_to_sequence: u64) -> Result<Self> {
         check_positive_safe_integer(up_to_sequence)?;
-        let (audience, account_id, cert_seq, timestamp) = auth_fields(auth)?;
+        let (audience, account_id, cert_seq, timestamp) = auth.fields()?;
         let mut request = Self {
             audience,
             account_id,
@@ -250,7 +241,7 @@ impl RegisterWriteTokenV3Request {
         pin_active: bool,
     ) -> Result<Self> {
         check_positive_safe_integer(grant_version)?;
-        let (audience, account_id, cert_seq, timestamp) = auth_fields(auth)?;
+        let (audience, account_id, cert_seq, timestamp) = auth.fields()?;
         let mut request = Self {
             audience,
             account_id,
@@ -297,7 +288,7 @@ impl RevokeWriteTokenV3Request {
         target_through_version: Option<u64>,
     ) -> Result<Self> {
         check_positive_safe_integer(min_grant_version)?;
-        let (audience, account_id, cert_seq, timestamp) = auth_fields(auth)?;
+        let (audience, account_id, cert_seq, timestamp) = auth.fields()?;
         let mut request = Self {
             audience,
             account_id,
@@ -322,15 +313,15 @@ mod server {
         LocalHandshakeStoreV3, LocalMailboxStoreV3, RegisterWriteTokenV3Record,
         RevokeWriteTokenV3Record, StoredMessageV3,
     };
-    use zeroize::Zeroizing;
 
     use super::*;
     use crate::{
-        Clock, ErrorKind, account_id,
-        auth::server::authenticate,
+        Clock, Error, ErrorKind, account_id,
+        auth::{AccountGate, server::authenticate},
         handshake_v3::validate_sent_initial,
         limits::{
             MAX_FETCH_BYTES, MAX_HEADER_SIZE, MAX_INITIAL_MESSAGE_SIZE, MAX_INLINE_MESSAGE_SIZE,
+            MIN_FETCH_BYTES,
         },
     };
 
@@ -361,6 +352,43 @@ mod server {
         }
     }
 
+    /// Exact worst-case encoded size of a single-envelope `FetchSignedV3Response` (with
+    /// `has_more = true`, `MAX_SAFE_INTEGER` sequence/enqueued_at, and 64-byte `token_hash`).
+    fn max_framed_envelope_bytes(
+        header_len: usize,
+        content_len: usize,
+        carried_initial_len: usize,
+    ) -> usize {
+        fn len_delimited(tag: u32, payload_len: usize) -> usize {
+            prost::encoding::key_len(tag)
+                .saturating_add(prost::encoding::encoded_len_varint(payload_len as u64))
+                .saturating_add(payload_len)
+        }
+        let max_safe = crate::MAX_SAFE_INTEGER;
+        let encrypted_len =
+            len_delimited(1, header_len).saturating_add(len_delimited(2, content_len));
+        let mut envelope_len = prost::encoding::uint64::encoded_len(1, &max_safe)
+            .saturating_add(prost::encoding::uint64::encoded_len(2, &max_safe))
+            .saturating_add(len_delimited(3, WRITE_TOKEN_HASH_LENGTH))
+            .saturating_add(len_delimited(4, encrypted_len));
+        if carried_initial_len > 0 {
+            envelope_len = envelope_len.saturating_add(len_delimited(5, carried_initial_len));
+        }
+        len_delimited(1, envelope_len).saturating_add(prost::encoding::bool::encoded_len(2, &true))
+    }
+
+    impl MailboxV3Limits {
+        /// Smallest `max_fetch_bytes` guaranteed to fit the largest envelope permitted by
+        /// `max_header_size`, `max_message_size`, and `max_initial_message_size` (with
+        /// `has_more = true` framing overhead).
+        #[must_use]
+        pub fn min_fetch_bytes_for_limits(&self) -> usize {
+            let header_len = self.max_header_size.min(self.max_message_size);
+            let content_len = self.max_message_size.saturating_sub(header_len);
+            max_framed_envelope_bytes(header_len, content_len, self.max_initial_message_size)
+        }
+    }
+
     /// The v3 mailbox server logic over a store implementing [`LocalMailboxStoreV3`] and, to
     /// authenticate recipients against their active delegation certificates,
     /// [`LocalHandshakeStoreV3`].
@@ -376,11 +404,19 @@ mod server {
         /// The server clock.
         #[builder(default)]
         clock: Clock,
+        /// Optional per-account serialization gate shared with `HandshakeV3Server` to prevent
+        /// credential rotations from interleaving between authentication and operation commit.
+        #[builder(default)]
+        gate: AccountGate,
     }
 
     impl<S> MailboxV3Server<S> {
-        /// A v3 mailbox server over `store` for `server_id`, with default limits and the system
-        /// clock.
+        /// A v3 mailbox server over `store` for `server_id`, with default limits, the system
+        /// clock, and its own isolated [`AccountGate`].
+        ///
+        /// When serving [`HandshakeV3Server`](crate::handshake_v3::HandshakeV3Server) and
+        /// `MailboxV3Server` over a shared store, prefer [`AccountGate::v3_servers`] (or pass
+        /// `.gate(gate.clone())` to both builders) so rotations serialize with mailbox operations.
         pub fn new(store: S, server_id: crate::NormalizedAudience) -> Self {
             Self::builder(store).server_id(server_id).build()
         }
@@ -389,18 +425,40 @@ mod server {
         pub fn store(&self) -> &S {
             &self.store
         }
+
+        /// The per-account serialization gate used by this server.
+        pub fn gate(&self) -> &AccountGate {
+            &self.gate
+        }
     }
 
     fn page_envelopes(
         stored: Vec<StoredMessageV3>,
         max_size: usize,
         store_has_more: bool,
-    ) -> (Vec<EnvelopeV3>, bool) {
+    ) -> Result<(Vec<EnvelopeV3>, bool)> {
         let has_more_overhead = prost::encoding::bool::encoded_len(2, &true);
-        let mut messages = Vec::with_capacity(stored.len());
+        let total = stored.len();
+        let mut messages = Vec::with_capacity(total);
         let mut size = 0usize;
         let mut truncated = false;
-        for stored in stored {
+        for (idx, stored) in stored.into_iter().enumerate() {
+            let initial_message = match stored.carried_initial {
+                Some(bytes) => match decode_carried_initial_strict(bytes) {
+                    Ok(initial) => Some(initial),
+                    Err(err) => {
+                        if !messages.is_empty() {
+                            // Preserve an already-valid prefix so a corrupt row beyond the page
+                            // boundary never invalidates earlier messages (or a committed
+                            // piggybacked ACK); the error surfaces once that row reaches the front.
+                            truncated = true;
+                            break;
+                        }
+                        return Err(err);
+                    }
+                },
+                None => None,
+            };
             let envelope = EnvelopeV3 {
                 sequence: stored.sequence,
                 enqueued_at: stored.enqueued_at,
@@ -409,34 +467,24 @@ mod server {
                     header: stored.header,
                     content: stored.content,
                 }),
-                initial_message: stored
-                    .carried_initial
-                    .as_deref()
-                    .and_then(decode_carried_initial),
+                initial_message,
             };
             let next_size =
                 size.saturating_add(prost::encoding::message::encoded_len(1, &envelope));
-            let budget_size = if store_has_more {
+            let remaining_after = store_has_more || idx + 1 < total;
+            let budget_size = if remaining_after {
                 next_size.saturating_add(has_more_overhead)
             } else {
                 next_size
             };
-            if !messages.is_empty() && budget_size > max_size {
+            if budget_size > max_size {
                 truncated = true;
                 break;
             }
             size = next_size;
             messages.push(envelope);
         }
-        // When truncation flips `has_more` to true, keep the 2-byte field within the budget too.
-        if truncated && !store_has_more {
-            while messages.len() > 1 && size.saturating_add(has_more_overhead) > max_size {
-                if let Some(removed) = messages.pop() {
-                    size = size.saturating_sub(prost::encoding::message::encoded_len(1, &removed));
-                }
-            }
-        }
-        (messages, truncated)
+        Ok((messages, truncated))
     }
 
     struct PreparedPush {
@@ -457,14 +505,18 @@ mod server {
             initial: Option<InitialBodyV3>,
         ) -> Result<PreparedPush> {
             let recipient = account_id(recipient)?;
-            let token: Zeroizing<[u8; WRITE_TOKEN_LENGTH]> = Zeroizing::new(fixed(write_token)?);
-            let token_hash = hash_write_token(&token);
+            let token: &[u8; WRITE_TOKEN_LENGTH] =
+                write_token.try_into().map_err(|_| ErrorKind::Malformed)?;
+            let token_hash = hash_write_token(token);
             let client_message_id = if client_message_id.is_empty() {
                 None
             } else {
                 Some(fixed(client_message_id)?)
             };
             let message = message.ok_or(ErrorKind::Malformed)?;
+            if message.header.is_empty() || message.content.is_empty() {
+                return Err(ErrorKind::Malformed.into());
+            }
             if message.header.len() > self.limits.max_header_size
                 || message.header.len().saturating_add(message.content.len())
                     > self.limits.max_message_size
@@ -481,6 +533,17 @@ mod server {
                 }
                 None => None,
             };
+            // Ensure no accepted message can ever exceed `max_fetch_bytes` once framed as a
+            // single-envelope `FetchSignedV3Response` with `has_more = true`, preventing
+            // misconfigured servers from accepting permanently unfetchable messages.
+            if max_framed_envelope_bytes(
+                message.header.len(),
+                message.content.len(),
+                carried_initial.as_ref().map_or(0, Bytes::len),
+            ) > self.limits.max_fetch_bytes
+            {
+                return Err(ErrorKind::LimitExceeded.into());
+            }
             Ok(PreparedPush {
                 recipient,
                 token_hash,
@@ -554,18 +617,23 @@ mod server {
             &self,
             request: FetchSignedV3Request,
         ) -> Result<FetchSignedV3Response> {
+            let max_size = match request.max_bytes {
+                0 => self.limits.max_fetch_bytes,
+                requested if (requested as usize) < MIN_FETCH_BYTES => {
+                    return Err(ErrorKind::Malformed.into());
+                }
+                requested => (requested as usize).min(self.limits.max_fetch_bytes),
+            };
+            check_safe_integer(request.after_sequence)?;
+            check_safe_integer(request.ack_up_to_sequence)?;
+            let claimed_account = account_id(&request.account_id)?;
+            let _guard = self.gate.lock(claimed_account).await;
             let now = self.clock.now();
             let recipient =
                 authenticate(&self.store, &request, self.server_id.as_str(), now).await?;
-            check_safe_integer(request.after_sequence)?;
-            check_safe_integer(request.ack_up_to_sequence)?;
             let limit = match request.limit {
                 0 => self.limits.max_fetch,
                 limit => limit.min(self.limits.max_fetch),
-            };
-            let max_size = match request.max_bytes {
-                0 => self.limits.max_fetch_bytes,
-                requested => (requested as usize).min(self.limits.max_fetch_bytes),
             };
             let page = self
                 .store
@@ -577,7 +645,14 @@ mod server {
                     request.ack_up_to_sequence,
                 )
                 .await?;
-            let (messages, truncated) = page_envelopes(page.messages, max_size, page.has_more);
+            let (messages, truncated) = match page_envelopes(page.messages, max_size, page.has_more)
+            {
+                Ok(paged) => paged,
+                Err(err) if request.ack_up_to_sequence > 0 => {
+                    return Err(Error::ambiguous_response(ErrorKind::Storage, err));
+                }
+                Err(err) => return Err(err),
+            };
             Ok(FetchSignedV3Response {
                 messages,
                 has_more: page.has_more || truncated,
@@ -588,10 +663,12 @@ mod server {
             &self,
             request: AckMessagesV3Request,
         ) -> Result<AckMessagesV3Response> {
+            check_positive_safe_integer(request.up_to_sequence)?;
+            let claimed_account = account_id(&request.account_id)?;
+            let _guard = self.gate.lock(claimed_account).await;
             let now = self.clock.now();
             let recipient =
                 authenticate(&self.store, &request, self.server_id.as_str(), now).await?;
-            check_positive_safe_integer(request.up_to_sequence)?;
             let deleted = self
                 .store
                 .ack_messages_v3(&recipient, request.up_to_sequence)
@@ -603,21 +680,28 @@ mod server {
             &self,
             request: RegisterWriteTokenV3Request,
         ) -> Result<RegisterWriteTokenV3Response> {
+            check_positive_safe_integer(request.grant_version)?;
+            let peer_slot_id = fixed(&request.peer_slot_id)?;
+            let token_hash = fixed(&request.token_hash)?;
+            let claimed_account = account_id(&request.account_id)?;
+            let _guard = self.gate.lock(claimed_account).await;
             let now = self.clock.now();
             let recipient =
                 authenticate(&self.store, &request, self.server_id.as_str(), now).await?;
-            check_positive_safe_integer(request.grant_version)?;
+            // Resample the server clock immediately before committing so delayed auth lookups
+            // cannot cross the freshness skew boundary unchecked.
+            let commit_now = self.clock.now();
             self.store
                 .register_write_token_v3(
                     RegisterWriteTokenV3Record {
                         recipient,
-                        peer_slot_id: fixed(&request.peer_slot_id)?,
-                        token_hash: fixed(&request.token_hash)?,
+                        peer_slot_id,
+                        token_hash,
                         grant_version: request.grant_version,
                         pin_active: request.pin_active,
                         timestamp: request.timestamp,
                     },
-                    now,
+                    commit_now,
                 )
                 .await?;
             Ok(RegisterWriteTokenV3Response {})
@@ -627,26 +711,30 @@ mod server {
             &self,
             request: RevokeWriteTokenV3Request,
         ) -> Result<RevokeWriteTokenV3Response> {
-            let now = self.clock.now();
-            let recipient =
-                authenticate(&self.store, &request, self.server_id.as_str(), now).await?;
             check_positive_safe_integer(request.min_grant_version)?;
+            let peer_slot_id = fixed(&request.peer_slot_id)?;
             let token_hash = if request.token_hash.is_empty() {
                 None
             } else {
                 Some(fixed(&request.token_hash)?)
             };
+            let claimed_account = account_id(&request.account_id)?;
+            let _guard = self.gate.lock(claimed_account).await;
+            let now = self.clock.now();
+            let recipient =
+                authenticate(&self.store, &request, self.server_id.as_str(), now).await?;
+            let commit_now = self.clock.now();
             let revoked = self
                 .store
                 .revoke_write_token_v3(
                     RevokeWriteTokenV3Record {
                         recipient,
-                        peer_slot_id: fixed(&request.peer_slot_id)?,
+                        peer_slot_id,
                         token_hash,
                         min_grant_version: request.min_grant_version,
                         target_through_version: request.target_through_version,
                     },
-                    now,
+                    commit_now,
                 )
                 .await?;
             Ok(RevokeWriteTokenV3Response { revoked })
@@ -657,6 +745,7 @@ mod server {
 #[cfg(test)]
 mod tests {
     use pq_identity::{AccountId, OpSecretKey};
+    use sha2::{Digest, Sha512};
 
     use super::*;
     use crate::{

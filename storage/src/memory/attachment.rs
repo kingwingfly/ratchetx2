@@ -10,6 +10,9 @@ use super::MemoryStore;
 
 impl AttachmentStore for MemoryStore {
     async fn add_attachment(&self, attachment: StoredAttachment) -> Result<bool> {
+        if attachment.chunks == 0 || attachment.uploaded != 0 {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
         let mut inner = self.inner.lock();
         if inner.attachments.contains_key(&attachment.id) {
             return Ok(false);
@@ -31,6 +34,9 @@ impl AttachmentStore for MemoryStore {
     async fn put_chunk(&self, id: &AttachmentId, index: u32, data: Bytes) -> Result<()> {
         let mut inner = self.inner.lock();
         let (attachment, chunks) = inner.attachments.get_mut(id).ok_or(ErrorKind::NotFound)?;
+        if index >= attachment.chunks {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
         chunks.entry(index).or_insert(data);
         attachment.uploaded |= uploaded_bit(index);
         Ok(())

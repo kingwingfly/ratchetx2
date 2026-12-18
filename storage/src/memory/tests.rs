@@ -7,12 +7,12 @@ use pq_identity::{
 };
 
 use crate::{
-    AttachmentStore, ErrorKind, HandshakeStoreV3, InitialDispositionV3, MAX_LIST_INITIAL_BYTES,
-    MailboxPageV3, MailboxStoreV3, NotifyStoreV3, OpkBatchInputV3, OpkBatchResignV3,
-    OpkLeafInputV3, PublishV3Record, PublishV3Status, RefillPrekeysV3Record, RefillV3Status,
-    RegisterWriteTokenV3Record, RevokeWriteTokenV3Record, SpkPublishV3, StoredCapabilityManifestV3,
-    StoredSpkV3, V3_PROTOCOL_VERSION, WsNonceOutcome, hash_write_token, testing::BASE_NOW_MS,
-    ws_replay_key,
+    AttachmentStore, ErrorKind, HandshakeStoreV3, INBOX_TTL_MS, InitialDispositionV3,
+    MAX_INITIAL_MESSAGE_SIZE, MAX_LIST_INITIAL_BYTES, MailboxPageV3, MailboxStoreV3, NotifyStoreV3,
+    OpkBatchInputV3, OpkBatchResignV3, OpkLeafInputV3, PublishV3Record, PublishV3Status,
+    RefillPrekeysV3Record, RefillV3Status, RegisterWriteTokenV3Record, RevokeWriteTokenV3Record,
+    SpkPublishV3, StoredCapabilityManifestV3, StoredSpkV3, V3_PROTOCOL_VERSION, WsNonceOutcome,
+    hash_write_token, testing::BASE_NOW_MS, ws_replay_key,
 };
 
 use super::{DEDUP_SWEEP_BUDGET, DEFAULT_DEDUP_TTL_MS, MemoryStore};
@@ -228,8 +228,16 @@ fn memory_store_debug_redacts_notify_key() {
         let root_pk = test_root_pk(0x44);
         register_account(&store, root_pk, BASE_NOW_MS).await;
         let dbg = format!("{store:?}");
-        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("accounts: 1"), "unexpected debug: {dbg}");
         assert!(!dbg.contains("165, 165"));
+        assert!(!dbg.contains("a5a5"));
+        // Bounded Debug must never block if the mutex is already held.
+        let _guard = store.inner.lock();
+        let locked_dbg = format!("{store:?}");
+        assert!(
+            locked_dbg.contains("<locked>"),
+            "expected non-blocking <locked>, got: {locked_dbg}"
+        );
     });
 }
 
@@ -818,6 +826,460 @@ fn real_crypto_end_to_end_publish_resign_and_merkle_claim_verification() {
 }
 
 #[test]
+fn recipient_message_count_quota_bounds_empty_and_revoked_peer_rows() {
+    futures::executor::block_on(async {
+        let store =
+            MemoryStore::with_mailbox_quotas(10, 1024, 4096, 10).with_max_recipient_messages(3);
+        let bob_root = test_root_pk(0x91);
+        let bob = bob_root.account_id();
+        let now = BASE_NOW_MS;
+        register_account(&store, bob_root, now).await;
+
+        let tok_a = hash_write_token(&[0xA1; 32]);
+        let tok_b = hash_write_token(&[0xB1; 32]);
+        register_grant(&store, bob, [1; 32], tok_a, 1, true, now).await;
+        for _ in 0..3 {
+            store
+                .push_v3(&bob, &tok_a, Bytes::new(), Bytes::new(), None, None, now)
+                .await
+                .unwrap();
+        }
+        // Revoke peer A (freeing its authorization slot while leaving 3 rows queued).
+        store
+            .revoke_write_token_v3(
+                RevokeWriteTokenV3Record {
+                    recipient: bob,
+                    peer_slot_id: [1; 32],
+                    token_hash: None,
+                    min_grant_version: 1,
+                    target_through_version: None,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        register_grant(&store, bob, [2; 32], tok_b, 1, true, now).await;
+        // Peer B cannot exceed recipient-wide row cap even with zero-byte payloads.
+        assert_eq!(
+            store
+                .push_v3(&bob, &tok_b, Bytes::new(), Bytes::new(), None, None, now)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::MailboxFull
+        );
+        // ACKing 1 row reclaims recipient-wide row quota.
+        assert_eq!(store.ack_messages_v3(&bob, 1).await.unwrap(), 1);
+        assert_eq!(
+            store
+                .push_v3(&bob, &tok_b, Bytes::new(), Bytes::new(), None, None, now)
+                .await
+                .unwrap(),
+            4
+        );
+    });
+}
+
+#[test]
+fn dedup_expiry_handles_non_monotonic_timestamps_and_reused_client_ids() {
+    futures::executor::block_on(async {
+        let store = MemoryStore::with_dedup_limits(10, 4);
+        let bob_root = test_root_pk(0x92);
+        let bob = bob_root.account_id();
+        let now = BASE_NOW_MS;
+        register_account(&store, bob_root, now).await;
+
+        let tok = hash_write_token(&[0xC1; 32]);
+        register_grant(&store, bob, [1; 32], tok, 1, true, now).await;
+
+        let cid_a = [0x0A; 16];
+        let cid_b = [0x0B; 16];
+        // Insert A at t = now + 105 (expires at now + 115), then B at t = now + 100 (expires at now + 110).
+        let seq_a = store
+            .push_v3(
+                &bob,
+                &tok,
+                Bytes::from_static(b"h"),
+                Bytes::from_static(b"a"),
+                None,
+                Some(cid_a),
+                now + 105,
+            )
+            .await
+            .unwrap();
+        let seq_b = store
+            .push_v3(
+                &bob,
+                &tok,
+                Bytes::from_static(b"h"),
+                Bytes::from_static(b"b"),
+                None,
+                Some(cid_b),
+                now + 100,
+            )
+            .await
+            .unwrap();
+        assert_eq!((seq_a, seq_b), (1, 2));
+
+        // At t = now + 110, A is still valid while B has expired and must allocate a fresh sequence.
+        assert_eq!(
+            store
+                .push_v3(
+                    &bob,
+                    &tok,
+                    Bytes::from_static(b"h"),
+                    Bytes::from_static(b"a"),
+                    None,
+                    Some(cid_a),
+                    now + 110,
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        let seq_b2 = store
+            .push_v3(
+                &bob,
+                &tok,
+                Bytes::from_static(b"h"),
+                Bytes::from_static(b"b2"),
+                None,
+                Some(cid_b),
+                now + 110,
+            )
+            .await
+            .unwrap();
+        assert_eq!(seq_b2, 3);
+        // At t = now + 115, A expires while reused `cid_b` (expires now + 120) stays deduplicated.
+        assert_eq!(
+            store
+                .push_v3(
+                    &bob,
+                    &tok,
+                    Bytes::from_static(b"h"),
+                    Bytes::from_static(b"b2"),
+                    None,
+                    Some(cid_b),
+                    now + 115,
+                )
+                .await
+                .unwrap(),
+            3
+        );
+    });
+}
+
+#[test]
+fn ack_initial_is_order_independent_at_ttl_boundary_and_evicted_tombstones_fail_closed() {
+    futures::executor::block_on(async {
+        // 1. Order-independence of ACK vs list at TTL-1, TTL, and TTL+1.
+        for (delta, expect_deleted) in [
+            (INBOX_TTL_MS - 1, 1usize),
+            (INBOX_TTL_MS, 0usize),
+            (INBOX_TTL_MS + 1, 0usize),
+        ] {
+            let store_ack_first = MemoryStore::default();
+            let store_list_first = MemoryStore::default();
+            let bob_root = test_root_pk(0x93);
+            let bob = bob_root.account_id();
+            let alice = test_root_pk(0x94).account_id();
+            let now = BASE_NOW_MS;
+            register_account(&store_ack_first, bob_root, now).await;
+            register_account(&store_list_first, bob_root, now).await;
+            let spk_id = spk_id(&[0x44u8; ML_KEM_1024_EK_LENGTH]).unwrap();
+
+            let msg = crate::testing::test_initial_message(alice, bob, spk_id, 0x11, 64);
+            let InitialDispositionV3::Added { id: id_a, .. } = store_ack_first
+                .store_initial_v3(msg.clone(), 10, now)
+                .await
+                .unwrap()
+            else {
+                panic!("expected added");
+            };
+            let InitialDispositionV3::Added { id: id_b, .. } = store_list_first
+                .store_initial_v3(msg, 10, now)
+                .await
+                .unwrap()
+            else {
+                panic!("expected added");
+            };
+
+            let _ = store_list_first
+                .list_initial_messages_v3(&bob, 0, MAX_LIST_INITIAL_BYTES, now + delta)
+                .await
+                .unwrap();
+            let del_ack_first = store_ack_first
+                .ack_initial_messages_v3(&bob, &[id_a], now + delta)
+                .await
+                .unwrap();
+            let del_list_first = store_list_first
+                .ack_initial_messages_v3(&bob, &[id_b], now + delta)
+                .await
+                .unwrap();
+            assert_eq!(del_ack_first, expect_deleted, "delta={delta}");
+            assert_eq!(del_list_first, expect_deleted, "delta={delta}");
+        }
+
+        // 2. Evicted unexpired ACK tombstone fails closed even while SPK remains active, without
+        //    blocking unrelated senders/handshakes.
+        let store = MemoryStore::default().with_acked_initial_cap(3);
+        let bob_root = test_root_pk(0x95);
+        let bob = bob_root.account_id();
+        let alice = test_root_pk(0x96).account_id();
+        let now = BASE_NOW_MS;
+        register_account(&store, bob_root, now).await;
+        let spk_id = spk_id(&[0x44u8; ML_KEM_1024_EK_LENGTH]).unwrap();
+
+        let mut msgs = Vec::new();
+        for tag in 0..4u8 {
+            let msg = crate::testing::test_initial_message(alice, bob, spk_id, 0x20 + tag, 64);
+            let InitialDispositionV3::Added { id, .. } = store
+                .store_initial_v3(msg.clone(), 10, now + u64::from(tag))
+                .await
+                .unwrap()
+            else {
+                panic!("expected added");
+            };
+            assert_eq!(
+                store
+                    .ack_initial_messages_v3(&bob, &[id], now + 100 + u64::from(tag))
+                    .await
+                    .unwrap(),
+                1
+            );
+            msgs.push(msg);
+        }
+        // Oldest ACKed initial (`msgs[0]`) was evicted from the 3-entry cap; retrying it while
+        // `spk_id` is STILL active MUST NOT create a duplicate inbox ID (returns `InboxFull`).
+        assert_eq!(
+            store
+                .store_initial_v3(msgs[0].clone(), 10, now + 200)
+                .await
+                .unwrap(),
+            InitialDispositionV3::InboxFull
+        );
+        // Mutating payload of the evicted handshake also fails closed (`InboxFull`).
+        let mut mutated = msgs[0].clone();
+        mutated.first_content = Bytes::from(vec![0xEE; 64]);
+        assert_eq!(
+            store
+                .store_initial_v3(mutated, 10, now + 201)
+                .await
+                .unwrap(),
+            InitialDispositionV3::InboxFull
+        );
+        // An unrelated fresh initial from Alice is NOT globally blocked.
+        let fresh = crate::testing::test_initial_message(alice, bob, spk_id, 0x99, 64);
+        assert!(matches!(
+            store.store_initial_v3(fresh, 10, now + 202).await.unwrap(),
+            InitialDispositionV3::Added { .. }
+        ));
+
+        // 3. Independently expiring time buckets drop old evictions on schedule even while
+        //    a newer bucket receives fresh evictions, and explicit saturation backpressure
+        //    clears once the saturated bucket expires.
+        let sat_store = MemoryStore::default()
+            .with_acked_initial_cap(1)
+            .with_evicted_bucket_saturation_cap(2);
+        let carol_root = test_root_pk(0x9A);
+        let carol = carol_root.account_id();
+        register_account(&sat_store, carol_root, now).await;
+        // Bucket 1: 4 ACKs -> 3 evictions (cap 1): first 2 fill bucket (insertions=2),
+        // 3rd sets `saturated = true`.
+        for tag in 0..4u8 {
+            let m = crate::testing::test_initial_message(alice, carol, spk_id, 0x40 + tag, 64);
+            let InitialDispositionV3::Added { id, .. } = sat_store
+                .store_initial_v3(m, 10, now + u64::from(tag))
+                .await
+                .unwrap()
+            else {
+                panic!("expected added");
+            };
+            assert_eq!(
+                sat_store
+                    .ack_initial_messages_v3(&carol, &[id], now + 10 + u64::from(tag))
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+        // While saturated bucket is unexpired, even fresh handshakes receive deterministic
+        // `InboxFull` backpressure.
+        let blocked_fresh = crate::testing::test_initial_message(alice, carol, spk_id, 0xA0, 64);
+        assert_eq!(
+            sat_store
+                .store_initial_v3(blocked_fresh.clone(), 10, now + 100)
+                .await
+                .unwrap(),
+            InitialDispositionV3::InboxFull
+        );
+        // Once past the first bucket's expiry (ACKED_INITIAL_TOMBSTONE_TTL_MS), the saturated
+        // bucket is pruned completely and fresh handshakes succeed again.
+        let after_expiry = now + 20 + crate::ACKED_INITIAL_TOMBSTONE_TTL_MS;
+        assert!(matches!(
+            sat_store
+                .store_initial_v3(blocked_fresh, 10, after_expiry)
+                .await
+                .unwrap(),
+            InitialDispositionV3::Added { .. }
+        ));
+
+        // Verify two separate buckets: an older bucket expires cleanly while a newer bucket
+        // (10 days later) still rejects its own evicted tombstone.
+        let rot_store = MemoryStore::default().with_acked_initial_cap(1);
+        let dave_root = test_root_pk(0x9B);
+        let dave = dave_root.account_id();
+        register_account(&rot_store, dave_root, now).await;
+        let old_msg = crate::testing::test_initial_message(alice, dave, spk_id, 0xB0, 64);
+        let InitialDispositionV3::Added { id: old_id, .. } = rot_store
+            .store_initial_v3(old_msg.clone(), 10, now)
+            .await
+            .unwrap()
+        else {
+            panic!("expected added");
+        };
+        rot_store
+            .ack_initial_messages_v3(&dave, &[old_id], now + 10)
+            .await
+            .unwrap();
+        let day10 = now + 10 * 86_400_000;
+        let mid_msg = crate::testing::test_initial_message(alice, dave, spk_id, 0xB1, 64);
+        let InitialDispositionV3::Added { id: mid_id, .. } = rot_store
+            .store_initial_v3(mid_msg.clone(), 10, day10)
+            .await
+            .unwrap()
+        else {
+            panic!("expected added");
+        };
+        // ACKing `mid_msg` evicts `old_msg` into the day-0 bucket.
+        rot_store
+            .ack_initial_messages_v3(&dave, &[mid_id], day10 + 10)
+            .await
+            .unwrap();
+        let new_msg = crate::testing::test_initial_message(alice, dave, spk_id, 0xB2, 64);
+        let InitialDispositionV3::Added { id: new_id, .. } = rot_store
+            .store_initial_v3(new_msg, 10, day10 + 20)
+            .await
+            .unwrap()
+        else {
+            panic!("expected added");
+        };
+        // ACKing `new_msg` evicts `mid_msg` into the day-10 bucket.
+        rot_store
+            .ack_initial_messages_v3(&dave, &[new_id], day10 + 30)
+            .await
+            .unwrap();
+        // At `now + 10 + ACKED_INITIAL_TOMBSTONE_TTL_MS`, the day-0 bucket has expired while
+        // the day-10 bucket is still live: `mid_msg` is still blocked, while `old_msg`'s bucket
+        // has been dropped so `old_msg` is no longer in the ring.
+        let t_bucket0_expired = now + 10 + crate::ACKED_INITIAL_TOMBSTONE_TTL_MS;
+        assert_eq!(
+            rot_store
+                .store_initial_v3(mid_msg, 10, t_bucket0_expired)
+                .await
+                .unwrap(),
+            InitialDispositionV3::InboxFull
+        );
+        assert!(matches!(
+            rot_store
+                .store_initial_v3(old_msg, 10, t_bucket0_expired)
+                .await
+                .unwrap(),
+            InitialDispositionV3::Added { .. }
+        ));
+    });
+}
+
+#[test]
+fn pagination_impossible_budget_rejected_before_ack_and_header_limit_enforced() {
+    futures::executor::block_on(async {
+        let store = MemoryStore::default();
+        let bob_root = test_root_pk(0x97);
+        let bob = bob_root.account_id();
+        let alice = test_root_pk(0x98).account_id();
+        let now = BASE_NOW_MS;
+        register_account(&store, bob_root, now).await;
+
+        let tok = hash_write_token(&[0xD1; 32]);
+        register_grant(&store, bob, [1; 32], tok, 1, true, now).await;
+        assert_eq!(
+            store
+                .push_v3(
+                    &bob,
+                    &tok,
+                    Bytes::from_static(b"hdr"),
+                    Bytes::from_static(b"body"),
+                    None,
+                    None,
+                    now,
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        // Impossible budget (`max_size = 1 < MIN_FETCH_BYTES`) fails BEFORE piggybacked ACK runs.
+        assert_eq!(
+            store
+                .fetch_signed_v3(&bob, 0, 10, 1, 1)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+        // Message 1 is STILL present (piggybacked ACK did not run).
+        let page = store.fetch_signed_v3(&bob, 0, 10, 1024, 0).await.unwrap();
+        assert_eq!(page.messages.len(), 1);
+        // Small valid budget (`max_size = 2`) smaller than message payload returns empty + has_more.
+        let small = store.fetch_signed_v3(&bob, 0, 10, 2, 0).await.unwrap();
+        assert!(small.messages.is_empty());
+        assert!(small.has_more);
+
+        // `list_initial_messages_v3` rejects budgets < MIN_LIST_INITIAL_BYTES (6) and accepts 6.
+        assert_eq!(
+            store
+                .list_initial_messages_v3(&bob, 0, crate::MIN_LIST_INITIAL_BYTES - 1, now)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+        let spk_id = spk_id(&[0x44u8; ML_KEM_1024_EK_LENGTH]).unwrap();
+        let big_valid = crate::testing::test_initial_message(alice, bob, spk_id, 0x50, 20_000);
+        assert!(big_valid.body_encoded_len() <= MAX_INITIAL_MESSAGE_SIZE);
+        assert!(matches!(
+            store.store_initial_v3(big_valid, 10, now).await.unwrap(),
+            InitialDispositionV3::Added { .. }
+        ));
+        let min_page = store
+            .list_initial_messages_v3(&bob, 0, crate::MIN_LIST_INITIAL_BYTES, now)
+            .await
+            .unwrap();
+        assert!(min_page.messages.is_empty());
+        assert!(min_page.has_more);
+        assert!(min_page.required_bytes > crate::MIN_LIST_INITIAL_BYTES as u32);
+
+        // Storage rejects initial messages whose first_header exceeds 8 KiB even if total <= 24 KiB.
+        let mut big_hdr = crate::testing::test_initial_message(alice, bob, spk_id, 0x51, 32);
+        big_hdr.first_header = Bytes::from(vec![0x77; crate::MAX_HEADER_SIZE + 1]);
+        assert!(big_hdr.body_encoded_len() < MAX_INITIAL_MESSAGE_SIZE);
+        assert_eq!(
+            store
+                .store_initial_v3(big_hdr, 10, now)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+
+        // Bounded `MemoryStore::Debug` reports counts without dumping queued message contents.
+        let dbg = format!("{store:?}");
+        assert!(dbg.contains("MemoryStore"), "{dbg}");
+        assert!(dbg.contains("accounts: 1"), "{dbg}");
+        assert!(!dbg.contains("body"), "{dbg}");
+    });
+}
+
+#[test]
 fn list_initial_messages_respects_1_mib_hard_ceiling() {
     futures::executor::block_on(async {
         let store = MemoryStore::default();
@@ -853,17 +1315,27 @@ fn list_initial_messages_respects_1_mib_hard_ceiling() {
                 first_content: Bytes::from(vec![0x44; 1024]),
                 byte_len: 0,
             };
-            // Pad the actual stamped and framed entry to just below 16 KiB.
-            let padding = 16 * 1024 - 2 - msg.listed_len(u64::from(i) + 1, now) as usize;
+            // Pad entries so the first 64 entries plus the single 2-byte `has_more` field hit
+            // `MAX_LIST_INITIAL_BYTES` (1 MiB) on the nose (`63 * 16_384 + 16_382 + 2 = 1_048_576`).
+            let target_len = if i == 63 { 16 * 1024 - 2 } else { 16 * 1024 };
+            let padding = target_len - msg.listed_len(u64::from(i) + 1, now) as usize;
             msg.first_content = Bytes::from(vec![0x44; 1024 + padding]);
-            assert_eq!(msg.listed_len(u64::from(i) + 1, now), 16 * 1024 - 2);
+            assert_eq!(msg.listed_len(u64::from(i) + 1, now) as usize, target_len);
             assert!(matches!(
                 store.store_initial_v3(msg, 100, now).await.unwrap(),
                 InitialDispositionV3::Added { .. }
             ));
         }
 
-        // Requesting 10 MiB MUST still cap at MAX_LIST_INITIAL_BYTES (1 MiB = 64 * 16 KiB)!
+        // Requesting 1 byte short of 1 MiB MUST return only 63 entries (exact boundary proof).
+        let short_page = store
+            .list_initial_messages_v3(&bob, 0, MAX_LIST_INITIAL_BYTES - 1, now)
+            .await
+            .unwrap();
+        assert_eq!(short_page.messages.len(), 63);
+        assert!(short_page.has_more);
+
+        // Requesting 10 MiB MUST still cap at MAX_LIST_INITIAL_BYTES (1 MiB = 64 entries + 2 B).
         let page1 = store
             .list_initial_messages_v3(&bob, 0, 10 * MAX_LIST_INITIAL_BYTES, now)
             .await
@@ -871,7 +1343,10 @@ fn list_initial_messages_respects_1_mib_hard_ceiling() {
         assert_eq!(page1.messages.len(), 64);
         assert!(page1.has_more);
         let total_bytes: usize = page1.messages.iter().map(|m| m.byte_len as usize).sum();
-        assert_eq!(total_bytes + 2 * 64, MAX_LIST_INITIAL_BYTES);
+        assert_eq!(total_bytes + 2, MAX_LIST_INITIAL_BYTES);
+        for m in &page1.messages {
+            m.validate_committed().unwrap();
+        }
 
         // Verify ONLY the first 64 rows were marked `listed = true`; rows 65..=70 stay `listed = false`!
         {

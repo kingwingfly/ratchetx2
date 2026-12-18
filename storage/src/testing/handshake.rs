@@ -21,7 +21,19 @@ pub async fn handshake_store_v3<S: LocalHandshakeStoreV3>(store: &S) {
 }
 
 /// Conformance suite for [`LocalHandshakeStoreV3`] using an explicit base clock `base_now_ms`.
+///
+/// `base_now_ms` must leave room for expired-certificate fixtures (`> DEFAULT_CERT_TTL_MS +
+/// MAX_CLOCK_SKEW_MS + 1_000`).
 pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now_ms: u64) {
+    let min_base = DEFAULT_CERT_TTL_MS
+        .checked_add(MAX_CLOCK_SKEW_MS)
+        .and_then(|v| v.checked_add(1_000))
+        .expect("base clock lower bound fits u64");
+    assert!(
+        base_now_ms > min_base,
+        "base_now_ms ({base_now_ms}) must exceed {min_base} to avoid timestamp underflow"
+    );
+
     let alice_root = test_root_pk(0x01);
     let bob_root = test_root_pk(0x02);
     let alice = alice_root.account_id();
@@ -104,8 +116,10 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         bob_root,
         0x11,
         1,
-        now - DEFAULT_CERT_TTL_MS - MAX_CLOCK_SKEW_MS - 1_000,
-        now - MAX_CLOCK_SKEW_MS - 1_000,
+        now.checked_sub(DEFAULT_CERT_TTL_MS + MAX_CLOCK_SKEW_MS + 1_000)
+            .expect("base_now_ms validated above"),
+        now.checked_sub(MAX_CLOCK_SKEW_MS + 1_000)
+            .expect("base_now_ms validated above"),
     );
     assert_eq!(
         store
@@ -1126,6 +1140,304 @@ pub async fn handshake_store_v3_at<S: LocalHandshakeStoreV3>(store: &S, base_now
         ErrorKind::InvalidArgument
     );
 
+    // 13. Reusable owner-recovery, receipt-replay/conflict, 128-receipt eviction, 64-leaf bit 63,
+    //     and omitted-watermark conformance suite.
+    owner_recovery_conformance(store, base_now_ms).await;
+
     // Suppress unused helper warning if needed in non-mailbox builds.
     let _ = test_initial_publish;
+}
+
+/// Reusable conformance scenario verifying `get_own_state_v3`, idempotent mutation retries,
+/// conflicting operation-ID reuse, 128-receipt eviction, 64-leaf bit-63 live masks,
+/// `max_batch_id = None` vs `Some(0)`, omitted-watermark cert-advancing empty installs, and
+/// stale-predecessor rejection leaving state unchanged.
+async fn owner_recovery_conformance<S: LocalHandshakeStoreV3>(store: &S, base_now_ms: u64) {
+    let owner_root = test_root_pk(0x55);
+    let owner = owner_root.account_id();
+    let now = base_now_ms;
+
+    // Unknown account returns NotFound.
+    assert_eq!(
+        store
+            .get_own_state_v3(&owner, 1, None)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+
+    // 1. Genesis with empty OPK install (`max_batch_id == 0`), retrying the exact same mutation
+    //    idempotently and rejecting conflicting effect_digest reuse of the same operation_id.
+    let cert1 = test_cert(owner_root, 0x71, 1, now, now + DEFAULT_CERT_TTL_MS);
+    let spk1 = test_spk(1, 0x72, 0x73);
+    let manifest1 = test_manifest(owner, 1, 1, &spk1, now, 0x74);
+    let genesis_op = [0x11; 16];
+    let genesis_stamp = crate::owner::MutationStamp {
+        operation_id: genesis_op,
+        effect_digest: [0x21; 64],
+        expected_base: crate::owner::OwnerBase::genesis(),
+    };
+    let genesis_record = || PublishV3Record {
+        mutation: genesis_stamp.clone(),
+        cert: cert1.clone(),
+        manifest: manifest1.clone(),
+        spk_update: SpkPublishV3::Install {
+            spk: spk1.clone(),
+            initial_opk_batch: None,
+        },
+        compromise_revoke: false,
+        notify_key: [0x81; 32].into(),
+        timestamp: now,
+    };
+    let PublishV3Status::Stored(r1) = store.publish_v3(genesis_record(), now).await.unwrap() else {
+        panic!("expected genesis publish stored");
+    };
+    // Exact retry returns identical receipt without advancing manifest_seq or notify_key_gen.
+    let PublishV3Status::Stored(r1_retry) = store.publish_v3(genesis_record(), now).await.unwrap()
+    else {
+        panic!("expected idempotent genesis retry");
+    };
+    assert_eq!(r1, r1_retry);
+    // Conflicting reuse of `genesis_op` with different `effect_digest` is rejected.
+    let mut conflicting = genesis_record();
+    conflicting.mutation.effect_digest = [0x22; 64];
+    assert_eq!(
+        store.publish_v3(conflicting, now).await.unwrap_err().kind(),
+        ErrorKind::InvalidArgument
+    );
+
+    // `get_own_state_v3` reports active snapshot, receipt lookup, and rejects stale `cert_seq`.
+    assert_eq!(
+        store
+            .get_own_state_v3(&owner, 2, Some(genesis_op))
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StaleCertSeq
+    );
+    let snap1 = store
+        .get_own_state_v3(&owner, 1, Some(genesis_op))
+        .await
+        .unwrap();
+    assert_eq!(snap1.cert_seq, 1);
+    assert_eq!(snap1.manifest_seq, 1);
+    assert_eq!(snap1.max_batch_id, 0);
+    assert_eq!(snap1.receipt.as_ref(), Some(&*r1));
+    assert!(snap1.batches.is_empty());
+
+    // 2. Refill a full 64-leaf batch (exercises bit 63 in `remaining_leaves`) and check
+    //    `max_batch_id = Some(0)` vs `None` (refill requires exact watermark `Some(0)`).
+    let full_batch = test_opk_batch(1, 1, MAX_OPK_BATCH_SIZE, 0x82, 0x83);
+    assert_eq!(
+        store
+            .refill_prekeys_v3(
+                RefillPrekeysV3Record {
+                    mutation: crate::owner::MutationStamp {
+                        operation_id: [0x12; 16],
+                        effect_digest: [0x23; 64],
+                        expected_base: crate::owner::OwnerBase {
+                            cert_seq: 1,
+                            manifest_seq: 1,
+                            max_batch_id: None,
+                        },
+                    },
+                    cert_seq: 1,
+                    account_id: owner,
+                    batch: full_batch.clone(),
+                    max_live_opks: 1024,
+                    timestamp: now,
+                },
+                now,
+            )
+            .await
+            .unwrap(),
+        RefillV3Status::StaleBatchId
+    );
+    let refill_op = [0x13; 16];
+    let refill_rec = RefillPrekeysV3Record {
+        mutation: crate::owner::MutationStamp {
+            operation_id: refill_op,
+            effect_digest: [0x24; 64],
+            expected_base: crate::owner::OwnerBase::active(1, 1, 0),
+        },
+        cert_seq: 1,
+        account_id: owner,
+        batch: full_batch,
+        max_live_opks: 1024,
+        timestamp: now,
+    };
+    let RefillV3Status::Stored(refill_r) = store
+        .refill_prekeys_v3(refill_rec.clone(), now)
+        .await
+        .unwrap()
+    else {
+        panic!("expected 64-leaf batch refill stored");
+    };
+    // Exact retry returns identical receipt.
+    assert_eq!(
+        store.refill_prekeys_v3(refill_rec, now).await.unwrap(),
+        RefillV3Status::Stored(refill_r)
+    );
+    let snap2 = store
+        .get_own_state_v3(&owner, 1, Some(refill_op))
+        .await
+        .unwrap();
+    assert_eq!(snap2.max_batch_id, 1);
+    assert_eq!(snap2.batches.len(), 1);
+    assert_eq!(snap2.batches[0].remaining_leaves, u64::MAX);
+    // Claiming leaf 0 clears bit 0 while keeping bit 63 set!
+    let claimed = store
+        .claim_bundle_v3(&owner, Some(1), now)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.opk.as_ref().unwrap().merkle_proof.leaf_index, 0);
+    let snap3 = store.get_own_state_v3(&owner, 1, None).await.unwrap();
+    assert_eq!(snap3.batches[0].remaining_leaves, u64::MAX ^ 1);
+    assert_ne!(snap3.batches[0].remaining_leaves & (1u64 << 63), 0);
+
+    // 3. Recovery with omitted watermark (`max_batch_id: None`) and an empty cert-advancing
+    //    installation succeeds while stale predecessor leaves committed state unchanged.
+    let cert2 = test_cert(owner_root, 0x75, 2, now, now + DEFAULT_CERT_TTL_MS);
+    let spk2 = test_spk(2, 0x76, 0x77);
+    let manifest2 = test_manifest(owner, 2, 2, &spk2, now, 0x78);
+    // Stale predecessor (manifest_seq = 0 instead of 1) rejected without mutating state.
+    assert_eq!(
+        store
+            .publish_v3(
+                PublishV3Record {
+                    mutation: crate::owner::MutationStamp {
+                        operation_id: [0x14; 16],
+                        effect_digest: [0x25; 64],
+                        expected_base: crate::owner::OwnerBase {
+                            cert_seq: 1,
+                            manifest_seq: 0,
+                            max_batch_id: None,
+                        },
+                    },
+                    cert: cert2.clone(),
+                    manifest: manifest2.clone(),
+                    spk_update: SpkPublishV3::Install {
+                        spk: spk2.clone(),
+                        initial_opk_batch: None,
+                    },
+                    compromise_revoke: false,
+                    notify_key: [0x82; 32].into(),
+                    timestamp: now,
+                },
+                now,
+            )
+            .await
+            .unwrap(),
+        PublishV3Status::StaleManifestSeq
+    );
+    assert_eq!(
+        store
+            .get_own_state_v3(&owner, 1, None)
+            .await
+            .unwrap()
+            .cert_seq,
+        1
+    );
+    // Valid omitted-watermark cert-advancing empty installation succeeds.
+    assert!(matches!(
+        store
+            .publish_v3(
+                PublishV3Record {
+                    mutation: crate::owner::MutationStamp {
+                        operation_id: [0x15; 16],
+                        effect_digest: [0x26; 64],
+                        expected_base: crate::owner::OwnerBase {
+                            cert_seq: 1,
+                            manifest_seq: 1,
+                            max_batch_id: None,
+                        },
+                    },
+                    cert: cert2.clone(),
+                    manifest: manifest2,
+                    spk_update: SpkPublishV3::Install {
+                        spk: spk2,
+                        initial_opk_batch: None,
+                    },
+                    compromise_revoke: false,
+                    notify_key: [0x82; 32].into(),
+                    timestamp: now,
+                },
+                now,
+            )
+            .await
+            .unwrap(),
+        PublishV3Status::Stored(_)
+    ));
+
+    // 4. Receipt eviction after 128 subsequent mutations evicts `genesis_op` while preserving
+    //    the active certificate and monotonic state.
+    let mut cur_manifest_seq = 2u64;
+    let mut cur_gen = 2u64;
+    for i in 0..128u64 {
+        cur_manifest_seq += 1;
+        cur_gen += 1;
+        let spk = test_spk(cur_gen, ((i + 3) & 0xFF) as u8, ((i + 9) & 0xFF) as u8);
+        let manifest = test_manifest(
+            owner,
+            2,
+            cur_manifest_seq,
+            &spk,
+            now,
+            ((i + 17) & 0xFF) as u8,
+        );
+        let mut op_id = [0u8; 16];
+        op_id[0] = 0xEE;
+        op_id[8..16].copy_from_slice(&i.to_be_bytes());
+        let mut notify = [0x90; 32];
+        notify[0..8].copy_from_slice(&cur_manifest_seq.to_be_bytes());
+        assert!(matches!(
+            store
+                .publish_v3(
+                    PublishV3Record {
+                        mutation: crate::owner::MutationStamp {
+                            operation_id: op_id,
+                            effect_digest: [((i + 1) & 0xFF) as u8; 64],
+                            expected_base: crate::owner::OwnerBase::active(
+                                2,
+                                cur_manifest_seq - 1,
+                                1,
+                            ),
+                        },
+                        cert: cert2.clone(),
+                        manifest,
+                        spk_update: SpkPublishV3::Install {
+                            spk,
+                            initial_opk_batch: None,
+                        },
+                        compromise_revoke: false,
+                        notify_key: notify.into(),
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .await
+                .unwrap(),
+            PublishV3Status::Stored(_)
+        ));
+    }
+    let final_snap = store
+        .get_own_state_v3(&owner, 2, Some(genesis_op))
+        .await
+        .unwrap();
+    assert_eq!(final_snap.cert_seq, 2);
+    assert_eq!(final_snap.manifest_seq, cur_manifest_seq);
+    assert_eq!(final_snap.receipt, None);
+    let mut newest_op = [0u8; 16];
+    newest_op[0] = 0xEE;
+    newest_op[8..16].copy_from_slice(&127u64.to_be_bytes());
+    assert!(
+        store
+            .get_own_state_v3(&owner, 2, Some(newest_op))
+            .await
+            .unwrap()
+            .receipt
+            .is_some()
+    );
 }

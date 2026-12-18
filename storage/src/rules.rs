@@ -460,29 +460,92 @@ pub fn check_grant_version(version: u64, slot_floor: u64, hash_floor: u64) -> Re
     Ok(())
 }
 
+/// Computed durable slot/target revocation floors plus any unversioned capture to retain across
+/// slot-floor compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RevokeFloorPlan {
+    /// Inclusive slot-wide floor (`grant_version <= slot_floor` rejected/deleted).
+    pub slot_floor: u64,
+    /// Inclusive hash-specific enforcement floor strictly above `slot_floor`, if any.
+    pub target_floor: Option<u64>,
+    /// Durable captured version for an unversioned targeted revocation (`target_through_version == None`)
+    /// or updated capture floor to preserve across slot-floor compaction so retrying the original
+    /// unversioned command can never capture a newer grant registered after the first revocation.
+    pub captured_target: Option<u64>,
+}
+
+/// Advance both inclusive revocation floors while tracking any unversioned targeted capture
+/// independently of enforcement-floor compaction.
+///
+/// A versioned targeted request (`target_through_version == Some(v)`) is inherently idempotent.
+/// An unversioned targeted request (`target_through_version == None`) captures `current_version`
+/// on first use (or when raising `min_grant_version` strictly above `old_slot`) and reuses its
+/// durable capture on retries even if `target == slot_floor` or a later wildcard revocation
+/// compacted the hash-specific enforcement floor.
+pub fn revoke_floors_with_capture(
+    record: &crate::RevokeWriteTokenV3Record,
+    old_slot: u64,
+    old_target: u64,
+    captured_target: Option<u64>,
+    current_version: Option<u64>,
+) -> Result<RevokeFloorPlan> {
+    positive(record.min_grant_version)?;
+    let slot_floor = record.min_grant_version.max(old_slot);
+    let (requested, next_captured) = match (record.token_hash, record.target_through_version) {
+        (None, None) => {
+            return Ok(RevokeFloorPlan {
+                slot_floor,
+                target_floor: None,
+                captured_target: None,
+            });
+        }
+        (None, Some(_)) => return Err(ErrorKind::InvalidArgument.into()),
+        (Some(_), Some(version)) => {
+            positive(version)?;
+            let target = version.max(old_target).max(slot_floor);
+            return Ok(RevokeFloorPlan {
+                slot_floor,
+                target_floor: (target > slot_floor).then_some(target),
+                captured_target: captured_target.map(|c| c.max(target)),
+            });
+        }
+        (Some(_), None) => {
+            // Only an earlier unversioned capture (`captured_target.is_some()`) satisfies
+            // idempotent retry reuse; a prior versioned revocation (`old_target > 0`) MUST NOT
+            // prevent the first unversioned revocation from capturing a newer live grant.
+            let prior_capture = captured_target.unwrap_or(0).max(old_target);
+            let requested = if captured_target.is_none() || record.min_grant_version > old_slot {
+                current_version.unwrap_or(0)
+            } else {
+                prior_capture
+            };
+            let target = requested.max(prior_capture).max(slot_floor);
+            (target, Some(target))
+        }
+    };
+    let target = requested.max(old_target).max(slot_floor);
+    Ok(RevokeFloorPlan {
+        slot_floor,
+        target_floor: (target > slot_floor).then_some(target),
+        captured_target: next_captured,
+    })
+}
+
 /// Advance both inclusive revocation floors. A versioned targeted request can be retried
 /// after a higher version of the same grant is registered. For the original unversioned
 /// command, capture the deleted grant at first use and reuse its durable floor on retries.
+///
+/// Backends that compact hash-specific enforcement floors when `target <= slot_floor` should
+/// prefer [`revoke_floors_with_capture`] to retain unversioned captures across compaction.
+#[deprecated(
+    note = "cannot retain unversioned targeted captures across compaction; use revoke_floors_with_capture"
+)]
 pub fn revoke_floors(
     record: &crate::RevokeWriteTokenV3Record,
     old_slot: u64,
     old_target: u64,
     current_version: Option<u64>,
 ) -> Result<(u64, Option<u64>)> {
-    positive(record.min_grant_version)?;
-    let slot = record.min_grant_version.max(old_slot);
-    let requested = match (record.token_hash, record.target_through_version) {
-        (None, None) => return Ok((slot, None)),
-        (None, Some(_)) => return Err(ErrorKind::InvalidArgument.into()),
-        (Some(_), Some(version)) => {
-            positive(version)?;
-            version
-        }
-        (Some(_), None) if old_target == 0 || record.min_grant_version > old_slot => {
-            current_version.unwrap_or(0)
-        }
-        (Some(_), None) => old_target,
-    };
-    let target = requested.max(old_target).max(slot);
-    Ok((slot, (target > slot).then_some(target)))
+    let plan = revoke_floors_with_capture(record, old_slot, old_target, None, current_version)?;
+    Ok((plan.slot_floor, plan.target_floor))
 }

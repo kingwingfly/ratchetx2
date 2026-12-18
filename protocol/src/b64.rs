@@ -27,7 +27,8 @@ fn encode_with(alphabet: &[u8; 64], input: &[u8]) -> String {
 
 fn decode_with(alphabet: &[u8; 64], input: &str) -> Result<Vec<u8>> {
     let trimmed = input.trim_end_matches('=');
-    if input.len() - trimmed.len() > 2 {
+    let pad = input.len() - trimmed.len();
+    if pad > 2 || (pad > 0 && !input.len().is_multiple_of(4)) {
         return Err(ErrorKind::Malformed.into());
     }
     let bytes = trimmed.as_bytes();
@@ -101,8 +102,15 @@ mod tests {
         let all: Vec<u8> = (0..=255).collect();
         assert_eq!(decode_url(&encode_url(&all)).unwrap(), all);
         assert!(encode_url(&[0xfb, 0xff]).contains(['-', '_']));
-        for bad in ["Z", "Zh", "Zm9v!", "Zg===", "+/"] {
-            assert!(decode_url(bad).is_err(), "{bad}");
+        for bad in [
+            "Z", "Zh", "Zm9v!", "Zg===", "=", "==", "====", "Zg=", "Zm9v=", "Zm9v==", "+/",
+        ] {
+            assert!(decode_url(bad).is_err(), "url: {bad}");
+        }
+        for bad_std in [
+            "Z", "Zh", "Zm9v!", "Zg===", "=", "==", "====", "Zg=", "Zm9v=", "Zm9v==", "-_",
+        ] {
+            assert!(decode_with(STANDARD, bad_std).is_err(), "std: {bad_std}");
         }
     }
 }

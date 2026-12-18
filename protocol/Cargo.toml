@@ -36,6 +36,7 @@ protox = { workspace = true, optional = true }
 pq_identity = { path = "../pq_identity", features = ["kat"] }
 # Reads the services in the .proto files, to check the Connect paths.
 protox.workspace = true
+serde_json.workspace = true
 storage = { path = "../storage" }
 tokio.workspace = true
 
