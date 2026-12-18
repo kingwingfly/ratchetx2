@@ -1639,6 +1639,9 @@ pre.code { margin: 0; padding: 24px; font-family: var(--mono); font-size: 13px; 
 .markdown .footnote-definition p { margin: 0; }
 .markdown table { border-collapse: collapse; }
 .markdown th, .markdown td { padding: 6px 12px; border: 1px solid var(--line); }
+.markdown th.align-left, .markdown td.align-left { text-align: left; }
+.markdown th.align-center, .markdown td.align-center { text-align: center; }
+.markdown th.align-right, .markdown td.align-right { text-align: right; }
 .markdown img, .markdown .diagram { max-width: 100%; }
 .markdown img { max-height: 75dvh; width: auto; height: auto; }
 .markdown .diagram { display: block; margin: 16px auto; padding: 16px; border-radius: 8px; background: var(--raised); }

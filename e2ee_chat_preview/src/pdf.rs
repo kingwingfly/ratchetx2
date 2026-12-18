@@ -1,5 +1,6 @@
 //! PDF pages as pixels, drawn by hayro, a page at a time.
 
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use hayro::hayro_interpret::InterpreterSettings;
@@ -23,6 +24,9 @@ pub use crate::rpc::MAX_PDF_SIDE as MAX_SIDE;
 
 /// Maximum number of PDF documents kept open simultaneously by [`PdfService`] (LRU eviction).
 pub const MAX_OPEN_DOCS: usize = 4;
+/// Maximum distinct rendering scales kept in a single document's [`RenderCache`] before resetting
+/// it, bounding rasterized glyph-cache growth across continuous window resizes.
+const MAX_CACHED_SCALES: u8 = 4;
 
 /// A PDF document with a per-document [`RenderCache`] reused across page renders.
 pub struct Document {
@@ -30,7 +34,9 @@ pub struct Document {
     // struct fields in declaration order, so `cache` is always dropped strictly before `pdf`.
     // `pdf` is stored behind `Arc<Pdf>` and never mutated or replaced, so moving `Document`
     // never invalidates heap pointers referenced by `cache`.
-    cache: RenderCache<'static>,
+    cache: RefCell<RenderCache<'static>>,
+    last_scale_bits: Cell<u32>,
+    distinct_scales: Cell<u8>,
     pdf: Arc<Pdf>,
 }
 
@@ -53,7 +59,9 @@ impl Document {
             return Err(format!("the PDF has too many pages (maximum {MAX_PAGES})"));
         }
         Ok(Self {
-            cache: RenderCache::new(),
+            cache: RefCell::new(RenderCache::new()),
+            last_scale_bits: Cell::new(0),
+            distinct_scales: Cell::new(0),
             pdf: Arc::new(pdf),
         })
     }
@@ -72,13 +80,25 @@ impl Document {
         let pages = self.pdf.pages();
         let page = pages.get(index).ok_or("no such page")?;
         let scale = scale(width, page.render_dimensions()).ok_or("the page has no size")?;
+        let scale_bits = scale.to_bits();
+        if self.last_scale_bits.get() != scale_bits {
+            self.last_scale_bits.set(scale_bits);
+            let count = self.distinct_scales.get().saturating_add(1);
+            if count > MAX_CACHED_SCALES {
+                *self.cache.borrow_mut() = RenderCache::new();
+                self.distinct_scales.set(1);
+            } else {
+                self.distinct_scales.set(count);
+            }
+        }
         // SAFETY: `page` borrows from `self.pdf` (behind `Arc<Pdf>`, immutable for the life of
         // `Document`). `self.cache` is declared before `self.pdf`, so any cached references
         // derived from `page` are dropped strictly before `self.pdf`.
         let page: &'static SyntaxPage<'static> = unsafe { std::mem::transmute(page) };
+        let cache = self.cache.borrow();
         Ok(hayro::render(
             page,
-            &self.cache,
+            &cache,
             &InterpreterSettings::default(),
             &RenderSettings::default(),
             &PixmapSettings {
@@ -201,23 +221,42 @@ fn scale(width: u32, (page_width, page_height): (f32, f32)) -> Option<f32> {
         return None;
     }
     let max_width = width.min(MAX_SIDE);
+    let fits = |candidate: f32| -> Option<(u32, u32)> {
+        if !candidate.is_finite() || candidate <= 0.0 {
+            return None;
+        }
+        let rw = (page_width * candidate) as u32;
+        let rh = (page_height * candidate) as u32;
+        if rw >= 1
+            && rh >= 1
+            && rw <= max_width
+            && rh <= MAX_SIDE
+            && u64::from(rw) * u64::from(rh) <= u64::from(MAX_PIXELS)
+        {
+            Some((rw, rh))
+        } else {
+            None
+        }
+    };
     let (pw, ph) = (f64::from(page_width), f64::from(page_height));
     let limit = (f64::from(max_width) / pw)
         .min(f64::from(MAX_SIDE) / ph)
         .min((f64::from(MAX_PIXELS) / (pw * ph)).sqrt());
     // Tiny dimensions can yield a limit larger than the largest finite f32 scale.
     let mut scale = (limit as f32).min(f32::MAX);
+    // Converting `limit` from `f64` to `f32` can round slightly down so `page_width * scale`
+    // truncates 1 px short (or to 0 px on a 1 px request like 41x41 -> 1). Check one ULP up first.
+    let up = scale.next_up();
+    if fits(up).is_some() {
+        return Some(up);
+    }
     loop {
-        // Converting the limit to f32 can round up. Check hayro's products before its u16 cast.
         let rw = (page_width * scale) as u32;
         let rh = (page_height * scale) as u32;
         if rw == 0 || rh == 0 {
             return None;
         }
-        if rw <= max_width
-            && rh <= MAX_SIDE
-            && u64::from(rw) * u64::from(rh) <= u64::from(MAX_PIXELS)
-        {
+        if fits(scale).is_some() {
             return Some(scale);
         }
         scale = scale.next_down();
@@ -425,6 +464,10 @@ mod tests {
         assert_eq!(raster_size(u32::MAX, (8000.0, 100.0)), (MAX_SIDE, 102));
         assert_eq!(raster_size(400, (100.0, 8000.0)), (102, MAX_SIDE));
         assert_eq!(raster_size(1, (1.0, 1.0)), (1, 1));
+        // Rounding down from f64 -> f32 must not lose 1 px or reject a valid 1 px render.
+        assert_eq!(raster_size(705, (612.0, 792.0)), (705, 912));
+        assert_eq!(raster_size(794, (792.0, 612.0)), (794, 613));
+        assert_eq!(raster_size(1, (41.0, 41.0)), (1, 1));
     }
 
     #[test]

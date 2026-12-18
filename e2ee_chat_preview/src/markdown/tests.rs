@@ -488,10 +488,25 @@ fn markdown_and_sanitizer_block_html_injection_and_unsafe_attributes() {
     );
     assert_eq!(sanitize_html(&mxss), mxss);
 
-    // The aligned table must also satisfy the content security policy.
-    let gfm_table = markdown("| a | b |\n| :--- | ---: |\n| 1 | 2 |\n");
+    // The aligned table preserves GFM column alignment via allowlisted classes (no inline styles).
+    let gfm_table = markdown("| a | b | c |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |\n");
     assert!(gfm_table.contains("<table>"), "{gfm_table}");
-    assert!(gfm_table.contains("<th>a</th>"), "{gfm_table}");
+    assert!(
+        gfm_table.contains(r#"<th class="align-left">a</th>"#),
+        "{gfm_table}"
+    );
+    assert!(
+        gfm_table.contains(r#"<th class="align-center">b</th>"#),
+        "{gfm_table}"
+    );
+    assert!(
+        gfm_table.contains(r#"<th class="align-right">c</th>"#),
+        "{gfm_table}"
+    );
+    assert!(
+        gfm_table.contains(r#"<td class="align-right">3</td>"#),
+        "{gfm_table}"
+    );
     assert_no_inline_style(&gfm_table);
 
     // Tasklists keep disabled checkbox inputs while arbitrary <input> is dropped.
@@ -1167,4 +1182,110 @@ fn markdown_service_dispatches_and_enforces_source_caps() {
     let oversized = "a".repeat(MARKDOWN_SOURCE_MAX + 1);
     assert!(render_markdown(&oversized).is_err());
     assert!(render_slides(&oversized).is_err());
+}
+
+#[test]
+fn slides_preserve_list_contained_and_indented_code_blocks_with_notes_and_separators() {
+    let deck = slides("- ~~~yaml\n  Note: keep this\n  ~~~\n---\n# Second slide\n");
+    assert_eq!(deck.len(), 2, "{deck:?}");
+    assert!(deck[0][0].contains("Note: keep this"), "{deck:?}");
+    assert!(deck[1][0].contains("<h1>Second slide</h1>"), "{deck:?}");
+
+    let indented = slides("    Note: code sample\n    ---\n    still code\n\nNote: real note\n");
+    assert_eq!(indented.len(), 1, "{indented:?}");
+    assert!(indented[0][0].contains("Note: code sample"), "{indented:?}");
+    assert!(!indented[0][0].contains("real note"), "{indented:?}");
+}
+
+#[test]
+fn internal_heading_links_and_distinct_fn_prefixed_footnotes_resolve_correctly() {
+    let md = "[Intro](#intro)\n\n# Intro\n\nFirst[^a] and second[^fn-a].\n\n[^a]: body a\n[^fn-a]: body fn-a\n";
+    let html = markdown(md);
+    assert!(
+        html.contains(r##"<a href="#hd-intro">Intro</a>"##),
+        "{html}"
+    );
+    assert!(html.contains(r#"<h1 id="hd-intro">Intro</h1>"#), "{html}");
+    assert!(html.contains(r#"id="fn-a""#), "{html}");
+    assert!(html.contains(r#"id="fn-fn-a""#), "{html}");
+    assert!(html.contains(r##"href="#fn-a""##), "{html}");
+    assert!(html.contains(r##"href="#fn-fn-a""##), "{html}");
+    assert_eq!(sanitize_html(&html), html);
+}
+
+#[test]
+fn math_in_image_alt_renders_as_readable_text_and_non_ascii_closing_tag_never_panics() {
+    let img_math = markdown(
+        "![a $x + y$ b](data:image/png;base64,AAAA) ![c $$z^2$$ d](data:image/png;base64,AAAA)",
+    );
+    assert!(img_math.contains(r#"alt="a x + y b""#), "{img_math}");
+    assert!(img_math.contains(r#"alt="c z^2 d""#), "{img_math}");
+    assert!(!img_math.contains("&lt;math"), "{img_math}");
+
+    // Multibyte closing-tag candidate inside an opaque container must not slice mid-codepoint.
+    let multibyte = format!(
+        "<script>x</{}script>{}</script><p>ok</p>",
+        "é",
+        "&".repeat(600)
+    );
+    let cleaned = sanitize_html(&multibyte);
+    assert!(cleaned.contains("<p>ok</p>"), "{cleaned}");
+}
+
+#[test]
+fn heading_children_dedup_footnotes_percent_fragments_and_preflight_limits() {
+    // Heading children go through full link/image/footnote sanitization, duplicate slugs
+    // (`Foo`, `Foo`, `Foo-1`) never collide, manual `#note` links to footnotes are not rewritten
+    // to `#hd-note`, and percent-encoded `#caf%C3%A9` links resolve to `#hd-café`.
+    let md = concat!(
+        "[Intro](#intro) [Second](#foo-1) [Third](#foo-1-1) [Cafe](#caf%C3%A9) [JumpNote](#note)\n\n",
+        "# [Jump](#intro) ![alt $x$](data:image/png;base64,AAAA)[^ref]\n\n",
+        "# Intro\n\n",
+        "# Foo\n\n# Foo\n\n# Foo-1\n\n",
+        "# Café\n\n",
+        "[^note]: footnote body\n",
+        "[^ref]: heading footnote\n",
+    );
+    let html = markdown(md);
+    // Link inside buffered heading is rewritten to `#hd-intro`, not `#fn-intro`.
+    assert!(html.contains(r##"<a href="#hd-intro">Jump</a>"##), "{html}");
+    // Math inside image alt inside buffered heading stays plain text.
+    assert!(html.contains(r#"alt="alt x""#), "{html}");
+    // Footnote reference inside buffered heading gets `fn-` prefix.
+    assert!(html.contains(r##"href="#fn-ref""##), "{html}");
+    // No duplicate `hd-foo-1`; third heading gets `hd-foo-1-1`.
+    assert_eq!(html.matches(r#"id="hd-foo-1""#).count(), 1, "{html}");
+    assert_eq!(html.matches(r#"id="hd-foo-1-1""#).count(), 1, "{html}");
+    // Percent-decoded fragment matches `# Café` (`pulldown-cmark` percent-encodes non-ASCII `href`).
+    assert!(
+        html.contains(r##"<a href="#hd-caf%C3%A9">Cafe</a>"##),
+        "{html}"
+    );
+    assert!(html.contains(r#"<h1 id="hd-café">Café</h1>"#), "{html}");
+    // Manual link to footnote `#note` (no `# Note` heading) preserves `#fn-note`, not `#hd-note`.
+    assert!(
+        html.contains(r##"<a href="#fn-note">JumpNote</a>"##),
+        "{html}"
+    );
+    assert!(!html.contains("#hd-note"), "{html}");
+    assert_eq!(sanitize_html(&html), html);
+
+    // Preflight bounds bare `\r` line endings and `]` bracket runs before `pulldown-cmark`.
+    let cr_lines = "- a\r".repeat(super::MARKDOWN_PREFLIGHT_LINES_MAX + 5_000);
+    let (cr_prefix, cr_trunc) = super::preflight_markdown_source(&cr_lines);
+    assert!(cr_trunc);
+    assert!(cr_prefix.len() < cr_lines.len());
+
+    let close_brackets = "]".repeat(super::MARKDOWN_PREFLIGHT_BRACKETS_MAX + 5_000);
+    let (br_prefix, br_trunc) = super::preflight_markdown_source(&close_brackets);
+    assert!(br_trunc);
+    assert!(br_prefix.len() <= super::MARKDOWN_PREFLIGHT_BRACKETS_MAX);
+
+    // Slide splitting stops at the code-block scan boundary so an uncovered fenced `---` is never
+    // mistaken for a slide separator.
+    let mut huge_deck = "a\n".repeat(super::MARKDOWN_PREFLIGHT_LINES_MAX + 100);
+    huge_deck.push_str("```\n---\n```\n");
+    let deck = slides(&huge_deck);
+    assert_eq!(deck.len(), 1);
+    assert!(deck[0][0].contains("Preview truncated"));
 }

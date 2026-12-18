@@ -7,7 +7,7 @@
 //!
 //! - `pdf` draws PDF pages with hayro.
 //! - `audio` reads audio tags and covers with lofty.
-//! - `search` searches text with regular expressions in linear time.
+//! - `search` searches text with finite-automaton regular expressions under match and work budgets.
 //! - `diagram` draws Mermaid diagrams as SVG with merman.
 //! - `markdown` renders Markdown, MathML, and reveal.js slides with pulldown-cmark, pulldown-latex, and ammonia.
 //! - `code` highlights source with tree-sitter and arborium's grammars.

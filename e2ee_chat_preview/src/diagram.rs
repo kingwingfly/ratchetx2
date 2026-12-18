@@ -90,7 +90,7 @@ impl DiagramService {
         if raw.svg().len() > MAX_SVG_BYTES {
             return Err("the rendered diagram is too large".to_string());
         }
-        let output = sized(raw.svg())?;
+        let output = neutralize_svg_anchors(&sized(raw.svg())?);
         if output.len() > MAX_SVG_BYTES {
             return Err("the rendered diagram is too large".to_string());
         }
@@ -124,6 +124,135 @@ struct ParsedAttr<'a> {
     full_end: usize,
     name: &'a str,
     value: &'a str,
+}
+
+fn is_safe_anchor_group_attr(name: &str) -> bool {
+    let local = name.rsplit_once(':').map_or(name, |(_, l)| l);
+    matches!(
+        local.to_ascii_lowercase().as_str(),
+        "id" | "class"
+            | "transform"
+            | "opacity"
+            | "style"
+            | "clip-path"
+            | "mask"
+            | "fill"
+            | "stroke"
+            | "data-id"
+            | "data-et"
+            | "data-look"
+    )
+}
+
+/// Replace interactive `<a ...>` / `</a>` wrapper tags with inert `<g ...>` / `</g>` groups,
+/// preserving safe positioning/presentation attributes such as `transform="translate(...)"` while
+/// removing `href`/`xlink:href`/`target`/event attributes so Mermaid `click` directives render
+/// cleanly at their exact layout coordinates and pass `validate_safe_svg`.
+fn neutralize_svg_anchors(svg: &str) -> String {
+    let bytes = svg.as_bytes();
+    let mut out = String::with_capacity(svg.len());
+    let mut i = 0usize;
+    let mut last = 0usize;
+
+    while i < bytes.len() {
+        let Some(rel_lt) = bytes[i..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let tag_start = i + rel_lt;
+        let rest = &bytes[tag_start..];
+        if rest.starts_with(b"<!--") {
+            let end = svg[tag_start + 4..]
+                .find("-->")
+                .map_or(bytes.len(), |pos| tag_start + 4 + pos + 3);
+            i = end;
+            continue;
+        }
+        if rest.starts_with(b"<![CDATA[") {
+            let end = svg[tag_start + 9..]
+                .find("]]>")
+                .map_or(bytes.len(), |pos| tag_start + 9 + pos + 3);
+            i = end;
+            continue;
+        }
+        let Some(tag_end) = find_xml_tag_end(bytes, tag_start) else {
+            break;
+        };
+        let mut cursor = tag_start + 1;
+        let is_closing = bytes.get(cursor) == Some(&b'/');
+        if is_closing {
+            cursor += 1;
+        }
+        let name_start = cursor;
+        while cursor < tag_end
+            && !bytes[cursor].is_ascii_whitespace()
+            && bytes[cursor] != b'/'
+            && bytes[cursor] != b'>'
+        {
+            cursor += 1;
+        }
+        let tag_name = &svg[name_start..cursor];
+        let local_name = tag_name
+            .rsplit_once(':')
+            .map_or(tag_name, |(_, local)| local);
+        if local_name.eq_ignore_ascii_case("a") {
+            if is_closing {
+                out.push_str(&svg[last..tag_start]);
+                out.push_str("</g>");
+                last = tag_end + 1;
+            } else {
+                let mut content_end = tag_end;
+                while content_end > cursor && bytes[content_end - 1].is_ascii_whitespace() {
+                    content_end -= 1;
+                }
+                let self_closing = content_end > cursor && bytes[content_end - 1] == b'/';
+                let attrs_end = if self_closing {
+                    content_end - 1
+                } else {
+                    tag_end
+                };
+                let attrs_slice = &svg[cursor..attrs_end];
+                if let Ok(attrs) = parse_attributes(attrs_slice) {
+                    out.push_str(&svg[last..tag_start]);
+                    out.push_str("<g");
+                    for attr in attrs {
+                        if is_safe_anchor_group_attr(attr.name) {
+                            out.push_str(&attrs_slice[attr.full_start..attr.full_end]);
+                        }
+                    }
+                    if self_closing {
+                        out.push_str("/>");
+                    } else {
+                        out.push('>');
+                    }
+                    last = tag_end + 1;
+                }
+            }
+        }
+        i = tag_end + 1;
+    }
+
+    if last == 0 {
+        return svg.to_string();
+    }
+    out.push_str(&svg[last..]);
+    out
+}
+
+fn find_xml_tag_end(bytes: &[u8], tag_start: usize) -> Option<usize> {
+    let mut j = tag_start + 1;
+    let mut quote: Option<u8> = None;
+    while j < bytes.len() {
+        let b = bytes[j];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(j),
+            None => {}
+        }
+        j += 1;
+    }
+    None
 }
 
 /// Locate the `<svg ...>` start tag (skipping XML prologs, comments, and DOCTYPE declarations),
@@ -800,5 +929,30 @@ mod tests {
         assert!(first.contains("<svg"));
         assert!(second.contains("<svg"));
         assert!(service.handle(Request::Close { doc_id: 1 }).is_err());
+    }
+
+    #[test]
+    fn mermaid_click_directives_render_safely_without_interactive_links() {
+        let synthetic = r#"<svg viewBox="0 0 200 100"><a href="https://example.com" xlink:href="javascript:alert(1)" target="_blank" transform="translate(120, 40)" class="node"><rect width="20" height="10"/></a></svg>"#;
+        let neutralized = neutralize_svg_anchors(synthetic);
+        assert!(
+            neutralized.contains(r#"<g transform="translate(120, 40)" class="node">"#),
+            "{neutralized}"
+        );
+        assert!(neutralized.contains("</g>"), "{neutralized}");
+        assert!(!neutralized.contains("<a"), "{neutralized}");
+        assert!(!neutralized.contains("href"), "{neutralized}");
+        assert!(validate_safe_svg(&neutralized).is_ok());
+
+        let rendered =
+            svg("flowchart LR\nA[Start] --> B[End]\nclick A \"https://example.com\" \"tip\"\n")
+                .expect("flowchart with click directive should render as a static SVG");
+        assert!(rendered.contains("<svg"), "{rendered}");
+        assert!(rendered.contains("Start"), "{rendered}");
+        assert!(rendered.contains("End"), "{rendered}");
+        assert!(rendered.contains("translate("), "{rendered}");
+        assert!(!rendered.contains("https://example.com"), "{rendered}");
+        assert!(!rendered.contains("<a "), "{rendered}");
+        assert!(validate_safe_svg(&rendered).is_ok());
     }
 }

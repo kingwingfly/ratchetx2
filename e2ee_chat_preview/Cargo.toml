@@ -123,6 +123,7 @@ data-url = { version = "0.3", optional = true }
 hayro = { version = "0.9", optional = true }
 infer = { version = "0.19", default-features = false }
 js-sys = { workspace = true, optional = true }
+# Keep default features on lofty 0.25.5: disabling `id3v2_compression_support` fails to compile upstream.
 lofty = { version = "0.25", optional = true }
 # Without the ELK layout (EPL-2.0) or embedded KaTeX math fonts (`math` feature).
 merman = { version = "0.11", default-features = false, features = ["all-diagrams", "svg", "layout-cytoscape"], optional = true }

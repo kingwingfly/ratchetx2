@@ -1118,16 +1118,135 @@ pub fn sniff_media(name: &str, data: &[u8], svg_max: usize) -> Option<MediaKind>
         return Some(MediaKind::Audio("audio/wav"));
     }
     if is_valid_id3v2(data) {
+        if let Some(after) = after_id3v2_tag(data) {
+            if is_valid_flac(after) {
+                return Some(MediaKind::Audio("audio/flac"));
+            }
+            if is_valid_adts_frame(after) {
+                return Some(MediaKind::Audio("audio/aac"));
+            }
+        }
         return Some(MediaKind::Audio("audio/mpeg"));
     }
-    match data {
-        // ADTS AAC frames, then MPEG audio frames.
-        [0xFF, second, ..] if second & 0xF6 == 0xF0 => Some(MediaKind::Audio("audio/aac")),
-        [0xFF, second, ..] if second & 0xE0 == 0xE0 && second & 0x06 != 0 => {
-            Some(MediaKind::Audio("audio/mpeg"))
-        }
-        _ => None,
+    // UTF-16BE BOM (`FE FF`) is never a raw audio sync. Note `FF FE` (UTF-16LE BOM) also collides
+    // with MPEG-1 Layer I with CRC, so `is_valid_mpeg_audio_frame` disambiguates `FF FE` by
+    // requiring a consistent second MPEG-1 Layer I frame sync at the computed frame boundary.
+    if data.starts_with(&[0xFE, 0xFF]) {
+        return None;
     }
+    if is_valid_adts_frame(data) {
+        return Some(MediaKind::Audio("audio/aac"));
+    }
+    if is_valid_mpeg_audio_frame(data) {
+        return Some(MediaKind::Audio("audio/mpeg"));
+    }
+    None
+}
+
+/// Return the slice immediately following a validated ID3v2 header + body (+ optional v2.4 footer)
+/// when the complete tag lies within `data`.
+fn after_id3v2_tag(data: &[u8]) -> Option<&[u8]> {
+    if !is_valid_id3v2(data) {
+        return None;
+    }
+    let version = data[3];
+    let flags = data[5];
+    let body_size = (usize::from(data[6]) << 21)
+        | (usize::from(data[7]) << 14)
+        | (usize::from(data[8]) << 7)
+        | usize::from(data[9]);
+    let footer = if version == 4 && (flags & 0x10) != 0 {
+        10usize
+    } else {
+        0usize
+    };
+    let end = 10usize.checked_add(body_size)?.checked_add(footer)?;
+    data.get(end..)
+}
+
+/// Validate an ADTS AAC frame header (12-bit sync, layer `00`, valid sampling-frequency
+/// index `0..=12`, and frame length covering at least the 7-byte or 9-byte CRC header).
+fn is_valid_adts_frame(data: &[u8]) -> bool {
+    if data.len() < 7 {
+        return false;
+    }
+    let b0 = data[0];
+    let b1 = data[1];
+    let b2 = data[2];
+    let b3 = data[3];
+    let b4 = data[4];
+    let b5 = data[5];
+    if b0 != 0xFF || (b1 & 0xF6) != 0xF0 {
+        return false;
+    }
+    let min_header_len: u16 = if (b1 & 0x01) == 0 { 9 } else { 7 };
+    if data.len() < usize::from(min_header_len) {
+        return false;
+    }
+    let sampling_freq_index = (b2 >> 2) & 0x0F;
+    if sampling_freq_index > 12 {
+        return false;
+    }
+    let frame_len = ((u16::from(b3 & 0x03)) << 11) | (u16::from(b4) << 3) | (u16::from(b5) >> 5);
+    frame_len >= min_header_len
+}
+
+/// Validate a 4-byte MPEG audio frame header (11-bit sync, non-reserved MPEG version, non-reserved
+/// layer, non-0xF bitrate index, and non-0x3 sample-rate index).
+///
+/// For the ambiguous `FF FE` prefix shared by UTF-16LE BOMs and MPEG-1 Layer I with CRC, require a
+/// valid non-free bitrate and a consistent second MPEG-1 Layer I header at the exact computed
+/// frame boundary so UTF-16LE text is never misclassified while valid Layer I streams still match.
+fn is_valid_mpeg_audio_frame(data: &[u8]) -> bool {
+    if !is_valid_mpeg_header_bytes(data) {
+        return false;
+    }
+    if data[0] == 0xFF && data[1] == 0xFE {
+        return has_consistent_mpeg1_layer1_second_frame(data);
+    }
+    true
+}
+
+fn is_valid_mpeg_header_bytes(data: &[u8]) -> bool {
+    if data.len() < 4 {
+        return false;
+    }
+    let b0 = data[0];
+    let b1 = data[1];
+    let b2 = data[2];
+    let version = (b1 >> 3) & 0x03;
+    let layer = (b1 >> 1) & 0x03;
+    let bitrate_index = (b2 >> 4) & 0x0F;
+    let sample_rate_index = (b2 >> 2) & 0x03;
+    b0 == 0xFF
+        && (b1 & 0xE0) == 0xE0
+        && version != 0x01
+        && layer != 0x00
+        && bitrate_index != 0x0F
+        && sample_rate_index != 0x03
+}
+
+fn has_consistent_mpeg1_layer1_second_frame(data: &[u8]) -> bool {
+    const LAYER1_BITRATES_KBPS: [usize; 14] = [
+        32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
+    ];
+    const MPEG1_SAMPLE_RATES: [usize; 3] = [44_100, 48_000, 32_000];
+    let b2 = data[2];
+    let bitrate_index = usize::from((b2 >> 4) & 0x0F);
+    let sample_rate_index = usize::from((b2 >> 2) & 0x03);
+    let padding = usize::from((b2 >> 1) & 0x01);
+    if !(1..=14).contains(&bitrate_index) || sample_rate_index >= MPEG1_SAMPLE_RATES.len() {
+        return false;
+    }
+    let bitrate_bps = LAYER1_BITRATES_KBPS[bitrate_index - 1] * 1_000;
+    let sample_rate = MPEG1_SAMPLE_RATES[sample_rate_index];
+    let frame_bytes = (12 * bitrate_bps / sample_rate + padding) * 4;
+    let Some(next_frame) = data.get(frame_bytes..) else {
+        return false;
+    };
+    is_valid_mpeg_header_bytes(next_frame)
+        && ((next_frame[1] >> 3) & 0x03) == 0x03
+        && ((next_frame[1] >> 1) & 0x03) == 0x03
 }
 
 /// Iterative Zstandard frame detector (standard magic `0xFD2FB528` plus bounded skippable-frame
@@ -1538,8 +1657,17 @@ mod tests {
             Some(MediaKind::Audio("audio/mpeg"))
         );
         assert_eq!(
-            sniff_media("raw.aac", &[0xFF, 0xF1, 0x50, 0x80], TEST_SVG_MAX),
+            sniff_media(
+                "raw.aac",
+                &[0xFF, 0xF1, 0x50, 0x80, 0x00, 0xFF, 0xFC],
+                TEST_SVG_MAX
+            ),
             Some(MediaKind::Audio("audio/aac"))
+        );
+        // Truncated 4-byte ADTS stub lacks frame length fields and is rejected.
+        assert_eq!(
+            sniff_media("raw.aac", &[0xFF, 0xF1, 0x50, 0x80], TEST_SVG_MAX),
+            None
         );
         assert_eq!(
             sniff_media("raw.mp3", &[0xFF, 0xFB, 0x90, 0x00], TEST_SVG_MAX),
@@ -2759,5 +2887,57 @@ mod tests {
             sniff_media("ftyp_at_cap.mp4", &ftyp_at_cap, TEST_SVG_MAX),
             Some(MediaKind::Video("video/mp4"))
         );
+    }
+
+    #[test]
+    fn utf16_bom_is_not_audio_and_id3_prefixed_flac_and_aac_sniff_accurately() {
+        // UTF-16LE BOM (`FF FE`) + "Hello" in UTF-16LE must NOT be classified as `audio/mpeg`.
+        let utf16le = [
+            0xFF, 0xFE, b'H', 0x00, b'e', 0x00, b'l', 0x00, b'l', 0x00, b'o', 0x00,
+        ];
+        assert_eq!(sniff_media("notes.txt", &utf16le, TEST_SVG_MAX), None);
+
+        // ID3v2.3 empty tag (10-byte header, body size 0) followed by a valid FLAC stream.
+        let mut id3_flac = b"ID3\x03\x00\x00\x00\x00\x00\x00".to_vec();
+        id3_flac.extend_from_slice(b"fLaC");
+        id3_flac.extend_from_slice(&[0x00, 0x00, 0x00, 34]); // STREAMINFO block (34 bytes)
+        id3_flac.extend_from_slice(&[0u8; 34]);
+        assert_eq!(
+            sniff_media("track.flac", &id3_flac, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/flac"))
+        );
+
+        // ID3v2.3 empty tag followed by a valid 7-byte ADTS AAC frame (44.1 kHz, frame_len = 7).
+        let mut id3_aac = b"ID3\x03\x00\x00\x00\x00\x00\x00".to_vec();
+        id3_aac.extend_from_slice(&[0xFF, 0xF1, 0x50, 0x80, 0x00, 0xFF, 0xFC]);
+        assert_eq!(
+            sniff_media("track.aac", &id3_aac, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/aac"))
+        );
+
+        // Raw valid MPEG-1 Layer III frame (128 kbps, 44.1 kHz).
+        assert_eq!(
+            sniff_media("clip.mp3", &[0xFF, 0xFB, 0x90, 0x00], TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/mpeg"))
+        );
+
+        // Ambiguous `FF FE` prefix: genuine MPEG-1 Layer I with CRC (128 kbps @ 44.1 kHz,
+        // frame_bytes = 136) with a consistent second frame sync IS classified as `audio/mpeg`.
+        let mut layer1_crc = vec![0u8; 140];
+        layer1_crc[0..4].copy_from_slice(&[0xFF, 0xFE, 0x40, 0x00]);
+        layer1_crc[136..140].copy_from_slice(&[0xFF, 0xFE, 0x40, 0x00]);
+        assert_eq!(
+            sniff_media("clip.mp1", &layer1_crc, TEST_SVG_MAX),
+            Some(MediaKind::Audio("audio/mpeg"))
+        );
+        // Long UTF-16LE text starting with `FF FE` still has no matching second frame sync.
+        let mut long_utf16le = vec![0xFF, 0xFE];
+        for ch in "Hello, this is a long UTF-16LE text document!"
+            .repeat(4)
+            .chars()
+        {
+            long_utf16le.extend_from_slice(&(ch as u16).to_le_bytes());
+        }
+        assert_eq!(sniff_media("doc.txt", &long_utf16le, TEST_SVG_MAX), None);
     }
 }

@@ -5,14 +5,14 @@ use e2ee_chat_preview::{
     audio::{COVER_MAX, MAX_AUDIO_BYTES, Tags},
     language::Group,
     rpc::{
-        AudioTagsCall, CodeHighlightCall, DIAGRAM_SVG_MAX, DiagramSvgCall, MARKDOWN_HTML_MAX,
-        MARKDOWN_SOURCE_MAX, MATCHES_MAX, MAX_PAGES, MAX_PDF_BYTES, MAX_PDF_PIXELS, MAX_PDF_SIDE,
-        MarkdownCall, Method, PagePixels, PdfCloseCall, PdfOpenCall, PdfOpened, PdfRenderCall,
-        RenderedPage, Request, RequestFrame, Response, RpcCall, SLIDES_HTML_MAX, SLIDES_MAX,
-        SearchFindCall, SearchFound, SlidesCall, WorkerEvent, decode_audio_tags,
-        decode_code_highlight, decode_diagram_svg, decode_markdown, decode_pdf_close,
-        decode_pdf_open, decode_pdf_render, decode_search_find, decode_slides, encode_reply_frame,
-        encode_request_frame,
+        AudioTagsCall, CodeHighlightCall, DIAGRAM_SVG_MAX, DiagramSvgCall, HIGHLIGHT_HTML_MAX,
+        LANGUAGE_NAME_MAX, MARKDOWN_HTML_MAX, MARKDOWN_SOURCE_MAX, MATCHES_MAX, MAX_PAGES,
+        MAX_PDF_BYTES, MAX_PDF_PIXELS, MAX_PDF_SIDE, MarkdownCall, Method, PATTERN_MAX_BYTES,
+        PagePixels, PdfCloseCall, PdfOpenCall, PdfOpened, PdfRenderCall, RenderedPage, Request,
+        RequestFrame, Response, RpcCall, SLIDES_HTML_MAX, SLIDES_MAX, SearchFindCall, SearchFound,
+        SlidesCall, WorkerEvent, decode_audio_tags, decode_code_highlight, decode_diagram_svg,
+        decode_markdown, decode_pdf_close, decode_pdf_open, decode_pdf_render, decode_search_find,
+        decode_slides, encode_reply_frame, encode_request_frame,
     },
 };
 use js_sys::{
@@ -178,7 +178,7 @@ fn request_frame_roundtrips_all_methods_and_transfer_lists() {
 
 #[wasm_bindgen_test]
 fn request_frame_rejects_malformed_unknown_and_oversized_inputs() {
-    // Non-arrays and short frames fail decode().
+    // Non-arrays and empty frames fail decode().
     for bad in [
         JsValue::NULL,
         JsValue::UNDEFINED,
@@ -186,10 +186,16 @@ fn request_frame_rejects_malformed_unknown_and_oversized_inputs() {
         JsValue::from_f64(1.0),
         Object::new().into(),
         Array::new().into(),
-        Array::of1(&1u32.into()).into(),
     ] {
         assert!(RequestFrame::decode(bad).is_err());
     }
+
+    // One-element frame with a valid u32 ID decodes its ID so the worker can reply with it.
+    let missing_method = RequestFrame::decode(Array::of1(&4u32.into()).into())
+        .expect("valid ID should survive missing method");
+    assert_eq!(missing_method.id, 4);
+    assert!(missing_method.method().is_err());
+    assert!(missing_method.request().is_err());
 
     // Invalid request IDs fail decode().
     for bad_id in [
@@ -637,10 +643,34 @@ fn reply_decoders_reject_malformed_and_oversized_frames() {
     for _ in 0..3 {
         too_big_deck.push(&Array::of1(&large_slide.as_str().into()));
     }
-    assert!(SLIDES_HTML_MAX < 3 * MARKDOWN_HTML_MAX);
+    const { assert!(SLIDES_HTML_MAX < 3 * MARKDOWN_HTML_MAX) };
     assert!(decode_slides(too_big_deck.into()).is_err());
 
     assert!(decode_code_highlight(JsValue::from_f64(1.0)).is_err());
+    let huge_highlight = "x".repeat(HIGHLIGHT_HTML_MAX + 1);
+    assert!(decode_code_highlight(huge_highlight.into()).is_err());
+
+    // Request decoding rejects oversized language names and search patterns before copying payloads.
+    let huge_lang = "a".repeat(LANGUAGE_NAME_MAX + 1);
+    let bad_highlight_frame = Array::of4(
+        &JsValue::from_f64(1.0),
+        &JsValue::from_str("highlight"),
+        &JsValue::from_str(&huge_lang),
+        &JsValue::from_str("fn main() {}"),
+    );
+    let parsed_highlight = RequestFrame::decode(bad_highlight_frame.into()).unwrap();
+    assert!(parsed_highlight.request().is_err());
+
+    let huge_pattern = "a".repeat(PATTERN_MAX_BYTES + 1);
+    let bad_find_frame = Array::new();
+    bad_find_frame.push(&JsValue::from_f64(2.0));
+    bad_find_frame.push(&JsValue::from_str("find"));
+    bad_find_frame.push(&JsValue::from_str("body"));
+    bad_find_frame.push(&JsValue::from_str(&huge_pattern));
+    bad_find_frame.push(&JsValue::FALSE);
+    bad_find_frame.push(&JsValue::FALSE);
+    let parsed_find = RequestFrame::decode(bad_find_frame.into()).unwrap();
+    assert!(parsed_find.request().is_err());
 }
 
 #[cfg(feature = "worker")]

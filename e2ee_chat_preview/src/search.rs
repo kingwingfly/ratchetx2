@@ -1,6 +1,10 @@
-//! Searching text with a regular expression, in linear time whatever the pattern, so that no
+//! Searching text with finite-automaton regular expressions under match and time budgets so no
 //! search keeps a page waiting: the matches, as offsets in UTF-16 code units, as a page counts
 //! the text of its nodes.
+//!
+//! Individual `regex` matches run in linear time, while `find_iter` can repeatedly scan ahead on
+//! alternation patterns like `.*[^A-Z]|[A-Z]`; both [`MATCHES_MAX`] and an elapsed-time budget
+//! cap total worker latency and report incomplete scans via [`Found::more`].
 
 use std::borrow::Cow;
 
@@ -12,19 +16,90 @@ use crate::rpc::{Method, Request, Response, WorkerService};
 /// The most matches examined and returned: the first are the ones to go through.
 pub use crate::rpc::MATCHES_MAX;
 /// Maximum byte length of a raw search pattern (4 KiB).
-pub const PATTERN_MAX_BYTES: usize = 4 * 1024;
+pub use crate::rpc::PATTERN_MAX_BYTES;
 /// The most memory a pattern's compiled form may take, in bytes (1 MiB).
 const PATTERN_SIZE_MAX: usize = 1 << 20;
 /// Maximum memory used by the lazy DFA cache (2 MiB).
 const DFA_SIZE_MAX: usize = 2 << 20;
 /// Maximum regex AST nesting depth.
 const NEST_LIMIT: u32 = 128;
+/// Maximum wall-clock budget for a single search scan before stopping with `more = true`.
+const SEARCH_TIME_BUDGET_MS: u64 = 250;
 
 pub use crate::rpc::SearchFound as Found;
+
+struct SearchDeadline {
+    #[cfg(not(target_arch = "wasm32"))]
+    started: std::time::Instant,
+    #[cfg(all(target_arch = "wasm32", feature = "rpc"))]
+    started_ms: f64,
+    #[cfg(all(target_arch = "wasm32", feature = "rpc"))]
+    perf: Option<(wasm_bindgen::JsValue, js_sys::Function)>,
+}
+
+impl SearchDeadline {
+    fn start() -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Self {
+                started: std::time::Instant::now(),
+            }
+        }
+        #[cfg(all(target_arch = "wasm32", feature = "rpc"))]
+        {
+            use wasm_bindgen::{JsCast, JsValue};
+            let perf = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("performance"))
+                .ok()
+                .filter(|v| !v.is_undefined() && !v.is_null())
+                .and_then(|perf_obj| {
+                    let now_fn = js_sys::Reflect::get(&perf_obj, &JsValue::from_str("now")).ok()?;
+                    let func = now_fn.dyn_into::<js_sys::Function>().ok()?;
+                    Some((perf_obj, func))
+                });
+            let started_ms = Self::now_ms(&perf);
+            Self { started_ms, perf }
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "rpc")))]
+        {
+            Self {}
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", feature = "rpc"))]
+    fn now_ms(perf: &Option<(wasm_bindgen::JsValue, js_sys::Function)>) -> f64 {
+        if let Some((obj, func)) = perf
+            && let Ok(val) = func.call0(obj)
+            && let Some(ms) = val.as_f64()
+            && ms.is_finite()
+        {
+            return ms;
+        }
+        js_sys::Date::now()
+    }
+
+    fn expired(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.started.elapsed().as_millis() >= u128::from(SEARCH_TIME_BUDGET_MS)
+        }
+        #[cfg(all(target_arch = "wasm32", feature = "rpc"))]
+        {
+            Self::now_ms(&self.perf) - self.started_ms >= SEARCH_TIME_BUDGET_MS as f64
+        }
+        #[cfg(all(target_arch = "wasm32", not(feature = "rpc")))]
+        {
+            false
+        }
+    }
+}
 
 /// The matches of `pattern` in `text`: a regular expression, or else the text as written, in
 /// either case ignoring case unless `case` says otherwise. An invalid or oversized pattern says
 /// why.
+///
+/// Native targets and `wasm32` builds with the `rpc` feature enforce a 250 ms monotonic wall-clock
+/// budget between iterator advances in addition to [`MATCHES_MAX`]; standalone `wasm32` builds
+/// without `rpc` enforce [`MATCHES_MAX`].
 pub fn find(text: &str, pattern: &str, case: bool, regex: bool) -> Result<Found, String> {
     if pattern.len() > PATTERN_MAX_BYTES {
         return Err("the search pattern is too long".to_string());
@@ -58,11 +133,22 @@ pub fn find(text: &str, pattern: &str, case: bool, regex: bool) -> Result<Found,
         bytes = to;
         units
     };
-    for (examined, found) in regex.find_iter(text).enumerate() {
+    let deadline = SearchDeadline::start();
+    let mut iter = regex.find_iter(text);
+    let mut examined = 0usize;
+    loop {
+        if examined > 0 && deadline.expired() {
+            more = true;
+            break;
+        }
+        let Some(found) = iter.next() else {
+            break;
+        };
         if examined == MATCHES_MAX {
             more = true;
             break;
         }
+        examined += 1;
         if found.is_empty() {
             continue;
         }
@@ -202,6 +288,17 @@ mod tests {
                 .is_empty()
         );
         assert!(started.elapsed().as_secs() < 5);
+    }
+
+    #[test]
+    fn repeated_lookahead_alternation_respects_time_budget() {
+        // `find_iter` on `.*[^A-Z]|[A-Z]` scans ahead repeatedly on uppercase text; our work/time
+        // budget caps total runtime promptly.
+        let text = "A".repeat(200_000);
+        let started = std::time::Instant::now();
+        let found = find(&text, ".*[^A-Z]|[A-Z]", true, true).unwrap();
+        assert!(started.elapsed().as_secs() < 3);
+        assert!(found.more);
     }
 
     #[test]

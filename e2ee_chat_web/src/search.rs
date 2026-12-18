@@ -651,7 +651,8 @@ pub fn Search(
 
     let count = move || match outcome.get() {
         Outcome::Idle => String::new(),
-        Outcome::Found(0, _) => "none".to_string(),
+        Outcome::Found(0, true) => "limit".to_string(),
+        Outcome::Found(0, false) => "none".to_string(),
         Outcome::Found(count, more) => {
             format!(
                 "{} / {count}{}",
@@ -663,6 +664,7 @@ pub fn Search(
     };
     let problem = move || match outcome.get() {
         Outcome::Invalid(e) => e,
+        Outcome::Found(0, true) => "Search limit reached before finding matches".to_string(),
         _ => String::new(),
     };
     let toggle = move |on: RwSignal<bool>, title: &'static str, label: &'static str| {

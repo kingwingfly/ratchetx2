@@ -4,8 +4,9 @@ use js_sys::{
 use wasm_bindgen::{JsCast, JsValue};
 
 use super::{
-    DIAGRAM_SVG_MAX, MARKDOWN_HTML_MAX, MARKDOWN_SOURCE_MAX, MATCHES_MAX, MAX_PAGES, MAX_PDF_BYTES,
-    MAX_PDF_PIXELS, MAX_PDF_SIDE, Method, PdfOpened, RenderedPage, Request, Response,
+    DIAGRAM_SOURCE_MAX, DIAGRAM_SVG_MAX, HIGHLIGHT_HTML_MAX, HIGHLIGHT_MAX, LANGUAGE_NAME_MAX,
+    MARKDOWN_HTML_MAX, MARKDOWN_SOURCE_MAX, MATCHES_MAX, MAX_PAGES, MAX_PDF_BYTES, MAX_PDF_PIXELS,
+    MAX_PDF_SIDE, Method, PATTERN_MAX_BYTES, PdfOpened, RenderedPage, Request, Response,
     SLIDES_HTML_MAX, SLIDES_MAX, SearchFound, Tags, pack_pairs, unpack_pairs, whole_u16, whole_u32,
 };
 use crate::READY;
@@ -147,16 +148,19 @@ pub struct RequestFrame {
 impl RequestFrame {
     pub fn decode(data: JsValue) -> Result<Self, String> {
         let frame = array(data)?;
-        if frame.length() < 2 {
+        if frame.length() < 1 {
             return Err("missing request ID or method".into());
         }
         let id = number(frame.get(0))?;
         Ok(Self { id, frame })
     }
 
-    /// Decode only the method tag, allowing callers to reject unsupported methods before copying
-    /// any large byte arguments out of JavaScript.
+    /// Decode only the method tag, allowing callers to reject unsupported or missing methods
+    /// before copying any large byte arguments out of JavaScript while preserving `self.id`.
     pub fn method(&self) -> Result<Method, String> {
+        if self.frame.length() < 2 {
+            return Err("missing request method".into());
+        }
         let name = string(self.frame.get(1))?;
         Method::parse(&name).ok_or_else(|| format!("no method {name}"))
     }
@@ -189,16 +193,25 @@ impl RequestFrame {
             }
             Method::Find => {
                 let [text, pattern, case, regex] = fields(&self.frame, 2)?;
+                // Validate small metadata arguments before copying potentially large search text.
+                let pattern =
+                    string_capped(pattern, PATTERN_MAX_BYTES, "the search pattern is too long")?;
+                let case = boolean(case)?;
+                let regex = boolean(regex)?;
                 Request::Find {
                     text: string(text)?,
-                    pattern: string(pattern)?,
-                    case: boolean(case)?,
-                    regex: boolean(regex)?,
+                    pattern,
+                    case,
+                    regex,
                 }
             }
             Method::Svg => {
                 let [source] = fields(&self.frame, 2)?;
-                Request::Svg(string(source)?)
+                Request::Svg(string_capped(
+                    source,
+                    DIAGRAM_SOURCE_MAX,
+                    "the diagram is too large",
+                )?)
             }
             Method::Markdown => {
                 let [source] = fields(&self.frame, 2)?;
@@ -222,10 +235,10 @@ impl RequestFrame {
             }
             Method::Highlight => {
                 let [language, text] = fields(&self.frame, 2)?;
-                Request::Highlight {
-                    language: string(language)?,
-                    text: string(text)?,
-                }
+                let language = string_capped(language, LANGUAGE_NAME_MAX, "unsupported language")?;
+                let text =
+                    string_capped(text, HIGHLIGHT_MAX, "the file is too large to highlight")?;
+                Request::Highlight { language, text }
             }
         })
     }
@@ -442,13 +455,9 @@ pub fn decode_search_find(value: JsValue) -> Result<SearchFound, String> {
     })
 }
 
-/// Read the SVG returned by the diagram worker.
+/// Read the SVG returned by the diagram worker, rejecting oversized strings before copying.
 pub fn decode_diagram_svg(value: JsValue) -> Result<String, String> {
-    let svg = string(value)?;
-    if svg.len() > DIAGRAM_SVG_MAX {
-        return Err("the rendered diagram is too large".into());
-    }
-    Ok(svg)
+    string_capped(value, DIAGRAM_SVG_MAX, "the rendered diagram is too large")
 }
 
 /// Read the sanitized Markdown HTML returned by the Markdown worker, enforcing [`MARKDOWN_HTML_MAX`].
@@ -501,7 +510,11 @@ pub fn decode_slides(value: JsValue) -> Result<Vec<Vec<String>>, String> {
     Ok(columns)
 }
 
-/// Read the highlighted HTML returned by a code worker.
+/// Read the highlighted HTML returned by a code worker, enforcing [`HIGHLIGHT_HTML_MAX`].
 pub fn decode_code_highlight(value: JsValue) -> Result<String, String> {
-    string(value)
+    string_capped(
+        value,
+        HIGHLIGHT_HTML_MAX,
+        "the highlighted output is too large",
+    )
 }

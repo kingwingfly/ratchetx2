@@ -91,6 +91,7 @@ const BLOCKQUOTE_ALERT_CLASSES: &[&str] = &[
 ];
 
 const SUP_FOOTNOTE_CLASSES: &[&str] = &["footnote-reference", "footnote-definition-label"];
+const TABLE_ALIGN_CLASSES: &[&str] = &["align-left", "align-center", "align-right"];
 
 const MATHML_CLASSES: &[&str] = &[
     "ml-alignlike",
@@ -276,8 +277,12 @@ pub(super) fn escape(text: &str) -> String {
     out
 }
 
-fn is_safe_footnote_id(id: &str) -> bool {
-    let max_chars = if id.starts_with("fn-") { 67 } else { 64 };
+pub(super) fn is_safe_footnote_id(id: &str) -> bool {
+    let max_chars = if id.starts_with("fn-") || id.starts_with("hd-") {
+        67
+    } else {
+        64
+    };
     !id.is_empty()
         && id.len() <= 256
         && id.chars().count() <= max_chars
@@ -336,14 +341,7 @@ fn is_safe_math_dimension(value: &str, allow_negative: bool) -> bool {
 }
 
 fn clamp_utf8_prefix(value: &str, max_bytes: usize) -> &str {
-    if value.len() <= max_bytes {
-        return value;
-    }
-    let mut end = max_bytes;
-    while !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    &value[..end]
+    &value[..value.floor_char_boundary(max_bytes)]
 }
 
 fn filter_attribute<'a>(element: &str, attribute: &str, value: &'a str) -> Option<Cow<'a, str>> {
@@ -355,7 +353,7 @@ fn filter_attribute<'a>(element: &str, attribute: &str, value: &'a str) -> Optio
                 if let Some(fragment) = normalized.strip_prefix('#') {
                     if fragment.is_empty() {
                         Some(Cow::Borrowed("#"))
-                    } else if fragment.starts_with("fn-") {
+                    } else if fragment.starts_with("fn-") || fragment.starts_with("hd-") {
                         Some(Cow::Owned(normalized))
                     } else {
                         Some(Cow::Owned(format!("#fn-{fragment}")))
@@ -390,6 +388,9 @@ fn filter_attribute<'a>(element: &str, attribute: &str, value: &'a str) -> Optio
             valid.then_some(Cow::Borrowed(value))
         }
         ("p", "class") => filter_allowed_classes(value, &["preview-note"]).map(Cow::Owned),
+        ("th" | "td", "class") => {
+            filter_allowed_classes(value, TABLE_ALIGN_CLASSES).map(Cow::Owned)
+        }
         ("blockquote", "class") => {
             filter_allowed_classes(value, BLOCKQUOTE_ALERT_CLASSES).map(Cow::Owned)
         }
@@ -402,6 +403,9 @@ fn filter_attribute<'a>(element: &str, attribute: &str, value: &'a str) -> Optio
                 Cow::Owned(format!("fn-{value}"))
             }
         }),
+        ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", "id") => {
+            (value.starts_with("hd-") && is_safe_footnote_id(value)).then_some(Cow::Borrowed(value))
+        }
         ("math", "display") => matches!(value, "inline" | "block").then_some(Cow::Borrowed(value)),
         (tag, "class") if is_mathml_tag(tag) => {
             filter_allowed_classes(value, MATHML_CLASSES).map(Cow::Owned)
@@ -441,6 +445,9 @@ fn build_sanitizer() -> Builder<'static> {
     tag_attributes.insert("code", HashSet::from(["data-lang"]));
     tag_attributes.insert("ol", HashSet::from(["start"]));
     tag_attributes.insert("div", HashSet::from(["id"]));
+    for heading in ["h1", "h2", "h3", "h4", "h5", "h6"] {
+        tag_attributes.insert(heading, HashSet::from(["id"]));
+    }
     tag_attributes.insert("math", HashSet::from(["display"]));
     for &tag in MATHML_TAGS {
         let mut attrs = HashSet::from(["displaystyle", "scriptlevel"]);
@@ -471,6 +478,9 @@ fn build_sanitizer() -> Builder<'static> {
 
     let mut allowed_classes: HashMap<&'static str, HashSet<&'static str>> = HashMap::new();
     allowed_classes.insert("p", HashSet::from(["preview-note"]));
+    let align_set: HashSet<&'static str> = TABLE_ALIGN_CLASSES.iter().copied().collect();
+    allowed_classes.insert("th", align_set.clone());
+    allowed_classes.insert("td", align_set);
     allowed_classes.insert(
         "blockquote",
         BLOCKQUOTE_ALERT_CLASSES.iter().copied().collect(),
@@ -562,8 +572,9 @@ fn find_closing_tag_end(rest: &str, tag_lower: &str) -> Option<usize> {
         let start = pos + rel;
         let name_start = start + 2;
         let name_end = name_start + tlen;
-        if name_end <= bytes.len()
-            && rest[name_start..name_end].eq_ignore_ascii_case(tag_lower)
+        if bytes
+            .get(name_start..name_end)
+            .is_some_and(|name| name.eq_ignore_ascii_case(tag_lower.as_bytes()))
             && matches!(
                 bytes.get(name_end),
                 Some(b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')

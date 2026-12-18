@@ -10,9 +10,15 @@ mod sanitize;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::VecDeque, fmt};
+use std::{
+    collections::{HashSet, VecDeque},
+    fmt,
+    ops::Range,
+};
 
-use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, CodeBlockKind, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
+};
 use pulldown_latex::config::DisplayMode;
 
 use crate::Worker;
@@ -21,11 +27,18 @@ pub use crate::rpc::{MARKDOWN_HTML_MAX, MARKDOWN_SOURCE_MAX, SLIDES_HTML_MAX, SL
 
 use self::{
     mathml::mathml,
-    sanitize::{escape, is_safe_image_src, normalize_safe_href, sanitize_html},
+    sanitize::{
+        escape, is_safe_footnote_id, is_safe_image_src, normalize_safe_href, sanitize_html,
+    },
 };
 
 /// Maximum Markdown parser events processed per document.
 const MARKDOWN_EVENTS_MAX: usize = 100_000;
+/// Maximum source lines parsed in `Parser::new_ext` before truncating at a line boundary.
+/// Bounds `pulldown-cmark`'s eager first-pass tree memory on pathological multi-megabyte lists.
+const MARKDOWN_PREFLIGHT_LINES_MAX: usize = 25_000;
+/// Maximum `[` / `]` bracket tokens scanned in `Parser::new_ext` before truncating on a boundary.
+const MARKDOWN_PREFLIGHT_BRACKETS_MAX: usize = 50_000;
 /// Maximum byte length allowed for a single Markdown link destination URL.
 const LINK_URL_MAX: usize = 4 * 1024;
 /// Maximum byte length allowed for a link/image title attribute.
@@ -220,19 +233,231 @@ fn push_chunked_text<'a>(pending: &mut VecDeque<Event<'a>>, text: CowStr<'a>) {
     let mut start = 0;
     let s = text.as_ref();
     while start < s.len() {
-        let mut end = (start + TEXT_CHUNK_MAX).min(s.len());
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = s.floor_char_boundary((start + TEXT_CHUNK_MAX).min(s.len()));
         pending.push_back(Event::Text(s[start..end].to_string().into()));
         start = end;
     }
 }
 
+/// Bound pathological Markdown sources (e.g. millions of tiny list items or bracket runs) BEFORE
+/// `pulldown_cmark::Parser::new_ext` allocates its eager first-pass syntax tree.
+fn preflight_markdown_source(source: &str) -> (&str, bool) {
+    let bytes = source.as_bytes();
+    let mut lines = 0usize;
+    let mut brackets = 0usize;
+    let mut last_line_end = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let is_line_end = b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
+        if is_line_end {
+            lines += 1;
+            last_line_end = i + 1;
+            if lines >= MARKDOWN_PREFLIGHT_LINES_MAX {
+                if last_line_end < source.len() {
+                    return (&source[..last_line_end], true);
+                }
+                return (source, false);
+            }
+        } else if b == b'[' || b == b']' {
+            brackets += 1;
+            if brackets > MARKDOWN_PREFLIGHT_BRACKETS_MAX {
+                let cut = if last_line_end > 0 {
+                    last_line_end
+                } else {
+                    source.floor_char_boundary(i)
+                };
+                return (&source[..cut], true);
+            }
+        }
+    }
+    (source, false)
+}
+
+fn markdown_options() -> Options {
+    Options::ENABLE_TABLES
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH
+        | Options::ENABLE_GFM
+}
+
+/// Normalize a heading title into a lowercase GitHub-style slug matching common Markdown TOC links.
+fn heading_slug(text: &str) -> String {
+    let mut slug = String::new();
+    let mut chars = 0usize;
+    let mut prev_dash = false;
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for lower in ch.to_lowercase() {
+                slug.push(lower);
+                chars += 1;
+            }
+            prev_dash = false;
+        } else if ch == '_' {
+            slug.push('_');
+            chars += 1;
+            prev_dash = false;
+        } else if (ch == '-' || ch.is_whitespace()) && !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            chars += 1;
+            prev_dash = true;
+        }
+        if chars >= 60 {
+            break;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+fn heading_tag_name(level: HeadingLevel) -> &'static str {
+    match level {
+        HeadingLevel::H1 => "h1",
+        HeadingLevel::H2 => "h2",
+        HeadingLevel::H3 => "h3",
+        HeadingLevel::H4 => "h4",
+        HeadingLevel::H5 => "h5",
+        HeadingLevel::H6 => "h6",
+    }
+}
+
+fn table_align_class(alignment: Alignment) -> Option<&'static str> {
+    match alignment {
+        Alignment::None => None,
+        Alignment::Left => Some("align-left"),
+        Alignment::Center => Some("align-center"),
+        Alignment::Right => Some("align-right"),
+    }
+}
+
+/// Allocate a globally unique slug so headings like `Foo`, `Foo`, `Foo-1` yield distinct IDs
+/// (`foo`, `foo-1`, `foo-1-1`) with zero collisions.
+fn allocate_heading_slug(allocated: &mut HashSet<String>, base: &str) -> String {
+    if allocated.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let mut suffix = 1usize;
+    loop {
+        let candidate = format!("{base}-{suffix}");
+        if allocated.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+/// Percent-decode a URL fragment (`%XX` UTF-8 escapes) when valid UTF-8, else return `raw`.
+fn percent_decode_fragment(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Collect internal `#fragment` targets that actually match a heading slug in `source`, so
+/// heading IDs are emitted only when referenced and non-heading fragments (such as manual footnote
+/// references) are never rewritten to nonexistent `#hd-...` anchors.
+fn referenced_heading_targets(source: &str) -> HashSet<String> {
+    if !source.contains('#') {
+        return HashSet::new();
+    }
+    let mut heading_slugs = HashSet::new();
+    let mut fragment_links = HashSet::new();
+    let mut in_heading = false;
+    let mut heading_text = String::new();
+
+    for (seen, event) in Parser::new_ext(source, markdown_options()).enumerate() {
+        if seen >= MARKDOWN_EVENTS_MAX {
+            break;
+        }
+        match event {
+            Event::Start(Tag::Heading { .. }) => {
+                in_heading = true;
+                heading_text.clear();
+            }
+            Event::End(TagEnd::Heading(_)) if in_heading => {
+                in_heading = false;
+                let base = heading_slug(&heading_text);
+                if !base.is_empty() && is_safe_footnote_id(&base) {
+                    allocate_heading_slug(&mut heading_slugs, &base);
+                }
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => {
+                if let Some(frag) = dest_url.strip_prefix('#')
+                    && !frag.is_empty()
+                    && !frag.starts_with("fn-")
+                    && !frag.starts_with("hd-")
+                {
+                    let lower = percent_decode_fragment(frag).to_lowercase();
+                    if is_safe_footnote_id(&lower) {
+                        fragment_links.insert(lower);
+                    }
+                }
+            }
+            Event::Text(t) | Event::Code(t) | Event::InlineMath(t) | Event::DisplayMath(t)
+                if in_heading && heading_text.len() < 256 =>
+            {
+                heading_text.push_str(&t);
+            }
+            Event::SoftBreak | Event::HardBreak if in_heading && heading_text.len() < 256 => {
+                heading_text.push(' ');
+            }
+            _ => {}
+        }
+    }
+
+    heading_slugs
+        .intersection(&fragment_links)
+        .cloned()
+        .collect()
+}
+
+enum QueuedEvent<'a> {
+    /// Raw parser event buffered ahead (e.g. heading child) that must pass through normal
+    /// `MarkdownEvents` sanitization and transformation.
+    Raw(Event<'a>),
+    /// Already-transformed event ready to yield verbatim.
+    Ready(Event<'a>),
+}
+
 struct MarkdownEvents<'a, 'b> {
     inner: Parser<'a>,
-    pending: VecDeque<Event<'a>>,
+    ready: VecDeque<Event<'a>>,
+    lookahead: VecDeque<QueuedEvent<'a>>,
     in_block_comment: bool,
+    in_image_depth: usize,
+    table_alignments: Vec<Alignment>,
+    in_table_head: bool,
+    table_col: usize,
+    active_cell_tag: Option<&'static str>,
+    referenced_headings: HashSet<String>,
+    allocated_heading_slugs: HashSet<String>,
     events_budget: PreviewBudget,
     math_count: PreviewBudget,
     math_bytes: PreviewBudget,
@@ -242,11 +467,23 @@ struct MarkdownEvents<'a, 'b> {
 }
 
 impl<'a, 'b> MarkdownEvents<'a, 'b> {
-    fn new(inner: Parser<'a>, truncated: &'b mut bool) -> Self {
+    fn new(
+        inner: Parser<'a>,
+        referenced_headings: HashSet<String>,
+        truncated: &'b mut bool,
+    ) -> Self {
         Self {
             inner,
-            pending: VecDeque::new(),
+            ready: VecDeque::new(),
+            lookahead: VecDeque::new(),
             in_block_comment: false,
+            in_image_depth: 0,
+            table_alignments: Vec::new(),
+            in_table_head: false,
+            table_col: 0,
+            active_cell_tag: None,
+            referenced_headings,
+            allocated_heading_slugs: HashSet::new(),
             events_budget: PreviewBudget::new(MARKDOWN_EVENTS_MAX),
             math_count: PreviewBudget::new(MARKDOWN_MATH_MAX),
             math_bytes: PreviewBudget::new(MARKDOWN_MATH_BYTES_MAX),
@@ -263,6 +500,60 @@ impl<'a, 'b> MarkdownEvents<'a, 'b> {
             return None;
         }
         Some(event)
+    }
+
+    /// Buffer a heading's inline events when the document contains `#fragment` links targeting
+    /// headings, derive a globally unique `id="hd-<slug>"`, and enqueue all children as
+    /// `QueuedEvent::Raw` so they still pass through the full inline sanitization pipeline.
+    fn buffer_heading(&mut self, level: HeadingLevel) -> Event<'a> {
+        let mut buffered: Vec<Event<'a>> = Vec::new();
+        let mut plain_text = String::new();
+        while let Some(next) = self.pull_raw() {
+            match &next {
+                Event::Text(t) | Event::Code(t) | Event::InlineMath(t) | Event::DisplayMath(t) => {
+                    if plain_text.len() < 256 {
+                        plain_text.push_str(t);
+                    }
+                }
+                Event::SoftBreak | Event::HardBreak => {
+                    if plain_text.len() < 256 {
+                        plain_text.push(' ');
+                    }
+                }
+                Event::End(TagEnd::Heading(_)) => {
+                    let tag = heading_tag_name(level);
+                    let base = heading_slug(&plain_text);
+                    let id_attr = if !base.is_empty() && is_safe_footnote_id(&base) {
+                        let unique =
+                            allocate_heading_slug(&mut self.allocated_heading_slugs, &base);
+                        self.referenced_headings
+                            .contains(&unique)
+                            .then(|| format!(" id=\"hd-{unique}\""))
+                    } else {
+                        None
+                    };
+                    for ev in buffered {
+                        self.lookahead.push_back(QueuedEvent::Raw(ev));
+                    }
+                    self.lookahead.push_back(QueuedEvent::Ready(Event::Html(
+                        format!("</{tag}>\n").into(),
+                    )));
+                    return match id_attr {
+                        Some(attr) => Event::Html(format!("<{tag}{attr}>").into()),
+                        None => Event::Html(format!("<{tag}>").into()),
+                    };
+                }
+                _ => {}
+            }
+            buffered.push(next);
+        }
+        // Truncated before heading end: emit un-ID'd heading and flush buffered events through
+        // the normal raw-event pipeline.
+        let tag = heading_tag_name(level);
+        for ev in buffered {
+            self.lookahead.push_back(QueuedEvent::Raw(ev));
+        }
+        Event::Html(format!("<{tag}>").into())
     }
 
     fn buffer_code_block(&mut self, kind: CodeBlockKind<'a>) -> Event<'a> {
@@ -302,9 +593,9 @@ impl<'a, 'b> MarkdownEvents<'a, 'b> {
         }
         for ev in buffered {
             if let Event::Text(text) = ev {
-                push_chunked_text(&mut self.pending, text);
+                push_chunked_text(&mut self.ready, text);
             } else {
-                self.pending.push_back(ev);
+                self.ready.push_back(ev);
             }
         }
         if oversized {
@@ -342,10 +633,14 @@ impl<'a> Iterator for MarkdownEvents<'a, '_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some(ev) = self.pending.pop_front() {
+            if let Some(ev) = self.ready.pop_front() {
                 return Some(ev);
             }
-            let event = self.pull_raw()?;
+            let event = match self.lookahead.pop_front() {
+                Some(QueuedEvent::Ready(ev)) => return Some(ev),
+                Some(QueuedEvent::Raw(ev)) => ev,
+                None => self.pull_raw()?,
+            };
             match event {
                 Event::Start(Tag::HtmlBlock) => {
                     self.in_block_comment = false;
@@ -361,7 +656,7 @@ impl<'a> Iterator for MarkdownEvents<'a, '_> {
                     if stripped && kept.trim().is_empty() {
                         continue;
                     }
-                    push_chunked_text(&mut self.pending, kept.into());
+                    push_chunked_text(&mut self.ready, kept.into());
                 }
                 Event::InlineHtml(html) => {
                     let mut local_comment = false;
@@ -369,7 +664,71 @@ impl<'a> Iterator for MarkdownEvents<'a, '_> {
                     if stripped && kept.is_empty() {
                         continue;
                     }
-                    push_chunked_text(&mut self.pending, kept.into());
+                    push_chunked_text(&mut self.ready, kept.into());
+                }
+                Event::Start(Tag::Heading { level, .. })
+                    if !self.referenced_headings.is_empty() =>
+                {
+                    return Some(self.buffer_heading(level));
+                }
+                Event::Start(Tag::FootnoteDefinition(label)) => {
+                    // Always prepend `fn-` unconditionally so `[^a]` (`fn-a`) and `[^fn-a]`
+                    // (`fn-fn-a`) stay distinct while preserving DOM-clobbering isolation.
+                    return Some(Event::Start(Tag::FootnoteDefinition(
+                        format!("fn-{label}").into(),
+                    )));
+                }
+                Event::FootnoteReference(label) => {
+                    return Some(Event::FootnoteReference(format!("fn-{label}").into()));
+                }
+                Event::Start(Tag::Table(alignments)) => {
+                    let count = alignments.len();
+                    self.table_alignments = alignments;
+                    self.in_table_head = false;
+                    self.table_col = 0;
+                    // Pass `Alignment::None` to `pulldown-cmark` so no inline `style="..."`
+                    // attributes are emitted; alignment travels via allowlisted CSS classes below.
+                    return Some(Event::Start(Tag::Table(vec![Alignment::None; count])));
+                }
+                Event::End(TagEnd::Table) => {
+                    self.table_alignments.clear();
+                    self.in_table_head = false;
+                    self.table_col = 0;
+                    return Some(Event::End(TagEnd::Table));
+                }
+                Event::Start(Tag::TableHead) => {
+                    self.in_table_head = true;
+                    self.table_col = 0;
+                    return Some(Event::Start(Tag::TableHead));
+                }
+                Event::End(TagEnd::TableHead) => {
+                    self.in_table_head = false;
+                    return Some(Event::End(TagEnd::TableHead));
+                }
+                Event::Start(Tag::TableRow) => {
+                    self.table_col = 0;
+                    return Some(Event::Start(Tag::TableRow));
+                }
+                Event::Start(Tag::TableCell) => {
+                    let align = self
+                        .table_alignments
+                        .get(self.table_col)
+                        .copied()
+                        .unwrap_or(Alignment::None);
+                    self.table_col += 1;
+                    if let Some(class) = table_align_class(align) {
+                        let tag = if self.in_table_head { "th" } else { "td" };
+                        self.active_cell_tag = Some(tag);
+                        return Some(Event::Html(format!("<{tag} class=\"{class}\">").into()));
+                    }
+                    self.active_cell_tag = None;
+                    return Some(Event::Start(Tag::TableCell));
+                }
+                Event::End(TagEnd::TableCell) => {
+                    if let Some(tag) = self.active_cell_tag.take() {
+                        return Some(Event::Html(format!("</{tag}>").into()));
+                    }
+                    return Some(Event::End(TagEnd::TableCell));
                 }
                 Event::Start(Tag::Link {
                     link_type,
@@ -377,7 +736,8 @@ impl<'a> Iterator for MarkdownEvents<'a, '_> {
                     title,
                     id,
                 }) => {
-                    let (link_type, dest_url) = safe_link(link_type, dest_url);
+                    let (link_type, dest_url) =
+                        safe_link(link_type, dest_url, &self.referenced_headings);
                     let title = clamp_title(title);
                     return Some(Event::Start(Tag::Link {
                         link_type,
@@ -392,6 +752,7 @@ impl<'a> Iterator for MarkdownEvents<'a, '_> {
                     title,
                     id,
                 }) => {
+                    self.in_image_depth += 1;
                     let dest_url = self.safe_image_url(dest_url);
                     let title = clamp_title(title);
                     return Some(Event::Start(Tag::Image {
@@ -401,6 +762,10 @@ impl<'a> Iterator for MarkdownEvents<'a, '_> {
                         id,
                     }));
                 }
+                Event::End(TagEnd::Image) => {
+                    self.in_image_depth = self.in_image_depth.saturating_sub(1);
+                    return Some(Event::End(TagEnd::Image));
+                }
                 Event::Start(Tag::CodeBlock(kind)) => {
                     return Some(self.buffer_code_block(kind));
                 }
@@ -408,15 +773,21 @@ impl<'a> Iterator for MarkdownEvents<'a, '_> {
                     return Some(Event::Html("</code></pre>\n".into()));
                 }
                 Event::InlineMath(tex) => {
+                    if self.in_image_depth > 0 {
+                        return Some(Event::Text(tex));
+                    }
                     let rendered = self.render_math(&tex, DisplayMode::Inline);
                     return Some(Event::InlineHtml(rendered.into()));
                 }
                 Event::DisplayMath(tex) => {
+                    if self.in_image_depth > 0 {
+                        return Some(Event::Text(tex));
+                    }
                     let rendered = self.render_math(&tex, DisplayMode::Block);
                     return Some(Event::Html(rendered.into()));
                 }
                 Event::Text(text) if text.len() > TEXT_CHUNK_MAX => {
-                    push_chunked_text(&mut self.pending, text);
+                    push_chunked_text(&mut self.ready, text);
                 }
                 other => return Some(other),
             }
@@ -428,10 +799,7 @@ fn clamp_title(title: CowStr<'_>) -> CowStr<'_> {
     if title.len() <= LINK_TITLE_MAX {
         return title;
     }
-    let mut end = LINK_TITLE_MAX;
-    while !title.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = title.floor_char_boundary(LINK_TITLE_MAX);
     title[..end].to_string().into()
 }
 
@@ -445,19 +813,22 @@ pub fn markdown(source: &str) -> String {
 }
 
 fn render_raw_markdown(source: &str, max_raw: usize) -> (String, bool) {
-    let options = Options::ENABLE_TABLES
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_MATH
-        | Options::ENABLE_GFM;
+    let (bounded_source, preflight_truncated) = preflight_markdown_source(source);
+    let referenced_headings = referenced_heading_targets(bounded_source);
     let mut events_truncated = false;
     let mut writer = BoundedHtmlWriter::new(max_raw);
     {
-        let events = MarkdownEvents::new(Parser::new_ext(source, options), &mut events_truncated);
+        let events = MarkdownEvents::new(
+            Parser::new_ext(bounded_source, markdown_options()),
+            referenced_headings,
+            &mut events_truncated,
+        );
         let _ = pulldown_cmark::html::write_html_fmt(&mut writer, events);
     }
-    (writer.out, events_truncated || writer.truncated)
+    (
+        writer.out,
+        preflight_truncated || events_truncated || writer.truncated,
+    )
 }
 
 fn markdown_with_budget(source: &str, max_html: usize) -> String {
@@ -490,7 +861,11 @@ fn markdown_with_budget(source: &str, max_html: usize) -> String {
 }
 
 /// A link to the web, to mail, or within the document; any other or oversized link goes nowhere.
-fn safe_link(link_type: LinkType, url: CowStr<'_>) -> (LinkType, CowStr<'_>) {
+fn safe_link<'a>(
+    link_type: LinkType,
+    url: CowStr<'a>,
+    referenced_headings: &HashSet<String>,
+) -> (LinkType, CowStr<'a>) {
     if url.len() > LINK_URL_MAX {
         return (LinkType::Inline, "#".into());
     }
@@ -504,6 +879,16 @@ fn safe_link(link_type: LinkType, url: CowStr<'_>) -> (LinkType, CowStr<'_>) {
         }
         return (LinkType::Inline, "#".into());
     }
+    if let Some(frag) = url.strip_prefix('#')
+        && !frag.is_empty()
+        && !frag.starts_with("fn-")
+        && !frag.starts_with("hd-")
+    {
+        let lower = percent_decode_fragment(frag).to_lowercase();
+        if referenced_headings.contains(&lower) {
+            return (link_type, format!("#hd-{lower}").into());
+        }
+    }
     (
         link_type,
         normalize_safe_href(&url)
@@ -513,71 +898,62 @@ fn safe_link(link_type: LinkType, url: CowStr<'_>) -> (LinkType, CowStr<'_>) {
     )
 }
 
-/// Tracks CommonMark fenced code blocks (`` ``` `` / `~~~`) across lines so slide separators and
-/// speaker-note markers inside code blocks are never misinterpreted.
-#[derive(Default)]
-struct FenceTracker {
-    active: Option<(u8, usize)>,
+/// Collect byte ranges of all CommonMark code blocks (fenced, list/blockquote-nested fenced, and
+/// 4-space indented) via `pulldown-cmark`, together with the exact covered prefix byte length and
+/// whether scanning truncated early. Callers must not split slides or notes past `covered_end`, so
+/// a fenced block beyond the preflight or event budget can never be misread as a slide separator.
+fn code_block_ranges(source: &str) -> (Vec<Range<usize>>, usize, bool) {
+    let (bounded, mut truncated) = preflight_markdown_source(source);
+    let mut ranges = Vec::new();
+    let mut last_covered_end = 0usize;
+    let mut hit_event_cap = false;
+    for (seen, (event, range)) in Parser::new_ext(bounded, markdown_options())
+        .into_offset_iter()
+        .enumerate()
+    {
+        if seen >= MARKDOWN_EVENTS_MAX {
+            truncated = true;
+            hit_event_cap = true;
+            break;
+        }
+        last_covered_end = last_covered_end.max(range.end);
+        if matches!(event, Event::Start(Tag::CodeBlock(_))) {
+            ranges.push(range);
+        }
+    }
+    let covered_end = if hit_event_cap {
+        let clamped = bounded.floor_char_boundary(last_covered_end.min(bounded.len()));
+        bounded[..clamped]
+            .rfind(['\n', '\r'])
+            .map_or(clamped, |pos| pos + 1)
+    } else {
+        bounded.len()
+    };
+    (ranges, covered_end, truncated)
 }
 
-impl FenceTracker {
-    fn is_fenced(&self) -> bool {
-        self.active.is_some()
-    }
-
-    fn observe(&mut self, line: &str) {
-        let bytes = line.as_bytes();
-        let indent = bytes.iter().take(4).take_while(|&&b| b == b' ').count();
-        if indent > 3 {
-            return;
-        }
-        let rest = &bytes[indent..];
-        let Some(&first) = rest.first() else {
-            return;
-        };
-        if first != b'`' && first != b'~' {
-            return;
-        }
-        let count = rest.iter().take_while(|&&b| b == first).count();
-        if count < 3 {
-            return;
-        }
-        let after = &rest[count..];
-        match self.active {
-            None => {
-                // CommonMark §4.5: backtick fence info strings cannot contain backticks.
-                if first == b'`' && after.contains(&b'`') {
-                    return;
-                }
-                self.active = Some((first, count));
-            }
-            Some((ch, open_len)) => {
-                if ch == first
-                    && count >= open_len
-                    && after
-                        .iter()
-                        .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-                {
-                    self.active = None;
-                }
-            }
-        }
-    }
+fn is_inside_code_block(ranges: &[Range<usize>], offset: usize) -> bool {
+    let idx = ranges.partition_point(|r| r.end <= offset);
+    ranges
+        .get(idx)
+        .is_some_and(|r| r.start <= offset && offset < r.end)
 }
 
 /// The slides of the reveal.js Markdown `source`, as HTML, in columns: a `---` line starts the
 /// next column, and a `--` line the next slide in it. Separators and `Note:`/`Notes:` speaker
-/// notes inside fenced code blocks are preserved verbatim. Bounded to at most [`SLIDES_MAX`]
-/// slides and [`SLIDES_HTML_MAX`] cumulative HTML bytes.
+/// notes inside any CommonMark code block (including list-nested and indented blocks) are
+/// preserved verbatim. Bounded to at most [`SLIDES_MAX`] slides and [`SLIDES_HTML_MAX`]
+/// cumulative HTML bytes.
 pub fn slides(source: &str) -> Vec<Vec<String>> {
     let mut columns: Vec<Vec<String>> = vec![Vec::new()];
     let mut current = String::new();
-    let mut fence = FenceTracker::default();
+    let (code_ranges, covered_end, scan_truncated) = code_block_ranges(source);
+    let covered = &source[..covered_end];
     let mut slide_budget = PreviewBudget::new(SLIDES_MAX);
     let _ = slide_budget.try_push(); // Count the first slide.
     let single_slide_max = MARKDOWN_HTML_MAX.saturating_sub(SLIDES_COUNT_NOTE_BUDGET);
     let mut html_remaining = SLIDES_HTML_MAX.saturating_sub(SLIDES_COUNT_NOTE_BUDGET);
-    let mut truncated = false;
+    let mut slide_count_truncated = false;
 
     let render_slide = |raw: &str, remaining: &mut usize| -> String {
         let cap = (*remaining).min(single_slide_max);
@@ -590,31 +966,41 @@ pub fn slides(source: &str) -> Vec<Vec<String>> {
         html
     };
 
-    for line in source.lines() {
+    let mut line_start = 0usize;
+    for line_with_ending in covered.split_inclusive('\n') {
+        let line = line_with_ending.trim_end_matches(['\r', '\n']);
         let trimmed_end = line.trim_end();
-        if !fence.is_fenced() && (trimmed_end == "---" || trimmed_end == "--") {
+        if !is_inside_code_block(&code_ranges, line_start)
+            && (trimmed_end == "---" || trimmed_end == "--")
+        {
             let rendered = render_slide(&current, &mut html_remaining);
             columns.last_mut().expect("never empty").push(rendered);
             current.clear();
-            fence = FenceTracker::default();
 
             if !slide_budget.try_push() {
-                truncated = true;
+                slide_count_truncated = true;
                 break;
             }
             if trimmed_end == "---" {
                 columns.push(Vec::new());
             }
+            line_start += line_with_ending.len();
             continue;
         }
-        fence.observe(line);
         current.push_str(line);
         current.push('\n');
+        line_start += line_with_ending.len();
     }
 
-    if !truncated {
+    if !slide_count_truncated {
         let rendered = render_slide(&current, &mut html_remaining);
         columns.last_mut().expect("never empty").push(rendered);
+        if scan_truncated
+            && let Some(last_slide) = columns.last_mut().and_then(|col| col.last_mut())
+            && !last_slide.ends_with(MARKDOWN_TRUNCATION_NOTE)
+        {
+            last_slide.push_str(MARKDOWN_TRUNCATION_NOTE);
+        }
     } else if let Some(last_slide) = columns.last_mut().and_then(|col| col.last_mut()) {
         last_slide.push_str(&format!(
             "<p class=\"preview-note\">Only the first {SLIDES_MAX} slides show.</p>"
@@ -624,13 +1010,17 @@ pub fn slides(source: &str) -> Vec<Vec<String>> {
     columns
 }
 
-/// `slide` without its speaker notes (ignoring `Note:`/`Notes:` lines inside fenced code blocks).
+/// `slide` without its speaker notes (ignoring `Note:`/`Notes:` lines inside any CommonMark code
+/// block, including list-nested fenced blocks and 4-space indented code blocks).
 fn without_notes(slide: &str) -> &str {
-    let mut fence = FenceTracker::default();
-    let mut start = 0;
-    for line in slide.split_inclusive('\n') {
-        if !fence.is_fenced() {
-            let trimmed = line.trim_start().as_bytes();
+    let (code_ranges, covered_end, _) = code_block_ranges(slide);
+    let covered = &slide[..covered_end];
+    let mut start = 0usize;
+    for line in covered.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let content_start = start + (line.len() - trimmed.len());
+        if !is_inside_code_block(&code_ranges, content_start) {
+            let trimmed = trimmed.as_bytes();
             if trimmed
                 .get(..5)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"note:"))
@@ -638,11 +1028,10 @@ fn without_notes(slide: &str) -> &str {
                     .get(..6)
                     .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"notes:"))
             {
-                return &slide[..start];
+                return &covered[..start];
             }
         }
-        fence.observe(line);
         start += line.len();
     }
-    slide
+    covered
 }
