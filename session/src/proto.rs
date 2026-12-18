@@ -53,6 +53,8 @@ impl fmt::Debug for ClientState {
         f.debug_struct("ClientState")
             .field("root_pk_len", &self.root_pk.len())
             .field("active_cert", &self.active_cert)
+            .field("relay_cert_seq", &self.relay_cert_seq)
+            .field("max_batch_id", &self.max_batch_id)
             .field("has_pending_mutation", &self.pending_mutation.is_some())
             .field("notify_key_gen", &self.notify_key_gen)
             .field("prekeys", &self.prekeys)
@@ -114,6 +116,7 @@ impl fmt::Debug for EarlierSession {
         f.debug_struct("EarlierSession")
             .field("party", &self.party)
             .field("inbound_token_hash_len", &self.inbound_token_hash.len())
+            .field("role", &self.role)
             .finish_non_exhaustive()
     }
 }

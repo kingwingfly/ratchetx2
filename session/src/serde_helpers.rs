@@ -18,6 +18,20 @@ pub(crate) fn serialize_fixed_bytes<S: Serializer>(
     serializer.serialize_bytes(bytes)
 }
 
+/// Deserialization seed that immediately rejects the `(MAX + 1)`th element without parsing or
+/// allocating its inner structure.
+struct RejectExcess<const MAX: usize>;
+
+impl<'de, const MAX: usize> de::DeserializeSeed<'de> for RejectExcess<MAX> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, _deserializer: D) -> Result<Self::Value, D::Error> {
+        Err(de::Error::custom(format!(
+            "sequence exceeds maximum length {MAX}"
+        )))
+    }
+}
+
 pub(crate) fn deserialize_array_exact<'de, D: Deserializer<'de>, const N: usize>(
     deserializer: D,
 ) -> Result<[u8; N], D::Error> {
@@ -195,11 +209,14 @@ pub(crate) fn deserialize_bounded_bytes<'de, D: Deserializer<'de>, const MAX: us
             }
             let cap = seq.size_hint().unwrap_or(0).min(MAX);
             let mut out = Vec::with_capacity(cap);
-            while let Some(b) = seq.next_element::<u8>()? {
-                if out.len() >= MAX {
-                    return Err(de::Error::invalid_length(out.len() + 1, &self));
-                }
+            while out.len() < MAX {
+                let Some(b) = seq.next_element::<u8>()? else {
+                    return Ok(out);
+                };
                 out.push(b);
+            }
+            if seq.next_element_seed(RejectExcess::<MAX>)?.is_some() {
+                return Err(de::Error::invalid_length(MAX + 1, &self));
             }
             Ok(out)
         }
@@ -239,17 +256,60 @@ where
                 )));
             }
             let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX));
-            while let Some(item) = seq.next_element()? {
-                if out.len() >= MAX {
-                    return Err(de::Error::custom(format!(
-                        "sequence exceeds maximum length {MAX}"
-                    )));
-                }
+            while out.len() < MAX {
+                let Some(item) = seq.next_element()? else {
+                    return Ok(out);
+                };
                 out.push(item);
+            }
+            // Probe for a (MAX + 1)th element without invoking `T::deserialize`.
+            if seq.next_element_seed(RejectExcess::<MAX>)?.is_some() {
+                return Err(de::Error::custom(format!(
+                    "sequence exceeds maximum length {MAX}"
+                )));
             }
             Ok(out)
         }
     }
 
     deserializer.deserialize_seq(BoundedVecVisitor::<T, MAX>(PhantomData))
+}
+
+#[cfg(test)]
+mod tests {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn bounded_vec_rejects_excess_without_deserializing_max_plus_one_item() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        struct CountingItem;
+
+        impl<'de> Deserialize<'de> for CountingItem {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                CALLS.fetch_add(1, Ordering::SeqCst);
+                let _ = de::IgnoredAny::deserialize(deserializer)?;
+                Ok(Self)
+            }
+        }
+
+        #[derive(Deserialize)]
+        struct Wrapper {
+            #[serde(deserialize_with = "deserialize_bounded_vec::<_, CountingItem, 2>")]
+            items: Vec<CountingItem>,
+        }
+
+        CALLS.store(0, Ordering::SeqCst);
+        let ok: Wrapper = serde_json::from_str(r#"{"items":[1,2]}"#).unwrap();
+        assert_eq!(ok.items.len(), 2);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+
+        CALLS.store(0, Ordering::SeqCst);
+        let err = serde_json::from_str::<Wrapper>(r#"{"items":[1,2,{"huge":[1,2,3]}]}"#);
+        assert!(err.is_err());
+        // Element #3 MUST NOT have invoked `CountingItem::deserialize`.
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    }
 }

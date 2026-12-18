@@ -149,6 +149,7 @@ impl From<pq_identity::Error> for Error {
     fn from(error: pq_identity::Error) -> Self {
         use pq_identity::Error as E;
         let kind = match &error {
+            E::Rng => ErrorKind::RandomnessUnavailable,
             E::CertExpired | E::CertNotYetValid => ErrorKind::CertExpired,
             E::CertRevoked => ErrorKind::CertRevoked,
             E::CertSuperseded => ErrorKind::CertSuperseded,
@@ -174,6 +175,7 @@ impl From<x3dh::Error> for Error {
     fn from(error: x3dh::Error) -> Self {
         use x3dh::ErrorKind as Kind;
         let kind = match error.kind() {
+            Kind::Rng => ErrorKind::RandomnessUnavailable,
             Kind::InvalidPublicKey | Kind::InvalidSignature | Kind::InvalidMerkleProof => {
                 ErrorKind::InvalidKeys
             }
@@ -193,6 +195,7 @@ impl From<party::error::Error> for Error {
             Kind::Undecryptable => ErrorKind::Undecryptable,
             Kind::DuplicateMessage => ErrorKind::DuplicateMessage,
             Kind::EvictedMessage => ErrorKind::EvictedMessage,
+            Kind::CounterOverflow => ErrorKind::CounterExhausted,
             Kind::InvalidPublicKey => ErrorKind::InvalidKeys,
             Kind::MalformedState => ErrorKind::MalformedState,
             _ => ErrorKind::InvalidMessage,
@@ -316,6 +319,12 @@ pub enum ErrorKind {
     /// trusted drift threshold ([`crate::DEFAULT_MAX_TRUSTED_DRIFT_MS`]).
     #[error("device clock disagrees with server clock")]
     ClockSkew,
+    /// The operating system or runtime random number generator failed.
+    #[error("random number generator unavailable")]
+    RandomnessUnavailable,
+    /// A monotonic cryptographic frame or message counter reached its maximum value.
+    #[error("monotonic counter exhausted")]
+    CounterExhausted,
 }
 
 /// Result type with [`Error`].

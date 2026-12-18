@@ -23,7 +23,7 @@ use core::fmt;
 
 use aes_gcm::{
     Aes256Gcm, KeyInit,
-    aead::{Aead, Payload},
+    aead::{Aead, AeadInOut, Payload},
 };
 use hkdf::Hkdf;
 use ratchetx2::{
@@ -35,7 +35,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     HANDSHAKE_ID_LENGTH,
-    error::{ErrorKind, Result},
+    error::{Error, ErrorKind, Result},
 };
 
 /// Byte length of a random per-call identifier (`call_id`).
@@ -90,6 +90,7 @@ const _: () = {
     assert!(CALL_NONCE_LENGTH == 32);
     assert!(CALL_KEM_EK_LENGTH == 1_568);
     assert!(CALL_KEM_CT_LENGTH == 1_568);
+    assert!(CONTROL_REPLAY_WINDOW == u64::BITS as u64);
     assert!(CONTEXT_TRANSCRIPT_LENGTH == 130);
     assert!(INITIAL_OKM_LENGTH == 216);
     assert!(REKEY_OKM_LENGTH == 208);
@@ -98,13 +99,13 @@ const _: () = {
 /// Generate a fresh 16-byte random call identifier from the system CSPRNG.
 pub fn generate_call_id() -> Result<[u8; CALL_ID_LENGTH]> {
     let mut id = [0u8; CALL_ID_LENGTH];
-    getrandom::fill(&mut id).map_err(|_| ErrorKind::Protocol)?;
+    getrandom::fill(&mut id).map_err(|e| Error::new(ErrorKind::RandomnessUnavailable, e))?;
     Ok(id)
 }
 
 fn generate_nonce() -> Result<[u8; CALL_NONCE_LENGTH]> {
     let mut nonce = [0u8; CALL_NONCE_LENGTH];
-    getrandom::fill(&mut nonce).map_err(|_| ErrorKind::Protocol)?;
+    getrandom::fill(&mut nonce).map_err(|e| Error::new(ErrorKind::RandomnessUnavailable, e))?;
     Ok(nonce)
 }
 
@@ -259,7 +260,8 @@ impl CallInitiator {
     pub fn start(
         context: CallContext,
     ) -> Result<(Self, [u8; CALL_KEM_EK_LENGTH], [u8; CALL_NONCE_LENGTH])> {
-        let kem_seed = KemSeed::try_generate()?;
+        let kem_seed =
+            KemSeed::try_generate().map_err(|e| Error::new(ErrorKind::RandomnessUnavailable, e))?;
         let ek = kem_seed.encapsulation_key();
         let ek_bytes = *ek.as_bytes();
         let caller_nonce = generate_nonce()?;
@@ -419,7 +421,6 @@ struct CachedRekeyReply {
     offer_digest: [u8; 64],
     ct: [u8; CALL_KEM_CT_LENGTH],
     answer_nonce: [u8; CALL_NONCE_LENGTH],
-    media_keys: MediaEpochKeys,
 }
 
 /// Active ephemeral pure-PQC call key session for one 1:1 WebRTC call.
@@ -753,13 +754,13 @@ impl CallKeySession {
     ///
     /// Returns `[version(1B) || epoch(4B BE) || counter(8B BE) || ciphertext || tag(16B)]`.
     /// Fails with [`ErrorKind::LimitExceeded`] if `plaintext.len() > MAX_CONTROL_PLAINTEXT_BYTES`
-    /// or [`ErrorKind::NonceReuse`] if the 64-bit counter is exhausted.
+    /// or [`ErrorKind::CounterExhausted`] if the 64-bit counter is exhausted.
     pub fn encrypt_control(&mut self, plaintext: &[u8]) -> Result<Vec<u8>> {
         if plaintext.len() > MAX_CONTROL_PLAINTEXT_BYTES {
             return Err(ErrorKind::LimitExceeded.into());
         }
         let counter = self.send_ctrl.next_counter;
-        let next_counter = counter.checked_add(1).ok_or(ErrorKind::NonceReuse)?;
+        let next_counter = counter.checked_add(1).ok_or(ErrorKind::CounterExhausted)?;
         let epoch = self.send_ctrl.epoch;
 
         let mut header = [0u8; CONTROL_HEADER_LENGTH];
@@ -769,20 +770,20 @@ impl CallKeySession {
 
         let nonce = control_nonce(&self.send_ctrl.base_iv, epoch, counter);
         let aad = control_aad(&self.context, control_direction(self.role, true), &header);
-        let ciphertext = Aes256Gcm::new(&self.send_ctrl.key.into())
-            .encrypt(
+        let mut frame =
+            Vec::with_capacity(CONTROL_HEADER_LENGTH + plaintext.len() + CONTROL_TAG_LENGTH);
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(plaintext);
+        let tag = Aes256Gcm::new(&self.send_ctrl.key.into())
+            .encrypt_inout_detached(
                 &nonce.into(),
-                Payload {
-                    msg: plaintext,
-                    aad: &aad,
-                },
+                &aad,
+                (&mut frame[CONTROL_HEADER_LENGTH..]).into(),
             )
             .map_err(|_| ErrorKind::Protocol)?;
+        frame.extend_from_slice(tag.as_slice());
 
         self.send_ctrl.next_counter = next_counter;
-        let mut frame = Vec::with_capacity(CONTROL_HEADER_LENGTH + ciphertext.len());
-        frame.extend_from_slice(&header);
-        frame.extend_from_slice(&ciphertext);
         Ok(frame)
     }
 
@@ -840,12 +841,20 @@ impl CallKeySession {
     /// ephemeral decapsulation seed in memory until [`finish_rekey`](Self::finish_rekey) or
     /// [`cancel_rekey`](Self::cancel_rekey).
     ///
+    /// Fails with [`ErrorKind::Protocol`] if a local rekey is already in flight (use
+    /// [`pending_rekey_offer`](Self::pending_rekey_offer) to retransmit the existing offer, or
+    /// [`cancel_rekey`](Self::cancel_rekey) only when abandoning it).
+    ///
     /// Returns `(next_epoch, kem_encapsulation_key, offer_nonce)`.
     pub fn start_rekey(
         &mut self,
     ) -> Result<(u32, [u8; CALL_KEM_EK_LENGTH], [u8; CALL_NONCE_LENGTH])> {
+        if self.pending_rekey.is_some() {
+            return Err(ErrorKind::Protocol.into());
+        }
         let next_epoch = self.epoch.checked_add(1).ok_or(ErrorKind::LimitExceeded)?;
-        let kem_seed = KemSeed::try_generate()?;
+        let kem_seed =
+            KemSeed::try_generate().map_err(|e| Error::new(ErrorKind::RandomnessUnavailable, e))?;
         let ek = kem_seed.encapsulation_key();
         let ek_bytes = *ek.as_bytes();
         let nonce = generate_nonce()?;
@@ -860,7 +869,14 @@ impl CallKeySession {
 
     /// Respond to a peer's `CallRekeyOffer` for `epoch == self.epoch() + 1`, deriving and
     /// installing the next epoch's keys immediately (retaining the previous receive epoch for
-    /// in-flight control frames and clearing any superseded pending local rekey).
+    /// in-flight control frames and clearing any superseded pending local rekey on the
+    /// [`CallRole::Responder`]).
+    ///
+    /// **Deterministic glare tie-break**: if both peers concurrently start a rekey for the same
+    /// target `epoch`, the [`CallRole::Initiator`] wins — calling `respond_rekey` on the initiator
+    /// while it already has a pending local rekey for `epoch` fails with [`ErrorKind::Protocol`]
+    /// without mutating state or discarding its pending seed, while the [`CallRole::Responder`]
+    /// yields to the initiator's offer and clears its own pending rekey.
     ///
     /// If `epoch == self.epoch()` and `(encapsulation_key, offer_nonce)` matches the cached offer
     /// digest of the last rekey this peer answered, idempotently replays the cached
@@ -893,20 +909,23 @@ impl CallKeySession {
             derived,
         } = self.prepare_respond_rekey(epoch, encapsulation_key, offer_nonce)?;
         self.commit_epoch(epoch, derived);
-        let media = self.media.clone();
         self.last_rekey_reply = Some(CachedRekeyReply {
             epoch,
             offer_digest,
             ct,
             answer_nonce,
-            media_keys: media.clone(),
         });
-        Ok((ct, answer_nonce, media))
+        Ok((ct, answer_nonce, self.media.clone()))
     }
 
     /// Respond to a peer's `CallRekeyOffer` for `epoch == self.epoch() + 1` AND encrypt the
     /// `CallRekeyAnswer` control payload under the **previous** epoch's send key right before
     /// zeroizing that key and committing `epoch`.
+    ///
+    /// Enforces the same deterministic glare tie-break as [`respond_rekey`](Self::respond_rekey):
+    /// if `self.role() == CallRole::Initiator` and a local rekey for `epoch` is already pending,
+    /// rejects the peer's competing offer with [`ErrorKind::Protocol`] while preserving the
+    /// initiator's pending seed.
     ///
     /// Duplicate-offer retries (`epoch <= self.epoch()`, including `epoch == self.epoch()`) are
     /// rejected with [`ErrorKind::StaleVersion`] because the previous epoch's send control key has
@@ -934,15 +953,13 @@ impl CallKeySession {
         // Encrypt the answer under the outgoing epoch BEFORE committing the new epoch.
         let frame = self.encrypt_control(&reply_plaintext)?;
         self.commit_epoch(epoch, derived);
-        let media = self.media.clone();
         self.last_rekey_reply = Some(CachedRekeyReply {
             epoch,
             offer_digest,
             ct,
             answer_nonce,
-            media_keys: media.clone(),
         });
-        Ok((frame, media))
+        Ok((frame, self.media.clone()))
     }
 
     /// Complete an in-flight mid-call rekey initiated with [`start_rekey`](Self::start_rekey)
@@ -1013,7 +1030,7 @@ impl CallKeySession {
             Some(cached)
                 if cached.epoch == epoch && bool::from(cached.offer_digest.ct_eq(&digest)) =>
             {
-                Ok((cached.ct, cached.answer_nonce, cached.media_keys.clone()))
+                Ok((cached.ct, cached.answer_nonce, self.media.clone()))
             }
             _ => Err(ErrorKind::StaleVersion.into()),
         }
@@ -1026,6 +1043,16 @@ impl CallKeySession {
         offer_nonce: &[u8],
     ) -> Result<PreparedRekeyResponse> {
         self.check_next_epoch(epoch)?;
+        // Deterministic role-based glare tie-break: Initiator keeps its own pending rekey for
+        // `epoch` while Responder defers to the Initiator's offer.
+        if self.role == CallRole::Initiator
+            && self
+                .pending_rekey
+                .as_ref()
+                .is_some_and(|p| p.epoch == epoch)
+        {
+            return Err(ErrorKind::Protocol.into());
+        }
         let offer_nonce = fixed_nonce(offer_nonce)?;
         let ek = KemEncapsulationKey::from_bytes(encapsulation_key)?;
         let offer_digest = rekey_offer_digest(ek.as_bytes(), &offer_nonce);
@@ -1496,5 +1523,88 @@ mod tests {
         let b = generate_call_id().unwrap();
         assert_eq!(a.len(), CALL_ID_LENGTH);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn duplicate_start_rekey_rejected_and_simultaneous_glare_converges_in_both_orders() {
+        // Order 1: Both peers start epoch 1; Initiator receives Responder's offer FIRST.
+        let (mut alice, mut bob) = establish_pair(test_context(0x71));
+        let (e1_a, ek_a, n_a) = alice.start_rekey().unwrap();
+        // Calling start_rekey() a second time while pending MUST fail without replacing seed.
+        assert_eq!(alice.start_rekey().unwrap_err().kind(), ErrorKind::Protocol);
+        assert_eq!(alice.pending_rekey_offer(), Some((e1_a, ek_a, n_a)));
+
+        let (e1_b, ek_b, n_b) = bob.start_rekey().unwrap();
+        // Initiator wins glare tie-break and refuses Responder's competing offer (both methods).
+        assert_eq!(
+            alice.respond_rekey(e1_b, &ek_b, &n_b).unwrap_err().kind(),
+            ErrorKind::Protocol
+        );
+        assert_eq!(
+            alice
+                .respond_rekey_with_control_reply(e1_b, &ek_b, &n_b, |_, _| Vec::new())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Protocol
+        );
+        // Initiator's pending seed is preserved intact.
+        assert_eq!(alice.pending_rekey_offer(), Some((e1_a, ek_a, n_a)));
+
+        // Responder yields to Initiator's offer and clears its own pending rekey.
+        let (ct, rn, bob_media) = bob.respond_rekey(e1_a, &ek_a, &n_a).unwrap();
+        assert_eq!(bob.pending_rekey_epoch(), None);
+        let alice_media = alice.finish_rekey(e1_a, &ct, &rn).unwrap();
+        assert_eq!(alice_media.send_key, bob_media.recv_key);
+        assert_eq!(alice_media.recv_key, bob_media.send_key);
+
+        // Order 2: Responder processes Initiator's offer and Initiator finishes BEFORE Responder's
+        // delayed competing offer arrives at Initiator -> rejected with StaleVersion, keys match.
+        let (mut alice2, mut bob2) = establish_pair(test_context(0x72));
+        let (ea, eka, na) = alice2.start_rekey().unwrap();
+        let (eb, ekb, nb) = bob2.start_rekey().unwrap();
+        let (ct2, rn2, bob2_media) = bob2.respond_rekey(ea, &eka, &na).unwrap();
+        let alice2_media = alice2.finish_rekey(ea, &ct2, &rn2).unwrap();
+        assert_eq!(
+            alice2.respond_rekey(eb, &ekb, &nb).unwrap_err().kind(),
+            ErrorKind::StaleVersion
+        );
+        assert_eq!(alice2_media.send_key, bob2_media.recv_key);
+        assert_eq!(alice2_media.recv_key, bob2_media.send_key);
+    }
+
+    #[test]
+    fn replay_window_near_u64_max_and_control_counter_exhaustion() {
+        let mut window = ReplayWindow::default();
+        let hi = u64::MAX;
+        assert!(window.check(hi - 63).is_ok());
+        window.record(hi - 63);
+        assert!(window.check(hi).is_ok());
+        window.record(hi);
+        // `hi - 63` is already recorded -> DuplicateMessage.
+        assert_eq!(
+            window.check(hi - 63).unwrap_err().kind(),
+            ErrorKind::DuplicateMessage
+        );
+        // `hi - 64` is strictly outside the 64-frame window -> DuplicateMessage.
+        assert_eq!(
+            window.check(hi - 64).unwrap_err().kind(),
+            ErrorKind::DuplicateMessage
+        );
+        // `hi - 1` inside window and unseen -> accepted once, then rejected on replay.
+        assert!(window.check(hi - 1).is_ok());
+        window.record(hi - 1);
+        assert_eq!(
+            window.check(hi - 1).unwrap_err().kind(),
+            ErrorKind::DuplicateMessage
+        );
+
+        // Exhausting the 64-bit send counter fails with `CounterExhausted` without mutating state.
+        let (mut alice, _) = establish_pair(test_context(0x73));
+        alice.send_ctrl.next_counter = u64::MAX;
+        assert_eq!(
+            alice.encrypt_control(b"last").unwrap_err().kind(),
+            ErrorKind::CounterExhausted
+        );
+        assert_eq!(alice.send_ctrl.next_counter, u64::MAX);
     }
 }

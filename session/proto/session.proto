@@ -175,11 +175,11 @@ message SessionState {
   bytes handshake_id = 2;
   // Whether the peer is known to have the active session.
   bool known_by_peer = 3;
-  // Whether this client initiated the active session (validates role-ordered 128-byte AD).
   reserved 4;
-  // Mandatory authenticated party ordering for this session.
+  // Authenticated party ordering for the active session: MUST be ROLE_INITIATOR or
+  // ROLE_RESPONDER when `party` is present, and ROLE_UNSPECIFIED when retired (`party` absent).
   Role role = 17;
-  // Encoded InitialMessageV3 carried until known_by_peer (<= 24 KiB; empty once known or retired).
+  // Encoded InitialBodyV3 carried until known_by_peer (<= 24 KiB; empty once known or retired).
   bytes initial_message = 5;
   // Earlier sessions with the peer, latest first, which only decrypt (at most 3).
   repeated EarlierSession others = 6;

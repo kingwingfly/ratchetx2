@@ -122,19 +122,35 @@ fn nonce(index: u32, last: bool) -> [u8; NONCE_LENGTH] {
     nonce
 }
 
-/// Per-upload nonce-reuse guard state tracking sealed chunk digests and monotonic watermarks.
+/// Per-upload nonce-reuse guard state tracking sealed chunk digests, acknowledged chunks, and
+/// monotonic watermarks.
 #[derive(Default)]
 pub(crate) struct SealedChunks {
     /// Chunks strictly below this index were already encrypted in an earlier run and must not
     /// be re-encrypted under this handle unless their persisted plaintext digest matches.
     resumed_before: u32,
-    /// Monotonic high-water mark (`highest_sealed_index + 1`): encrypting any unrecorded index
-    /// `< sealed_through` is refused so out-of-order/sparse gaps can never be back-filled with a
-    /// reused nonce after a restart.
+    /// Monotonic high-water mark (`highest_sealed_index + 1`) of chunks encrypted so far.
     sealed_through: u32,
+    /// Number of leading chunks whose upload has been acknowledged by the relay (`<= sealed_through`).
+    acknowledged_through: u32,
     /// SHA-256 digest of the plaintext sealed for each chunk index encrypted on this handle (or
-    /// restored via [`Upload::resume_with_digests`]).
+    /// restored via [`Upload::resume_with_digests`] / [`Upload::try_resume_checkpoint`]).
     digests: HashMap<u32, [u8; 32]>,
+}
+
+/// Persisted checkpoint of an in-progress [`Upload`], separating sealed progress from
+/// relay-acknowledged progress and preserving SHA-256 digests of unacknowledged sealed chunks so
+/// a crash between sealing and acknowledgment can safely retry the exact same chunk without
+/// risking AES-GCM nonce reuse.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UploadCheckpoint {
+    /// Number of leading chunks sealed (`0..=chunks`).
+    pub sealed_chunks: u32,
+    /// Number of leading chunks acknowledged uploaded by the relay (`0..=sealed_chunks`).
+    pub acknowledged_chunks: u32,
+    /// Plaintext SHA-256 digests for chunks (at minimum any chunk in
+    /// `acknowledged_chunks..sealed_chunks`) eligible for idempotent retry after restart.
+    pub digests: HashMap<u32, [u8; 32]>,
 }
 
 /// An attachment being uploaded, from [`Client::start_upload`](crate::Client::start_upload):
@@ -179,16 +195,20 @@ impl Upload {
     /// An upload started earlier, from its [ID](Self::id), [token](Self::token),
     /// [key](Self::key) and number of [chunks](Self::chunks), to go on with.
     ///
-    /// Prefer [`Upload::resume_from`] (or [`Upload::resume_with_digests`]) whenever the caller
-    /// knows how many leading chunks were already encrypted before restarting, so any accidental
-    /// re-encryption of an earlier chunk is rejected with [`ErrorKind::NonceReuse`].
+    /// Prefer [`Upload::try_resume_checkpoint`] or [`Upload::try_resume_with_digests`] whenever
+    /// resuming encryption after a restart so the sealed watermark and outstanding chunk digests
+    /// are validated and enforced. `resume` sets the watermark to `0` and is intended for
+    /// cancellation/cleanup handles or callers that have independently verified a clean start.
     pub fn resume(id: [u8; ID_LENGTH], token: impl Into<Token>, key: Key, chunks: u32) -> Self {
         Self::resume_from(id, token, key, chunks, 0)
     }
 
-    /// An upload started earlier, refusing to encrypt any chunk index `< sealed_chunks` (and any
-    /// unrecorded out-of-order index below the highest sealed index on this handle) so a resumed
-    /// upload can never reuse an AES-GCM nonce across a restart.
+    /// An upload started earlier, refusing to encrypt any chunk index `< sealed_chunks` so a
+    /// resumed upload can never reuse an AES-GCM nonce across a restart.
+    ///
+    /// Note: without persisted chunk digests, any chunk sealed before a crash but not yet
+    /// acknowledged cannot be retried. Prefer [`Upload::try_resume_checkpoint`] for crash-safe
+    /// upload resumption.
     pub fn resume_from(
         id: [u8; ID_LENGTH],
         token: impl Into<Token>,
@@ -202,6 +222,9 @@ impl Upload {
     /// An upload started earlier with persisted chunk plaintext SHA-256 `digests` (allowing
     /// idempotent retries of already-sealed chunks only when byte-identical while rejecting any
     /// unrecorded index `< sealed_chunks` with [`ErrorKind::NonceReuse`]).
+    ///
+    /// Prefer [`Upload::try_resume_with_digests`] or [`Upload::try_resume_checkpoint`] to validate
+    /// `chunks`, `sealed_chunks`, and `digests` keys at restore time.
     pub fn resume_with_digests(
         id: [u8; ID_LENGTH],
         token: impl Into<Token>,
@@ -210,12 +233,17 @@ impl Upload {
         sealed_chunks: u32,
         digests: HashMap<u32, [u8; 32]>,
     ) -> Self {
-        let highest = digests
+        let clamped_sealed = sealed_chunks.min(chunks);
+        let filtered_digests: HashMap<u32, [u8; 32]> = digests
+            .into_iter()
+            .filter(|&(idx, _)| idx < chunks)
+            .collect();
+        let highest = filtered_digests
             .keys()
             .copied()
             .max()
             .map_or(0, |idx| idx.saturating_add(1));
-        let sealed_through = sealed_chunks.max(highest);
+        let sealed_through = clamped_sealed.max(highest).min(chunks);
         Self {
             id,
             token: token.into(),
@@ -223,11 +251,78 @@ impl Upload {
             chunks,
             expires: None,
             sealed: Mutex::new(SealedChunks {
-                resumed_before: sealed_chunks,
+                resumed_before: clamped_sealed,
                 sealed_through,
-                digests,
+                acknowledged_through: 0,
+                digests: filtered_digests,
             }),
         }
+    }
+
+    /// Validated counterpart to [`Upload::resume_with_digests`], rejecting `chunks == 0`,
+    /// `sealed_chunks > chunks`, or any digest index `>= chunks` with
+    /// [`ErrorKind::InvalidArgument`].
+    pub fn try_resume_with_digests(
+        id: [u8; ID_LENGTH],
+        token: impl Into<Token>,
+        key: Key,
+        chunks: u32,
+        sealed_chunks: u32,
+        digests: HashMap<u32, [u8; 32]>,
+    ) -> Result<Self> {
+        Self::try_resume_checkpoint(
+            id,
+            token,
+            key,
+            chunks,
+            UploadCheckpoint {
+                sealed_chunks,
+                acknowledged_chunks: 0,
+                digests,
+            },
+        )
+    }
+
+    /// Resume an upload from a validated [`UploadCheckpoint`], rejecting `chunks == 0`,
+    /// `sealed_chunks > chunks`, `acknowledged_chunks > sealed_chunks`, or any digest index
+    /// `>= chunks` with [`ErrorKind::InvalidArgument`].
+    pub fn try_resume_checkpoint(
+        id: [u8; ID_LENGTH],
+        token: impl Into<Token>,
+        key: Key,
+        chunks: u32,
+        checkpoint: UploadCheckpoint,
+    ) -> Result<Self> {
+        if chunks == 0
+            || checkpoint.sealed_chunks > chunks
+            || checkpoint.acknowledged_chunks > checkpoint.sealed_chunks
+            || checkpoint.digests.keys().any(|&idx| idx >= chunks)
+        {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
+        let highest = checkpoint
+            .digests
+            .keys()
+            .copied()
+            .max()
+            .map_or(0, |idx| idx.saturating_add(1));
+        let sealed_through = checkpoint.sealed_chunks.max(highest);
+        if sealed_through > chunks {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
+        Ok(Self {
+            id,
+            token: token.into(),
+            key,
+            chunks,
+            expires: None,
+            sealed: Mutex::new(SealedChunks {
+                resumed_before: checkpoint.sealed_chunks,
+                sealed_through,
+                acknowledged_through: checkpoint.acknowledged_chunks,
+                digests: checkpoint.digests,
+            }),
+        })
     }
 
     /// High-water mark (`highest_sealed_index + 1`) of chunks sealed by or before this handle.
@@ -236,6 +331,51 @@ impl Upload {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .sealed_through
+    }
+
+    /// Number of leading chunks acknowledged uploaded by the relay (`<= sealed_chunks()`).
+    pub fn acknowledged_chunks(&self) -> u32 {
+        self.sealed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .acknowledged_through
+    }
+
+    /// Snapshot the current [`UploadCheckpoint`] (sealed watermark, acknowledged watermark, and
+    /// digests for unacknowledged chunks) for crash-safe persistence.
+    pub fn checkpoint(&self) -> UploadCheckpoint {
+        let sealed = self
+            .sealed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let digests = sealed
+            .digests
+            .iter()
+            .filter(|&(&idx, _)| idx >= sealed.acknowledged_through)
+            .map(|(&idx, &digest)| (idx, digest))
+            .collect();
+        UploadCheckpoint {
+            sealed_chunks: sealed.sealed_through,
+            acknowledged_chunks: sealed.acknowledged_through,
+            digests,
+        }
+    }
+
+    /// Record that chunk `index` was acknowledged by the relay, advancing `acknowledged_chunks`
+    /// when `index == acknowledged_chunks`. Fails with [`ErrorKind::InvalidArgument`] if
+    /// `index >= sealed_chunks()`.
+    pub fn mark_uploaded(&self, index: u32) -> Result<()> {
+        let mut sealed = self
+            .sealed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if index >= sealed.sealed_through || index >= self.chunks {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
+        if index == sealed.acknowledged_through {
+            sealed.acknowledged_through = sealed.acknowledged_through.saturating_add(1);
+        }
+        Ok(())
     }
 
     /// When the server deletes the attachment, in milliseconds since the Unix epoch, after which
@@ -265,19 +405,21 @@ impl Upload {
     }
 
     /// Encrypt chunk `index` after verifying:
-    /// - `index < chunks` (else [`ErrorKind::InvalidArgument`]),
+    /// - `chunks > 0` and `index < chunks` (else [`ErrorKind::InvalidArgument`]),
     /// - `plaintext.len() <= CHUNK_SIZE` (else [`ErrorKind::LimitExceeded`]),
     /// - `plaintext.len() == CHUNK_SIZE` for every non-last chunk (`index + 1 < chunks`, else
     ///   [`ErrorKind::InvalidArgument`]),
-    /// - `index` is neither below the resumed sealed-chunk floor nor an unrecorded index below an
-    ///   already-sealed higher chunk index, nor previously encrypted with different plaintext
-    ///   (else [`ErrorKind::NonceReuse`]).
+    /// - `index <= sealed_chunks()` (out-of-order forward gaps are rejected with
+    ///   [`ErrorKind::InvalidArgument`] *without* mutating the watermark so the skipped chunk is
+    ///   never stranded),
+    /// - `index` is neither below the resumed sealed-chunk floor without a matching digest nor
+    ///   previously encrypted with different plaintext (else [`ErrorKind::NonceReuse`]).
     ///
     /// Re-encrypting the same `index` with byte-identical `plaintext` (e.g. an idempotent retry)
     /// is allowed because AES-GCM with the same key, nonce, and plaintext produces the exact same
     /// ciphertext. Encrypting `index` with different data fails with [`ErrorKind::NonceReuse`].
     pub fn try_encrypt(&self, index: u32, plaintext: &[u8]) -> Result<Vec<u8>> {
-        if index >= self.chunks {
+        if self.chunks == 0 || index >= self.chunks {
             return Err(ErrorKind::InvalidArgument.into());
         }
         if plaintext.len() > CHUNK_SIZE {
@@ -297,6 +439,9 @@ impl Upload {
                 return Err(ErrorKind::NonceReuse.into());
             }
         } else {
+            if index > sealed.sealed_through {
+                return Err(ErrorKind::InvalidArgument.into());
+            }
             if index < sealed.resumed_before || index < sealed.sealed_through {
                 return Err(ErrorKind::NonceReuse.into());
             }
@@ -321,6 +466,7 @@ impl Upload {
     /// Upload chunk `index`, as [encrypted](Self::try_encrypt), or upload it again, e.g. after a
     /// failure.
     ///
+    /// Validates `index < chunks` and ciphertext size bounds locally before transmitting.
     /// Fails with [`ErrorKind::NotFound`] once the attachment is gone: expired, or deleted, e.g.
     /// by a recipient who does not want it, so that the rest need not go up.
     pub async fn put(
@@ -329,27 +475,64 @@ impl Upload {
         index: u32,
         ciphertext: &[u8],
     ) -> Result<()> {
+        self.validate_put_chunk(index, ciphertext.len())?;
+        self.put_bytes(attachments, index, Bytes::copy_from_slice(ciphertext))
+            .await
+    }
+
+    /// Zero-copy counterpart to [`Self::put`] accepting an owned [`Bytes`] ciphertext buffer.
+    pub async fn put_bytes(
+        &self,
+        attachments: &impl LocalAttachments,
+        index: u32,
+        ciphertext: Bytes,
+    ) -> Result<()> {
+        self.validate_put_chunk(index, ciphertext.len())?;
         attachments
             .put_chunk(PutChunkRequest {
                 id: Bytes::copy_from_slice(&self.id),
                 upload_token: Bytes::copy_from_slice(self.token.as_slice()),
                 index,
-                data: Bytes::copy_from_slice(ciphertext),
+                data: ciphertext,
             })
             .await?;
+        let mut sealed = self
+            .sealed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if index < sealed.sealed_through && index == sealed.acknowledged_through {
+            sealed.acknowledged_through = sealed.acknowledged_through.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn validate_put_chunk(&self, index: u32, len: usize) -> Result<()> {
+        if self.chunks == 0 || index >= self.chunks {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
+        if len > MAX_CHUNK_SIZE {
+            return Err(ErrorKind::LimitExceeded.into());
+        }
+        let last = index + 1 == self.chunks;
+        if len < MIN_CHUNK_SIZE || (!last && len != CHUNK_SIZE + TAG_LENGTH) {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
         Ok(())
     }
 
     /// Cancel the upload: the attachment and its chunks go from the service, and its recipients
     /// find it gone.
     pub async fn cancel(&self, attachments: &impl LocalAttachments) -> Result<()> {
-        attachments
+        let resp = attachments
             .delete_attachment(DeleteAttachmentRequest {
                 id: Bytes::copy_from_slice(&self.id),
                 token: Bytes::copy_from_slice(self.token.as_slice()),
                 only_if_incomplete: false,
             })
             .await?;
+        if !resp.deleted {
+            return Err(ErrorKind::InvalidResponse.into());
+        }
         Ok(())
     }
 
@@ -389,6 +572,17 @@ pub async fn download_chunk(
     id: &[u8; ID_LENGTH],
     index: u32,
 ) -> Result<Option<Vec<u8>>> {
+    Ok(download_chunk_bytes(attachments, id, index)
+        .await?
+        .map(|bytes| bytes.to_vec()))
+}
+
+/// Zero-copy counterpart to [`download_chunk`] returning an owned [`Bytes`] ciphertext buffer.
+pub async fn download_chunk_bytes(
+    attachments: &impl LocalAttachments,
+    id: &[u8; ID_LENGTH],
+    index: u32,
+) -> Result<Option<Bytes>> {
     let response = attachments
         .get_chunk(GetChunkRequest {
             id: Bytes::copy_from_slice(id),
@@ -396,12 +590,15 @@ pub async fn download_chunk(
         })
         .await?;
     if !response.uploaded {
+        if !response.data.is_empty() {
+            return Err(ErrorKind::InvalidResponse.into());
+        }
         return Ok(None);
     }
     if response.data.len() < MIN_CHUNK_SIZE || response.data.len() > MAX_CHUNK_SIZE {
         return Err(ErrorKind::InvalidResponse.into());
     }
-    Ok(Some(response.data.to_vec()))
+    Ok(Some(response.data))
 }
 
 /// The delete token of the attachment whose key is `key`, which the uploader and its recipients
@@ -432,13 +629,16 @@ pub async fn delete(
     key: &[u8; KEY_LENGTH],
 ) -> Result<()> {
     let token = delete_token(key);
-    attachments
+    let resp = attachments
         .delete_attachment(DeleteAttachmentRequest {
             id: Bytes::copy_from_slice(id),
             token: Bytes::copy_from_slice(token.as_slice()),
             only_if_incomplete: false,
         })
         .await?;
+    if !resp.deleted {
+        return Err(ErrorKind::InvalidResponse.into());
+    }
     Ok(())
 }
 
@@ -555,12 +755,88 @@ mod test {
         let err = upload.try_encrypt(0, &diff_chunk).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NonceReuse);
 
-        // Skipping index 1 to seal index 2 permanently closes unrecorded gap 1 against nonce reuse.
+        // Out-of-order forward gap (jumping from 1 to 2) is rejected with InvalidArgument
+        // WITHOUT mutating `sealed_chunks`, so chunk 1 is never stranded.
+        assert_eq!(
+            upload.try_encrypt(2, b"chunk-two").unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(upload.sealed_chunks(), 1);
+        let _c1 = upload.try_encrypt(1, &full_chunk).unwrap();
+        assert_eq!(upload.sealed_chunks(), 2);
         let _c2 = upload.try_encrypt(2, b"chunk-two").unwrap();
         assert_eq!(upload.sealed_chunks(), 3);
+
+        // Checkpoint tracks sealed vs acknowledged progress and allows safe retry of unacked chunks.
+        upload.mark_uploaded(0).unwrap();
+        assert_eq!(upload.acknowledged_chunks(), 1);
+        let cp = upload.checkpoint();
+        assert_eq!(cp.sealed_chunks, 3);
+        assert_eq!(cp.acknowledged_chunks, 1);
+        assert!(!cp.digests.contains_key(&0));
+        assert!(cp.digests.contains_key(&1));
+        assert!(cp.digests.contains_key(&2));
+        let restored_cp = Upload::try_resume_checkpoint(
+            *upload.id(),
+            *upload.token(),
+            Key::new(*upload.key()),
+            3,
+            cp,
+        )
+        .unwrap();
+        // Acknowledged chunk 0 has no digest and is blocked with NonceReuse; unacked chunk 1
+        // retries cleanly with identical plaintext and rejects tampered plaintext.
         assert_eq!(
-            upload.try_encrypt(1, &full_chunk).unwrap_err().kind(),
+            restored_cp.try_encrypt(0, &full_chunk).unwrap_err().kind(),
             ErrorKind::NonceReuse
+        );
+        assert_eq!(restored_cp.try_encrypt(1, &full_chunk).unwrap(), _c1);
+        assert_eq!(
+            restored_cp.try_encrypt(1, &diff_chunk).unwrap_err().kind(),
+            ErrorKind::NonceReuse
+        );
+
+        // Invalid checkpoint metadata is rejected loudly.
+        assert_eq!(
+            Upload::try_resume_with_digests(
+                *upload.id(),
+                *upload.token(),
+                Key::new(*upload.key()),
+                0,
+                0,
+                HashMap::new()
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            Upload::try_resume_with_digests(
+                *upload.id(),
+                *upload.token(),
+                Key::new(*upload.key()),
+                3,
+                4,
+                HashMap::new()
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidArgument
+        );
+        let mut bad_digests = HashMap::new();
+        bad_digests.insert(3, [0u8; 32]);
+        assert_eq!(
+            Upload::try_resume_with_digests(
+                *upload.id(),
+                *upload.token(),
+                Key::new(*upload.key()),
+                3,
+                1,
+                bad_digests
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidArgument
         );
 
         // Resumed upload refuses any chunk below `sealed_chunks`.
@@ -710,6 +986,79 @@ mod test {
                 .cancel_if_incomplete(&MockDelete(false))
                 .await
                 .unwrap()
+        );
+
+        // Unconditional `delete` and `cancel` reject `deleted: false` as `InvalidResponse`.
+        struct MockUnconditionalDelete(bool);
+        impl LocalAttachments for MockUnconditionalDelete {
+            async fn start_upload(
+                &self,
+                _: protocol::attachment::StartUploadRequest,
+            ) -> protocol::Result<protocol::attachment::StartUploadResponse> {
+                unreachable!()
+            }
+            async fn put_chunk(
+                &self,
+                _: PutChunkRequest,
+            ) -> protocol::Result<protocol::attachment::PutChunkResponse> {
+                unreachable!()
+            }
+            async fn get_chunk(
+                &self,
+                _: GetChunkRequest,
+            ) -> protocol::Result<protocol::attachment::GetChunkResponse> {
+                Ok(protocol::attachment::GetChunkResponse {
+                    uploaded: false,
+                    data: Bytes::from_static(b"contradictory"),
+                })
+            }
+            async fn delete_attachment(
+                &self,
+                req: DeleteAttachmentRequest,
+            ) -> protocol::Result<protocol::attachment::DeleteAttachmentResponse> {
+                assert!(!req.only_if_incomplete);
+                Ok(protocol::attachment::DeleteAttachmentResponse { deleted: self.0 })
+            }
+        }
+        assert_eq!(
+            delete(&MockUnconditionalDelete(false), &[0x33; ID_LENGTH], &key)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+        assert_eq!(
+            upload
+                .cancel(&MockUnconditionalDelete(false))
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+        // Contradictory `uploaded == false` with non-empty data is rejected.
+        assert_eq!(
+            download_chunk(&MockUnconditionalDelete(true), &[0x33; ID_LENGTH], 0)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+        // Local `put` validation rejects out-of-range index and wrong-sized chunks before RPC.
+        assert_eq!(
+            upload
+                .put(&MockUnconditionalDelete(true), 2, &[0u8; MIN_CHUNK_SIZE])
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(
+            upload
+                .put(&MockUnconditionalDelete(true), 0, &[0u8; MIN_CHUNK_SIZE])
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
         );
     }
 }

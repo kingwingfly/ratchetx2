@@ -22,21 +22,23 @@ const STABLE_ID: &[u8] = b"ratchetx2.safety.v3";
 /// Compare it out of band, e.g. in person.
 #[must_use]
 pub fn safety_number(me: &RootPublicKey, peer: &RootPublicKey) -> String {
-    join(half(me, STABLE_ID), half(peer, STABLE_ID))
-}
-
-/// Both halves, the smaller first, so that both sides show the same string.
-fn join(mine: String, theirs: String) -> String {
-    if mine < theirs {
-        mine + &theirs
+    let mine = half_digits(me, STABLE_ID);
+    let theirs = half_digits(peer, STABLE_ID);
+    let (first, second) = if mine < theirs {
+        (&mine, &theirs)
     } else {
-        theirs + &mine
-    }
+        (&theirs, &mine)
+    };
+    let mut out = String::with_capacity(60);
+    // SAFETY: `half_digits` writes strictly ASCII decimal digits (`b'0'..=b'9'`).
+    out.push_str(core::str::from_utf8(first).expect("ASCII decimal digits"));
+    out.push_str(core::str::from_utf8(second).expect("ASCII decimal digits"));
+    out
 }
 
-/// The 30 digits of `key`, owned by `stable_id`: six groups of five, each from five bytes of its
-/// iterated `SHA-512` hash.
-fn half(key: &RootPublicKey, stable_id: &[u8]) -> String {
+/// The 30 ASCII decimal digits of `key`, owned by `stable_id`: six groups of five, each from
+/// five bytes of its iterated `SHA-512` hash.
+fn half_digits(key: &RootPublicKey, stable_id: &[u8]) -> [u8; 30] {
     let mut serialized = [SLH_DSA_256F_TYPE; 1 + ROOT_PUBLIC_KEY_LENGTH];
     serialized[1..].copy_from_slice(key.as_bytes());
     let mut hash = Sha512::new()
@@ -51,15 +53,19 @@ fn half(key: &RootPublicKey, stable_id: &[u8]) -> String {
             .chain_update(serialized)
             .finalize();
     }
-    hash.as_chunks::<5>()
-        .0
-        .iter()
-        .take(6)
-        .map(|chunk| {
-            let number = chunk.iter().fold(0u64, |n, byte| n << 8 | u64::from(*byte));
-            format!("{:05}", number % 100_000)
-        })
-        .collect()
+    let mut out = [b'0'; 30];
+    for (group_idx, chunk) in hash.as_chunks::<5>().0.iter().take(6).enumerate() {
+        let number = chunk
+            .iter()
+            .fold(0u64, |n, byte| (n << 8) | u64::from(*byte));
+        let mut rem = (number % 100_000) as u32;
+        let base = group_idx * 5;
+        for offset in (0..5).rev() {
+            out[base + offset] = b'0' + (rem % 10) as u8;
+            rem /= 10;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
