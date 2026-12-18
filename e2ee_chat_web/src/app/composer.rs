@@ -169,6 +169,48 @@ pub(super) fn Composer(
         _ => {}
     };
 
+    let enter_preview = move |recorded: crate::voice::RecordedVoice,
+                              my_gen: u64,
+                              incomplete_notice: Option<&'static str>| {
+        if recorded.duration_ms < MIN_VOICE_DURATION_MS || recorded.file.size() == 0.0 {
+            let _ = rec_phase.try_set(RecorderPhase::Idle);
+            let _ = rec_elapsed_ms.try_set(0);
+            let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
+            ui.notify("Voice message was too short to preview.");
+            return;
+        }
+        let still_valid = ui.open.get_untracked() == Some(peer)
+            && ui.phase.get_untracked() == Phase::Unlocked
+            && !disabled.try_get_untracked().unwrap_or(true)
+            && !in_call_untracked();
+        if !still_valid {
+            let _ = rec_phase.try_set(RecorderPhase::Idle);
+            let _ = rec_elapsed_ms.try_set(0);
+            let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
+            return;
+        }
+        let Some(blob_url) = file_blob_url(&recorded.file) else {
+            let _ = rec_phase.try_set(RecorderPhase::Idle);
+            let _ = rec_elapsed_ms.try_set(0);
+            let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
+            ui.notify("Could not prepare voice preview.");
+            return;
+        };
+        clear_preview();
+        let player_id = format!("voice-preview:{}:{my_gen}", hex(peer.as_bytes()));
+        let _ = preview_voice.try_set_value(Some(PreviewVoice {
+            recorded,
+            blob_url,
+            player_id,
+        }));
+        let _ = rec_elapsed_ms.try_set(0);
+        let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
+        let _ = rec_phase.try_set(RecorderPhase::Preview);
+        if let Some(notice) = incomplete_notice {
+            ui.notify(notice);
+        }
+    };
+
     let stop_for_preview = move || {
         if !matches!(
             rec_phase.try_get_untracked(),
@@ -185,40 +227,10 @@ pub(super) fn Composer(
             }
             match result {
                 Ok(recorded) => {
-                    if recorded.duration_ms < MIN_VOICE_DURATION_MS || recorded.file.size() == 0.0 {
-                        let _ = rec_phase.try_set(RecorderPhase::Idle);
-                        let _ = rec_elapsed_ms.try_set(0);
-                        let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
-                        ui.notify("Voice message was too short to preview.");
-                        return;
-                    }
-                    let still_valid = ui.open.get_untracked() == Some(peer)
-                        && ui.phase.get_untracked() == Phase::Unlocked
-                        && !disabled.try_get_untracked().unwrap_or(true)
-                        && !in_call_untracked();
-                    if !still_valid {
-                        let _ = rec_phase.try_set(RecorderPhase::Idle);
-                        let _ = rec_elapsed_ms.try_set(0);
-                        let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
-                        return;
-                    }
-                    let Some(blob_url) = file_blob_url(&recorded.file) else {
-                        let _ = rec_phase.try_set(RecorderPhase::Idle);
-                        let _ = rec_elapsed_ms.try_set(0);
-                        let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
-                        ui.notify("Could not prepare voice preview.");
-                        return;
-                    };
-                    clear_preview();
-                    let player_id = format!("voice-preview:{}:{my_gen}", hex(peer.as_bytes()));
-                    let _ = preview_voice.try_set_value(Some(PreviewVoice {
-                        recorded,
-                        blob_url,
-                        player_id,
-                    }));
-                    let _ = rec_elapsed_ms.try_set(0);
-                    let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
-                    let _ = rec_phase.try_set(RecorderPhase::Preview);
+                    let notice = recorded.is_incomplete().then_some(
+                        "Voice recording stopped unexpectedly — review the partial audio before sending.",
+                    );
+                    enter_preview(recorded, my_gen, notice);
                 }
                 Err(err) => {
                     let _ = rec_phase.try_set(RecorderPhase::Idle);
@@ -244,12 +256,22 @@ pub(super) fn Composer(
             if rec_gen.try_get_value() != Some(my_gen) {
                 return;
             }
-            let _ = rec_phase.try_set(RecorderPhase::Idle);
-            let _ = rec_elapsed_ms.try_set(0);
-            let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
-
             match result {
+                Ok(recorded) if recorded.is_incomplete() => {
+                    // Never silently send partial/timed-out audio with a misleading full duration;
+                    // route to Preview so the user can review and explicitly confirm or discard it.
+                    enter_preview(
+                        recorded,
+                        my_gen,
+                        Some(
+                            "Voice recording stopped unexpectedly — review the partial audio before sending.",
+                        ),
+                    );
+                }
                 Ok(recorded) => {
+                    let _ = rec_phase.try_set(RecorderPhase::Idle);
+                    let _ = rec_elapsed_ms.try_set(0);
+                    let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
                     if recorded.duration_ms < MIN_VOICE_DURATION_MS || recorded.file.size() == 0.0 {
                         ui.notify("Voice message was too short to send.");
                         return;
@@ -264,6 +286,9 @@ pub(super) fn Composer(
                     }
                 }
                 Err(err) => {
+                    let _ = rec_phase.try_set(RecorderPhase::Idle);
+                    let _ = rec_elapsed_ms.try_set(0);
+                    let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
                     ui.notify(err);
                 }
             }

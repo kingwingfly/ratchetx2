@@ -362,33 +362,10 @@ pub(super) fn LiveWaveformMeter(bars: RwSignal<Vec<u8>>) -> impl IntoView {
 }
 
 /// Normalize a declared voice attachment MIME (stripping optional `; codecs=...` parameters)
-/// to a canonical audio MIME type for `Blob` playback.
+/// to a canonical audio MIME type for `Blob` playback, sharing the canonical table in
+/// [`crate::voice::canonical_voice_mime_and_ext`].
 pub(super) fn normalize_declared_voice_mime(declared: &str) -> &'static str {
-    let essence = declared.split(';').next().unwrap_or("").trim();
-    if essence.eq_ignore_ascii_case("audio/mp4")
-        || essence.eq_ignore_ascii_case("audio/x-m4a")
-        || essence.eq_ignore_ascii_case("audio/aac")
-        || essence.eq_ignore_ascii_case("video/mp4")
-    {
-        "audio/mp4"
-    } else if essence.eq_ignore_ascii_case("audio/ogg")
-        || essence.eq_ignore_ascii_case("application/ogg")
-    {
-        "audio/ogg"
-    } else if essence.eq_ignore_ascii_case("audio/mpeg")
-        || essence.eq_ignore_ascii_case("audio/mp3")
-    {
-        "audio/mpeg"
-    } else if essence.eq_ignore_ascii_case("audio/wav")
-        || essence.eq_ignore_ascii_case("audio/wave")
-        || essence.eq_ignore_ascii_case("audio/x-wav")
-    {
-        "audio/wav"
-    } else if essence.eq_ignore_ascii_case("audio/flac") {
-        "audio/flac"
-    } else {
-        "audio/webm"
-    }
+    crate::voice::canonical_voice_mime_and_ext(declared).map_or("audio/webm", |(mime, _)| mime)
 }
 
 /// Whether `HTMLMediaElement.readyState` is at least `HAVE_METADATA` (1), so assigning
@@ -470,7 +447,7 @@ fn row_voice_info(row: &MessageRow) -> Option<(String, bool)> {
         _ => None,
     };
     if let Some(signal) = row.remote_body_signal
-        && let Some(info) = signal.try_with_untracked(inspect)
+        && let Some(info) = signal.try_with_untracked(|body| inspect(body))
     {
         return info;
     }
@@ -1881,13 +1858,13 @@ mod tests {
             place: index + 1,
             outgoing: false,
             at: 1_000 + index,
-            body: Body::Remote(RemoteFile {
+            body: std::sync::Arc::new(Body::Remote(RemoteFile {
                 peer,
                 index,
                 pointer,
                 clock: index + 1,
                 gone,
-            }),
+            })),
             delivery: Delivery::Received,
             delivery_signal: None,
             remote_body_signal: None,
@@ -1900,7 +1877,7 @@ mod tests {
             place: index + 1,
             outgoing: false,
             at: 1_000 + index,
-            body: Body::Text(text.to_string()),
+            body: std::sync::Arc::new(Body::Text(text.to_string())),
             delivery: Delivery::Received,
             delivery_signal: None,
             remote_body_signal: None,
@@ -1977,7 +1954,7 @@ mod tests {
                 place: 2,
                 outgoing: false,
                 at: 100,
-                body: make_remote_row(peer, 1, true, false, true).body,
+                body: (*make_remote_row(peer, 1, true, false, true).body).clone(),
                 delivery: Delivery::Received,
             });
             // Row 2 starts waiting for upload (`pointer.id` empty).
@@ -1986,7 +1963,7 @@ mod tests {
                 place: 3,
                 outgoing: true,
                 at: 200,
-                body: make_remote_row(peer, 2, true, false, false).body,
+                body: (*make_remote_row(peer, 2, true, false, false).body).clone(),
                 delivery: Delivery::Pending,
             });
             let rows = vec![row1, row2.clone()];

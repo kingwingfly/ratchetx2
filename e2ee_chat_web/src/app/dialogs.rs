@@ -370,9 +370,9 @@ fn NewChat(key: String, name: String, server: Option<String>) -> impl IntoView {
             match outcome {
                 Ok(peer) => {
                     if !cancelled && history::is_reservation_owned(Some(reservation)) {
-                        engine.clear_pending_new_chat(submit_id);
-                        engine.close_dialog_if_new_chat();
+                        let queued = engine.complete_new_chat_submit_succeeded(submit_id);
                         history::commit_reservation(Some(reservation), peer).await;
+                        engine.open_queued_invitation_if_idle(queued);
                     }
                 }
                 Err(StartChatError::Cancelled) => {

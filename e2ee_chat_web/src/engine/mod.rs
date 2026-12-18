@@ -585,9 +585,9 @@ impl<V: VaultStore> Engine<V> {
         });
         // Whatever the server refuses for the sign-in, the user is asked to sign in.
         let weak = engine.handle.clone();
-        transport::on_sign_in_required(move || {
+        transport::on_sign_in_required(move |server, started_epoch| {
             if let Some(engine) = weak.upgrade() {
-                engine.refused_for_sign_in();
+                engine.refused_for_sign_in(server, started_epoch);
             }
         });
         let weak = engine.handle.clone();
@@ -716,7 +716,7 @@ impl<V: VaultStore> Engine<V> {
         //    `document.title` to generic `"E2EE Chat"` (no unread counts or peer names).
         self.open_chat.clear_on_teardown(&self.ui);
         let _ = self.ui.me.try_set(None);
-        let _ = self.ui.contacts.try_set(vec![]);
+        self.ui.clear_contacts();
         let _ = self.ui.open.try_set(None);
         let _ = self.ui.has_older_messages.try_set(false);
         let _ = self.ui.deleted_peer.try_set(None);
@@ -914,45 +914,67 @@ impl<V: VaultStore> Engine<V> {
         self.ui
     }
 
-    /// Query `/auth` without side effects.
-    async fn check_signed_in(&self) -> Result<Option<SignIn>, String> {
+    /// Query `/auth` without side effects, rejecting malformed responses or expired claims so
+    /// callers preserve unknown authentication state instead of misclassifying errors as signed-out.
+    pub(super) async fn check_signed_in(&self) -> Result<Option<SignIn>, String> {
         let server = self.server().await?;
-        let (status, answer) = transport::call(&server, "GET", "/auth", None).await?;
-        if status != 200 {
-            return Err(format!("the server answered {status}"));
+        let resp = transport::call(&server, "GET", "/auth", None).await?;
+        if resp.status != 200 {
+            return Err(format!("the server answered {}", resp.status));
         }
-        Ok(SignIn::from_json(&answer))
+        if let session::protocol::connect::ObservedHeader::Observed(ref ct) = resp.content_type
+            && !ct
+                .as_deref()
+                .is_some_and(session::protocol::connect::is_json_content_type)
+        {
+            return Err("the server returned an unexpected authentication response".to_string());
+        }
+        let server_now = transport::clock(&server).now();
+        SignIn::parse_json(&resp.body, server_now).map_err(|e| e.to_string())
     }
 
     /// Resume held peers, pending prekey publishing, and waiting uploads after observing a valid
     /// server sign-in (either via [`sign_in`](Self::sign_in) or an external sign-in discovered by
-    /// [`signed_in`](Self::signed_in)).
-    async fn resume_after_sign_in(&self, vgen: u64) {
-        self.on_origin_auth_proven_async(vgen).await;
-        if !self.is_live(vgen) {
-            return;
+    /// [`signed_in`](Self::signed_in)), guarded strictly against any intervening `sign_out()`.
+    async fn resume_after_sign_in(&self, vgen: u64, expected_sign_out_gen: u64) -> bool {
+        if !self
+            .on_origin_auth_proven_async_with_wake(vgen, expected_sign_out_gen, true)
+            .await
+        {
+            return false;
         }
-        self.startup.on_resume_after_sign_in();
+        if !self.is_live(vgen) || self.startup.sign_out_gen() != expected_sign_out_gen {
+            return false;
+        }
         self.wake();
+        true
     }
 
     /// Who this browser is signed in to the server as, if anyone, which storing files there
     /// takes. If an external sign-in is observed (e.g. on another of the server's pages), resumes
-    /// held peers, prekey publishing, and waiting uploads.
+    /// held peers, prekey publishing, and waiting uploads unless a sign-out superseded this probe.
     pub async fn signed_in(self: &Rc<Self>) -> Result<Option<SignIn>, String> {
         let vgen = self.vault_gen();
+        let sign_out_gen = self.startup.sign_out_gen();
         let signed_in = self.check_signed_in().await?;
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
+        if self.startup.sign_out_gen() != sign_out_gen {
+            return Ok(None);
+        }
         if signed_in.is_some() {
-            self.resume_after_sign_in(vgen).await;
-            if !self.is_live(vgen) {
-                return Err("locked".into());
+            if !self.resume_after_sign_in(vgen, sign_out_gen).await {
+                if !self.is_live(vgen) {
+                    return Err("locked".into());
+                }
+                return Ok(None);
             }
             let engine = self.clone();
             spawn_local(async move {
-                engine.start_waiting_uploads().await;
+                if engine.is_live(vgen) && engine.startup.sign_out_gen() == sign_out_gen {
+                    engine.start_waiting_uploads().await;
+                }
             });
         }
         Ok(signed_in)
@@ -973,18 +995,34 @@ impl<V: VaultStore> Engine<V> {
                     .to_string(),
             );
         }
-        let (status, _) =
-            transport::call(&server, "POST", "/auth/password", Some(password)).await?;
+        let sign_out_gen = self.startup.sign_out_gen();
+        let resp = transport::call(&server, "POST", "/auth/password", Some(password)).await?;
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        match status {
+        if self.startup.sign_out_gen() != sign_out_gen {
+            return Err("Signed out.".to_string());
+        }
+        match resp.status {
             200 => {}
             403 => return Err("Wrong password.".to_string()),
             429 => {
+                if let Some(ms) = resp.retry_after_ms.filter(|&ms| ms >= 1_000) {
+                    let secs = ms.div_ceil(1_000);
+                    return Err(format!(
+                        "Too many sign-in attempts. Wait {secs} seconds and try again."
+                    ));
+                }
                 return Err("Too many sign-in attempts. Wait a minute and try again.".to_string());
             }
-            503 => return Err("This server takes no sign-ins: it has no password set.".to_string()),
+            503 if is_unconfigured_auth_503(&resp) => {
+                return Err("This server takes no sign-ins: it has no password set.".to_string());
+            }
+            503 => {
+                return Err(
+                    "The server is temporarily unavailable. Try again in a moment.".to_string(),
+                );
+            }
             status => return Err(format!("The server answered {status}.")),
         }
         // Unless the browser refused the cookie, e.g. as it blocks the server's cookies.
@@ -994,23 +1032,38 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        self.resume_after_sign_in(vgen).await;
-        if !self.is_live(vgen) {
-            return Err("locked".into());
+        if !self.resume_after_sign_in(vgen, sign_out_gen).await {
+            if !self.is_live(vgen) {
+                return Err("locked".into());
+            }
+            return Err("Signed out.".to_string());
         }
         self.start_waiting_uploads().await;
-        if self.is_live(vgen) {
+        if self.is_live(vgen) && self.startup.sign_out_gen() == sign_out_gen {
             self.wake();
         }
         Ok(signed_in)
     }
 
-    /// Sign out of the server: files wait for the next sign-in.
+    /// Sign out of the server: synchronously closes any active authenticated notification socket,
+    /// clears live status, invalidates outstanding auth observations, and suspends notification
+    /// subscriptions until signed in again.
     pub async fn sign_out(&self) -> Result<(), String> {
+        let vgen = self.vault_gen();
         let server = self.server().await?;
-        let (status, _) = transport::call(&server, "POST", "/auth/sign-out", None).await?;
-        match status {
-            200 => Ok(()),
+        let resp = transport::call(&server, "POST", "/auth/sign-out", None).await?;
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        match resp.status {
+            200 => {
+                if let Some(handle) = self.ws_close.borrow_mut().take() {
+                    handle.close();
+                }
+                self.ui.live.set(false);
+                self.startup.on_signed_out();
+                Ok(())
+            }
             status => Err(format!("The server answered {status}.")),
         }
     }
@@ -1073,10 +1126,15 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
-    /// The server refused a call, whichever, as this browser is not signed in to it, which every
-    /// write takes: ask, unless the user put it off or cancelled the in-flight startup submission.
-    fn refused_for_sign_in(&self) {
-        if self.shutting_down.get() || crate::glue::lock_released() {
+    /// The server definitively refused a Connect call as `SignInRequired` for `server` under
+    /// `started_auth_epoch`: ask to sign in unless the epoch is stale, the server is cross-origin,
+    /// the user declined prompts, or the in-flight startup submission was cancelled.
+    fn refused_for_sign_in(&self, server: &str, started_auth_epoch: u64) {
+        if self.shutting_down.get()
+            || crate::glue::lock_released()
+            || !same_server(server, &origin())
+            || started_auth_epoch != self.startup.transport_auth_epoch()
+        {
             return;
         }
         let next = self
@@ -1215,6 +1273,41 @@ impl<V: VaultStore> Engine<V> {
     /// Determine what `SignInDialog` should do right after `Engine::sign_in` succeeds.
     pub fn complete_sign_in_flow(&self) -> SignInSuccessAction {
         self.startup.complete_sign_in_flow()
+    }
+
+    /// Complete a successful automatic post-sign-in `start_chat` attempt scoped strictly to
+    /// `submission_id`: closes `SignInDialog` if it owns the flow and returns any queued PWA
+    /// invitation to open AFTER committing the history reservation via
+    /// [`open_queued_invitation_if_idle`](Self::open_queued_invitation_if_idle).
+    pub fn complete_auto_start_chat_succeeded(&self, submission_id: u64) -> Option<Dialog> {
+        let (close_sign_in, queued) = self.startup.finish_auto_start_chat(submission_id, None);
+        if close_sign_in || queued.is_some() {
+            self.close_dialog_if_sign_in();
+        }
+        queued
+    }
+
+    /// Complete a successful direct `NewChat` submission scoped strictly to `submission_id`:
+    /// closes `NewChat` (preserving `SignInDialog` if Phase 5 hit secondary `SignInRequired`) and
+    /// returns any queued PWA invitation to open AFTER committing the history reservation via
+    /// [`open_queued_invitation_if_idle`](Self::open_queued_invitation_if_idle).
+    pub fn complete_new_chat_submit_succeeded(&self, submission_id: u64) -> Option<Dialog> {
+        let queued = self.ui.dialog.with_untracked(|current| {
+            self.startup
+                .complete_new_chat_submit_succeeded(submission_id, current.as_ref())
+        });
+        self.close_dialog_if_new_chat();
+        queued
+    }
+
+    /// Open a queued PWA invitation drained after a submission finished and committed its history
+    /// reservation, unless another modal dialog (such as `Dialog::SignIn`) is already open.
+    pub fn open_queued_invitation_if_idle(&self, queued: Option<Dialog>) {
+        if let Some(dialog) = queued
+            && self.ui.dialog.with_untracked(Option::is_none)
+        {
+            self.show_dialog_if_changed(dialog);
+        }
     }
 
     /// Complete an automatic post-sign-in `start_chat` attempt scoped strictly to `submission_id`,
@@ -1472,7 +1565,14 @@ impl Engine<Vault> {
         if !self.is_live(vgen) || cancel.is_cancelled() {
             return Err(VaultOpenError::Cancelled);
         }
-        let address = address(&state.server);
+        let raw_address = address(&state.server);
+        let address = crate::util::RelayOrigin::parse(&raw_address)
+            .map_err(|_| {
+                VaultOpenError::Failed(
+                    "the server address saved in the vault is invalid".to_string(),
+                )
+            })?
+            .to_string();
         let audience = normalize_audience(&address).map_err(|_| {
             VaultOpenError::Failed("the server address saved in the vault is invalid".to_string())
         })?;
@@ -1585,7 +1685,7 @@ impl Engine<Vault> {
             return;
         }
         self.ui.me.set(None);
-        self.ui.contacts.set(vec![]);
+        self.ui.clear_contacts();
         self.ui.uploads.set(vec![]);
         self.ui.held.set(HashSet::new());
         self.ui.dialog.set(None);
@@ -1655,11 +1755,17 @@ impl Engine<Vault> {
             self.ui.log(msg);
             self.ui.notify(msg);
         }
-        if let Some(dialog) = invitation() {
+        let mut invitation_resolved = false;
+        for _ in 0..4 {
+            let lgen = self.startup.launch_gen();
+            let Some(dialog) = invitation() else {
+                invitation_resolved = true;
+                break;
+            };
             // Proactively check `/auth` (bounded by a short timeout so offline unlock never hangs)
             // so first-time invitees see SignInDialog directly without flashing NewChat or losing
             // the invitation link. Defer clearing the URL hash until we confirm unlock isn't
-            // cancelled so cancelling during `/auth` leaves the invitation intact.
+            // cancelled and no newer PWA launch superseded this invitation while awaiting `/auth`.
             let signed_in = if can_sign_in_here {
                 match select(
                     Box::pin(self.signed_in()),
@@ -1681,10 +1787,22 @@ impl Engine<Vault> {
                 self.abort_cancelled_unlock(vgen).await;
                 return false;
             }
+            if !self.startup.is_current_launch(lgen) {
+                continue;
+            }
             forget_invitation();
             let initial =
                 self.startup
                     .on_unlock_with_invitation(dialog, can_sign_in_here, signed_in);
+            self.ui.dialog.set(Some(initial));
+            invitation_resolved = true;
+            break;
+        }
+        if !invitation_resolved && let Some(dialog) = invitation() {
+            forget_invitation();
+            let initial = self
+                .startup
+                .on_unlock_with_invitation(dialog, can_sign_in_here, None);
             self.ui.dialog.set(Some(initial));
         }
         if !self.is_live(vgen) {
@@ -1731,6 +1849,9 @@ impl Engine<Vault> {
         let Some(dialog) = parse_invitation_hash(&hash) else {
             return;
         };
+        // Advance `launch_gen` for EVERY accepted launch (including while locked) so an in-flight
+        // unlock awaiting `/auth` detects that its captured invitation hash was superseded.
+        let lgen = self.startup.next_launch_gen();
         if self.ui.phase.get_untracked() != Phase::Unlocked {
             set_invitation_hash(&hash);
             return;
@@ -1741,16 +1862,18 @@ impl Engine<Vault> {
             return;
         }
         let vgen = self.vault_gen();
-        if self
-            .ui
-            .dialog
-            .with_untracked(|current| matches!(current, Some(Dialog::SignIn)))
-        {
-            let _ = self
-                .startup
-                .on_unlock_with_invitation(dialog, true, Some(false));
+        let queue_immediately = self.startup.has_active_submission()
+            || self
+                .ui
+                .dialog
+                .with_untracked(|current| matches!(current, Some(Dialog::SignIn)));
+        if queue_immediately {
+            let _ = self.ui.dialog.with_untracked(|current| {
+                self.startup
+                    .on_launch_invitation(dialog, true, Some(false), current.as_ref())
+            });
             self.ui
-                .notify("Invitation queued; it will open after sign-in.");
+                .notify("Invitation queued; it will open after the current flow finishes.");
             return;
         }
         let can_sign_in_here = self.ui.me.with_untracked(|me| {
@@ -1772,15 +1895,22 @@ impl Engine<Vault> {
             None
         };
         if !self.is_live(vgen)
+            || !self.startup.is_current_launch(lgen)
             || self.ui.phase.get_untracked() != Phase::Unlocked
             || self.cert_rotating.get()
         {
             return;
         }
-        let next = self
-            .startup
-            .on_unlock_with_invitation(dialog, can_sign_in_here, signed_in);
-        self.ui.dialog.set(Some(next));
+        let next = self.ui.dialog.with_untracked(|current| {
+            self.startup
+                .on_launch_invitation(dialog, can_sign_in_here, signed_in, current.as_ref())
+        });
+        if let Some(next) = next {
+            self.show_dialog_if_changed(next);
+        } else {
+            self.ui
+                .notify("Invitation queued; it will open after the current flow finishes.");
+        }
     }
 }
 
@@ -3698,8 +3828,7 @@ impl<V: VaultStore> Engine<V> {
 
     pub(super) fn refresh_contacts(&self, inner: &Inner<impl VaultStore>) {
         self.ui
-            .contacts
-            .set(inner.views_with(|peer| self.queue.has_approval_backoff(peer)));
+            .set_contacts(inner.views_with(|peer| self.queue.has_approval_backoff(peer)));
     }
 
     /// Mark `(peer, index)` as held waiting for server sign-in in `ui.held`.
@@ -3800,18 +3929,30 @@ impl<V: VaultStore> Engine<V> {
             .open_chat
             .apply_row_changes(peer, contact, entries, server_now);
         if !place_updates.is_empty() || !replaced_rows.is_empty() {
+            let mut replaced_map: HashMap<u64, crate::state::MessageRow> = replaced_rows
+                .into_iter()
+                .map(|row| (row.index, row))
+                .collect();
+            let place_map: HashMap<u64, u64> = place_updates.into_iter().collect();
             self.ui.messages.update(|messages| {
-                for row in replaced_rows {
-                    if let Some(slot) = messages.iter_mut().find(|m| m.index == row.index) {
-                        *slot = row;
+                let mut order_dirty = false;
+                for message in messages.iter_mut() {
+                    if let Some(row) = replaced_map.remove(&message.index) {
+                        if row.place != message.place {
+                            order_dirty = true;
+                        }
+                        *message = row;
                     }
-                }
-                for (index, place) in place_updates {
-                    if let Some(message) = messages.iter_mut().find(|m| m.index == index) {
+                    if let Some(&place) = place_map.get(&message.index)
+                        && message.place != place
+                    {
                         message.place = place;
+                        order_dirty = true;
                     }
                 }
-                order_rows(messages, &me, peer);
+                if order_dirty {
+                    order_rows(messages, &me, peer);
+                }
             });
         }
         for signals in disposed_signals {
@@ -3861,6 +4002,19 @@ impl<V: VaultStore> Engine<V> {
             e.zeroize_secrets();
         }
     }
+}
+
+/// Exact plain-text HTTP 503 body emitted by `e2ee_chat_worker/src/auth.rs` when password sign-ins
+/// are unconfigured (missing `PASSWORD` / `AUTH_KEY` secrets).
+const UNCONFIGURED_AUTH_503_BODY: &str =
+    "this server takes no sign-ins: it has no PASSWORD and AUTH_KEY secrets";
+
+/// Distinguish an explicit server response stating password sign-ins are unconfigured from a
+/// transient intermediary/overload HTTP 503 outage.
+fn is_unconfigured_auth_503(resp: &transport::CallResponse) -> bool {
+    resp.status == 503
+        && resp.retry_after_ms.is_none()
+        && resp.body.trim() == UNCONFIGURED_AUTH_503_BODY
 }
 
 /// Normalize a protocol-deprecation / `Unimplemented` reason into clear refresh guidance for the UI.

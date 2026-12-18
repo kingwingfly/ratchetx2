@@ -89,7 +89,7 @@ pub(super) fn SignInDialog() -> impl IntoView {
                         clear_active(auto_start_id);
                         let _ = history::cancel_reservation(reservation);
                         if let Some(id) = auto_start_id {
-                            engine.finish_auto_start_chat(id, None);
+                            engine.clear_pending_new_chat(id);
                             engine.finish_submission(id);
                         }
                         progress.clear();
@@ -151,13 +151,13 @@ pub(super) fn SignInDialog() -> impl IntoView {
                             match outcome {
                                 Ok(peer) => {
                                     if cancelled || !history::is_reservation_owned(reservation) {
-                                        engine.finish_auto_start_chat(id, None);
+                                        engine.clear_pending_new_chat(id);
                                         progress.clear();
                                         return;
                                     }
-                                    engine.finish_auto_start_chat(id, None);
-                                    engine.close_dialog_if_new_chat();
+                                    let queued = engine.complete_auto_start_chat_succeeded(id);
                                     history::commit_reservation(reservation, peer).await;
+                                    engine.open_queued_invitation_if_idle(queued);
                                     // If sending the initial greeting hit a secondary
                                     // `SignInRequired` after persisting the chat, `SignInDialog`
                                     // intentionally stayed open — reset `progress` so buttons are

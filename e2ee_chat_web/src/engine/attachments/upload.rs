@@ -20,12 +20,13 @@ use crate::engine::{
     attachment_key_hash, origin, same_server,
 };
 use crate::state::{Delivery, Step, UploadState, UploadView};
-use crate::transport::Fetch;
-use crate::util::{describe, now, sleep};
+use crate::transport::{Fetch, MAX_RETRY_AFTER_MS};
+use crate::util::{describe, jittered_delay_ms, monotonic_now_ms, now, sleep};
 use crate::vault::{
     HistoryEntry, LoadedUpload, Outgoing, OutgoingRecord, PendingAttachmentDelete, PendingUpload,
     UPLOAD_PHASE_UPLOADING, UPLOAD_PHASE_WAITING, UploadMutation, content_kind_digest_of,
 };
+use futures_util::future::{Either, select};
 use leptos::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use leptos::task::spawn_local;
@@ -41,6 +42,23 @@ use std::rc::Rc;
 pub(in crate::engine) struct VoiceNoteMeta {
     pub(in crate::engine) duration_ms: u32,
     pub(in crate::engine) waveform: Vec<u8>,
+}
+
+/// Compute the bounded jittered sleep before the next automatic chunk PUT retry against an
+/// absolute remaining stall budget. Returns `None` (caller pauses the upload) when the budget is
+/// exhausted or the minimum delay (including a server-mandated `Retry-After`) would reach or
+/// exceed the remaining automatic retry budget.
+pub(in crate::engine) fn chunk_retry_sleep_ms(
+    wait_ms: u64,
+    server_delay_ms: u64,
+    remaining_budget_ms: u64,
+) -> Option<u64> {
+    let min_delay = server_delay_ms.max(RETRY_MIN as u64);
+    if remaining_budget_ms == 0 || min_delay >= remaining_budget_ms {
+        return None;
+    }
+    let base_ms = wait_ms.max(server_delay_ms);
+    Some(jittered_delay_ms(base_ms, min_delay, remaining_budget_ms))
 }
 
 const RESUME_PICK_FILE: &str = "choose the file again to go on";
@@ -393,6 +411,7 @@ impl<V: VaultStore> Engine<V> {
             let mut retried_after_auth = false;
             let upload = loop {
                 let auth_epoch = self.startup.origin_auth_epoch();
+                let sign_out_gen = self.startup.sign_out_gen();
                 let started =
                     session::start_upload_with(&Fetch::client_without_refused_hook(&server), size)
                         .await;
@@ -402,7 +421,7 @@ impl<V: VaultStore> Engine<V> {
                 match started {
                     Ok(upload) => {
                         if signs_in_here {
-                            self.on_origin_auth_proven_async(vgen).await;
+                            self.on_origin_auth_proven_async(vgen, sign_out_gen).await;
                             if !self.is_live(vgen) {
                                 return Err("locked".into());
                             }
@@ -436,7 +455,7 @@ impl<V: VaultStore> Engine<V> {
                     }
                     Err(e) => {
                         if signs_in_here && e.is_server_refusal() {
-                            self.on_origin_auth_proven_async(vgen).await;
+                            self.on_origin_auth_proven_async(vgen, sign_out_gen).await;
                         }
                         return Err(describe(&e));
                     }
@@ -936,7 +955,7 @@ impl<V: VaultStore> Engine<V> {
                             Err(_) => {
                                 // Re-arm without calling `wake()` so polling backoff is preserved.
                                 self.uploads.mark_start_waiting_needed();
-                                self.uploads.record_start_waiting_transient_failure();
+                                self.uploads.record_start_waiting_transient_failure(None);
                                 return false;
                             }
                         }
@@ -949,7 +968,7 @@ impl<V: VaultStore> Engine<V> {
                 Err(_) => {
                     // Transient IDB failure: re-arm without calling `wake()` to keep polling backoff.
                     self.uploads.mark_start_waiting_needed();
-                    self.uploads.record_start_waiting_transient_failure();
+                    self.uploads.record_start_waiting_transient_failure(None);
                     Err(())
                 }
             }
@@ -967,6 +986,10 @@ impl<V: VaultStore> Engine<V> {
                 let engine = Rc::clone(self);
                 spawn_local(async move {
                     if !engine.is_live(vgen) || engine.uploads.waiting_uploads_wait_sign_in() {
+                        return;
+                    }
+                    if monotonic_now_ms() < engine.uploads.start_waiting_retry_after_until_ms() {
+                        engine.uploads.mark_start_waiting_needed();
                         return;
                     }
                     if is_waiting {
@@ -987,6 +1010,10 @@ impl<V: VaultStore> Engine<V> {
             let mut progressed = false;
             for (peer, attempt_id, is_waiting) in candidates {
                 if !self.is_live(vgen) || self.uploads.waiting_uploads_wait_sign_in() {
+                    break;
+                }
+                if monotonic_now_ms() < self.uploads.start_waiting_retry_after_until_ms() {
+                    self.uploads.mark_start_waiting_needed();
                     break;
                 }
                 let ok = if is_waiting {
@@ -1055,7 +1082,7 @@ impl<V: VaultStore> Engine<V> {
                 Err(e) => {
                     if background && self.uploads.has_upload_file(&attempt_id) {
                         self.uploads.mark_start_waiting_needed();
-                        self.uploads.record_start_waiting_transient_failure();
+                        self.uploads.record_start_waiting_transient_failure(None);
                     }
                     return Err(describe(&e));
                 }
@@ -1211,7 +1238,7 @@ impl<V: VaultStore> Engine<V> {
                 Err(e) => {
                     if self.uploads.has_upload_file(&attempt_id) {
                         self.uploads.mark_start_waiting_needed();
-                        self.uploads.record_start_waiting_transient_failure();
+                        self.uploads.record_start_waiting_transient_failure(None);
                     }
                     return Err(describe(&e));
                 }
@@ -1267,7 +1294,7 @@ impl<V: VaultStore> Engine<V> {
                     drop(guard);
                     drop(existing_guard);
                     self.uploads.mark_start_waiting_needed();
-                    self.uploads.record_start_waiting_transient_failure();
+                    self.uploads.record_start_waiting_transient_failure(None);
                     self.kick_pending_deletes(true).await;
                     return Err(msg);
                 }
@@ -1286,7 +1313,7 @@ impl<V: VaultStore> Engine<V> {
                     drop(existing_guard);
                     if should_rearm {
                         self.uploads.mark_start_waiting_needed();
-                        self.uploads.record_start_waiting_transient_failure();
+                        self.uploads.record_start_waiting_transient_failure(None);
                     }
                     return Err(msg);
                 }
@@ -1359,6 +1386,7 @@ impl<V: VaultStore> Engine<V> {
                     return Ok(());
                 }
                 let auth_epoch = self.startup.origin_auth_epoch();
+                let sign_out_gen = self.startup.sign_out_gen();
                 let started = session::start_upload_with(
                     &Fetch::client_without_refused_hook(&server),
                     pending.size,
@@ -1370,7 +1398,7 @@ impl<V: VaultStore> Engine<V> {
                 match started {
                     Ok(upload) => {
                         if signs_in_here {
-                            self.on_origin_auth_proven_async(vgen).await;
+                            self.on_origin_auth_proven_async(vgen, sign_out_gen).await;
                             if !self.is_live(vgen) {
                                 return Err("locked".into());
                             }
@@ -1435,7 +1463,7 @@ impl<V: VaultStore> Engine<V> {
                     }
                     Err(e) => {
                         if signs_in_here && e.is_server_refusal() {
-                            self.on_origin_auth_proven_async(vgen).await;
+                            self.on_origin_auth_proven_async(vgen, sign_out_gen).await;
                         }
                         let msg = describe(&e);
                         if e.is_server_refusal() {
@@ -1479,7 +1507,8 @@ impl<V: VaultStore> Engine<V> {
                             drop(active_guard);
                             if should_rearm {
                                 self.uploads.mark_start_waiting_needed();
-                                self.uploads.record_start_waiting_transient_failure();
+                                self.uploads
+                                    .record_start_waiting_transient_failure(e.retry_after_ms());
                             }
                         }
                         return Err(msg);
@@ -1771,7 +1800,7 @@ impl<V: VaultStore> Engine<V> {
                     drop(active_guard);
                     if should_rearm {
                         self.uploads.mark_start_waiting_needed();
-                        self.uploads.record_start_waiting_transient_failure();
+                        self.uploads.record_start_waiting_transient_failure(None);
                     }
                 }
                 return Err(e);
@@ -1806,7 +1835,7 @@ impl<V: VaultStore> Engine<V> {
                         drop(active_guard);
                         if should_rearm {
                             self.uploads.mark_start_waiting_needed();
-                            self.uploads.record_start_waiting_transient_failure();
+                            self.uploads.record_start_waiting_transient_failure(None);
                         }
                     }
                 }
@@ -2021,7 +2050,8 @@ impl<V: VaultStore> Engine<V> {
             });
             let client = Fetch::reporting_without_refused_hook(&server, progress);
             let mut wait = RETRY_MIN;
-            let mut waited = 0i32;
+            let deadline_ms =
+                monotonic_now_ms().saturating_add(u64::try_from(STALLED).unwrap_or(60_000));
             let mut retried_after_auth = false;
             loop {
                 if !self.is_live(vgen) {
@@ -2031,14 +2061,26 @@ impl<V: VaultStore> Engine<V> {
                 // attempt (both the first PUT after async file read / `PrepareEncrypt` and retries
                 // after backoff sleep) so the worker cannot finish the final chunk while Cancel is
                 // waiting on `peer_flush_lock` (R1).
-                if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
+                if active_guard.is_cancelled() {
                     return Ok(());
                 }
                 let auth_epoch = self.startup.origin_auth_epoch();
-                match upload.put(&client, index, &ciphertext).await {
+                let sign_out_gen = self.startup.sign_out_gen();
+                // Poll cancellation FIRST so an already-cancelled attempt never starts an XHR,
+                // while an in-flight XHR is dropped and aborted immediately on cancel or teardown.
+                let put_res = match select(
+                    Box::pin(active_guard.cancelled()),
+                    Box::pin(upload.put(&client, index, &ciphertext)),
+                )
+                .await
+                {
+                    Either::Left(((), _)) => return Ok(()),
+                    Either::Right((res, _)) => res,
+                };
+                match put_res {
                     Ok(()) => {
                         if signs_in_here {
-                            self.on_origin_auth_proven_async(vgen).await;
+                            self.on_origin_auth_proven_async(vgen, sign_out_gen).await;
                         }
                         break;
                     }
@@ -2066,17 +2108,14 @@ impl<V: VaultStore> Engine<V> {
                         return Ok(());
                     }
                     Err(e) if e.kind() == ErrorKind::SignInRequired && signs_in_here => {
-                        if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
+                        if active_guard.is_cancelled() {
                             return Ok(());
                         }
                         if !retried_after_auth && self.startup.origin_auth_epoch() != auth_epoch {
                             retried_after_auth = true;
                             continue;
                         }
-                        if self.is_live(vgen)
-                            && !active_guard.is_aborted()
-                            && !self.uploads.is_cancelling(&attempt_id)
-                        {
+                        if self.is_live(vgen) && !active_guard.is_cancelled() {
                             self.uploads.mark_paused_for_sign_in(attempt_id, peer);
                             self.uploads.set_waiting_uploads_wait_sign_in(true);
                             self.uploads.mark_start_waiting_needed();
@@ -2092,14 +2131,11 @@ impl<V: VaultStore> Engine<V> {
                         return Err(WAITS_SIGN_IN.into());
                     }
                     Err(e) if e.kind() == ErrorKind::SignInRequired => {
-                        if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
+                        if active_guard.is_cancelled() {
                             return Ok(());
                         }
                         let msg = NOT_SIGNED_IN_HERE.to_string();
-                        if self.is_live(vgen)
-                            && !active_guard.is_aborted()
-                            && !self.uploads.is_cancelling(&attempt_id)
-                        {
+                        if self.is_live(vgen) && !active_guard.is_cancelled() {
                             self.show_upload_view(peer, &pending, UploadState::Paused(msg.clone()));
                         }
                         return Err(msg);
@@ -2113,7 +2149,7 @@ impl<V: VaultStore> Engine<V> {
                             AttemptEvent::RelayPermanentError,
                         );
                         if signs_in_here {
-                            self.on_origin_auth_proven_async(vgen).await;
+                            self.on_origin_auth_proven_async(vgen, sign_out_gen).await;
                         }
                         let msg = describe(&e);
                         if self
@@ -2131,15 +2167,47 @@ impl<V: VaultStore> Engine<V> {
                         return Err(msg);
                     }
                     Err(e) => {
-                        if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
+                        if active_guard.is_cancelled() {
                             return Ok(());
                         }
-                        if waited >= STALLED {
+                        let server_delay = e
+                            .retry_after_ms()
+                            .map_or(0, |ms| ms.min(MAX_RETRY_AFTER_MS));
+                        if let Some(ms) = e.retry_after_ms() {
+                            self.uploads.record_start_waiting_retry_after(ms);
+                        }
+                        let remaining_budget = deadline_ms.saturating_sub(monotonic_now_ms());
+                        let Some(sleep_ms) = chunk_retry_sleep_ms(
+                            u64::try_from(wait).unwrap_or(RETRY_MIN as u64),
+                            server_delay,
+                            remaining_budget,
+                        ) else {
                             let msg = describe(&e);
-                            if self.is_live(vgen)
-                                && !active_guard.is_aborted()
-                                && !self.uploads.is_cancelling(&attempt_id)
-                            {
+                            if self.is_live(vgen) && !active_guard.is_cancelled() {
+                                self.show_upload_view(
+                                    peer,
+                                    &pending,
+                                    UploadState::Paused(msg.clone()),
+                                );
+                            }
+                            return Err(msg);
+                        };
+                        if self.is_live(vgen) && !active_guard.is_cancelled() {
+                            self.show_upload_view(peer, &pending, UploadState::Retrying);
+                        }
+                        let sleep_i32 = i32::try_from(sleep_ms).unwrap_or(RETRY_MAX);
+                        match select(
+                            Box::pin(active_guard.cancelled()),
+                            Box::pin(sleep(sleep_i32)),
+                        )
+                        .await
+                        {
+                            Either::Left(((), _)) => return Ok(()),
+                            Either::Right(((), _)) => {}
+                        }
+                        if monotonic_now_ms() >= deadline_ms {
+                            let msg = describe(&e);
+                            if self.is_live(vgen) && !active_guard.is_cancelled() {
                                 self.show_upload_view(
                                     peer,
                                     &pending,
@@ -2148,14 +2216,6 @@ impl<V: VaultStore> Engine<V> {
                             }
                             return Err(msg);
                         }
-                        if self.is_live(vgen)
-                            && !active_guard.is_aborted()
-                            && !self.uploads.is_cancelling(&attempt_id)
-                        {
-                            self.show_upload_view(peer, &pending, UploadState::Retrying);
-                        }
-                        sleep(wait).await;
-                        waited = waited.saturating_add(wait);
                         wait = (wait * 2).min(RETRY_MAX);
                     }
                 }
@@ -2364,7 +2424,7 @@ impl<V: VaultStore> Engine<V> {
             }
             if rearm_waiting && self.uploads.has_upload_file(&attempt_id) {
                 self.uploads.mark_start_waiting_needed();
-                self.uploads.record_start_waiting_transient_failure();
+                self.uploads.record_start_waiting_transient_failure(None);
             }
         }
         res
@@ -3347,7 +3407,7 @@ impl<V: VaultStore> Engine<V> {
                     }
                     if rearm_waiting && self.uploads.has_upload_file(&aid) {
                         self.uploads.mark_start_waiting_needed();
-                        self.uploads.record_start_waiting_transient_failure();
+                        self.uploads.record_start_waiting_transient_failure(None);
                     }
                 }
                 return Err(msg);

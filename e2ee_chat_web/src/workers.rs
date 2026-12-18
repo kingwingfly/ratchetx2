@@ -21,17 +21,37 @@ use e2ee_chat_preview::{
     },
 };
 use futures_channel::oneshot;
+use futures_util::future::{Either, select};
 use js_sys::{Function, Promise};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{ImageData, MessageEvent};
 
-use crate::util::{EventListener, Timeout, js_error};
+use crate::util::{CancelSignal, EventListener, Timeout, js_error};
 
 /// How long an active head-of-line call or worker start may take, in milliseconds.
 const TIMEOUT: i32 = 60_000;
 /// Call ID reserved for the worker's initial `READY` handshake.
 const READY_ID: u32 = 0;
+
+thread_local! {
+    /// Monotonic sequence number for [`find_latest`] so superseded search jobs queued behind an
+    /// active worker call drop immediately without posting stale work to the search worker.
+    static LATEST_SEARCH_SEQ: Cell<u64> = const { Cell::new(0) };
+}
+
+fn next_search_seq() -> u64 {
+    LATEST_SEARCH_SEQ.with(|seq| {
+        let next = seq.get().wrapping_add(1).max(1);
+        seq.set(next);
+        next
+    })
+}
+
+enum TypedCallError {
+    Superseded,
+    Failed(String),
+}
 /// CSS selector for the build-injected worker script manifest `<meta>` tag.
 const WORKER_MANIFEST_SELECTOR: &str = r#"meta[name="e2ee-worker-manifest"]"#;
 /// Actionable notice surfaced when a worker fails before its initial `READY` handshake while the
@@ -446,32 +466,78 @@ async fn call_typed<'a, C: RpcCall<'a>>(
     start: Option<u32>,
     call: C,
 ) -> Result<(C::Reply, u32), String> {
-    call_typed_with_cleanup(start, call, None).await
+    call_typed_with_cleanup(start, call, None, None, None)
+        .await
+        .map_err(|err| match err {
+            TypedCallError::Superseded => "preview call superseded".to_string(),
+            TypedCallError::Failed(msg) => msg,
+        })
 }
 
 async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
     start: Option<u32>,
     call: C,
     on_abandoned_ok: Option<fn(u32, JsValue)>,
-) -> Result<(C::Reply, u32), String> {
+    should_dispatch: Option<&dyn Fn() -> bool>,
+    cancel: Option<&CancelSignal>,
+) -> Result<(C::Reply, u32), TypedCallError> {
+    let is_superseded = || {
+        cancel.is_some_and(CancelSignal::is_cancelled)
+            || should_dispatch.is_some_and(|check| !check())
+    };
+    if is_superseded() {
+        return Err(TypedCallError::Superseded);
+    }
     let kind = call.worker();
     let running = match start {
         // What it opened went with the worker that opened it.
         Some(start) => RUNNING
             .with(|running| running.borrow().get(&kind).cloned())
             .filter(|running| running.start == start)
-            .ok_or("the preview restarted: open the file again")?,
-        None => running(kind)?,
+            .ok_or_else(|| {
+                TypedCallError::Failed("the preview restarted: open the file again".to_string())
+            })?,
+        None => running(kind).map_err(TypedCallError::Failed)?,
     };
-    let turn = running.queue.acquire().await;
-    if let Some(reason) = running.calls.stopped.borrow().clone() {
-        return Err(reason);
+    let turn = match cancel {
+        Some(sig) => {
+            let cancel_fut = std::pin::pin!(sig.cancelled());
+            let acquire_fut = std::pin::pin!(running.queue.acquire());
+            match select(cancel_fut, acquire_fut).await {
+                Either::Left(_) => return Err(TypedCallError::Superseded),
+                Either::Right((permit, _)) => permit,
+            }
+        }
+        None => running.queue.acquire().await,
+    };
+    if is_superseded() {
+        return Err(TypedCallError::Superseded);
     }
-    JsFuture::from(running.ready.clone())
-        .await
-        .map_err(failure)?;
     if let Some(reason) = running.calls.stopped.borrow().clone() {
-        return Err(reason);
+        return Err(TypedCallError::Failed(reason));
+    }
+    match cancel {
+        Some(sig) => {
+            let cancel_fut = std::pin::pin!(sig.cancelled());
+            let ready_fut = std::pin::pin!(JsFuture::from(running.ready.clone()));
+            match select(cancel_fut, ready_fut).await {
+                Either::Left(_) => return Err(TypedCallError::Superseded),
+                Either::Right((res, _)) => {
+                    res.map_err(|err| TypedCallError::Failed(failure(err)))?;
+                }
+            }
+        }
+        None => {
+            JsFuture::from(running.ready.clone())
+                .await
+                .map_err(|err| TypedCallError::Failed(failure(err)))?;
+        }
+    }
+    if is_superseded() {
+        return Err(TypedCallError::Superseded);
+    }
+    if let Some(reason) = running.calls.stopped.borrow().clone() {
+        return Err(TypedCallError::Failed(reason));
     }
     let still_running = RUNNING.with(|all| {
         all.borrow()
@@ -479,7 +545,9 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
             .is_some_and(|current| Rc::ptr_eq(&current.calls, &running.calls))
     });
     if !still_running {
-        return Err("the preview restarted: open the file again".to_string());
+        return Err(TypedCallError::Failed(
+            "the preview restarted: open the file again".to_string(),
+        ));
     }
     let (id, answer) = running.calls.add();
     let pending_guard = PendingGuard {
@@ -543,9 +611,10 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
     });
     let answer = result_rx
         .await
-        .map_err(|_| "preview call supervisor cancelled".to_string())??
+        .map_err(|_| TypedCallError::Failed("preview call supervisor cancelled".to_string()))?
+        .map_err(TypedCallError::Failed)?
         .take();
-    let reply = C::decode_reply(answer)?;
+    let reply = C::decode_reply(answer).map_err(TypedCallError::Failed)?;
     Ok((reply, running.start))
 }
 
@@ -590,6 +659,7 @@ pub async fn audio_tags(data: &[u8]) -> Result<Option<Tags>, String> {
 /// The matches of `pattern` in `text`, a regular expression unless `regex` says otherwise,
 /// ignoring case unless `case` says otherwise: each one's start and end, in UTF-16 code units,
 /// and whether there are more than these. An invalid pattern says why.
+#[cfg(all(test, target_arch = "wasm32"))]
 pub async fn find(
     text: &str,
     pattern: &str,
@@ -609,6 +679,39 @@ pub async fn find(
     Ok((found.matches, found.more))
 }
 
+/// Like [`find`], but only the newest search request is dispatched when multiple calls queue
+/// behind an in-flight worker search; superseded or cancelled requests immediately drop out of
+/// the queue without retaining snapshots or posting to the worker.
+pub async fn find_latest(
+    text: &str,
+    pattern: &str,
+    case: bool,
+    regex: bool,
+    cancel: &CancelSignal,
+    is_current: impl Fn() -> bool,
+) -> Result<Option<(Vec<(u32, u32)>, bool)>, String> {
+    let my_seq = next_search_seq();
+    let check = || LATEST_SEARCH_SEQ.get() == my_seq && is_current();
+    match call_typed_with_cleanup(
+        None,
+        SearchFindCall {
+            text,
+            pattern,
+            case,
+            regex,
+        },
+        None,
+        Some(&check),
+        Some(cancel),
+    )
+    .await
+    {
+        Ok((found, _)) => Ok(Some((found.matches, found.more))),
+        Err(TypedCallError::Superseded) => Ok(None),
+        Err(TypedCallError::Failed(err)) => Err(err),
+    }
+}
+
 /// A PDF document a worker opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pdf {
@@ -626,8 +729,18 @@ pub async fn open_pdf(data: &[u8]) -> Result<(Pdf, Vec<(f64, f64)>), String> {
             });
         }
     }
-    let (opened, start) =
-        call_typed_with_cleanup(None, PdfOpenCall(data), Some(close_abandoned_pdf)).await?;
+    let (opened, start) = call_typed_with_cleanup(
+        None,
+        PdfOpenCall(data),
+        Some(close_abandoned_pdf),
+        None,
+        None,
+    )
+    .await
+    .map_err(|err| match err {
+        TypedCallError::Superseded => "preview call superseded".to_string(),
+        TypedCallError::Failed(msg) => msg,
+    })?;
     Ok((
         Pdf {
             start,

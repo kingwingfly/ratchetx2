@@ -78,14 +78,18 @@ pub(in crate::engine) enum Waiter<'a> {
 
 impl<V: VaultStore> Engine<V> {
     /// The bytes of the inline file of history entry `index` of the chat with `peer`.
-    pub async fn file(&self, peer: AccountId, index: u64) -> Result<Arc<Vec<u8>>, String> {
+    pub async fn file(
+        &self,
+        peer: AccountId,
+        index: u64,
+    ) -> Result<Arc<Zeroizing<Vec<u8>>>, String> {
         let guard = self.lock_inner().await;
         let inner = guard.as_ref().ok_or("locked")?;
         inner
             .vault
             .file(&peer, index)
             .await
-            .map(Arc::new)
+            .map(|bytes| Arc::new(Zeroizing::new(bytes)))
             .map_err(|e| describe(&e))
     }
 
@@ -557,11 +561,11 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) {
                 return Ok(None);
             }
-            if let Some(mut data) = cached {
+            if let Some(data) = cached {
                 let attachment = Attachment {
                     name: std::mem::take(&mut pointer.name),
                     mime: std::mem::take(&mut pointer.mime),
-                    data: Arc::new(std::mem::take(&mut *data)),
+                    data: Arc::new(data),
                 };
                 return Ok(Some((attachment, false, Some(conv_gen))));
             }
@@ -606,7 +610,7 @@ impl<V: VaultStore> Engine<V> {
         let attachment = Attachment {
             name: std::mem::take(&mut pointer.name),
             mime: std::mem::take(&mut pointer.mime),
-            data: Arc::new(std::mem::take(&mut *data)),
+            data: Arc::new(data),
         };
         Ok(Some((attachment, fetched, Some(fetching.conversation_gen))))
     }

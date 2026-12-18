@@ -36,6 +36,7 @@ use session::protocol::mailbox_v3::WRITE_TOKEN_HASH_LENGTH;
 use session::protocol::mailbox_v3::{LocalMailboxV3, PushV3Request};
 use session::protocol::notify_v3::{self, Notification};
 use session::{ClientState, ErrorKind, PeerCertPin, proto};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
@@ -769,11 +770,12 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Subscribe to `notify.v3` notifications while the user is here, waiting for `notify_key_gen > 0`
-    /// (first `PublishV3` commit), reloading `notify_key` on `NotifyKeyRotated` or 401/close after
-    /// an ambiguous publish, and reconnecting with exponential backoff.
+    /// (first `PublishV3` commit), suspending immediately on sign-out, preserving exponential
+    /// jittered backoff across failed and short-lived sockets, rate-limiting manifest
+    /// reconciliation independently, and maintaining an unstarved away-check timer.
     pub(super) fn listen(self: Rc<Self>, vgen: u64) {
         spawn_local(async move {
-            let mut retry = RESUBSCRIBE_MIN;
+            let mut backoff = WsReconnectPolicy::new();
             loop {
                 if !self.is_live(vgen) {
                     return;
@@ -782,7 +784,7 @@ impl<V: VaultStore> Engine<V> {
                     self.ui.live.set(false);
                     return;
                 }
-                while !self.present() {
+                while !self.present() || self.startup.is_notify_suspended_signed_out() {
                     if !self.is_live(vgen) {
                         return;
                     }
@@ -790,97 +792,182 @@ impl<V: VaultStore> Engine<V> {
                         self.ui.live.set(false);
                         return;
                     }
-                    sleep(AWAY_CHECK).await;
+                    if self.startup.is_notify_suspended_signed_out() {
+                        let resumed = self.startup.wait_notify_resumed();
+                        let _ = select(resumed, Box::pin(sleep(AWAY_CHECK))).await;
+                    } else {
+                        sleep(AWAY_CHECK).await;
+                    }
                 }
                 if !self.is_live(vgen) {
                     return;
                 }
-                let (signs_in_here, notify_ready, subscribed) = {
+                enum ListenAcquire {
+                    Wait,
+                    WaitNotifyKey,
+                    Ready {
+                        signs_in_here: bool,
+                        notify_key_gen: u64,
+                        open_sign_out_gen: u64,
+                        subscribed: Result<Subscription, String>,
+                    },
+                }
+                let acquired = {
                     let mut guard = self.lock_inner().await;
                     if !self.is_live(vgen) {
                         return;
                     }
-                    let Some(inner) = guard.as_mut() else {
+                    if self.ui.update_required.with_untracked(Option::is_some) {
+                        self.ui.live.set(false);
                         return;
-                    };
-                    let signs_in_here = same_server(&inner.server, &origin());
-                    let notify_ready = inner.client.notify_key_gen() > 0;
-                    let subscribed = if notify_ready {
-                        Some(
-                            inner
+                    }
+                    // Revalidate temporary suspension/presence AFTER acquiring `inner` and BEFORE
+                    // opening a WebSocket so sign-out or backgrounding during lock wait never opens
+                    // a socket or terminates the listener task.
+                    if !self.present() || self.startup.is_notify_suspended_signed_out() {
+                        ListenAcquire::Wait
+                    } else {
+                        let Some(inner) = guard.as_mut() else {
+                            return;
+                        };
+                        let notify_key_gen = inner.client.notify_key_gen();
+                        if notify_key_gen == 0 {
+                            ListenAcquire::WaitNotifyKey
+                        } else {
+                            let signs_in_here = same_server(&inner.server, &origin());
+                            let open_sign_out_gen = self.startup.sign_out_gen();
+                            let subscribed = inner
                                 .client
                                 .subscription_for_audience(&inner.audience)
                                 .map_err(|e| describe(&e))
-                                .and_then(|request| Subscription::open(&inner.server, &request)),
-                        )
-                    } else {
-                        None
-                    };
-                    (signs_in_here, notify_ready, subscribed)
+                                .and_then(|request| Subscription::open(&inner.server, &request));
+                            ListenAcquire::Ready {
+                                signs_in_here,
+                                notify_key_gen,
+                                open_sign_out_gen,
+                                subscribed,
+                            }
+                        }
+                    }
                 };
                 if !self.is_live(vgen) {
                     return;
                 }
-                if !notify_ready {
-                    // Wait for the initial `PublishV3` to commit and issue `notify_key_gen >= 1`.
-                    sleep(AWAY_CHECK).await;
-                    continue;
-                }
-                let mut left = false;
-                let mut key_rotated = false;
-                let mut ever_opened = false;
-                match subscribed.expect("notify_ready implies subscribed is Some") {
+                let (signs_in_here, notify_key_gen, open_sign_out_gen, subscribed) = match acquired
+                {
+                    ListenAcquire::Wait => continue,
+                    ListenAcquire::WaitNotifyKey => {
+                        // Wait for the initial `PublishV3` to commit and issue `notify_key_gen >= 1`.
+                        sleep(AWAY_CHECK).await;
+                        continue;
+                    }
+                    ListenAcquire::Ready {
+                        signs_in_here,
+                        notify_key_gen,
+                        open_sign_out_gen,
+                        subscribed,
+                    } => (signs_in_here, notify_key_gen, open_sign_out_gen, subscribed),
+                };
+                let left_flag = Rc::new(Cell::new(false));
+                let mut rotated_target_gen: Option<u64> = None;
+                let mut opened_at: Option<u64> = None;
+                match subscribed {
                     Ok(mut subscription) => {
-                        *self.ws_close.borrow_mut() = Some(subscription.close_handle());
+                        let close_handle = subscription.close_handle();
+                        *self.ws_close.borrow_mut() = Some(close_handle.clone());
                         let _clear_ws = scopeguard::guard((), |()| {
                             *self.ws_close.borrow_mut() = None;
                         });
                         if !self.is_live(vgen) {
                             return;
                         }
+                        if self.ui.update_required.with_untracked(Option::is_some) {
+                            self.ui.live.set(false);
+                            return;
+                        }
+                        if !self.present() || self.startup.is_notify_suspended_signed_out() {
+                            close_handle.close();
+                            backoff.reset_backoff();
+                            continue;
+                        }
+                        // Independent presence/update/sign-out watchdog task: checks `AWAY_CHECK`
+                        // even while `subscription.next()` has continuous frames or `self.notified()`
+                        // is paging through mailbox fetches, closing the socket immediately on away,
+                        // update-required, or sign-out.
+                        let watchdog_cancel = crate::util::CancelSignal::default();
+                        {
+                            let watchdog_engine = self.clone();
+                            let watchdog_stop = watchdog_cancel.clone();
+                            let watchdog_left = Rc::clone(&left_flag);
+                            let watchdog_close = close_handle.clone();
+                            spawn_local(async move {
+                                loop {
+                                    match select(
+                                        Box::pin(watchdog_stop.cancelled()),
+                                        Box::pin(sleep(AWAY_CHECK)),
+                                    )
+                                    .await
+                                    {
+                                        Either::Left(_) => return,
+                                        Either::Right(_) => {}
+                                    }
+                                    if !watchdog_engine.is_live(vgen)
+                                        || watchdog_engine
+                                            .ui
+                                            .update_required
+                                            .with_untracked(Option::is_some)
+                                    {
+                                        watchdog_close.close();
+                                        return;
+                                    }
+                                    if !watchdog_engine.present()
+                                        || watchdog_engine.startup.is_notify_suspended_signed_out()
+                                    {
+                                        watchdog_left.set(true);
+                                        watchdog_close.close();
+                                        return;
+                                    }
+                                }
+                            });
+                        }
+                        let _stop_watchdog = scopeguard::guard(watchdog_cancel, |sig| {
+                            sig.cancel();
+                        });
                         loop {
                             if !self.is_live(vgen) {
                                 return;
                             }
-                            let next =
-                                select(Box::pin(subscription.next()), Box::pin(sleep(AWAY_CHECK)));
-                            match next.await {
+                            if self.ui.update_required.with_untracked(Option::is_some) {
+                                self.ui.live.set(false);
+                                return;
+                            }
+                            match subscription.next().await {
                                 _ if !self.is_live(vgen) => return,
-                                Either::Left((Event::Open, _)) => {
-                                    ever_opened = true;
+                                Event::Open => {
+                                    opened_at = Some(crate::util::monotonic_now_ms());
                                     self.ui.live.set(true);
-                                    retry = RESUBSCRIBE_MIN;
                                     if signs_in_here {
-                                        self.on_origin_auth_proven_async(vgen).await;
+                                        self.on_origin_auth_proven_async(vgen, open_sign_out_gen)
+                                            .await;
                                         if !self.is_live(vgen) {
                                             return;
                                         }
                                     }
                                     self.wake();
                                 }
-                                Either::Left((Event::Notification(notification), _)) => {
-                                    if matches!(
-                                        notification.event,
-                                        Some(notify_v3::Event::NotifyKeyRotated(_))
-                                    ) {
-                                        key_rotated = true;
-                                        break;
+                                Event::Notification(notification) => {
+                                    if let Some(notify_v3::Event::NotifyKeyRotated(reported_gen)) =
+                                        notification.event
+                                    {
+                                        if reported_gen > notify_key_gen {
+                                            rotated_target_gen = Some(reported_gen);
+                                            break;
+                                        }
+                                        continue;
                                     }
-                                    self.notified(notification).await
+                                    self.notified(notification).await;
                                 }
-                                Either::Left((Event::Resync, _)) => self.wake(),
-                                Either::Left((Event::Closed, _)) => break,
-                                Either::Right(_)
-                                    if self.ui.update_required.with_untracked(Option::is_some) =>
-                                {
-                                    self.ui.live.set(false);
-                                    return;
-                                }
-                                Either::Right(_) if !self.present() => {
-                                    left = true;
-                                    break;
-                                }
-                                Either::Right(_) => {}
+                                Event::Closed => break,
                             }
                         }
                     }
@@ -889,6 +976,9 @@ impl<V: VaultStore> Engine<V> {
                         .log(format!("cannot subscribe to notifications: {e}")),
                     Err(_) => return,
                 }
+                // Capture disconnect timestamp immediately BEFORE manifest reconciliation or `/auth`
+                // probes so reconciliation latency never counts toward WebSocket stability.
+                let closed_at = crate::util::monotonic_now_ms();
                 if !self.is_live(vgen) {
                     return;
                 }
@@ -896,9 +986,22 @@ impl<V: VaultStore> Engine<V> {
                 if self.ui.update_required.with_untracked(Option::is_some) {
                     return;
                 }
-                // On 401/immediate close or explicit `NotifyKeyRotated`, reconcile own manifest so
-                // any committed `pending_notify_key` is promoted before opening the new socket.
-                if (key_rotated || !ever_opened) && self.is_live(vgen) {
+                if self.startup.is_notify_suspended_signed_out() {
+                    backoff.reset_backoff();
+                    continue;
+                }
+                if left_flag.get() {
+                    backoff.on_clean_away(opened_at, closed_at);
+                    continue;
+                }
+
+                // Determine whether to rate-limit-reconcile own manifest or probe `/auth`.
+                let mut key_advanced = false;
+                let ever_opened = opened_at.is_some();
+                let should_reconcile =
+                    backoff.should_reconcile(rotated_target_gen.is_some(), !ever_opened, closed_at);
+                if should_reconcile && self.is_live(vgen) {
+                    backoff.record_reconcile_attempt(closed_at);
                     if let Ok(ReconcileOutcome::RotationRequired {
                         server_cert_seq,
                         needs_new_spk_generation,
@@ -915,20 +1018,51 @@ impl<V: VaultStore> Engine<V> {
                     if !self.is_live(vgen) {
                         return;
                     }
-                    retry = RESUBSCRIBE_MIN;
-                    if key_rotated {
+                    let current_key_gen = {
+                        let guard = self.lock_inner().await;
+                        if !self.is_live(vgen) {
+                            return;
+                        }
+                        guard
+                            .as_ref()
+                            .map_or(notify_key_gen, |inner| inner.client.notify_key_gen())
+                    };
+                    key_advanced = current_key_gen > notify_key_gen;
+                }
+
+                if !ever_opened
+                    && signs_in_here
+                    && backoff.should_probe_auth(crate::util::monotonic_now_ms())
+                {
+                    backoff.record_auth_probe(crate::util::monotonic_now_ms());
+                    let probe_auth_epoch = self.startup.origin_auth_epoch();
+                    if matches!(self.check_signed_in().await, Ok(None))
+                        && self.is_live(vgen)
+                        && self
+                            .startup
+                            .suspend_notify_signed_out_if_auth_unchanged(probe_auth_epoch)
+                    {
+                        backoff.reset_backoff();
                         continue;
                     }
+                    if !self.is_live(vgen) {
+                        return;
+                    }
                 }
-                if left {
-                    retry = RESUBSCRIBE_MIN;
-                    continue;
+
+                let sleep_ms = backoff.finish_attempt(opened_at, closed_at, key_advanced);
+                if let Some(delay_ms) = sleep_ms {
+                    let jittered = crate::util::jittered_delay_ms(
+                        delay_ms,
+                        RESUBSCRIBE_MIN as u64,
+                        RESUBSCRIBE_MAX as u64,
+                    );
+                    let delay_i32 = i32::try_from(jittered).unwrap_or(RESUBSCRIBE_MAX);
+                    sleep(delay_i32).await;
+                    if !self.is_live(vgen) {
+                        return;
+                    }
                 }
-                sleep(retry).await;
-                if !self.is_live(vgen) {
-                    return;
-                }
-                retry = (retry * 2).min(RESUBSCRIBE_MAX);
             }
         });
     }
@@ -1115,15 +1249,20 @@ impl<V: VaultStore> Engine<V> {
             return false;
         }
         if self.startup.can_sign_in_here() && self.has_latched_sign_in_wait() {
+            let sign_out_gen = self.startup.sign_out_gen();
             if let Ok(Some(_)) = self.check_signed_in().await {
                 if !self.is_live(vgen) {
                     return false;
                 }
-                self.on_origin_auth_proven_async_no_wake(vgen).await;
-                if !self.is_live(vgen) {
-                    return false;
+                if self
+                    .on_origin_auth_proven_async_no_wake(vgen, sign_out_gen)
+                    .await
+                {
+                    if !self.is_live(vgen) {
+                        return false;
+                    }
+                    active = true;
                 }
-                active = true;
             } else if !self.is_live(vgen) {
                 return false;
             }
@@ -1524,6 +1663,7 @@ impl<V: VaultStore> Engine<V> {
             };
             let (server, signs_in_here, farewell, v3_req) = next;
             let auth_epoch = self.startup.origin_auth_epoch();
+            let farewell_sign_out_gen = self.startup.sign_out_gen();
             let pushed: session::Result<()> = Fetch::client_without_refused_hook(&server)
                 .push_v3(v3_req)
                 .await
@@ -1583,7 +1723,8 @@ impl<V: VaultStore> Engine<V> {
                         && e.is_server_refusal()
                         && e.kind() != ErrorKind::SignInRequired
                     {
-                        self.on_origin_auth_proven_async(vgen).await;
+                        self.on_origin_auth_proven_async(vgen, farewell_sign_out_gen)
+                            .await;
                     }
                     self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
                     return Err(describe(&e));
@@ -1597,7 +1738,7 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(());
             };
             if auth_proven {
-                self.on_origin_auth_proven_locked(vgen, inner);
+                self.on_origin_auth_proven_locked(vgen, farewell_sign_out_gen, inner);
             }
             if let Some(pos) = inner
                 .state
@@ -2014,6 +2155,7 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
             let auth_epoch = self.startup.origin_auth_epoch();
+            let greeting_sign_out_gen = self.startup.sign_out_gen();
             let send_res: session::Result<()> = Fetch::client_without_refused_hook(&server)
                 .send_initial_v3(req)
                 .await
@@ -2048,7 +2190,7 @@ impl<V: VaultStore> Engine<V> {
                             e.is_server_refusal() && e.kind() != ErrorKind::SignInRequired
                         }))
                 {
-                    self.on_origin_auth_proven_locked(vgen, inner);
+                    self.on_origin_auth_proven_locked(vgen, greeting_sign_out_gen, inner);
                 }
                 match send_res {
                     Ok(()) if matches_session => {
@@ -2793,11 +2935,9 @@ impl<V: VaultStore> Engine<V> {
                 }
 
                 for (peer, evicted_count) in peer_evicted_counts {
-                    let label = inner
-                        .contact(&peer)
-                        .map_or_else(|| short(&peer), |c| c.view_with(false, 0).label());
                     self.ui.log(format!(
-                        "{evicted_count} message(s) from {label} could not be decrypted or exceeded the deferred buffer cap"
+                        "{evicted_count} message(s) from {} could not be decrypted or exceeded the deferred buffer cap",
+                        short(&peer)
                     ));
                 }
                 for (peer, outcome) in requeued_outcomes {
@@ -2809,12 +2949,10 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
                 for (peer, skipped) in corrupt_receipt_indices {
-                    let label = inner
-                        .contact(&peer)
-                        .map_or_else(|| short(&peer), |c| c.view_with(false, 0).label());
                     self.ui.log(format!(
-                        "skipped delivery receipt(s) for {} corrupt history entry(ies) in {label}",
-                        skipped.len()
+                        "skipped delivery receipt(s) for {} corrupt history entry(ies) in {}",
+                        skipped.len(),
+                        short(&peer)
                     ));
                 }
                 if let Some(open) = self.ui.open.get_untracked() {
@@ -3622,4 +3760,152 @@ pub(super) fn farewell_push_v3_request(farewell: &Farewell) -> Option<PushV3Requ
             bytes::Bytes::copy_from_slice(&session::Sealed::client_message_id_for(msg));
     }
     Some(req)
+}
+
+/// Minimum open duration (10 seconds) before a WebSocket connection counts as stable and resets
+/// reconnect exponential backoff.
+const WS_STABLE_CONNECTION_MS: u64 = 10_000;
+/// Minimum interval (15 seconds) between manifest reconciliations triggered by failed opens.
+const WS_RECONCILE_MIN_INTERVAL_MS: u64 = 15_000;
+/// Cooldown (5 seconds) between manifest reconciliations triggered by `NotifyKeyRotated`.
+const WS_RECONCILE_ROTATION_COOLDOWN_MS: u64 = 5_000;
+/// Minimum interval (30 seconds) between `/auth` probes after consecutive failed WS upgrades.
+const WS_AUTH_PROBE_MIN_INTERVAL_MS: u64 = 30_000;
+/// Number of consecutive failed opens before probing `/auth` to detect silent session expiry.
+const WS_AUTH_PROBE_AFTER_FAILURES: u32 = 2;
+
+/// Pure reconnect backoff and reconciliation rate-limit policy for [`Engine::listen`].
+#[derive(Debug, Clone)]
+pub(super) struct WsReconnectPolicy {
+    retry_ms: u64,
+    last_reconcile_ms: Option<u64>,
+    last_auth_probe_ms: Option<u64>,
+    consecutive_open_failures: u32,
+}
+
+impl WsReconnectPolicy {
+    pub(super) fn new() -> Self {
+        Self {
+            retry_ms: RESUBSCRIBE_MIN as u64,
+            last_reconcile_ms: None,
+            last_auth_probe_ms: None,
+            consecutive_open_failures: 0,
+        }
+    }
+
+    pub(super) fn reset_backoff(&mut self) {
+        self.retry_ms = RESUBSCRIBE_MIN as u64;
+        self.consecutive_open_failures = 0;
+    }
+
+    pub(super) fn on_clean_away(&mut self, opened_at: Option<u64>, now_ms: u64) {
+        if opened_at.is_some_and(|t| now_ms.saturating_sub(t) >= WS_STABLE_CONNECTION_MS) {
+            self.reset_backoff();
+        }
+    }
+
+    pub(super) fn should_reconcile(
+        &self,
+        strictly_newer_rotation: bool,
+        failed_to_open: bool,
+        now_ms: u64,
+    ) -> bool {
+        if strictly_newer_rotation {
+            return self
+                .last_reconcile_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= WS_RECONCILE_ROTATION_COOLDOWN_MS);
+        }
+        if failed_to_open {
+            return self
+                .last_reconcile_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= WS_RECONCILE_MIN_INTERVAL_MS);
+        }
+        false
+    }
+
+    pub(super) fn record_reconcile_attempt(&mut self, now_ms: u64) {
+        self.last_reconcile_ms = Some(now_ms);
+    }
+
+    pub(super) fn should_probe_auth(&self, now_ms: u64) -> bool {
+        self.consecutive_open_failures.saturating_add(1) >= WS_AUTH_PROBE_AFTER_FAILURES
+            && self
+                .last_auth_probe_ms
+                .is_none_or(|t| now_ms.saturating_sub(t) >= WS_AUTH_PROBE_MIN_INTERVAL_MS)
+    }
+
+    pub(super) fn record_auth_probe(&mut self, now_ms: u64) {
+        self.last_auth_probe_ms = Some(now_ms);
+    }
+
+    /// Update backoff state after a connection ends and return the base delay (ms) to sleep before
+    /// the next attempt, or `None` for an immediate reconnect after confirmed key advancement.
+    pub(super) fn finish_attempt(
+        &mut self,
+        opened_at: Option<u64>,
+        now_ms: u64,
+        key_advanced: bool,
+    ) -> Option<u64> {
+        if key_advanced {
+            self.reset_backoff();
+            return None;
+        }
+        if let Some(opened) = opened_at {
+            self.consecutive_open_failures = 0;
+            if now_ms.saturating_sub(opened) >= WS_STABLE_CONNECTION_MS {
+                self.retry_ms = RESUBSCRIBE_MIN as u64;
+                let delay = self.retry_ms;
+                self.retry_ms = (self.retry_ms.saturating_mul(2)).min(RESUBSCRIBE_MAX as u64);
+                return Some(delay);
+            }
+        } else {
+            self.consecutive_open_failures = self.consecutive_open_failures.saturating_add(1);
+        }
+        let delay = self.retry_ms;
+        self.retry_ms = (self.retry_ms.saturating_mul(2)).min(RESUBSCRIBE_MAX as u64);
+        Some(delay)
+    }
+}
+
+#[cfg(test)]
+mod ws_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn backoff_preserves_growth_across_failed_opens_and_short_lived_sockets() {
+        let mut policy = WsReconnectPolicy::new();
+
+        // Consecutive failed upgrades MUST double from 1s -> 2s -> 4s -> 8s -> 16s -> 32s -> 60s
+        // even when manifest reconciliation runs on the first failure without advancing key_gen.
+        assert!(policy.should_reconcile(false, true, 1_000));
+        policy.record_reconcile_attempt(1_000);
+        assert_eq!(policy.finish_attempt(None, 1_000, false), Some(1_000));
+
+        // Second failure 2s later is rate-limited from re-reconciling and doubles delay to 2s.
+        assert!(!policy.should_reconcile(false, true, 3_000));
+        assert!(policy.should_probe_auth(3_000));
+        policy.record_auth_probe(3_000);
+        assert_eq!(policy.finish_attempt(None, 3_000, false), Some(2_000));
+
+        // Short-lived open (< 10s) MUST NOT reset backoff.
+        assert_eq!(
+            policy.finish_attempt(Some(5_000), 6_500, false),
+            Some(4_000)
+        );
+        assert_eq!(policy.finish_attempt(None, 11_000, false), Some(8_000));
+
+        // After >= 15s, failed-open reconciliation is allowed again.
+        assert!(policy.should_reconcile(false, true, 16_500));
+        // Confirmed key advancement resets backoff and reconnects immediately.
+        assert_eq!(policy.finish_attempt(None, 16_500, true), None);
+        assert_eq!(policy.finish_attempt(None, 17_000, false), Some(1_000));
+
+        // Stable connection (>= 10s open) resets backoff cleanly on disconnect.
+        assert_eq!(policy.finish_attempt(None, 18_000, false), Some(2_000));
+        assert_eq!(policy.finish_attempt(None, 20_000, false), Some(4_000));
+        assert_eq!(
+            policy.finish_attempt(Some(24_000), 40_000, false),
+            Some(1_000)
+        );
+    }
 }

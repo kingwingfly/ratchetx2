@@ -208,7 +208,7 @@ fn pdf_active_window(
 
 /// Every page has a sized slot. A single observer selects the slots that need canvases.
 #[component]
-pub(super) fn PdfView(data: Arc<Vec<u8>>) -> impl IntoView {
+pub(super) fn PdfView(data: Arc<session::protocol::Zeroizing<Vec<u8>>>) -> impl IntoView {
     let container = NodeRef::<html::Div>::new();
     let pdf_handle = StoredValue::new_local(None::<workers::Pdf>);
     let pages = RwSignal::new(Vec::<(usize, f64, f64)>::new());

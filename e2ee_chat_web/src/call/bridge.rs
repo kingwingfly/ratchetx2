@@ -5443,69 +5443,39 @@ export class JsCallController {
 // ---------------------------------------------------------------------------
 // Voice message recorder (shared in the single inline_js snippet so
 // wasm-bindgen emits strictly one inline0.js file for APP_SHELL_ASSETS).
+// Candidate priority order and MIME/extension normalization live in Rust
+// (`crate::voice::VOICE_MIME_CANDIDATES` / `normalize_voice_mime`).
 // ---------------------------------------------------------------------------
 const VOICE_MAX_DURATION_MS = 600000;
 const VOICE_FINALIZE_TIMEOUT_MS = 3000;
 const VOICE_WAVEFORM_BARS = 40;
 const VOICE_TICK_MS = 100;
-const VOICE_MIME_CANDIDATES = [
-  { mime: 'audio/mp4;codecs=mp4a.40.2', ext: 'm4a', cleanMime: 'audio/mp4' },
-  { mime: 'audio/mp4', ext: 'm4a', cleanMime: 'audio/mp4' },
-  { mime: 'audio/webm;codecs=opus', ext: 'weba', cleanMime: 'audio/webm' },
-  { mime: 'audio/webm', ext: 'weba', cleanMime: 'audio/webm' },
-  { mime: 'audio/ogg;codecs=opus', ext: 'ogg', cleanMime: 'audio/ogg' },
-];
 
 let activeVoiceRec = null;
 let voiceRecSeq = 0;
 
-function pickVoiceFormat() {
+function pickVoiceMime(candidates) {
   if (typeof globalThis.MediaRecorder !== 'function') {
+    return null;
+  }
+  const list = Array.isArray(candidates) ? candidates : [];
+  if (list.length === 0) {
     return null;
   }
   const hasIsType = typeof globalThis.MediaRecorder.isTypeSupported === 'function';
   if (!hasIsType) {
-    return VOICE_MIME_CANDIDATES[1];
+    return list[1] || list[0];
   }
-  for (const candidate of VOICE_MIME_CANDIDATES) {
+  for (const mime of list) {
     try {
-      if (globalThis.MediaRecorder.isTypeSupported(candidate.mime)) {
-        return candidate;
+      if (typeof mime === 'string' && globalThis.MediaRecorder.isTypeSupported(mime)) {
+        return mime;
       }
     } catch {
       // Probe next candidate.
     }
   }
   return null;
-}
-
-function resolveVoiceMimeAndExt(actualMime, fallbackFormat) {
-  const raw = typeof actualMime === 'string' ? actualMime.trim() : '';
-  const essence = raw ? raw.split(';')[0].trim().toLowerCase() : '';
-  if (
-    essence === 'audio/mp4' ||
-    essence === 'audio/x-m4a' ||
-    essence === 'audio/aac' ||
-    essence === 'video/mp4'
-  ) {
-    return { cleanMime: 'audio/mp4', ext: 'm4a' };
-  }
-  if (essence === 'audio/webm' || essence === 'video/webm') {
-    return { cleanMime: 'audio/webm', ext: 'weba' };
-  }
-  if (essence === 'audio/ogg' || essence === 'application/ogg') {
-    return { cleanMime: 'audio/ogg', ext: 'ogg' };
-  }
-  if (essence === 'audio/wav' || essence === 'audio/wave' || essence === 'audio/x-wav') {
-    return { cleanMime: 'audio/wav', ext: 'wav' };
-  }
-  if (essence.startsWith('audio/')) {
-    return { cleanMime: essence, ext: fallbackFormat?.ext || 'm4a' };
-  }
-  return {
-    cleanMime: fallbackFormat?.cleanMime || 'audio/mp4',
-    ext: fallbackFormat?.ext || 'm4a',
-  };
 }
 
 function downsampleVoicePeaks(samples, targetBars) {
@@ -5527,15 +5497,6 @@ function downsampleVoicePeaks(samples, targetBars) {
     out[i] = Math.max(0, Math.min(255, peak | 0));
   }
   return out;
-}
-
-function buildVoiceFilename(ext) {
-  const d = new Date();
-  const pad = (n) => String(n).padStart(2, '0');
-  const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(
-    d.getHours(),
-  )}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
-  return `voice-${stamp}.${ext}`;
 }
 
 function voiceMonotonicNow() {
@@ -5575,12 +5536,16 @@ function releaseVoiceResources(rec) {
   }
 }
 
-export function js_voice_is_supported() {
+export function js_voice_is_supported(candidates) {
   const hasMedia =
     typeof navigator !== 'undefined' &&
     Boolean(navigator.mediaDevices) &&
     typeof navigator.mediaDevices.getUserMedia === 'function';
-  return hasMedia && pickVoiceFormat() !== null;
+  return hasMedia && pickVoiceMime(candidates) !== null;
+}
+
+export function js_voice_make_file(blob, filename, mime) {
+  return new File([blob], filename, { type: mime });
 }
 
 export function js_voice_is_recording() {
@@ -5666,6 +5631,7 @@ export function js_voice_cancel_active() {
   rec.cancelled = true;
   rec.paused = false;
   rec.segmentStartedAt = null;
+  rec.finishStop = null;
   if (rec.stopWatchdog !== null) {
     clearTimeout(rec.stopWatchdog);
     rec.stopWatchdog = null;
@@ -5717,11 +5683,14 @@ function finalizeVoiceRecording(rec) {
     rec.paused = wasPaused;
 
     let finished = false;
-    const finish = (timedOut = false) => {
+    const finish = (stopStatus = 'complete') => {
       if (finished || rec.cancelled) {
         return;
       }
       finished = true;
+      rec.finishStop = null;
+      const timedOut = stopStatus === 'timeout';
+      const failedStop = stopStatus === 'stop_error';
       if (rec.stopWatchdog !== null) {
         clearTimeout(rec.stopWatchdog);
         rec.stopWatchdog = null;
@@ -5748,16 +5717,14 @@ function finalizeVoiceRecording(rec) {
           }
         }
       }
-      const resolved = resolveVoiceMimeAndExt(observedMime, rec.format);
-      const mime = resolved.cleanMime;
-      const filename = buildVoiceFilename(resolved.ext);
-      const blob = new Blob(rec.chunks, { type: mime });
+      const fallbackMime = rec.fallbackMime || 'audio/mp4';
+      const blob = new Blob(rec.chunks);
       const waveform = downsampleVoicePeaks(rec.samples, VOICE_WAVEFORM_BARS);
       rec.chunks.length = 0;
       rec.samples.length = 0;
       releaseVoiceResources(rec);
       rec.recorder = null;
-      if ((timedOut || blob.size === 0) && activeVoiceRec === rec) {
+      if ((timedOut || failedStop || blob.size === 0) && activeVoiceRec === rec) {
         activeVoiceRec = null;
       }
       if (blob.size === 0) {
@@ -5767,17 +5734,18 @@ function finalizeVoiceRecording(rec) {
           new Error(
             timedOut
               ? 'Voice recording timed out while finishing.'
-              : 'Recorded voice message was empty.',
+              : failedStop
+                ? 'Voice recorder failed while stopping.'
+                : 'Recorded voice message was empty.',
           ),
         );
         return;
       }
-      const file = new File([blob], filename, { type: mime });
       const done = rec.resolveStop;
       rec.resolveStop = null;
       rec.rejectStop = null;
       if (done) {
-        done({ file, durationMs, waveform, mime });
+        done({ blob, observedMime, fallbackMime, durationMs, waveform, stopStatus });
       }
     };
 
@@ -5787,15 +5755,26 @@ function finalizeVoiceRecording(rec) {
     }
     const recorder = rec.recorder;
     if (!recorder || recorder.state === 'inactive') {
-      finish(false);
+      // Only classify an already-inactive recorder as complete when stop was explicitly
+      // requested and completed cleanly without an unsolicited stop; unsolicited inactivity
+      // must be treated as incomplete so callers force preview rather than auto-sending.
+      finish(
+        rec.stopRequested && rec.stoppedCleanly && !rec.unexpectedStop ? 'complete' : 'stop_error',
+      );
       return;
     }
+    rec.stopRequested = true;
+    rec.finishStop = finish;
     recorder.onstop = () => {
-      finish(false);
+      if (rec.cancelled) {
+        return;
+      }
+      rec.stoppedCleanly = true;
+      finish('complete');
     };
     rec.stopWatchdog = setTimeout(() => {
       rec.stopWatchdog = null;
-      finish(true);
+      finish('timeout');
     }, VOICE_FINALIZE_TIMEOUT_MS);
     try {
       if (recorder.state === 'paused') {
@@ -5818,18 +5797,18 @@ function finalizeVoiceRecording(rec) {
       }
       recorder.stop();
     } catch {
-      finish(false);
+      finish('stop_error');
     }
   });
   return rec.stopPromise;
 }
 
-export async function js_voice_start(onTick, onMaxReached, onError) {
+export async function js_voice_start(candidates, onTick, onMaxReached, onError) {
   // Synchronously unlock the shared AudioContext inside the user tap before `getUserMedia` awaits.
   js_unlock_audio_context();
   js_voice_cancel_active();
-  const format = pickVoiceFormat();
-  if (!format) {
+  const selectedMime = pickVoiceMime(candidates);
+  if (!selectedMime) {
     throw new Error('Voice recording is not supported in this browser.');
   }
   if (
@@ -5841,7 +5820,7 @@ export async function js_voice_start(onTick, onMaxReached, onError) {
   }
   const rec = {
     id: ++voiceRecSeq,
-    format,
+    fallbackMime: selectedMime,
     actualMime: '',
     cancelled: false,
     paused: false,
@@ -5860,6 +5839,10 @@ export async function js_voice_start(onTick, onMaxReached, onError) {
     stopPromise: null,
     resolveStop: null,
     rejectStop: null,
+    finishStop: null,
+    stopRequested: false,
+    unexpectedStop: false,
+    stoppedCleanly: false,
     maxFired: false,
   };
   activeVoiceRec = rec;
@@ -5916,12 +5899,12 @@ export async function js_voice_start(onTick, onMaxReached, onError) {
     let recorder;
     try {
       recorder = new MediaRecorder(stream, {
-        mimeType: format.mime,
+        mimeType: selectedMime,
         audioBitsPerSecond: 32000,
       });
     } catch {
       try {
-        recorder = new MediaRecorder(stream, { mimeType: format.mime });
+        recorder = new MediaRecorder(stream, { mimeType: selectedMime });
       } catch {
         recorder = new MediaRecorder(stream);
       }
@@ -5936,6 +5919,25 @@ export async function js_voice_start(onTick, onMaxReached, onError) {
           rec.actualMime = event.data.type.trim();
         }
         rec.chunks.push(event.data);
+      }
+    };
+    recorder.onstop = () => {
+      if (rec.cancelled) {
+        return;
+      }
+      if (!rec.stopRequested) {
+        rec.unexpectedStop = true;
+        rec.accumulatedMs = computeVoiceElapsedMs(rec);
+        rec.segmentStartedAt = null;
+        if (rec.timer !== null) {
+          clearInterval(rec.timer);
+          rec.timer = null;
+        }
+        return;
+      }
+      rec.stoppedCleanly = true;
+      if (typeof rec.finishStop === 'function') {
+        rec.finishStop('complete');
       }
     };
     recorder.onerror = (event) => {
@@ -5982,6 +5984,16 @@ export async function js_voice_start(onTick, onMaxReached, onError) {
 
     rec.timer = setInterval(() => {
       if (rec.cancelled || activeVoiceRec !== rec || rec.paused || rec.stopPromise) {
+        return;
+      }
+      if (rec.recorder && rec.recorder.state === 'inactive' && !rec.stopRequested) {
+        rec.unexpectedStop = true;
+        rec.accumulatedMs = computeVoiceElapsedMs(rec);
+        rec.segmentStartedAt = null;
+        if (rec.timer !== null) {
+          clearInterval(rec.timer);
+          rec.timer = null;
+        }
         return;
       }
       const elapsedMs = computeVoiceElapsedMs(rec);
@@ -6037,12 +6049,18 @@ extern "C" {
     fn js_stop_all_ringtones();
     fn js_unlock_audio_context();
     fn js_resume_audio_context();
-    pub(crate) fn js_voice_is_supported() -> bool;
+    pub(crate) fn js_voice_is_supported(candidates: &js_sys::Array) -> bool;
+    pub(crate) fn js_voice_make_file(
+        blob: &web_sys::Blob,
+        filename: &str,
+        mime: &str,
+    ) -> web_sys::File;
     pub(crate) fn js_voice_is_recording() -> bool;
     pub(crate) fn js_voice_pause() -> bool;
     pub(crate) fn js_voice_resume() -> bool;
     pub(crate) fn js_voice_is_paused() -> bool;
     pub(crate) fn js_voice_start(
+        candidates: &js_sys::Array,
         on_tick: &Function,
         on_max_reached: &Function,
         on_error: &Function,

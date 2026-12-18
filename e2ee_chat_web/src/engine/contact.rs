@@ -823,7 +823,7 @@ impl Contact {
                 data: (!kept_apart).then(|| Attachment {
                     name: name.clone(),
                     mime: mime.clone(),
-                    data: Arc::new(data),
+                    data: Arc::new(session::protocol::Zeroizing::new(data)),
                 }),
                 name,
                 mime,

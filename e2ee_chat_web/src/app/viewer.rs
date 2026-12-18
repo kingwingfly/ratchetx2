@@ -439,7 +439,7 @@ fn download_whole(
 fn AudioView(
     url: String,
     name: String,
-    #[prop(optional)] data: Option<Arc<Vec<u8>>>,
+    #[prop(optional)] data: Option<Arc<session::protocol::Zeroizing<Vec<u8>>>>,
     /// What to do if it does not play.
     #[prop(optional)]
     on_error: Option<UnsyncCallback<ev::ErrorEvent>>,

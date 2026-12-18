@@ -129,26 +129,34 @@ impl<V: VaultStore> Engine<V> {
             return Err("locked".into());
         }
         match res {
-            Ok((200, body)) => {
-                let cfg = parse_ice_response_json(&body)?;
+            Ok(resp) if resp.status == 200 => {
+                let cfg = parse_ice_response_json(&resp.body)?;
                 enforce_relay_policy(relay_only, &cfg)?;
                 Ok(cfg)
             }
-            Ok((401, _)) => {
+            Ok(resp) if resp.status == 401 => {
                 if same_server(server, &origin()) {
                     self.ask_sign_in();
                 }
                 Err("Sign in to the server to place or answer calls.".to_string())
             }
-            Ok((429, _)) => {
-                Err("Too many call requests. Please wait a moment and try again.".to_string())
+            Ok(resp) if resp.status == 429 => {
+                if let Some(ms) = resp.retry_after_ms.filter(|&ms| ms >= 1_000) {
+                    let secs = ms.div_ceil(1_000);
+                    Err(format!(
+                        "Too many call requests. Please wait {secs} seconds and try again."
+                    ))
+                } else {
+                    Err("Too many call requests. Please wait a moment and try again.".to_string())
+                }
             }
-            Ok((403..=405, _)) => {
+            Ok(resp) if (403..=405).contains(&resp.status) => {
                 let empty = IceConfig::empty();
                 enforce_relay_policy(relay_only, &empty)?;
                 Ok(empty)
             }
-            Ok((status, _)) => {
+            Ok(resp) => {
+                let status = resp.status;
                 if relay_only {
                     Err(format!(
                         "Could not obtain a TURN relay from the server (HTTP {status}). \
@@ -258,6 +266,7 @@ impl<V: VaultStore> Engine<V> {
             (server, signs_in_here, push_req)
         };
 
+        let push_sign_out_gen = self.startup.sign_out_gen();
         let res: session::Result<_> = Fetch::client_without_refused_hook(&server)
             .push_v3(push_req)
             .await
@@ -268,7 +277,8 @@ impl<V: VaultStore> Engine<V> {
         match res {
             Ok(_) => {
                 if signs_in_here {
-                    self.on_origin_auth_proven_async(vgen).await;
+                    self.on_origin_auth_proven_async(vgen, push_sign_out_gen)
+                        .await;
                 }
                 self.clear_approval_backoff(&peer);
                 Ok(())

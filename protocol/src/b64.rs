@@ -7,8 +7,8 @@ use crate::{ErrorKind, Result};
 const STANDARD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const URL_SAFE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn encode_with(alphabet: &[u8; 64], input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+fn encode_with_into(alphabet: &[u8; 64], input: &[u8], out: &mut String) {
+    out.reserve(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b = [
             chunk[0],
@@ -22,6 +22,11 @@ fn encode_with(alphabet: &[u8; 64], input: &[u8]) -> String {
             out.push(char::from(alphabet[index as usize]));
         }
     }
+}
+
+fn encode_with(alphabet: &[u8; 64], input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    encode_with_into(alphabet, input, &mut out);
     out
 }
 
@@ -70,8 +75,14 @@ pub(crate) fn decode_standard(input: &str) -> Result<Vec<u8>> {
 }
 
 /// URL-safe base64 without padding.
+#[cfg(test)]
 pub(crate) fn encode_url(input: &[u8]) -> String {
     encode_with(URL_SAFE, input)
+}
+
+/// Append URL-safe base64 without padding directly into `out` (avoiding intermediate copies).
+pub(crate) fn encode_url_into(input: &[u8], out: &mut String) {
+    encode_with_into(URL_SAFE, input, out);
 }
 
 /// Decode URL-safe base64, with or without padding.

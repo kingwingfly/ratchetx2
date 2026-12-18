@@ -15,15 +15,20 @@ use crate::state::{
     Body, Delivery, Dialog, MessageRow, MessageView, PendingNewChat, SignInFlow,
     SignInSuccessAction, Ui,
 };
-use crate::util::monotonic_now_ms;
+use crate::transport::MAX_RETRY_AFTER_MS;
+use crate::util::{CancelSignal, jittered_delay_ms, monotonic_now_ms};
 use crate::vault::HistoryEntry;
 use futures_channel::oneshot;
-use futures_util::lock::{Mutex, MutexGuard};
+use futures_util::{
+    future::{Either, select},
+    lock::{Mutex, MutexGuard},
+};
 use leptos::prelude::*;
 use pq_identity::AccountId;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque, hash_map};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // 1. UploadRegistry
@@ -34,13 +39,17 @@ pub(super) type PreviewFileKey = (AccountId, u64, [u8; 16], [u8; 32]);
 
 /// Live control handle for one active upload/promotion/verification task, keyed by immutable
 /// client `attempt_id`. Never authoritative over vault state; used solely for single-flight
-/// execution and cooperative cancellation of in-flight network/file I/O.
+/// execution and wakeable cancellation of in-flight network/file I/O.
 struct ActiveAttempt {
     peer: AccountId,
     #[allow(dead_code)]
     conversation_gen: u64,
     relay_id: Option<[u8; 16]>,
-    abort: Rc<Cell<bool>>,
+    /// Authoritative post-commit abort signal (`abort_attempt`, `abort_peer`, `clear_on_teardown`).
+    abort: CancelSignal,
+    /// Ephemeral pre-commit cancel waiters woken by `latch_cancel()` without permanently latching
+    /// an abort so a transiently failed cancel cannot poison a surviving worker (`R8-4`).
+    interrupt_waiters: Rc<RefCell<Vec<oneshot::Sender<()>>>>,
 }
 
 /// Borrowed relay credentials from a staged in-memory allocation (`(relay_id, key, token, expires)`).
@@ -53,12 +62,48 @@ type OutboxIndexWaiters = HashMap<(AccountId, u64), Vec<oneshot::Sender<()>>>;
 pub(super) struct ActiveAttemptGuard {
     registry: Rc<UploadRegistry>,
     attempt_id: [u8; 16],
-    abort: Rc<Cell<bool>>,
+    abort: CancelSignal,
+    interrupt_waiters: Rc<RefCell<Vec<oneshot::Sender<()>>>>,
 }
 
 impl ActiveAttemptGuard {
     pub(super) fn is_aborted(&self) -> bool {
-        self.abort.get()
+        self.abort.is_cancelled()
+    }
+
+    /// Whether this attempt is permanently aborted OR currently has user cancellation latched.
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.abort.is_cancelled() || self.registry.is_cancelling(&self.attempt_id)
+    }
+
+    /// Resolve when this attempt is permanently aborted OR while user cancellation is currently
+    /// latched, allowing upload tasks to drop live XHRs and retry sleeps immediately. Reversible:
+    /// if a pre-commit `latch_cancel()` fails transiently and clears before this future resumes,
+    /// the stale wakeup is ignored so surviving workers are never stranded (`R8-4`).
+    pub(super) async fn cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            let (tx, rx) = oneshot::channel();
+            {
+                let mut waiters = self.interrupt_waiters.borrow_mut();
+                waiters.retain(|sender| !sender.is_canceled());
+                waiters.push(tx);
+            }
+            if self.is_cancelled() {
+                return;
+            }
+            let abort_fut = std::pin::pin!(self.abort.cancelled());
+            match select(abort_fut, rx).await {
+                Either::Left(_) => return,
+                Either::Right(_) => {
+                    if self.is_cancelled() {
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     pub(super) fn set_relay_id(&self, relay_id: [u8; 16]) {
@@ -115,12 +160,18 @@ pub(super) struct UploadRegistry {
     delete_drain_kick_epoch: Cell<u64>,
     /// Consecutive transient-failure passes of the delete drainer (drives exponential backoff).
     delete_drain_failures: Cell<u32>,
-    /// Monotonic ms timestamp before which periodic `sync()` skips kicking the delete drainer.
+    /// Monotonic ms timestamp for local resettable exponential backoff of the delete drainer.
     delete_drain_backoff_until_ms: Cell<u64>,
+    /// Monotonic ms timestamp for server-imposed `Retry-After` on relay deletes; preserved across
+    /// local backoff resets, sibling successes, and immediate/dirty kicks.
+    delete_drain_retry_after_until_ms: Cell<u64>,
     /// Consecutive transient-failure passes of waiting-upload promotion (drives backoff).
     start_waiting_failures: Cell<u32>,
-    /// Monotonic ms timestamp before which periodic `sync()` skips retrying failed promotions.
+    /// Monotonic ms timestamp for local resettable exponential backoff of waiting-upload promotion.
     start_waiting_backoff_until_ms: Cell<u64>,
+    /// Monotonic ms timestamp for server-imposed `Retry-After` on upload allocations/chunks;
+    /// preserved across sibling upload successes and local backoff resets.
+    start_waiting_retry_after_until_ms: Cell<u64>,
     /// Authoritative relay terminal events (`RelayNotFound` / `RelayPermanentError`) whose vault
     /// commit failed transiently; retried before ordinary restore and blocks first dispatch.
     pending_terminations:
@@ -160,7 +211,8 @@ impl UploadRegistry {
         if active.contains_key(&attempt_id) {
             return None;
         }
-        let abort = Rc::new(Cell::new(false));
+        let abort = CancelSignal::default();
+        let interrupt_waiters = Rc::new(RefCell::new(Vec::new()));
         active.insert(
             attempt_id,
             ActiveAttempt {
@@ -168,12 +220,14 @@ impl UploadRegistry {
                 conversation_gen,
                 relay_id,
                 abort: abort.clone(),
+                interrupt_waiters: Rc::clone(&interrupt_waiters),
             },
         );
         Some(ActiveAttemptGuard {
             registry: Rc::clone(self),
             attempt_id,
             abort,
+            interrupt_waiters,
         })
     }
 
@@ -190,14 +244,20 @@ impl UploadRegistry {
 
     pub(super) fn abort_attempt(&self, attempt_id: &[u8; 16]) {
         if let Some(entry) = self.active.borrow().get(attempt_id) {
-            entry.abort.set(true);
+            entry.abort.cancel();
+            for tx in entry.interrupt_waiters.borrow_mut().drain(..) {
+                let _ = tx.send(());
+            }
         }
     }
 
     pub(super) fn abort_peer(&self, peer: &AccountId) {
         for entry in self.active.borrow().values() {
             if entry.peer == *peer {
-                entry.abort.set(true);
+                entry.abort.cancel();
+                for tx in entry.interrupt_waiters.borrow_mut().drain(..) {
+                    let _ = tx.send(());
+                }
             }
         }
     }
@@ -205,7 +265,10 @@ impl UploadRegistry {
     pub(super) fn abort_relay_id(&self, relay_id: &[u8; 16]) {
         for entry in self.active.borrow().values() {
             if entry.relay_id.as_ref() == Some(relay_id) {
-                entry.abort.set(true);
+                entry.abort.cancel();
+                for tx in entry.interrupt_waiters.borrow_mut().drain(..) {
+                    let _ = tx.send(());
+                }
             }
         }
     }
@@ -326,7 +389,20 @@ impl UploadRegistry {
     }
 
     pub(super) fn start_waiting_backoff_until_ms(&self) -> u64 {
-        self.start_waiting_backoff_until_ms.get()
+        self.start_waiting_backoff_until_ms
+            .get()
+            .max(self.start_waiting_retry_after_until_ms.get())
+    }
+
+    pub(super) fn start_waiting_retry_after_until_ms(&self) -> u64 {
+        self.start_waiting_retry_after_until_ms.get()
+    }
+
+    pub(super) fn record_start_waiting_retry_after(&self, retry_after_ms: u64) {
+        let bounded = retry_after_ms.min(MAX_RETRY_AFTER_MS);
+        let target = monotonic_now_ms().saturating_add(bounded);
+        self.start_waiting_retry_after_until_ms
+            .set(self.start_waiting_retry_after_until_ms.get().max(target));
     }
 
     pub(super) fn reset_start_waiting_backoff(&self) {
@@ -334,17 +410,35 @@ impl UploadRegistry {
         self.start_waiting_backoff_until_ms.set(0);
     }
 
-    pub(super) fn record_start_waiting_transient_failure(&self) {
+    pub(super) fn record_start_waiting_transient_failure(&self, retry_after_ms: Option<u64>) {
+        if let Some(ms) = retry_after_ms {
+            self.record_start_waiting_retry_after(ms);
+        }
         let failures = self.start_waiting_failures.get().saturating_add(1).min(5);
         self.start_waiting_failures.set(failures);
-        // 2s, 4s, 8s, 16s, 30s capped exponential backoff.
-        let delay_ms = (2_000u64 << (failures - 1)).min(30_000);
+        // 2s, 4s, 8s, 16s, 30s capped exponential backoff combined with jitter.
+        let local_ms = (2_000u64 << (failures - 1)).min(30_000);
+        let delay_ms = jittered_delay_ms(local_ms, 1_000, MAX_RETRY_AFTER_MS);
+        let target = monotonic_now_ms().saturating_add(delay_ms);
         self.start_waiting_backoff_until_ms
-            .set(monotonic_now_ms().saturating_add(delay_ms));
+            .set(self.start_waiting_backoff_until_ms.get().max(target));
     }
 
     pub(super) fn delete_drain_backoff_until_ms(&self) -> u64 {
-        self.delete_drain_backoff_until_ms.get()
+        self.delete_drain_backoff_until_ms
+            .get()
+            .max(self.delete_drain_retry_after_until_ms.get())
+    }
+
+    pub(super) fn delete_drain_retry_after_until_ms(&self) -> u64 {
+        self.delete_drain_retry_after_until_ms.get()
+    }
+
+    pub(super) fn record_delete_drain_retry_after(&self, retry_after_ms: u64) {
+        let bounded = retry_after_ms.min(MAX_RETRY_AFTER_MS);
+        let target = monotonic_now_ms().saturating_add(bounded);
+        self.delete_drain_retry_after_until_ms
+            .set(self.delete_drain_retry_after_until_ms.get().max(target));
     }
 
     pub(super) fn reset_delete_drain_backoff(&self) {
@@ -352,13 +446,18 @@ impl UploadRegistry {
         self.delete_drain_backoff_until_ms.set(0);
     }
 
-    pub(super) fn record_delete_drain_transient_failure(&self) {
+    pub(super) fn record_delete_drain_transient_failure(&self, retry_after_ms: Option<u64>) {
+        if let Some(ms) = retry_after_ms {
+            self.record_delete_drain_retry_after(ms);
+        }
         let failures = self.delete_drain_failures.get().saturating_add(1).min(5);
         self.delete_drain_failures.set(failures);
-        // 2s, 4s, 8s, 16s, 30s capped exponential backoff.
-        let delay_ms = (2_000u64 << (failures - 1)).min(30_000);
+        // 2s, 4s, 8s, 16s, 30s capped exponential backoff combined with jitter.
+        let local_ms = (2_000u64 << (failures - 1)).min(30_000);
+        let delay_ms = jittered_delay_ms(local_ms, 1_000, MAX_RETRY_AFTER_MS);
+        let target = monotonic_now_ms().saturating_add(delay_ms);
         self.delete_drain_backoff_until_ms
-            .set(monotonic_now_ms().saturating_add(delay_ms));
+            .set(self.delete_drain_backoff_until_ms.get().max(target));
     }
 
     pub(super) fn has_any_pending_terminations(&self) -> bool {
@@ -469,6 +568,17 @@ impl UploadRegistry {
     pub(super) fn latch_cancel(&self, attempt_id: [u8; 16]) {
         let mut map = self.cancelling_attempts.borrow_mut();
         *map.entry(attempt_id).or_insert(0) += 1;
+        drop(map);
+        let waiters = self
+            .active
+            .borrow()
+            .get(&attempt_id)
+            .map(|entry| Rc::clone(&entry.interrupt_waiters));
+        if let Some(waiters) = waiters {
+            for tx in waiters.borrow_mut().drain(..) {
+                let _ = tx.send(());
+            }
+        }
     }
 
     pub(super) fn is_cancelling(&self, attempt_id: &[u8; 16]) -> bool {
@@ -575,7 +685,10 @@ impl UploadRegistry {
 
     pub(super) fn clear_on_teardown(&self) {
         for entry in self.active.borrow().values() {
-            entry.abort.set(true);
+            entry.abort.cancel();
+            for tx in entry.interrupt_waiters.borrow_mut().drain(..) {
+                let _ = tx.send(());
+            }
         }
         self.active.borrow_mut().clear();
         self.upload_files.borrow_mut().clear();
@@ -586,8 +699,10 @@ impl UploadRegistry {
         self.delete_drain_kick_epoch.set(0);
         self.delete_drain_failures.set(0);
         self.delete_drain_backoff_until_ms.set(0);
+        self.delete_drain_retry_after_until_ms.set(0);
         self.start_waiting_failures.set(0);
         self.start_waiting_backoff_until_ms.set(0);
+        self.start_waiting_retry_after_until_ms.set(0);
         self.paused_for_sign_in.borrow_mut().clear();
         self.pending_terminations.borrow_mut().clear();
         self.cancelling_attempts.borrow_mut().clear();
@@ -1354,14 +1469,29 @@ pub(super) struct StartupFlow {
     farewells_wait_sign_in: Cell<bool>,
     /// Whether a clock-skew warning has already been surfaced during the current drift episode.
     clock_skew_warned: Cell<bool>,
-    /// Monotonic epoch bumped whenever same-origin sign-in succeeds or an authenticated same-origin
-    /// RPC proves the session cookie (`R35-P2-9`), preventing stale pre-sign-in `403` responses
-    /// from re-latching sign-in waits or re-opening `Dialog::SignIn`.
+    /// Monotonic epoch bumped ONLY when same-origin authentication is confirmed (never on
+    /// `sign_out()`), so retry-after-auth checks and negative `/auth` probes distinguish confirmed
+    /// sign-in from explicit sign-out.
     origin_auth_epoch: Cell<u64>,
+    /// Monotonic generation bumped ONLY on explicit `sign_out()` and vault teardown, invalidating
+    /// any in-flight positive auth proof started beforehand so delayed responses cannot undo
+    /// sign-out or resume notifications.
+    sign_out_gen: Cell<u64>,
+    /// Monotonic epoch bumped on BOTH confirmed sign-in and explicit sign-out (and synced to
+    /// `transport::set_auth_epoch`) so stale transport 403 refusals from either side never fire.
+    transport_auth_epoch: Cell<u64>,
     /// One-shot waiters notified immediately when `origin_auth_epoch` advances (`R35-P3-2`),
     /// allowing paused-upload batches to launch remaining uploads on the first authenticated
     /// `PushV3` during pre-upload outbox flush.
     auth_probe_waiters: RefCell<Vec<oneshot::Sender<()>>>,
+    /// Whether WebSocket notification subscriptions are suspended after explicit sign-out or a
+    /// confirmed signed-out `/auth` probe until authentication is established again.
+    notify_suspended_signed_out: Cell<bool>,
+    /// One-shot waiters woken immediately when authentication resumes after sign-out suspension.
+    notify_resume_waiters: RefCell<Vec<oneshot::Sender<()>>>,
+    /// Monotonic generation assigned to incoming PWA `launchQueue` invitations so out-of-order
+    /// async `/auth` checks cannot clobber newer launches.
+    launch_gen: Cell<u64>,
 }
 
 impl StartupFlow {
@@ -1424,13 +1554,102 @@ impl StartupFlow {
         self.origin_auth_epoch.get()
     }
 
-    pub(super) fn bump_origin_auth_epoch(&self) -> u64 {
+    pub(super) fn sign_out_gen(&self) -> u64 {
+        self.sign_out_gen.get()
+    }
+
+    pub(super) fn transport_auth_epoch(&self) -> u64 {
+        self.transport_auth_epoch.get()
+    }
+
+    /// Record confirmed same-origin authentication ONLY if no explicit `sign_out()` or teardown
+    /// invalidated `expected_sign_out_gen` while the proving network call was in flight.
+    pub(super) fn bump_origin_auth_epoch_if_current(
+        &self,
+        expected_sign_out_gen: u64,
+    ) -> Option<u64> {
+        if self.sign_out_gen.get() != expected_sign_out_gen {
+            return None;
+        }
         let next = self.origin_auth_epoch.get().wrapping_add(1);
         self.origin_auth_epoch.set(next);
+        let next_transport = self.transport_auth_epoch.get().wrapping_add(1);
+        self.transport_auth_epoch.set(next_transport);
+        crate::transport::set_auth_epoch(next_transport);
+        self.resume_notify_if_suspended();
         for tx in self.auth_probe_waiters.borrow_mut().drain(..) {
             let _ = tx.send(());
         }
+        Some(next)
+    }
+
+    /// Record an explicit sign-out: advance `sign_out_gen` (invalidating all in-flight positive
+    /// auth proofs) and `transport_auth_epoch` (suppressing stale transport 403s) WITHOUT bumping
+    /// `origin_auth_epoch` (so retry-after-auth checks never mistake sign-out for sign-in),
+    /// suspend WebSocket subscriptions, and drop pending auth-proof waiters.
+    pub(super) fn on_signed_out(&self) {
+        self.sign_out_gen
+            .set(self.sign_out_gen.get().wrapping_add(1));
+        let next_transport = self.transport_auth_epoch.get().wrapping_add(1);
+        self.transport_auth_epoch.set(next_transport);
+        crate::transport::set_auth_epoch(next_transport);
+        self.auth_probe_waiters.borrow_mut().clear();
+        self.notify_suspended_signed_out.set(true);
+    }
+
+    pub(super) fn is_notify_suspended_signed_out(&self) -> bool {
+        self.notify_suspended_signed_out.get()
+    }
+
+    /// Suspend WebSocket subscriptions after a negative `/auth` probe (`Ok(None)`) ONLY if no
+    /// confirmed sign-in advanced `origin_auth_epoch` after the probe began.
+    pub(super) fn suspend_notify_signed_out_if_auth_unchanged(
+        &self,
+        expected_origin_auth_epoch: u64,
+    ) -> bool {
+        if self.origin_auth_epoch.get() != expected_origin_auth_epoch {
+            return false;
+        }
+        self.notify_suspended_signed_out.set(true);
+        true
+    }
+
+    pub(super) fn resume_notify_if_suspended(&self) {
+        if self.notify_suspended_signed_out.replace(false) {
+            for tx in self.notify_resume_waiters.borrow_mut().drain(..) {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    pub(super) fn wait_notify_resumed(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        if !self.notify_suspended_signed_out.get() {
+            let _ = tx.send(());
+            return rx;
+        }
+        let mut waiters = self.notify_resume_waiters.borrow_mut();
+        waiters.retain(|sender| !sender.is_canceled());
+        waiters.push(tx);
+        rx
+    }
+
+    pub(super) fn launch_gen(&self) -> u64 {
+        self.launch_gen.get()
+    }
+
+    pub(super) fn next_launch_gen(&self) -> u64 {
+        let next = self.launch_gen.get().wrapping_add(1).max(1);
+        self.launch_gen.set(next);
         next
+    }
+
+    pub(super) fn is_current_launch(&self, lgen: u64) -> bool {
+        self.launch_gen.get() == lgen
+    }
+
+    pub(super) fn has_active_submission(&self) -> bool {
+        self.sign_in_flow.borrow().has_active_submission()
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1451,13 +1670,6 @@ impl StartupFlow {
         self.auth_probe_waiters.borrow().len()
     }
 
-    pub(super) fn on_resume_after_sign_in(&self) {
-        self.sign_in_flow.borrow_mut().reset_declined();
-        self.publish_waits_sign_in.set(false);
-        self.farewells_wait_sign_in.set(false);
-        self.bump_origin_auth_epoch();
-    }
-
     pub(super) fn on_ask_sign_in(&self, current_dialog: Option<&Dialog>) -> Option<Dialog> {
         // R25-P2-3: When a persisted `start_chat` / existing-contact acceptance flush hits
         // `SignInRequired` while `Dialog::NewChat` is still mounted, route directly through
@@ -1466,11 +1678,15 @@ impl StartupFlow {
         if let Some((id, true)) = self.in_flight_start_chat.get()
             && !self.is_submission_cancelled(id)
         {
-            return self.can_sign_in_here.get().then(|| {
-                self.sign_in_flow
-                    .borrow_mut()
-                    .on_chat_created_greeting_needs_sign_in(id)
-            });
+            return self
+                .can_sign_in_here
+                .get()
+                .then(|| {
+                    self.sign_in_flow
+                        .borrow_mut()
+                        .on_chat_created_greeting_needs_sign_in(id)
+                })
+                .flatten();
         }
         self.sign_in_flow.borrow_mut().on_ask_sign_in(
             current_dialog,
@@ -1507,11 +1723,15 @@ impl StartupFlow {
                 return None;
             }
             if greeting_only {
-                return self.can_sign_in_here.get().then(|| {
-                    self.sign_in_flow
-                        .borrow_mut()
-                        .on_chat_created_greeting_needs_sign_in(id)
-                });
+                return self
+                    .can_sign_in_here
+                    .get()
+                    .then(|| {
+                        self.sign_in_flow
+                            .borrow_mut()
+                            .on_chat_created_greeting_needs_sign_in(id)
+                    })
+                    .flatten();
             }
         }
         self.sign_in_flow.borrow_mut().on_ask_sign_in(
@@ -1624,7 +1844,10 @@ impl StartupFlow {
             .end_new_chat_submit(submission_id);
     }
 
-    pub(super) fn on_chat_created_greeting_needs_sign_in(&self, submission_id: u64) -> Dialog {
+    pub(super) fn on_chat_created_greeting_needs_sign_in(
+        &self,
+        submission_id: u64,
+    ) -> Option<Dialog> {
         self.sign_in_flow
             .borrow_mut()
             .on_chat_created_greeting_needs_sign_in(submission_id)
@@ -1650,6 +1873,16 @@ impl StartupFlow {
 
     pub(super) fn complete_sign_in_flow(&self) -> SignInSuccessAction {
         self.sign_in_flow.borrow_mut().on_sign_in_succeeded()
+    }
+
+    pub(super) fn complete_new_chat_submit_succeeded(
+        &self,
+        submission_id: u64,
+        current_dialog: Option<&Dialog>,
+    ) -> Option<Dialog> {
+        self.sign_in_flow
+            .borrow_mut()
+            .on_new_chat_submit_succeeded(submission_id, current_dialog)
     }
 
     pub(super) fn finish_auto_start_chat(
@@ -1690,6 +1923,21 @@ impl StartupFlow {
         )
     }
 
+    pub(super) fn on_launch_invitation(
+        &self,
+        dialog: Dialog,
+        can_sign_in_here: bool,
+        signed_in: Option<bool>,
+        current_dialog: Option<&Dialog>,
+    ) -> Option<Dialog> {
+        self.sign_in_flow.borrow_mut().on_launch_invitation(
+            dialog,
+            can_sign_in_here,
+            signed_in,
+            current_dialog,
+        )
+    }
+
     pub(super) fn set_in_flight_start_chat(&self, submission_id: u64, greeting_only: bool) {
         self.in_flight_start_chat
             .set(Some((submission_id, greeting_only)));
@@ -1710,6 +1958,16 @@ impl StartupFlow {
         self.publish_waits_sign_in.set(false);
         self.farewells_wait_sign_in.set(false);
         self.clock_skew_warned.set(false);
+        self.origin_auth_epoch
+            .set(self.origin_auth_epoch.get().wrapping_add(1));
+        self.sign_out_gen
+            .set(self.sign_out_gen.get().wrapping_add(1));
+        let next_transport = self.transport_auth_epoch.get().wrapping_add(1);
+        self.transport_auth_epoch.set(next_transport);
+        crate::transport::set_auth_epoch(next_transport);
+        self.launch_gen.set(self.launch_gen.get().wrapping_add(1));
+        self.notify_suspended_signed_out.set(false);
+        self.notify_resume_waiters.borrow_mut().clear();
         *self.new_chat_feedback.borrow_mut() = None;
         self.auth_probe_waiters.borrow_mut().clear();
         self.cancel_active_submissions();
@@ -1732,14 +1990,14 @@ pub(super) struct RowSignals {
     place: u64,
     body_discriminant: std::mem::Discriminant<Body>,
     delivery: Option<RwSignal<Delivery>>,
-    remote_body: Option<RwSignal<Body>>,
+    remote_body: Option<RwSignal<Arc<Body>>>,
 }
 
 impl RowSignals {
     fn from_row(row: &MessageRow) -> Self {
         Self {
             place: row.place,
-            body_discriminant: std::mem::discriminant(&row.body),
+            body_discriminant: std::mem::discriminant(&*row.body),
             delivery: row.delivery_signal,
             remote_body: row.remote_body_signal,
         }
@@ -1959,17 +2217,18 @@ impl OpenChatState {
                     {
                         sig.set(view.delivery);
                     }
+                    let body = Arc::new(view.body);
                     if let Some(sig) = existing.remote_body
-                        && sig.with_untracked(|current| *current != view.body)
+                        && sig.with_untracked(|current| **current != *body)
                     {
-                        sig.set(view.body.clone());
+                        sig.set(Arc::clone(&body));
                     }
                     let row = MessageRow {
                         index: view.index,
                         place: view.place,
                         outgoing: view.outgoing,
                         at: view.at,
-                        body: view.body,
+                        body,
                         delivery: view.delivery,
                         delivery_signal: existing.delivery,
                         remote_body_signal: existing.remote_body,
@@ -2063,9 +2322,9 @@ impl OpenChatState {
                         sig.set(view.delivery);
                     }
                     if let Some(sig) = existing.remote_body
-                        && sig.with_untracked(|current| *current != view.body)
+                        && sig.with_untracked(|current| **current != view.body)
                     {
-                        sig.set(view.body);
+                        sig.set(Arc::new(view.body));
                     }
                     None
                 } else {
@@ -2119,14 +2378,15 @@ impl OpenChatState {
                     } else {
                         None
                     };
-                    let remote_body_signal = matches!(view.body, Body::Remote(_))
-                        .then(|| RwSignal::new(view.body.clone()));
+                    let body = Arc::new(view.body);
+                    let remote_body_signal =
+                        matches!(&*body, Body::Remote(_)).then(|| RwSignal::new(Arc::clone(&body)));
                     let row = MessageRow {
                         index: view.index,
                         place: view.place,
                         outgoing: view.outgoing,
                         at: view.at,
-                        body: view.body,
+                        body,
                         delivery: view.delivery,
                         delivery_signal,
                         remote_body_signal,
@@ -2155,9 +2415,9 @@ impl OpenChatState {
                     }
                 }
                 if let Some(sig) = signals.remote_body
-                    && sig.with_untracked(|current| *current != view.body)
+                    && sig.with_untracked(|current| **current != view.body)
                 {
-                    sig.set(view.body);
+                    sig.set(Arc::new(view.body));
                 }
             } else if entry.outgoing
                 && let Some(sig) = signals.delivery

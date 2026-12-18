@@ -59,6 +59,173 @@ pub const PROTOCOL_VERSION: &str = "1";
 /// The Connect error detail type of typed v3 refusals.
 pub const ERROR_DETAIL_TYPE: &str = "handshake.v3.ErrorDetail";
 
+/// RFC 9110 §5.6.2 HTTP token character (`tchar`).
+fn is_http_token_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+            | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+    )
+}
+
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_http_token_byte)
+}
+
+/// Strictly parse a single RFC 9110 §8.3.1 `media-type` header (`type/subtype *( OWS ";" OWS [param] )`),
+/// returning its `type/subtype` essence. Rejects combined multi-value headers (e.g.,
+/// `application/proto; charset=binary, text/html`), unclosed quoted strings, and malformed parameters.
+fn parse_media_type_essence(header: &str) -> Option<&str> {
+    let (raw_essence, rest) = match header.split_once(';') {
+        Some((essence, params)) => (essence, Some(params)),
+        None => (header, None),
+    };
+    let essence = raw_essence.trim();
+    let (media_type, subtype) = essence.split_once('/')?;
+    if !is_http_token(media_type) || !is_http_token(subtype) {
+        return None;
+    }
+    if let Some(params) = rest {
+        let bytes = params.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            if i == bytes.len() {
+                break;
+            }
+            if bytes[i] == b';' {
+                i += 1;
+                continue;
+            }
+            let name_start = i;
+            while i < bytes.len() && is_http_token_byte(bytes[i]) {
+                i += 1;
+            }
+            if i == name_start || i >= bytes.len() || bytes[i] != b'=' {
+                return None;
+            }
+            i += 1; // '='
+            if i >= bytes.len() {
+                return None;
+            }
+            if bytes[i] == b'"' {
+                i += 1; // opening '"'
+                let mut closed = false;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => {
+                            i += 1;
+                            if i >= bytes.len() {
+                                return None;
+                            }
+                            let escaped = bytes[i];
+                            if escaped != b'\t'
+                                && !(0x20..=0x7e).contains(&escaped)
+                                && escaped < 0x80
+                            {
+                                return None;
+                            }
+                            i += 1;
+                        }
+                        b'"' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        b => {
+                            if b != b'\t' && !(0x20..=0x7e).contains(&b) && b < 0x80 {
+                                return None;
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            } else {
+                let val_start = i;
+                while i < bytes.len() && is_http_token_byte(bytes[i]) {
+                    i += 1;
+                }
+                if i == val_start {
+                    return None;
+                }
+            }
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            if i < bytes.len() {
+                if bytes[i] == b';' {
+                    i += 1;
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(essence)
+}
+
+/// Extract the validated MIME type essence (`type/subtype`) from a single HTTP `Content-Type`
+/// header value, or `""` if the header is malformed or combines multiple media types.
+pub fn content_type_essence(header: &str) -> &str {
+    parse_media_type_essence(header).unwrap_or("")
+}
+
+/// Whether `header` carries a single Connect binary protobuf response media type (`application/proto`).
+pub fn is_proto_content_type(header: &str) -> bool {
+    content_type_essence(header).eq_ignore_ascii_case(CONTENT_TYPE)
+}
+
+/// Whether `header` carries a single Connect JSON error response media type (`application/json`).
+pub fn is_json_content_type(header: &str) -> bool {
+    content_type_essence(header).eq_ignore_ascii_case(ERROR_CONTENT_TYPE)
+}
+
+/// Whether an HTTP transport inspected a response header (distinguishing an observed missing header
+/// from an in-process test transport that does not supply HTTP headers).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ObservedHeader {
+    /// Transport does not supply HTTP headers (e.g. an in-process test mock).
+    #[default]
+    Unavailable,
+    /// Transport inspected HTTP response headers and observed this value (`None` if absent).
+    Observed(Option<String>),
+}
+
+/// Raw HTTP response returned by [`LocalPost::post_with_meta`].
+///
+/// [`Debug`](fmt::Debug) redacts the raw `body` bytes (printing only `body_len`) so responses
+/// carrying secret tokens (such as `StartUploadResponse::upload_token`) are never formatted in logs.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct PostResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// Response payload bytes.
+    pub body: Vec<u8>,
+    /// Observed `Content-Type` header value, if supplied by the transport.
+    pub content_type: ObservedHeader,
+    /// Bounded retry delay in milliseconds parsed from HTTP `Retry-After`, if present.
+    pub retry_after_ms: Option<u64>,
+    /// Opaque per-call tag echoed back to [`LocalPost::on_connect_error`] (e.g. auth epoch).
+    pub transport_tag: u64,
+}
+
+impl fmt::Debug for PostResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostResponse")
+            .field("status", &self.status)
+            .field("body_len", &self.body.len())
+            .field("content_type", &self.content_type)
+            .field("retry_after_ms", &self.retry_after_ms)
+            .field("transport_tag", &self.transport_tag)
+            .finish()
+    }
+}
+
 /// A Connect RPC procedure mapping a typed enum variant to its HTTP path.
 trait ConnectProcedure: Copy {
     fn path(self) -> &'static str;
@@ -239,8 +406,7 @@ impl fmt::Debug for Response {
 /// Validate the Connect request `Content-Type` header (`application/proto`), returning a
 /// `415 Unsupported Media Type` error response before buffering the body if it does not match.
 pub fn check_content_type(content_type: Option<&str>) -> Option<Response> {
-    let essence = content_type.and_then(|content_type| content_type.split(';').next());
-    if !essence.is_some_and(|essence| essence.trim().eq_ignore_ascii_case(CONTENT_TYPE)) {
+    if !content_type.is_some_and(is_proto_content_type) {
         return Some(Response {
             status: 415,
             content_type: ERROR_CONTENT_TYPE,
@@ -408,7 +574,7 @@ fn error_body(code: Code, message: &str, reason: Option<ErrorReason>) -> Vec<u8>
 }
 
 /// Posts calls: the HTTP client a [`ConnectClient`] runs on.
-#[trait_variant::make(Post: Send)]
+#[allow(async_fn_in_trait)]
 pub trait LocalPost {
     /// `POST` `body` to `path`, appended to the server's address, with the headers
     /// `Content-Type: application/proto` and `Connect-Protocol-Version: 1`. Returns the
@@ -416,6 +582,74 @@ pub trait LocalPost {
     ///
     /// Fail with [`ErrorKind::Connect`] if the server cannot be reached.
     async fn post(&self, path: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>)>;
+
+    /// `POST` `body` to `path` and return full response metadata (`Content-Type`, bounded
+    /// `Retry-After`, and per-call `transport_tag`). Defaults to [`Self::post`] with unavailable
+    /// header metadata for in-process transports.
+    async fn post_with_meta(&self, path: &str, body: Vec<u8>) -> Result<PostResponse> {
+        let (status, body) = self.post(path, body).await?;
+        Ok(PostResponse {
+            status,
+            body,
+            content_type: ObservedHeader::Unavailable,
+            retry_after_ms: None,
+            transport_tag: 0,
+        })
+    }
+
+    /// Invoked once when [`ConnectClient`] decodes an authoritative Connect JSON error response
+    /// (with `error.is_connect_error() == true`), allowing transports to drive side effects such
+    /// as sign-in prompts from the single validated decoder rather than re-parsing error bodies.
+    fn on_connect_error(&self, _error: &Error, _transport_tag: u64) {}
+}
+
+/// Thread-safe (`Send`) variant of [`LocalPost`].
+pub trait Post: Send {
+    /// `POST` `body` to `path`, appended to the server's address, with the headers
+    /// `Content-Type: application/proto` and `Connect-Protocol-Version: 1`. Returns the
+    /// response's status and body.
+    fn post(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+    ) -> impl core::future::Future<Output = Result<(u16, Vec<u8>)>> + Send;
+
+    /// `POST` `body` to `path` and return full response metadata (`Content-Type`, bounded
+    /// `Retry-After`, and per-call `transport_tag`).
+    fn post_with_meta(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+    ) -> impl core::future::Future<Output = Result<PostResponse>> + Send {
+        let fut = self.post(path, body);
+        async move {
+            let (status, body) = fut.await?;
+            Ok(PostResponse {
+                status,
+                body,
+                content_type: ObservedHeader::Unavailable,
+                retry_after_ms: None,
+                transport_tag: 0,
+            })
+        }
+    }
+
+    /// Invoked once when [`ConnectClient`] decodes an authoritative Connect JSON error response.
+    fn on_connect_error(&self, _error: &Error, _transport_tag: u64) {}
+}
+
+impl<T: Post> LocalPost for T {
+    async fn post(&self, path: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>)> {
+        <Self as Post>::post(self, path, body).await
+    }
+
+    async fn post_with_meta(&self, path: &str, body: Vec<u8>) -> Result<PostResponse> {
+        <Self as Post>::post_with_meta(self, path, body).await
+    }
+
+    fn on_connect_error(&self, error: &Error, transport_tag: u64) {
+        <Self as Post>::on_connect_error(self, error, transport_tag);
+    }
 }
 
 /// A handshake, mailbox and attachment client over Connect, on the HTTP client `P`.
@@ -519,32 +753,67 @@ impl<P: LocalPost> ConnectClient<P> {
     ) -> Result<T> {
         let encoded = request.encode_to_vec();
         drop(request);
-        let (status, body) = self.0.post(procedure.path(), encoded).await.map_err(|e| {
-            if e.kind() == ErrorKind::Connect {
-                e
-            } else {
-                Error::ambiguous_response(ErrorKind::InvalidResponse, e)
-            }
-        })?;
+        let PostResponse {
+            status,
+            body,
+            content_type,
+            retry_after_ms,
+            transport_tag,
+        } = self
+            .0
+            .post_with_meta(procedure.path(), encoded)
+            .await
+            .map_err(|e| {
+                if e.kind() == ErrorKind::Connect {
+                    e
+                } else {
+                    let retry = e.retry_after_ms();
+                    Error::ambiguous_response(ErrorKind::InvalidResponse, e)
+                        .with_retry_after_ms(retry)
+                }
+            })?;
+        // Establish zeroizing ownership immediately for secret-bearing RPC responses (such as
+        // `StartUploadResponse::upload_token`) BEFORE status, MIME, or error checks so rejected
+        // or malformed responses are wiped on every exit path.
+        let body = if secret_response {
+            crate::zeroizing_bytes(body)
+        } else {
+            Bytes::from(body)
+        };
         if status == 200 {
-            let buf = if secret_response {
-                crate::zeroizing_bytes(body)
-            } else {
-                Bytes::from(body)
-            };
-            let decoded = T::decode(buf)
+            if let ObservedHeader::Observed(ref header) = content_type
+                && !header.as_deref().is_some_and(is_proto_content_type)
+            {
+                return Err(Error::ambiguous_response(
+                    ErrorKind::InvalidResponse,
+                    format!(
+                        "unexpected Connect response content-type {:?}",
+                        header.as_deref().unwrap_or("")
+                    ),
+                ));
+            }
+            let decoded = T::decode(body)
                 .map_err(|e| Error::ambiguous_response(ErrorKind::InvalidResponse, e))?;
             validate(&decoded)?;
             return Ok(decoded);
         }
-        if let Ok(error) = serde_json::from_slice::<CallError>(&body) {
+        let allows_connect_json = match &content_type {
+            ObservedHeader::Unavailable => true,
+            ObservedHeader::Observed(header) => header.as_deref().is_some_and(is_json_content_type),
+        };
+        if allows_connect_json && let Ok(error) = serde_json::from_slice::<CallError>(&body) {
             return match error.resolve(status) {
-                Ok(kind) => Err(Error::new(kind, error)),
-                Err(ambiguous) => Err(ambiguous),
+                Ok(kind) => {
+                    let err = Error::new(kind, error).with_retry_after_ms(retry_after_ms);
+                    self.0.on_connect_error(&err, transport_tag);
+                    Err(err)
+                }
+                Err(ambiguous) => Err(ambiguous.with_retry_after_ms(retry_after_ms)),
             };
         }
-        // A proxy can generate 403 or 409 without a Connect JSON body. Only decoded Connect
-        // JSON error bodies produce SignInRequired or WriteTokenRejected.
+        // A proxy can generate 403 or 409 without a valid Connect JSON error body. Only decoded
+        // Connect JSON error bodies (with `application/json` when headers are observed) produce
+        // SignInRequired or WriteTokenRejected.
         let code = match Code::from_status(status) {
             Code::PermissionDenied => Code::Unknown,
             code => code,
@@ -556,7 +825,8 @@ impl<P: LocalPost> ConnectClient<P> {
                 message: format!("HTTP status {status}"),
                 details: Vec::new(),
             },
-        ))
+        )
+        .with_retry_after_ms(retry_after_ms))
     }
 }
 
@@ -2275,5 +2545,208 @@ mod test {
             .await;
             assert_eq!(response.status, 429, "{procedure:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn connect_client_validates_content_type_retry_after_and_error_hook() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct MetaTransport {
+            response: PostResponse,
+            hook_calls: Arc<AtomicUsize>,
+            last_tag: Arc<std::sync::atomic::AtomicU64>,
+        }
+
+        impl LocalPost for MetaTransport {
+            async fn post(&self, _path: &str, _body: Vec<u8>) -> Result<(u16, Vec<u8>)> {
+                Ok((self.response.status, self.response.body.clone()))
+            }
+
+            async fn post_with_meta(&self, _path: &str, _body: Vec<u8>) -> Result<PostResponse> {
+                Ok(self.response.clone())
+            }
+
+            fn on_connect_error(&self, error: &Error, transport_tag: u64) {
+                assert!(error.is_connect_error());
+                self.hook_calls.fetch_add(1, Ordering::SeqCst);
+                self.last_tag.store(transport_tag, Ordering::SeqCst);
+            }
+        }
+
+        // 1. Empty HTTP 200 with wrong or missing Content-Type MUST NOT succeed PutChunkResponse.
+        for bad_ct in [
+            None,
+            Some("text/html; charset=utf-8".to_string()),
+            Some("application/json".to_string()),
+            Some("text/plain".to_string()),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let transport = MetaTransport {
+                response: PostResponse {
+                    status: 200,
+                    body: Vec::new(),
+                    content_type: ObservedHeader::Observed(bad_ct.clone()),
+                    retry_after_ms: None,
+                    transport_tag: 1,
+                },
+                hook_calls: calls.clone(),
+                last_tag: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            };
+            let err = ConnectClient::new(transport)
+                .put_chunk(PutChunkRequest::default())
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidResponse, "ct={bad_ct:?}");
+            assert!(
+                !err.is_server_refusal(),
+                "must remain ambiguous: {bad_ct:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 2. Empty HTTP 200 with `application/proto` (including parameters/case) succeeds.
+        for good_ct in ["application/proto", "Application/Proto; charset=binary"] {
+            let transport = MetaTransport {
+                response: PostResponse {
+                    status: 200,
+                    body: Vec::new(),
+                    content_type: ObservedHeader::Observed(Some(good_ct.to_string())),
+                    retry_after_ms: None,
+                    transport_tag: 2,
+                },
+                hook_calls: Arc::new(AtomicUsize::new(0)),
+                last_tag: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            };
+            ConnectClient::new(transport)
+                .put_chunk(PutChunkRequest::default())
+                .await
+                .expect("valid application/proto response");
+        }
+
+        // 3. HTTP 403 with `{"code":"permission_denied","details":null}` fails CallError decode
+        //    and MUST NOT produce SignInRequired or fire `on_connect_error`.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let transport = MetaTransport {
+            response: PostResponse {
+                status: 403,
+                body: br#"{"code":"permission_denied","details":null}"#.to_vec(),
+                content_type: ObservedHeader::Observed(Some("application/json".to_string())),
+                retry_after_ms: Some(15_000),
+                transport_tag: 7,
+            },
+            hook_calls: calls.clone(),
+            last_tag: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let err = ConnectClient::new(transport)
+            .put_chunk(PutChunkRequest::default())
+            .await
+            .unwrap_err();
+        assert_ne!(err.kind(), ErrorKind::SignInRequired);
+        assert!(!err.is_connect_error());
+        assert_eq!(err.retry_after_ms(), Some(15_000));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 4. HTTP 403 with non-JSON media type (e.g. proxy text/plain) ignores body JSON and does
+        //    not produce SignInRequired or fire `on_connect_error`.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let transport = MetaTransport {
+            response: PostResponse {
+                status: 403,
+                body: br#"{"code":"permission_denied","message":"sign in"}"#.to_vec(),
+                content_type: ObservedHeader::Observed(Some("text/plain".to_string())),
+                retry_after_ms: None,
+                transport_tag: 8,
+            },
+            hook_calls: calls.clone(),
+            last_tag: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let err = ConnectClient::new(transport)
+            .put_chunk(PutChunkRequest::default())
+            .await
+            .unwrap_err();
+        assert_ne!(err.kind(), ErrorKind::SignInRequired);
+        assert!(!err.is_connect_error());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 5. Valid Connect 403 `permission_denied` JSON with `application/json` produces
+        //    `SignInRequired`, fires `on_connect_error` with `transport_tag`, and preserves Retry-After.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let last_tag = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let transport = MetaTransport {
+            response: PostResponse {
+                status: 403,
+                body: br#"{"code":"permission_denied","message":"sign in"}"#.to_vec(),
+                content_type: ObservedHeader::Observed(Some(
+                    "application/json; charset=utf-8".to_string(),
+                )),
+                retry_after_ms: Some(60_000),
+                transport_tag: 42,
+            },
+            hook_calls: calls.clone(),
+            last_tag: last_tag.clone(),
+        };
+        let err = ConnectClient::new(transport)
+            .put_chunk(PutChunkRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::SignInRequired);
+        assert!(err.is_connect_error());
+        assert_eq!(err.retry_after_ms(), Some(60_000));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(last_tag.load(Ordering::SeqCst), 42);
+
+        // 6. Connect 401 `unauthenticated` stays `InvalidSignature`, distinct from `SignInRequired`.
+        let transport = MetaTransport {
+            response: PostResponse {
+                status: 401,
+                body: br#"{"code":"unauthenticated","message":"bad sig"}"#.to_vec(),
+                content_type: ObservedHeader::Observed(Some("application/json".to_string())),
+                retry_after_ms: None,
+                transport_tag: 99,
+            },
+            hook_calls: Arc::new(AtomicUsize::new(0)),
+            last_tag: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let err = ConnectClient::new(transport)
+            .put_chunk(PutChunkRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidSignature);
+        assert!(err.is_connect_error());
+
+        // 7. Combined or malformed Content-Type headers are rejected strictly, while valid quoted
+        //    RFC 9110 parameters are accepted.
+        for bad_ct in [
+            "application/proto; charset=binary, text/html",
+            "application/proto, text/html",
+            "application/proto; foo=bar baz",
+            "application/proto; foo=\"unclosed",
+            "application/proto; =missing",
+        ] {
+            assert!(!is_proto_content_type(bad_ct), "should reject {bad_ct:?}");
+        }
+        assert!(!is_json_content_type(
+            "application/json; charset=utf-8, text/html"
+        ));
+        assert!(is_proto_content_type(
+            "application/proto; charset=\"binary\"; note=\"a, b\""
+        ));
+        assert!(is_json_content_type("application/json; charset=\"utf-8\""));
+
+        // 8. `PostResponse` Debug redacts raw response body bytes.
+        let secret_resp = PostResponse {
+            status: 200,
+            body: b"SECRET_UPLOAD_TOKEN_12345".to_vec(),
+            content_type: ObservedHeader::Observed(Some("application/proto".into())),
+            retry_after_ms: Some(1_000),
+            transport_tag: 7,
+        };
+        let debug_str = format!("{secret_resp:?}");
+        assert!(debug_str.contains("body_len: 25"));
+        assert!(!debug_str.contains("SECRET_UPLOAD_TOKEN_12345"));
+        assert!(!debug_str.contains("83, 69, 67"));
     }
 }

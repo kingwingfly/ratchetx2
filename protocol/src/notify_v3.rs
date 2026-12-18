@@ -123,13 +123,14 @@ impl SubscribeRequest {
             timestamp,
             &nonce,
         )?;
+        let tag = Zeroizing::new(mac(notify_key, &input));
         Ok(Self {
             account_id: Bytes::copy_from_slice(account_id.as_bytes()),
             notify_key_gen,
             timestamp,
             audience: audience.as_str().to_owned(),
             nonce: Bytes::copy_from_slice(&nonce),
-            mac: Bytes::copy_from_slice(&mac(notify_key, &input)),
+            mac: crate::zeroizing_bytes(tag.to_vec()),
         })
     }
 
@@ -183,12 +184,30 @@ impl SubscribeRequest {
     }
 
     /// The `Sec-WebSocket-Protocol` value carrying this subscription:
+    /// [`SUBSCRIBE_PROTOCOL_PREFIX`] followed by the unpadded base64url encoding, wrapped in a
+    /// [`Zeroizing`] buffer with all intermediate protobuf buffers wiped before returning.
+    pub fn to_header_value_zeroizing(&self) -> Zeroizing<String> {
+        let mut encoded = Zeroizing::new(Vec::with_capacity(self.encoded_len()));
+        // `encode` into a `Vec<u8>` is infallible.
+        let _ = self.encode(&mut *encoded);
+        let mut out = Zeroizing::new(String::with_capacity(
+            SUBSCRIBE_PROTOCOL_PREFIX.len() + encoded.len().div_ceil(3) * 4,
+        ));
+        out.push_str(SUBSCRIBE_PROTOCOL_PREFIX);
+        b64::encode_url_into(&encoded, &mut out);
+        out
+    }
+
+    /// The `Sec-WebSocket-Protocol` value carrying this subscription:
     /// [`SUBSCRIBE_PROTOCOL_PREFIX`] followed by the unpadded base64url encoding.
     pub fn to_header_value(&self) -> String {
-        format!(
-            "{SUBSCRIBE_PROTOCOL_PREFIX}{}",
-            b64::encode_url(&self.encode_to_vec())
-        )
+        let mut encoded = Zeroizing::new(Vec::with_capacity(self.encoded_len()));
+        let _ = self.encode(&mut *encoded);
+        let mut out =
+            String::with_capacity(SUBSCRIBE_PROTOCOL_PREFIX.len() + encoded.len().div_ceil(3) * 4);
+        out.push_str(SUBSCRIBE_PROTOCOL_PREFIX);
+        b64::encode_url_into(&encoded, &mut out);
+        out
     }
 
     /// Parses a `Sec-WebSocket-Protocol` value from [`to_header_value`](Self::to_header_value),
@@ -463,6 +482,8 @@ mod tests {
         let account = AccountId::from_bytes([0x33; 32]);
         let request = SubscribeRequest::sign(&KEY, 1, &account, &audience(), NOW).unwrap();
         let header = request.to_header_value();
+        let zeroizing_header = request.to_header_value_zeroizing();
+        assert_eq!(*zeroizing_header, header);
         assert!(header.starts_with(SUBSCRIBE_PROTOCOL_PREFIX));
         assert!(header.len() <= 260, "{}", header.len());
         assert!(

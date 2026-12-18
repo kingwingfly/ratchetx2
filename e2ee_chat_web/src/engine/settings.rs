@@ -376,6 +376,7 @@ impl<V: VaultStore> Engine<V> {
         // Phase 5: Transmit `PublishV3(compromise_revoke)` outside `self.inner` (with one-shot
         // retry if same-origin auth epoch advanced while the request was in flight).
         let mut publish_auth_epoch = self.startup.origin_auth_epoch();
+        let mut publish_sign_out_gen = self.startup.sign_out_gen();
         let mut retried_after_auth = false;
         let publish_res = loop {
             let res = session::transmit_publish_v3_with(
@@ -395,6 +396,7 @@ impl<V: VaultStore> Engine<V> {
             {
                 retried_after_auth = true;
                 publish_auth_epoch = self.startup.origin_auth_epoch();
+                publish_sign_out_gen = self.startup.sign_out_gen();
                 continue;
             }
             break res;
@@ -413,7 +415,7 @@ impl<V: VaultStore> Engine<V> {
                     .as_ref()
                     .is_err_and(|e| e.is_server_refusal() && e.kind() != ErrorKind::SignInRequired))
         {
-            self.on_origin_auth_proven_locked(vgen, inner);
+            self.on_origin_auth_proven_locked(vgen, publish_sign_out_gen, inner);
         }
 
         match publish_res {

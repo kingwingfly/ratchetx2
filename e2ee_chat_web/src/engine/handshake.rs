@@ -1662,6 +1662,7 @@ impl<V: VaultStore> Engine<V> {
         };
 
         let mut publish_auth_epoch = self.startup.origin_auth_epoch();
+        let mut publish_sign_out_gen = self.startup.sign_out_gen();
         let mut retried_after_auth = false;
         let publish_res = loop {
             let res = session::transmit_publish_v3_with(
@@ -1681,6 +1682,7 @@ impl<V: VaultStore> Engine<V> {
             {
                 retried_after_auth = true;
                 publish_auth_epoch = self.startup.origin_auth_epoch();
+                publish_sign_out_gen = self.startup.sign_out_gen();
                 continue;
             }
             break res;
@@ -1700,7 +1702,7 @@ impl<V: VaultStore> Engine<V> {
                         e.is_server_refusal() && e.kind() != ErrorKind::SignInRequired
                     }))
             {
-                self.on_origin_auth_proven_locked(vgen, inner);
+                self.on_origin_auth_proven_locked(vgen, publish_sign_out_gen, inner);
             }
 
             match publish_res {
@@ -1819,6 +1821,7 @@ impl<V: VaultStore> Engine<V> {
         };
 
         let refill_auth_epoch = self.startup.origin_auth_epoch();
+        let mut refill_sign_out_gen = self.startup.sign_out_gen();
         let mut refill_res = session::transmit_refill_v3_with(
             &Fetch::client_without_refused_hook(&server),
             &request,
@@ -1870,6 +1873,7 @@ impl<V: VaultStore> Engine<V> {
                     if !self.is_live(vgen) {
                         return Ok(RefillLockedOutcome::Done);
                     }
+                    refill_sign_out_gen = self.startup.sign_out_gen();
                     refill_res = session::transmit_refill_v3_with(
                         &Fetch::client_without_refused_hook(&server),
                         &request,
@@ -1911,7 +1915,7 @@ impl<V: VaultStore> Engine<V> {
                     .as_ref()
                     .is_err_and(|e| e.is_server_refusal() && e.kind() != ErrorKind::SignInRequired))
         {
-            self.on_origin_auth_proven_locked(vgen, inner);
+            self.on_origin_auth_proven_locked(vgen, refill_sign_out_gen, inner);
         }
 
         match refill_res {
@@ -2471,6 +2475,7 @@ impl<V: VaultStore> Engine<V> {
                 drop(guard);
 
                 let claim_auth_epoch = self.startup.origin_auth_epoch();
+                let claim_sign_out_gen = self.startup.sign_out_gen();
                 let claim_res = session::claim_peer_bundle_v3(
                     &Fetch::client_without_refused_hook(&server_url),
                     ticket,
@@ -2492,7 +2497,7 @@ impl<V: VaultStore> Engine<V> {
                                 .as_mut()
                                 .ok_or_else(|| StartChatError::Other("locked".into()))?;
                             if signs_in_here {
-                                self.on_origin_auth_proven_locked(vgen, inner);
+                                self.on_origin_auth_proven_locked(vgen, claim_sign_out_gen, inner);
                             }
                             if self.is_submission_cancelled(submission_id) {
                                 return Err(StartChatError::Cancelled);
@@ -2551,7 +2556,8 @@ impl<V: VaultStore> Engine<V> {
                             && e.is_server_refusal()
                             && e.kind() != ErrorKind::SignInRequired
                         {
-                            self.on_origin_auth_proven_async(vgen).await;
+                            self.on_origin_auth_proven_async(vgen, claim_sign_out_gen)
+                                .await;
                         }
                         return Err(self.map_start_chat_session_error(
                             vgen,
@@ -2566,7 +2572,13 @@ impl<V: VaultStore> Engine<V> {
         };
 
         // Phase 2: Synchronous handshake completion and durable Vault v4 save under `self.inner`.
-        let (created_session_id, created_conv_gen, outgoing_request, retained_farewells) = {
+        let (
+            created_session_id,
+            created_inbound_token_hash,
+            created_conv_gen,
+            outgoing_request,
+            retained_farewells,
+        ) = {
             let inner = guard
                 .as_mut()
                 .ok_or_else(|| StartChatError::Other("locked".into()))?;
@@ -2586,13 +2598,14 @@ impl<V: VaultStore> Engine<V> {
             let mut session = prepared.session;
             let outgoing_request = prepared.request;
             let created_session_id = Some(prepared.handshake_id);
+            let created_inbound_token_hash = prepared.inbound_token_hash;
             let grant_version = inner
                 .client
                 .allocate_grant_version()
                 .map_err(|e| StartChatError::Other(describe(&e)))?;
             session
                 .queue_pending_grant(session::PendingGrant {
-                    token_hash: prepared.inbound_token_hash,
+                    token_hash: created_inbound_token_hash,
                     grant_version,
                     pin_active: true,
                 })
@@ -2669,6 +2682,7 @@ impl<V: VaultStore> Engine<V> {
             }
             (
                 created_session_id,
+                created_inbound_token_hash,
                 conversation_gen,
                 outgoing_request,
                 retained_farewells,
@@ -2676,12 +2690,15 @@ impl<V: VaultStore> Engine<V> {
         };
         drop(guard);
 
-        // Phase 3: Register inbound write-token grant outside `self.inner`.
-        let grant_res = self.flush_pending_grants_for_peer(&peer).await;
-        if !self.is_live(vgen) {
-            return Err(StartChatError::Cancelled);
-        }
-        {
+        // Phase 3: Register inbound write-token grants outside `self.inner`, reconciling any
+        // crossed-start inbound session grants that were skipped while `provisional == true`, and
+        // rolling back on cancellation OR persistence failure before leaving Phase 3.
+        let mut staged_tokens = std::collections::HashSet::from([created_inbound_token_hash]);
+        let should_dispatch_greeting = loop {
+            let grant_res = self.flush_pending_grants_for_peer(&peer).await;
+            if !self.is_live(vgen) {
+                return Err(StartChatError::Cancelled);
+            }
             let mut guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Err(StartChatError::Cancelled);
@@ -2718,31 +2735,190 @@ impl<V: VaultStore> Engine<V> {
                     .await;
                 return Err(StartChatError::Other(grant_err));
             }
-            if let Some(contact) = inner
+            let Some(contact_idx) = inner
                 .contacts
-                .iter_mut()
-                .find(|c| c.peer == peer && c.state.conversation_gen == created_conv_gen)
-            {
-                contact.state.provisional = false;
-                if contact.state.greeting_delivery == GREETING_DELIVERY_UNSENT {
-                    contact.state.greeting_delivery = GREETING_DELIVERY_UNCERTAIN;
-                    contact.state.greeting_sent_at = now();
+                .iter()
+                .position(|c| c.peer == peer && c.state.conversation_gen == created_conv_gen)
+            else {
+                self.startup.end_new_chat_submit(submission_id);
+                return Err(StartChatError::Cancelled);
+            };
+            // Reconcile any crossed-start inbound session write-token grants that
+            // `InitialAcceptance::plan` skipped while `contact.state.provisional == true`.
+            let active_hash = inner.contacts[contact_idx]
+                .session
+                .active_inbound_token_hash();
+            let all_hashes: Vec<[u8; session::protocol::mailbox_v3::WRITE_TOKEN_HASH_LENGTH]> =
+                inner.contacts[contact_idx]
+                    .session
+                    .inbound_token_hashes()
+                    .collect();
+            let mut newly_staged = false;
+            for hash in all_hashes {
+                if staged_tokens.insert(hash) {
+                    let pin_active = active_hash == Some(hash);
+                    if let Err(e) = inner.stage_write_token_grant(&peer, hash, pin_active) {
+                        let _ = self
+                            .handle_cancelled_start_chat_locked(
+                                vgen,
+                                inner,
+                                &peer,
+                                created_conv_gen,
+                                created_session_id.as_ref(),
+                                &retained_farewells,
+                                true,
+                            )
+                            .await;
+                        return Err(StartChatError::Other(e));
+                    }
+                    newly_staged = true;
                 }
             }
-            if let Err(e) = inner.save_state().await {
-                return Err(StartChatError::Other(describe(&e)));
+            let has_pending_grants = !inner.contacts[contact_idx]
+                .session
+                .pending_register_grants()
+                .is_empty();
+            if newly_staged || has_pending_grants {
+                if newly_staged {
+                    let stage_save = inner.save_state().await;
+                    if !self.is_live(vgen) {
+                        return Err(StartChatError::Cancelled);
+                    }
+                    if self.is_submission_cancelled(submission_id) {
+                        self.startup.end_new_chat_submit(submission_id);
+                        let _ = self
+                            .handle_cancelled_start_chat_locked(
+                                vgen,
+                                inner,
+                                &peer,
+                                created_conv_gen,
+                                created_session_id.as_ref(),
+                                &retained_farewells,
+                                true,
+                            )
+                            .await;
+                        return Err(StartChatError::Cancelled);
+                    }
+                    if let Err(e) = stage_save {
+                        let _ = self
+                            .handle_cancelled_start_chat_locked(
+                                vgen,
+                                inner,
+                                &peer,
+                                created_conv_gen,
+                                created_session_id.as_ref(),
+                                &retained_farewells,
+                                true,
+                            )
+                            .await;
+                        return Err(StartChatError::Other(describe(&e)));
+                    }
+                }
+                drop(guard);
+                continue;
             }
+
+            let dispatch_local_greeting = {
+                let contact = &mut inner.contacts[contact_idx];
+                contact.state.provisional = false;
+                let dispatch = can_dispatch_start_greeting(contact, created_session_id.as_ref());
+                if dispatch {
+                    if contact.state.greeting_delivery == GREETING_DELIVERY_UNSENT {
+                        contact.state.greeting_delivery = GREETING_DELIVERY_UNCERTAIN;
+                        contact.state.greeting_sent_at = now();
+                    }
+                } else {
+                    contact.state.greeting_delivery = GREETING_DELIVERY_CONFIRMED;
+                    contact.state.greeting_sent_at = 0;
+                }
+                dispatch
+            };
+            let save_res = inner.save_state().await;
             if !self.is_live(vgen) {
                 return Err(StartChatError::Cancelled);
             }
-            self.startup.set_in_flight_start_chat(submission_id, true);
+            // Check submission cancellation BEFORE inspecting `save_res`: if Escape/Back fired
+            // during a failing Phase 3 save, we must still roll back the in-memory non-provisional
+            // `UNCERTAIN` mutation so background greeting recovery can never transmit it.
+            if self.is_submission_cancelled(submission_id) {
+                self.startup.end_new_chat_submit(submission_id);
+                let _ = self
+                    .handle_cancelled_start_chat_locked(
+                        vgen,
+                        inner,
+                        &peer,
+                        created_conv_gen,
+                        created_session_id.as_ref(),
+                        &retained_farewells,
+                        true,
+                    )
+                    .await;
+                return Err(StartChatError::Cancelled);
+            }
+            if let Err(e) = save_res {
+                let _ = self
+                    .handle_cancelled_start_chat_locked(
+                        vgen,
+                        inner,
+                        &peer,
+                        created_conv_gen,
+                        created_session_id.as_ref(),
+                        &retained_farewells,
+                        true,
+                    )
+                    .await;
+                return Err(StartChatError::Other(describe(&e)));
+            }
+            let Some(contact) = inner
+                .contacts
+                .iter()
+                .find(|c| c.peer == peer && c.state.conversation_gen == created_conv_gen)
+            else {
+                self.startup.end_new_chat_submit(submission_id);
+                return Err(StartChatError::Cancelled);
+            };
+            if contact.state.request {
+                self.startup.end_new_chat_submit(submission_id);
+                return Err(StartChatError::Cancelled);
+            }
+            // If another crossed inbound initial arrived during `save_state()`, stage and flush
+            // its write-token grant before completing or dispatching.
+            let extra_unregistered = contact
+                .session
+                .inbound_token_hashes()
+                .any(|h| !staged_tokens.contains(&h))
+                || !contact.session.pending_register_grants().is_empty();
+            if extra_unregistered {
+                drop(guard);
+                continue;
+            }
+            let final_dispatch = dispatch_local_greeting
+                && can_dispatch_start_greeting(contact, created_session_id.as_ref());
+            if final_dispatch {
+                self.startup.set_in_flight_start_chat(submission_id, true);
+            }
             self.refresh_contacts(inner);
+            break final_dispatch;
+        };
+
+        if !should_dispatch_greeting {
+            // A crossed-start inbound session won the deterministic `handshake_id` tie-break (or
+            // the peer already replied): its grant is registered and the chat is live without
+            // needing to transmit our superseded outbound greeting.
+            self.startup.end_new_chat_submit(submission_id);
+            drop(peer_guard);
+            self.wake();
+            return Ok(peer);
         }
 
         // Phase 4: Transmit `SendInitialV3` outside `self.inner` (with one-shot auth epoch retry).
         let mut send_auth_epoch = self.startup.origin_auth_epoch();
+        let mut send_sign_out_gen = self.startup.sign_out_gen();
         let mut retried_send_after_auth = false;
         let send_res = loop {
+            if !self.is_live(vgen) || self.is_submission_cancelled(submission_id) {
+                return Err(StartChatError::Cancelled);
+            }
             let res = session::send_initial_v3_with(
                 &Fetch::client_without_refused_hook(&server_url),
                 &outgoing_request,
@@ -2758,9 +2934,45 @@ impl<V: VaultStore> Engine<V> {
                 && self.startup.origin_auth_epoch() != send_auth_epoch
                 && !retried_send_after_auth
             {
-                retried_send_after_auth = true;
-                send_auth_epoch = self.startup.origin_auth_epoch();
-                continue;
+                if self.is_submission_cancelled(submission_id) {
+                    return Err(StartChatError::Cancelled);
+                }
+                // Revalidate contact generation and dispatch eligibility before retrying after sign-in.
+                enum RetryCheck {
+                    Retry,
+                    SupersededLive,
+                    Cancelled,
+                }
+                let check = {
+                    let guard = self.lock_inner().await;
+                    if !self.is_live(vgen) || self.is_submission_cancelled(submission_id) {
+                        RetryCheck::Cancelled
+                    } else if let Some(contact) = guard.as_ref().and_then(|inner| {
+                        inner.contacts.iter().find(|c| {
+                            c.peer == peer && c.state.conversation_gen == created_conv_gen
+                        })
+                    }) {
+                        if can_dispatch_start_greeting(contact, created_session_id.as_ref()) {
+                            RetryCheck::Retry
+                        } else if !contact.state.request {
+                            RetryCheck::SupersededLive
+                        } else {
+                            RetryCheck::Cancelled
+                        }
+                    } else {
+                        RetryCheck::Cancelled
+                    }
+                };
+                match check {
+                    RetryCheck::Retry => {
+                        retried_send_after_auth = true;
+                        send_auth_epoch = self.startup.origin_auth_epoch();
+                        send_sign_out_gen = self.startup.sign_out_gen();
+                        continue;
+                    }
+                    RetryCheck::SupersededLive => break res,
+                    RetryCheck::Cancelled => return Err(StartChatError::Cancelled),
+                }
             }
             break res;
         };
@@ -2778,27 +2990,43 @@ impl<V: VaultStore> Engine<V> {
                             e.is_server_refusal() && e.kind() != ErrorKind::SignInRequired
                         }))
                 {
-                    self.on_origin_auth_proven_locked(vgen, inner);
+                    self.on_origin_auth_proven_locked(vgen, send_sign_out_gen, inner);
                 }
                 match send_res {
                     Ok(_) => {
                         if let Some(contact) = inner.contacts.iter_mut().find(|c| {
-                            c.peer == peer && c.state.conversation_gen == created_conv_gen
+                            c.peer == peer
+                                && matches_start_session(
+                                    c,
+                                    created_conv_gen,
+                                    created_session_id.as_ref(),
+                                )
                         }) {
                             contact.mark_greeting_confirmed();
+                            let _ = inner.save_state().await;
                         }
-                        let _ = inner.save_state().await;
                     }
                     Err(e) => {
                         self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
+                        let contact_matches = inner.contacts.iter().any(|c| {
+                            c.peer == peer
+                                && matches_start_session(
+                                    c,
+                                    created_conv_gen,
+                                    created_session_id.as_ref(),
+                                )
+                                && !c.session.is_known_by_peer()
+                        });
                         if e.kind() == ErrorKind::SignInRequired
                             && signs_in_here
+                            && contact_matches
+                            && !self.is_submission_cancelled(submission_id)
                             && self.startup.origin_auth_epoch() == send_auth_epoch
-                        {
-                            let dialog = self
+                            && let Some(dialog) = self
                                 .startup
-                                .on_chat_created_greeting_needs_sign_in(submission_id);
-                            self.ui.dialog.set(Some(dialog));
+                                .on_chat_created_greeting_needs_sign_in(submission_id)
+                        {
+                            self.show_dialog_if_changed(dialog);
                         }
                         self.ui.log(format!(
                             "initial greeting to {} pending retry: {}",
@@ -3094,8 +3322,33 @@ pub(super) fn encrypt_session_farewells(
     farewells
 }
 
+/// Rollback eligibility predicate: true ONLY when the contact still holds our exact initial
+/// outbound session with no crossed inbound messages (`history_len == 1`).
 fn is_pure_unconfirmed_start(contact: &Contact, created_session_id: Option<&[u8; 32]>) -> bool {
     contact.session.active_handshake_id() == created_session_id && contact.state.history_len == 1
+}
+
+/// Dispatch eligibility predicate: true when the contact is non-provisional, accepted (not a
+/// request), and our locally created session is still the active unconfirmed session (allowing
+/// `history_len > 1` when a lower-ID crossed inbound initial was archived behind our session).
+fn can_dispatch_start_greeting(contact: &Contact, created_session_id: Option<&[u8; 32]>) -> bool {
+    !contact.state.request
+        && !contact.state.provisional
+        && !contact.session.needs_new_session()
+        && contact.session.active_handshake_id() == created_session_id
+        && !contact.session.is_known_by_peer()
+}
+
+/// Delivery confirmation predicate: requires matching conversation incarnation AND matching active
+/// handshake identity (following `engine/sync.rs`'s greeting recovery predicate).
+fn matches_start_session(
+    contact: &Contact,
+    created_conv_gen: u64,
+    created_session_id: Option<&[u8; 32]>,
+) -> bool {
+    contact.state.conversation_gen == created_conv_gen
+        && !contact.session.needs_new_session()
+        && contact.session.active_handshake_id() == created_session_id
 }
 
 /// Pure helper: compute ML-KEM-1024 OPK refill batch size bounded to

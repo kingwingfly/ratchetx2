@@ -16,10 +16,7 @@ use super::{
 pub(super) fn Sidebar() -> impl IntoView {
     let ui = ui();
     let me = move || ui.me.get();
-    let peers = Memo::new(move |_| {
-        ui.contacts
-            .with(|contacts| contacts.iter().map(|c| c.peer).collect::<Vec<_>>())
-    });
+    let peers = ui.contact_order;
     view! {
         <aside class="sidebar">
             <div class="sidebar-head">

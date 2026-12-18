@@ -13,6 +13,7 @@ pub struct Error {
     server_refusal: bool,
     connect_error: bool,
     initial_revocation_floor: Option<u64>,
+    retry_after_ms: Option<u64>,
 }
 
 impl Error {
@@ -50,6 +51,11 @@ impl Error {
     /// a decodable Connect error body.
     pub fn is_connect_error(&self) -> bool {
         self.connect_error
+    }
+
+    /// Bounded HTTP `Retry-After` delay (in milliseconds) propagated from the transport, if any.
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        self.retry_after_ms
     }
 
     /// Whether this error originated from [`x3dh::ErrorKind::Replayed`] (the SPK-only initial
@@ -105,6 +111,7 @@ impl Error {
         Self {
             server_refusal: error.is_server_refusal(),
             connect_error: error.is_connect_error(),
+            retry_after_ms: error.retry_after_ms(),
             ..Self::new(kind, error)
         }
     }
@@ -118,6 +125,7 @@ impl From<ErrorKind> for Error {
             server_refusal: false,
             connect_error: false,
             initial_revocation_floor: None,
+            retry_after_ms: None,
         }
     }
 }

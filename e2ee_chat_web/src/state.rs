@@ -2,18 +2,30 @@
 
 #[cfg(target_arch = "wasm32")]
 use std::time::Duration;
-use std::{collections::HashSet, fmt, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt,
+    sync::Arc,
+};
 
 use leptos::prelude::*;
 use pq_identity::{AccountId, RootPublicKey};
+use session::protocol::{MAX_SAFE_INTEGER, Zeroizing};
 
 use crate::{
     call::bridge::MediaDeviceInfo,
     content::AttachmentPointer,
     preview::Sort,
     theme::{ThemePreference, os_prefers_dark, read_stored_preference},
-    util::{now, short},
+    util::{now, sanitize_preview_text, short},
 };
+
+/// Maximum number of recent entries retained in the UI activity log.
+const MAX_ACTIVITY_LOG_ENTRIES: usize = 100;
+/// Maximum cumulative UTF-8 bytes retained across all entries in the UI activity log.
+const MAX_ACTIVITY_LOG_BYTES: usize = 16 << 10;
+/// Maximum Unicode scalar values retained per individual UI activity log entry.
+const MAX_ACTIVITY_LOG_ENTRY_CHARS: usize = 240;
 
 /// Why the vault cannot be opened on this page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +115,7 @@ pub enum LastMessageKind {
 }
 
 /// Structured preview of the most recent message in a chat, shown in the chat list.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct LastMessage {
     pub kind: LastMessageKind,
     pub outgoing: bool,
@@ -111,7 +123,17 @@ pub struct LastMessage {
     pub text: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+impl fmt::Debug for LastMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LastMessage")
+            .field("kind", &self.kind)
+            .field("outgoing", &self.outgoing)
+            .field("text_len", &self.text.len())
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ContactView {
     /// 32-byte routing/storage account identifier derived from `root_pk`.
     pub peer: AccountId,
@@ -143,6 +165,20 @@ pub struct ContactView {
     pub alert: SecurityAlert,
 }
 
+impl fmt::Debug for ContactView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContactView")
+            .field("peer", &short(&self.peer))
+            .field("conversation_gen", &self.conversation_gen)
+            .field("request", &self.request)
+            .field("unread", &self.unread)
+            .field("has_active_session", &self.has_active_session)
+            .field("cert_seq", &self.cert_seq)
+            .field("alert", &self.alert)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ContactView {
     /// The name, or the account ID's first bytes for a peer without one yet.
     pub fn label(&self) -> String {
@@ -164,7 +200,7 @@ impl ContactView {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct MessageView {
     /// Its entry in the history.
     pub index: u64,
@@ -177,32 +213,59 @@ pub struct MessageView {
     pub delivery: Delivery,
 }
 
+impl fmt::Debug for MessageView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageView")
+            .field("index", &self.index)
+            .field("place", &self.place)
+            .field("outgoing", &self.outgoing)
+            .field("at", &self.at)
+            .field("body", &self.body)
+            .field("delivery", &self.delivery)
+            .finish()
+    }
+}
+
 /// Rendered message row carrying per-row reactive signals for mutable fields (`delivery` on
-/// outgoing messages and `body` on remote attachments), avoiding O(N²) rescans of `Ui::messages`
-/// as older history pages accumulate.
-#[derive(Debug, Clone)]
+/// outgoing messages and `body` on remote attachments) and an `Arc<Body>` payload so structural
+/// list updates never deep-clone message text or attachment pointers across all rows.
+#[derive(Clone)]
 pub struct MessageRow {
     pub index: u64,
     pub place: u64,
     pub outgoing: bool,
     pub at: u64,
-    pub body: Body,
+    pub body: Arc<Body>,
     pub delivery: Delivery,
     pub delivery_signal: Option<RwSignal<Delivery>>,
-    pub remote_body_signal: Option<RwSignal<Body>>,
+    pub remote_body_signal: Option<RwSignal<Arc<Body>>>,
+}
+
+impl fmt::Debug for MessageRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MessageRow")
+            .field("index", &self.index)
+            .field("place", &self.place)
+            .field("outgoing", &self.outgoing)
+            .field("at", &self.at)
+            .field("body", &*self.body)
+            .field("delivery", &self.delivery)
+            .finish_non_exhaustive()
+    }
 }
 
 impl MessageRow {
     pub fn from_view(view: MessageView) -> Self {
         let delivery_signal = view.outgoing.then(|| RwSignal::new(view.delivery));
+        let body = Arc::new(view.body);
         let remote_body_signal =
-            matches!(view.body, Body::Remote(_)).then(|| RwSignal::new(view.body.clone()));
+            matches!(&*body, Body::Remote(_)).then(|| RwSignal::new(Arc::clone(&body)));
         Self {
             index: view.index,
             place: view.place,
             outgoing: view.outgoing,
             at: view.at,
-            body: view.body,
+            body,
             delivery: view.delivery,
             delivery_signal,
             remote_body_signal,
@@ -293,11 +356,20 @@ impl Delivery {
 }
 
 /// A peer shared inside a chat message so the recipient can start or open a chat with them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct SharedContact {
     /// Permanent 64-byte `SLH-DSA-SHA2-256f` root public key of the shared contact.
     pub root_pk: RootPublicKey,
     pub name: String,
+}
+
+impl fmt::Debug for SharedContact {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedContact")
+            .field("account_id", &short(&self.account_id()))
+            .field("name_len", &self.name.len())
+            .finish()
+    }
 }
 
 impl SharedContact {
@@ -306,7 +378,7 @@ impl SharedContact {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum Body {
     Text(String),
     /// A file sent in its message, whose bytes are kept apart, read when shown.
@@ -325,6 +397,28 @@ pub enum Body {
     CallLog(CallLogView),
     /// A kind of message this client cannot show.
     Unknown,
+}
+
+impl fmt::Debug for Body {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(text) => f
+                .debug_tuple("Text")
+                .field(&format_args!("<redacted {}B>", text.len()))
+                .finish(),
+            Self::File(file) => f.debug_tuple("File").field(file).finish(),
+            Self::Remote(remote) => f.debug_tuple("Remote").field(remote).finish(),
+            Self::Contact(contact) => f.debug_tuple("Contact").field(contact).finish(),
+            Self::Hello(name) => f
+                .debug_tuple("Hello")
+                .field(&format_args!("<redacted {}B>", name.len()))
+                .finish(),
+            Self::Deleted => f.write_str("Deleted"),
+            Self::Evicted => f.write_str("Evicted"),
+            Self::CallLog(log) => f.debug_tuple("CallLog").field(log).finish(),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
 }
 
 /// Format an elapsed duration in whole seconds as `M:SS` (or `H:MM:SS` for >= 1 hour).
@@ -357,7 +451,7 @@ pub enum CallPhase {
 }
 
 /// Reactive state of the currently active (outgoing or accepted) 1:1 E2EE call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ActiveCallUi {
     pub peer: AccountId,
     pub peer_label: String,
@@ -415,14 +509,38 @@ pub struct ActiveCallUi {
     pub error: Option<String>,
 }
 
+impl fmt::Debug for ActiveCallUi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveCallUi")
+            .field("peer", &short(&self.peer))
+            .field("video", &self.video)
+            .field("phase", &self.phase)
+            .field("epoch", &self.epoch)
+            .field("has_sas", &self.sas_digits.is_some())
+            .field("relay_used", &self.relay_used)
+            .field("minimized", &self.minimized)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Reactive state of an incoming call currently ringing for user acceptance or decline.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IncomingCallUi {
     pub peer: AccountId,
     pub peer_label: String,
     pub call_id_hex: String,
     pub video: bool,
     pub received_at_ms: u64,
+}
+
+impl fmt::Debug for IncomingCallUi {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IncomingCallUi")
+            .field("peer", &short(&self.peer))
+            .field("video", &self.video)
+            .field("received_at_ms", &self.received_at_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Outcome of a call recorded as a compact local note in encrypted Vault history.
@@ -473,7 +591,7 @@ impl CallLogView {
 
 /// An upload of an attachment to `peer`, as shown in their chat.
 /// Keyed by immutable client `attempt_id` across both `WaitingSignIn` and `Uploading` phases.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct UploadView {
     pub attempt_id: [u8; 16],
     pub peer: AccountId,
@@ -489,7 +607,21 @@ pub struct UploadView {
     pub state: UploadState,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+impl fmt::Debug for UploadView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploadView")
+            .field("peer", &short(&self.peer))
+            .field("conversation_gen", &self.conversation_gen)
+            .field("history_index", &self.history_index)
+            .field("waiting_sign_in", &self.waiting_sign_in)
+            .field("done", &self.done)
+            .field("size", &self.size)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum UploadState {
     Running,
     /// Verifying the chosen file's hash before resuming so encrypted chunks cannot reuse a nonce.
@@ -500,8 +632,22 @@ pub enum UploadState {
     Paused(String),
 }
 
+impl fmt::Debug for UploadState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Running => f.write_str("Running"),
+            Self::Checking => f.write_str("Checking"),
+            Self::Retrying => f.write_str("Retrying"),
+            Self::Paused(reason) => f
+                .debug_struct("Paused")
+                .field("reason_len", &reason.len())
+                .finish(),
+        }
+    }
+}
+
 /// An attachment in the chat with `peer`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct RemoteFile {
     pub peer: AccountId,
     /// Its entry in the history.
@@ -512,6 +658,19 @@ pub struct RemoteFile {
     pub clock: u64,
     /// Whether the attachment is already known to be deleted/missing on the server (`R22-P3-3`).
     pub gone: bool,
+}
+
+impl fmt::Debug for RemoteFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteFile")
+            .field("peer", &short(&self.peer))
+            .field("index", &self.index)
+            .field("size", &self.pointer.size)
+            .field("mime", &self.pointer.mime)
+            .field("voice_note", &self.pointer.voice_note)
+            .field("gone", &self.gone)
+            .finish_non_exhaustive()
+    }
 }
 
 #[allow(dead_code)] // Consumed by Phase 2b voice-message UI.
@@ -533,7 +692,7 @@ impl RemoteFile {
 }
 
 /// An attachment being opened: fetched, unless kept here, and decrypted, a chunk at a time.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Opening {
     /// Monotonic preview-request token binding progress and completion strictly to this request.
     pub token: u64,
@@ -547,8 +706,20 @@ pub struct Opening {
     pub waiting: bool,
 }
 
+impl fmt::Debug for Opening {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Opening")
+            .field("token", &self.token)
+            .field("peer", &short(&self.peer))
+            .field("size", &self.size)
+            .field("done", &self.done)
+            .field("waiting", &self.waiting)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A file of a chat's history, which [`Engine::file`](crate::engine::Engine::file) reads.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct LocalFile {
     pub peer: AccountId,
     /// Its entry in the history.
@@ -564,22 +735,33 @@ pub struct LocalFile {
     pub data: Option<Attachment>,
 }
 
-/// A file sent or received.
+impl fmt::Debug for LocalFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalFile")
+            .field("peer", &short(&self.peer))
+            .field("index", &self.index)
+            .field("mime", &self.mime)
+            .field("size", &self.size)
+            .field("has_data", &self.data.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A file sent or received, preserving zeroization on its decrypted plaintext bytes.
 #[derive(Clone)]
 pub struct Attachment {
     pub name: String,
     /// The MIME type the sender gave; only a hint.
     pub mime: String,
-    pub data: Arc<Vec<u8>>,
+    pub data: Arc<Zeroizing<Vec<u8>>>,
 }
 
 impl fmt::Debug for Attachment {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Attachment")
-            .field("name", &self.name)
             .field("mime", &self.mime)
             .field("size", &self.data.len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -590,7 +772,7 @@ impl PartialEq for Attachment {
 }
 
 /// The dialogs besides the vault's.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Dialog {
     /// Start a chat, with the key and name filled in, e.g. from an invitation link, which names
     /// the inviter's server if it is not the page's own.
@@ -617,8 +799,32 @@ pub enum Dialog {
     Activity,
 }
 
+impl fmt::Debug for Dialog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NewChat { key, name, server } => f
+                .debug_struct("NewChat")
+                .field("has_key", &!key.is_empty())
+                .field("name_len", &name.len())
+                .field("has_server", &server.is_some())
+                .finish(),
+            Self::Identity => f.write_str("Identity"),
+            Self::InviteQr { from_identity } => f
+                .debug_struct("InviteQr")
+                .field("from_identity", from_identity)
+                .finish(),
+            Self::Settings => f.write_str("Settings"),
+            Self::Contact(peer) => f.debug_tuple("Contact").field(&short(peer)).finish(),
+            Self::ShareContact(peer) => f.debug_tuple("ShareContact").field(&short(peer)).finish(),
+            Self::Files(peer) => f.debug_tuple("Files").field(&short(peer)).finish(),
+            Self::SignIn => f.write_str("SignIn"),
+            Self::Activity => f.write_str("Activity"),
+        }
+    }
+}
+
 /// A pending "New chat" / invitation draft preserved while the user signs in to the server.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PendingNewChat {
     pub key: String,
     pub name: String,
@@ -627,6 +833,17 @@ pub struct PendingNewChat {
     /// (so signing in automatically resumes starting the chat); `false` when sign-in preempted
     /// an opened invitation before submission (so signing in reopens `NewChat` prefilled).
     pub auto_start: bool,
+}
+
+impl fmt::Debug for PendingNewChat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingNewChat")
+            .field("has_key", &!self.key.is_empty())
+            .field("name_len", &self.name.len())
+            .field("has_server", &self.server.is_some())
+            .field("auto_start", &self.auto_start)
+            .finish()
+    }
 }
 
 impl PendingNewChat {
@@ -679,12 +896,23 @@ pub struct SignInFlow {
     submitting_new_chat: Option<(u64, PendingNewChat)>,
     /// Preserved invitation / `NewChat` draft waiting behind `Dialog::SignIn`.
     pending_new_chat: Option<(u64, PendingNewChat)>,
+    /// Incoming PWA launch invitation queued separately so it never clobbers an active
+    /// `auto_start: true` submission waiting behind sign-in.
+    queued_invitation: Option<PendingNewChat>,
 }
 
 impl SignInFlow {
     fn next_id(&mut self) -> u64 {
         self.next_submission_id = self.next_submission_id.wrapping_add(1).max(1);
         self.next_submission_id
+    }
+
+    pub fn has_active_submission(&self) -> bool {
+        self.submitting_new_chat.is_some()
+            || self
+                .pending_new_chat
+                .as_ref()
+                .is_some_and(|(_, p)| p.auto_start)
     }
 
     /// Decide the initial dialog when the vault unlocks with an invitation link.
@@ -701,11 +929,35 @@ impl SignInFlow {
             && signed_in == Some(false)
             && let Some(pending) = PendingNewChat::from_dialog(&dialog, false)
         {
-            let id = self.next_id();
-            self.pending_new_chat = Some((id, pending));
+            if self.has_active_submission() {
+                self.queued_invitation = Some(pending);
+            } else {
+                let id = self.next_id();
+                self.pending_new_chat = Some((id, pending));
+            }
             return Dialog::SignIn;
         }
         dialog
+    }
+
+    /// Handle an incoming PWA launch invitation without overwriting or switching away from an
+    /// active `auto_start: true` chat submission or `SignInDialog`. Returns `Some(dialog)` when
+    /// the active dialog should transition, or `None` when the invitation was queued behind the
+    /// active flow.
+    pub fn on_launch_invitation(
+        &mut self,
+        dialog: Dialog,
+        can_sign_in_here: bool,
+        signed_in: Option<bool>,
+        current_dialog: Option<&Dialog>,
+    ) -> Option<Dialog> {
+        let invite = PendingNewChat::from_dialog(&dialog, false)?;
+        if self.has_active_submission() || matches!(current_dialog, Some(Dialog::SignIn)) {
+            self.queued_invitation = Some(invite);
+            return None;
+        }
+        self.queued_invitation = None;
+        Some(self.on_unlock_with_invitation(dialog, can_sign_in_here, signed_in))
     }
 
     /// Record a mounted `NewChat` dialog's initial values.
@@ -770,6 +1022,7 @@ impl SignInFlow {
     pub fn cancel_active_submissions(&mut self) -> Vec<u64> {
         let mut cancelled = Vec::new();
         self.active_new_chat = None;
+        self.queued_invitation = None;
         if let Some((id, _)) = self.submitting_new_chat.take() {
             cancelled.push(id);
         }
@@ -857,9 +1110,21 @@ impl SignInFlow {
 
     /// Clear any pending `NewChat` draft belonging to `submission_id` when the chat was already
     /// created and persisted, and only sending its initial greeting hit `SignInRequired`.
-    pub fn on_chat_created_greeting_needs_sign_in(&mut self, submission_id: u64) -> Dialog {
+    ///
+    /// Returns `Some(Dialog::SignIn)` ONLY if `submission_id` is still actively owned by this flow;
+    /// returns `None` if the submission was already dismissed or superseded so a late `403` cannot
+    /// replace a newer dialog.
+    pub fn on_chat_created_greeting_needs_sign_in(&mut self, submission_id: u64) -> Option<Dialog> {
+        let owned = self
+            .submitting_new_chat
+            .as_ref()
+            .is_some_and(|(id, _)| *id == submission_id)
+            || self
+                .pending_new_chat
+                .as_ref()
+                .is_some_and(|(id, _)| *id == submission_id);
         self.cancel_submission(submission_id);
-        Dialog::SignIn
+        owned.then_some(Dialog::SignIn)
     }
 
     /// Clear the declined flag once sign-in succeeds.
@@ -876,28 +1141,51 @@ impl SignInFlow {
     /// Decide the next action after sign-in succeeds.
     ///
     /// For `auto_start == true`, keeps `pending_new_chat` in place until `start_chat` finishes so
-    /// the invitation cannot be lost if `start_chat` fails or is interrupted.
+    /// the invitation cannot be lost if `start_chat` fails or is interrupted. Any separately
+    /// queued PWA launch invitation is preserved until the auto-start completes.
     pub fn on_sign_in_succeeded(&mut self) -> SignInSuccessAction {
         self.declined_sign_in = false;
         match &self.pending_new_chat {
-            None => SignInSuccessAction::Close,
             Some((id, pending)) if pending.auto_start => SignInSuccessAction::AutoStartChat {
                 id: *id,
                 pending: pending.clone(),
             },
             Some(_) => {
                 let (_, pending) = self.pending_new_chat.take().expect("checked Some");
-                SignInSuccessAction::ReopenNewChat(pending.into_dialog())
+                let next = self.queued_invitation.take().unwrap_or(pending);
+                SignInSuccessAction::ReopenNewChat(next.into_dialog())
             }
+            None => match self.queued_invitation.take() {
+                Some(invite) => SignInSuccessAction::ReopenNewChat(invite.into_dialog()),
+                None => SignInSuccessAction::Close,
+            },
         }
+    }
+
+    /// Complete a direct `NewChat` submission on success, clearing any state owned by
+    /// `submission_id` and draining any queued PWA invitation unless `SignInDialog` is active
+    /// (e.g., if sending the initial greeting hit a secondary `SignInRequired`) or another active
+    /// submission owns the flow.
+    pub fn on_new_chat_submit_succeeded(
+        &mut self,
+        submission_id: u64,
+        current_dialog: Option<&Dialog>,
+    ) -> Option<Dialog> {
+        self.cancel_submission(submission_id);
+        if matches!(current_dialog, Some(Dialog::SignIn)) || self.has_active_submission() {
+            return None;
+        }
+        self.queued_invitation
+            .take()
+            .map(PendingNewChat::into_dialog)
     }
 
     /// Complete an `AutoStartChat` attempt after sign-in, scoped strictly to `submission_id` so a
     /// stale error or completion can never discard a newer pending draft or close a newer dialog.
     ///
     /// - `succeeded == true`: clears `pending_new_chat` if it still matches `submission_id` and
-    ///   returns `(true, None)` (so the caller closes `SignInDialog`), or `(false, None)` if it
-    ///   was already cleared or replaced.
+    ///   opens any separately queued PWA invitation (returning `(false, Some(Dialog::NewChat))`),
+    ///   or returns `(true, None)` (so the caller closes `SignInDialog`).
     /// - `still_needs_sign_in == true`: preserves `pending_new_chat` and keeps `SignInDialog`.
     /// - Otherwise (e.g. `ClassicalApprovalRequired` or another error): takes `pending_new_chat`
     ///   only if it still matches `submission_id` and returns `(false, Some(Dialog::NewChat))`.
@@ -916,6 +1204,9 @@ impl SignInFlow {
         }
         if succeeded {
             self.pending_new_chat = None;
+            if let Some(invite) = self.queued_invitation.take() {
+                return (false, Some(invite.into_dialog()));
+            }
             return (true, None);
         }
         if still_needs_sign_in {
@@ -938,18 +1229,33 @@ impl SignInFlow {
         match self.pending_new_chat.take() {
             Some((id, pending)) => {
                 let cancelled = pending.auto_start.then_some(id);
+                if !pending.auto_start
+                    && let Some(invite) = self.queued_invitation.take()
+                {
+                    return (None, Some(invite.into_dialog()));
+                }
                 (cancelled, Some(pending.into_dialog()))
             }
-            None => (None, None),
+            None => (
+                None,
+                self.queued_invitation
+                    .take()
+                    .map(PendingNewChat::into_dialog),
+            ),
         }
     }
 
-    /// Hint metadata for `SignInDialog`: `Some((auto_start, has_key))` when a `NewChat` draft is
-    /// waiting behind sign-in.
+    /// Hint metadata for `SignInDialog`: `Some((auto_start, has_key))` when a `NewChat` draft or
+    /// queued invitation is waiting behind sign-in.
     pub fn pending_new_chat_hint(&self) -> Option<(bool, bool)> {
         self.pending_new_chat
             .as_ref()
             .map(|(_, pending)| (pending.auto_start, !pending.key.trim().is_empty()))
+            .or_else(|| {
+                self.queued_invitation
+                    .as_ref()
+                    .map(|invite| (false, !invite.key.trim().is_empty()))
+            })
     }
 
     /// Submission ID of a pending `auto_start: true` chat waiting behind `SignInDialog`, if any.
@@ -959,6 +1265,28 @@ impl SignInFlow {
             .and_then(|(id, pending)| pending.auto_start.then_some(*id))
     }
 }
+
+/// Error returned when parsing the server's `/auth` JSON status response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthResponseError {
+    InvalidJson,
+    InvalidFormat(&'static str),
+    Expired,
+}
+
+impl fmt::Display for AuthResponseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidJson => f.write_str("server returned malformed authentication JSON"),
+            Self::InvalidFormat(reason) => {
+                write!(f, "server returned invalid authentication state: {reason}")
+            }
+            Self::Expired => f.write_str("server returned an expired sign-in session"),
+        }
+    }
+}
+
+impl std::error::Error for AuthResponseError {}
 
 /// Who this browser is signed in to its server as, which storing files there takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -970,18 +1298,99 @@ pub struct SignIn {
 }
 
 impl SignIn {
-    /// The sign-in the server's answer `json` names, if any.
-    pub fn from_json(json: &str) -> Option<Self> {
-        let answer: serde_json::Value = serde_json::from_str(json).ok()?;
-        Some(Self {
-            subject: answer.get("subject")?.as_str()?.to_string(),
-            expires: answer.get("expires")?.as_u64()?,
-        })
+    /// Parse and validate `/auth` response `json` against server-adjusted `now_ms`.
+    ///
+    /// - Exact `{}` means explicitly signed out (`Ok(None)`).
+    /// - Strict `{ "subject": "password", "expires": <u64> }` (rejecting unknown keys and
+    ///   duplicate keys) with `expires > now_ms` and `expires <= MAX_SAFE_INTEGER` returns
+    ///   `Ok(Some(SignIn))`.
+    /// - Malformed JSON, unexpected/duplicate fields, wrong types/subjects, or expired timestamps
+    ///   return `Err(...)` so callers preserve unknown authentication state instead of treating
+    ///   errors as signed-out.
+    pub fn parse_json(json: &str, now_ms: u64) -> Result<Option<Self>, AuthResponseError> {
+        let answer: serde_json::Value =
+            serde_json::from_str(json).map_err(|_| AuthResponseError::InvalidJson)?;
+        let obj = answer
+            .as_object()
+            .ok_or(AuthResponseError::InvalidFormat("expected JSON object"))?;
+        // Count exact top-level `:` separators in the already-validated JSON object so duplicate
+        // keys (which `serde_json::Value` silently deduplicates) are strictly rejected.
+        let top_level_fields = count_top_level_json_object_fields(json);
+        if top_level_fields != obj.len() {
+            return Err(AuthResponseError::InvalidFormat("duplicate field"));
+        }
+        if obj.is_empty() {
+            return Ok(None);
+        }
+        if obj.len() != 2 || !obj.contains_key("subject") || !obj.contains_key("expires") {
+            return Err(AuthResponseError::InvalidFormat(
+                "unexpected or missing authentication fields",
+            ));
+        }
+        let subject = obj
+            .get("subject")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(AuthResponseError::InvalidFormat("invalid subject"))?;
+        if subject != "password" {
+            return Err(AuthResponseError::InvalidFormat("unrecognized subject"));
+        }
+        let expires = obj
+            .get("expires")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(AuthResponseError::InvalidFormat("invalid expires"))?;
+        if expires > MAX_SAFE_INTEGER {
+            return Err(AuthResponseError::InvalidFormat("expires out of range"));
+        }
+        if expires <= now_ms {
+            return Err(AuthResponseError::Expired);
+        }
+        Ok(Some(Self {
+            subject: subject.to_string(),
+            expires,
+        }))
     }
 }
 
+/// Count exact top-level member entries in a syntactically valid JSON object string.
+fn count_top_level_json_object_fields(json: &str) -> usize {
+    let trimmed = json.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return 0;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut fields = 0usize;
+    for &b in &bytes[1..] {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            b':' if depth == 0 => fields += 1,
+            _ => {}
+        }
+    }
+    fields
+}
+
 /// A file of a chat, as its file browser lists it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct FileView {
     /// Its message's entry in the history.
     pub index: u64,
@@ -1003,6 +1412,20 @@ pub struct FileView {
     pub sort: Sort,
     /// What opens it: a [`Body::File`] or a [`Body::Remote`].
     pub body: Body,
+}
+
+impl fmt::Debug for FileView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileView")
+            .field("index", &self.index)
+            .field("conversation_gen", &self.conversation_gen)
+            .field("outgoing", &self.outgoing)
+            .field("size", &self.size)
+            .field("sort", &self.sort)
+            .field("gone", &self.gone)
+            .field("failed", &self.failed)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1028,6 +1451,11 @@ pub struct Ui {
     pub files_revision: RwSignal<u64>,
     pub me: RwSignal<Option<Me>>,
     pub contacts: RwSignal<Vec<ContactView>>,
+    /// Ordered contact peer IDs for sidebar rendering; only notifies when list order/membership changes.
+    pub contact_order: RwSignal<Vec<AccountId>>,
+    /// Keyed per-peer reactive contact signals so updating one contact's unread count or preview
+    /// only wakes that peer's subscribers in O(1) instead of rescanning all N contacts.
+    pub contacts_index: RwSignal<HashMap<AccountId, RwSignal<ContactView>>>,
     /// The chat on screen, if any.
     pub open: RwSignal<Option<AccountId>>,
     /// The messages of the chat on screen.
@@ -1071,11 +1499,20 @@ pub struct Ui {
 
 /// A video or audio attachment playing as it is fetched, from the URL of its stream, see
 /// [`Engine::stream`](crate::engine::Engine::stream).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Streamed {
     pub url: String,
     pub remote: RemoteFile,
     pub video: bool,
+}
+
+impl fmt::Debug for Streamed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Streamed")
+            .field("remote", &self.remote)
+            .field("video", &self.video)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Ui {
@@ -1092,6 +1529,8 @@ impl Ui {
             files_revision: RwSignal::new(0),
             me: RwSignal::new(None),
             contacts: RwSignal::new(vec![]),
+            contact_order: RwSignal::new(vec![]),
+            contacts_index: RwSignal::new(HashMap::new()),
             open: RwSignal::new(None),
             messages: RwSignal::new(vec![]),
             has_older_messages: RwSignal::new(false),
@@ -1142,22 +1581,105 @@ impl Ui {
         }
     }
 
-    /// Add `text` to the activity list.
+    /// Add `text` to the activity list, sanitizing control/BiDi characters and enforcing both
+    /// entry-count and cumulative UTF-8 byte limits.
     pub fn log(&self, text: impl Into<String>) {
-        let line = (now(), text.into());
-        self.log.update(|log| {
+        let sanitized = sanitize_preview_text(&text.into(), MAX_ACTIVITY_LOG_ENTRY_CHARS);
+        if sanitized.is_empty() {
+            return;
+        }
+        let line = (now(), sanitized);
+        let _ = self.log.try_update(|log| {
             log.push(line);
-            // Recent activity, not a history.
-            if log.len() > 100 {
+            while log.len() > MAX_ACTIVITY_LOG_ENTRIES {
                 log.remove(0);
+            }
+            let mut total_bytes: usize = log.iter().map(|(_, s)| s.len()).sum();
+            while log.len() > 1 && total_bytes > MAX_ACTIVITY_LOG_BYTES {
+                let removed = log.remove(0);
+                total_bytes = total_bytes.saturating_sub(removed.1.len());
             }
         });
     }
 
-    /// The contact `peer`, as shown.
+    /// Update the ordered contact list and keyed per-peer contact signals in O(N) without waking
+    /// unrelated sidebar rows when a single contact changes.
+    pub fn set_contacts(&self, views: Vec<ContactView>) {
+        let new_order: Vec<AccountId> = views.iter().map(|c| c.peer).collect();
+        let new_set: HashSet<AccountId> = new_order.iter().copied().collect();
+
+        // Detect membership changes and update existing per-peer signals in place without
+        // notifying `contacts_index` when no peers were added or removed.
+        let mut additions: Vec<(AccountId, ContactView)> = Vec::new();
+        let mut has_removals = false;
+        let _ = self.contacts_index.try_with_untracked(|map| {
+            for view in &views {
+                if let Some(&sig) = map.get(&view.peer) {
+                    if sig.try_with_untracked(|cur| cur != view) == Some(true) {
+                        let _ = sig.try_set(view.clone());
+                    }
+                } else {
+                    additions.push((view.peer, view.clone()));
+                }
+            }
+            has_removals = map.keys().any(|peer| !new_set.contains(peer));
+        });
+
+        let mut removed_signals: Vec<RwSignal<ContactView>> = Vec::new();
+        if !additions.is_empty() || has_removals {
+            let _ = self.contacts_index.try_update(|map| {
+                for (peer, view) in additions {
+                    map.insert(peer, RwSignal::new(view));
+                }
+                if has_removals {
+                    map.retain(|peer, sig| {
+                        if new_set.contains(peer) {
+                            true
+                        } else {
+                            removed_signals.push(*sig);
+                            false
+                        }
+                    });
+                }
+            });
+        }
+
+        if self
+            .contact_order
+            .try_with_untracked(|cur| *cur != new_order)
+            == Some(true)
+        {
+            let _ = self.contact_order.try_set(new_order);
+        }
+        if self.contacts.try_with_untracked(|cur| *cur != views) == Some(true) {
+            let _ = self.contacts.try_set(views);
+        }
+        for sig in removed_signals {
+            sig.dispose();
+        }
+    }
+
+    /// Clear all contacts and dispose their per-peer reactive signals cleanly (safe on teardown).
+    pub fn clear_contacts(&self) {
+        let _ = self.contact_order.try_set(vec![]);
+        let _ = self.contacts.try_set(vec![]);
+        let mut removed = Vec::new();
+        let _ = self.contacts_index.try_update(|map| {
+            removed.extend(map.drain().map(|(_, sig)| sig));
+        });
+        for sig in removed {
+            sig.dispose();
+        }
+    }
+
+    /// The contact `peer`, looked up in O(1) via its per-peer reactive signal so field updates to
+    /// other contacts do not invalidate callers subscribed to `peer`.
     pub fn contact(&self, peer: &AccountId) -> Option<ContactView> {
-        self.contacts
-            .with(|contacts| contacts.iter().find(|c| c.peer == *peer).cloned())
+        let sig = self
+            .contacts_index
+            .try_with(|map| map.get(peer).copied())
+            .flatten()?;
+        sig.try_get()
     }
 }
 
@@ -1490,7 +2012,12 @@ mod tests {
         );
         assert_eq!(
             flow.on_chat_created_greeting_needs_sign_in(submit_id_4),
-            Dialog::SignIn
+            Some(Dialog::SignIn)
+        );
+        // Once dismissed/cancelled, a late greeting SignInRequired MUST NOT reopen SignIn.
+        assert_eq!(
+            flow.on_chat_created_greeting_needs_sign_in(submit_id_4),
+            None
         );
         assert_eq!(flow.pending_new_chat_hint(), None);
         assert_eq!(flow.on_sign_in_succeeded(), SignInSuccessAction::Close);
@@ -1674,5 +2201,219 @@ mod tests {
         assert!(remote.is_voice_note());
         assert_eq!(remote.duration_ms(), 14_200);
         assert_eq!(remote.waveform(), &[10, 80, 200, 40]);
+    }
+
+    #[test]
+    fn sign_in_parse_json_validates_explicit_signed_out_subject_and_expiry() {
+        let now_ms = 1_700_000_000_000;
+        // Explicit signed-out response `{}` returns Ok(None).
+        assert_eq!(SignIn::parse_json("{}", now_ms), Ok(None));
+        // Valid password session in the future returns Ok(Some).
+        let valid = format!(r#"{{"subject":"password","expires":{}}}"#, now_ms + 60_000);
+        assert_eq!(
+            SignIn::parse_json(&valid, now_ms),
+            Ok(Some(SignIn {
+                subject: "password".to_string(),
+                expires: now_ms + 60_000,
+            }))
+        );
+        // Malformed JSON returns InvalidJson (never silently None).
+        assert_eq!(
+            SignIn::parse_json("{not-json", now_ms),
+            Err(AuthResponseError::InvalidJson)
+        );
+        // Missing fields or unknown subjects fail closed.
+        assert!(matches!(
+            SignIn::parse_json(r#"{"subject":"password"}"#, now_ms),
+            Err(AuthResponseError::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            SignIn::parse_json(r#"{"subject":"evil","expires":1800000000000}"#, now_ms),
+            Err(AuthResponseError::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            SignIn::parse_json("[]", now_ms),
+            Err(AuthResponseError::InvalidFormat(_))
+        ));
+        // Expired timestamps are rejected.
+        let expired = format!(r#"{{"subject":"password","expires":{now_ms}}}"#);
+        assert_eq!(
+            SignIn::parse_json(&expired, now_ms),
+            Err(AuthResponseError::Expired)
+        );
+        // Unknown fields and duplicate keys are strictly rejected.
+        let extra = format!(
+            r#"{{"subject":"password","expires":{},"extra":true}}"#,
+            now_ms + 60_000
+        );
+        assert!(matches!(
+            SignIn::parse_json(&extra, now_ms),
+            Err(AuthResponseError::InvalidFormat(_))
+        ));
+        let dup_subject = format!(
+            r#"{{"subject":"evil","subject":"password","expires":{}}}"#,
+            now_ms + 60_000
+        );
+        assert!(matches!(
+            SignIn::parse_json(&dup_subject, now_ms),
+            Err(AuthResponseError::InvalidFormat(_))
+        ));
+        let dup_expires = format!(
+            r#"{{"subject":"password","expires":1,"expires":{}}}"#,
+            now_ms + 60_000
+        );
+        assert!(matches!(
+            SignIn::parse_json(&dup_expires, now_ms),
+            Err(AuthResponseError::InvalidFormat(_))
+        ));
+    }
+
+    #[test]
+    fn sign_in_flow_separates_queued_invitations_from_active_auto_start_submissions() {
+        let mut flow = SignInFlow::default();
+        let submitted = PendingNewChat {
+            key: "submitted-peer".into(),
+            name: "Alice".into(),
+            server: None,
+            auto_start: true,
+        };
+        let sub_id = flow.begin_new_chat_submit(submitted.clone());
+        assert_eq!(
+            flow.on_start_chat_sign_in_required(sub_id, submitted.clone()),
+            Dialog::SignIn
+        );
+
+        // A PWA invitation arrives while Dialog::SignIn is open for the submitted auto-start draft.
+        let pwa_invite = Dialog::NewChat {
+            key: "pwa-peer".into(),
+            name: "Bob".into(),
+            server: Some("https://other.example".into()),
+        };
+        assert_eq!(
+            flow.on_launch_invitation(pwa_invite.clone(), true, Some(false), Some(&Dialog::SignIn)),
+            None
+        );
+        // The submitted auto-start draft MUST remain intact!
+        assert_eq!(flow.pending_auto_start_id(), Some(sub_id));
+        assert_eq!(
+            flow.on_sign_in_succeeded(),
+            SignInSuccessAction::AutoStartChat {
+                id: sub_id,
+                pending: submitted,
+            }
+        );
+        // Once the submitted auto-start succeeds, the queued PWA invitation opens automatically!
+        assert_eq!(
+            flow.on_auto_start_finished(sub_id, true, false),
+            (false, Some(pwa_invite.clone()))
+        );
+
+        // Direct NewChat submission MUST NOT be switched to SignIn by an incoming launch while
+        // submitting, and MUST drain its queued invitation upon succeeding.
+        let mut direct_flow = SignInFlow::default();
+        let active_draft = PendingNewChat {
+            key: "active-peer".into(),
+            name: "Carol".into(),
+            server: None,
+            auto_start: true,
+        };
+        let active_id = direct_flow.begin_new_chat_submit(active_draft.clone());
+        let active_dialog = active_draft.into_dialog();
+        assert_eq!(
+            direct_flow.on_launch_invitation(
+                pwa_invite.clone(),
+                true,
+                Some(false),
+                Some(&active_dialog),
+            ),
+            None,
+            "incoming launch must never switch away from an actively submitting NewChat dialog"
+        );
+        // If Phase 5 hit secondary SignInRequired, queued invitation stays behind SignIn.
+        assert_eq!(
+            direct_flow.on_new_chat_submit_succeeded(active_id, Some(&Dialog::SignIn)),
+            None
+        );
+        assert_eq!(
+            direct_flow.on_sign_in_succeeded(),
+            SignInSuccessAction::ReopenNewChat(pwa_invite.clone())
+        );
+
+        // On normal direct submission success, queued invitation drains cleanly.
+        let active_id_2 = direct_flow.begin_new_chat_submit(PendingNewChat {
+            key: "active-peer-2".into(),
+            name: "Dave".into(),
+            server: None,
+            auto_start: true,
+        });
+        assert_eq!(
+            direct_flow.on_launch_invitation(
+                pwa_invite.clone(),
+                true,
+                Some(true),
+                Some(&active_dialog),
+            ),
+            None
+        );
+        assert_eq!(
+            direct_flow.on_new_chat_submit_succeeded(active_id_2, Some(&active_dialog)),
+            Some(pwa_invite)
+        );
+    }
+
+    #[test]
+    fn debug_formatting_redacts_sensitive_fields_and_log_bounds_bytes() {
+        let secret_msg = Body::Text("super-secret-plaintext".into());
+        let dbg = format!("{secret_msg:?}");
+        assert!(!dbg.contains("super-secret-plaintext"), "{dbg}");
+
+        let att = Attachment {
+            name: "top-secret-payroll.pdf".into(),
+            mime: "application/pdf".into(),
+            data: Arc::new(Zeroizing::new(vec![1, 2, 3])),
+        };
+        let att_dbg = format!("{att:?}");
+        assert!(!att_dbg.contains("top-secret-payroll.pdf"), "{att_dbg}");
+
+        let streamed = Streamed {
+            url: "/media/deadbeef0123456789abcdef01234567".into(),
+            remote: RemoteFile {
+                peer: AccountId::from_bytes([1; 32]),
+                index: 1,
+                pointer: AttachmentPointer::default(),
+                clock: 1,
+                gone: false,
+            },
+            video: true,
+        };
+        let stream_dbg = format!("{streamed:?}");
+        assert!(!stream_dbg.contains("deadbeef"), "{stream_dbg}");
+
+        let paused = UploadState::Paused("failed to read secret-tax-return-2026.pdf".into());
+        let paused_dbg = format!("{paused:?}");
+        assert!(paused_dbg.contains("Paused"));
+        assert!(
+            !paused_dbg.contains("secret-tax-return-2026.pdf"),
+            "{paused_dbg}"
+        );
+
+        let owner = Owner::new();
+        owner.with(|| {
+            let ui = Ui::new();
+            for i in 0..120 {
+                ui.log(format!("entry-{i} {}", "x".repeat(300)));
+            }
+            let (count, total_bytes) = ui.log.with_untracked(|entries| {
+                (
+                    entries.len(),
+                    entries.iter().map(|(_, s)| s.len()).sum::<usize>(),
+                )
+            });
+            assert!(count <= MAX_ACTIVITY_LOG_ENTRIES);
+            assert!(
+                total_bytes <= MAX_ACTIVITY_LOG_BYTES,
+                "total_bytes={total_bytes}"
+            );
+        });
     }
 }

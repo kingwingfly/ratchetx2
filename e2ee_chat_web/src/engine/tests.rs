@@ -1423,7 +1423,7 @@ mod cert_rotation_recovery_tests {
 
     /// Build a live `Engine<MemoryVault>` already published at `cert_seq = 1, gen = 1`,
     /// returning `(engine, root_sk, clock_ms, initial_manifest_resp)`.
-    fn make_published_engine(
+    pub(super) fn make_published_engine(
         now_ms: u64,
     ) -> (
         Rc<Engine<MemoryVault>>,
@@ -8171,5 +8171,1022 @@ mod theme_tests {
         assert_eq!(engine.ui.theme.get_untracked(), custom);
         assert_eq!(test_theme_mirror::current(), Some(custom));
         assert_eq!(test_theme_mirror::writes().len(), writes_before_rejected);
+    }
+
+    #[test]
+    fn sign_out_closes_active_websocket_suspends_notify_and_invalidates_auth_observations() {
+        use leptos::prelude::Set;
+        use session::protocol::connect::{ObservedHeader, PostResponse};
+
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let (engine, _vault) = make_theme_engine(None);
+            let ws_handle = crate::notify::CloseHandle::test_handle();
+            *engine.ws_close.borrow_mut() = Some(ws_handle.clone());
+            engine.ui.live.set(true);
+            let epoch_before = engine.startup.origin_auth_epoch();
+            let sign_out_before = engine.startup.sign_out_gen();
+            let transport_before = engine.startup.transport_auth_epoch();
+
+            let _mock = crate::transport::mock_fetch_with_meta(|_, path, _| {
+                assert_eq!(path, "/auth/sign-out");
+                Ok(PostResponse {
+                    status: 200,
+                    body: b"{}".to_vec(),
+                    content_type: ObservedHeader::Observed(Some("application/json".into())),
+                    retry_after_ms: None,
+                    transport_tag: 0,
+                })
+            });
+
+            futures::executor::block_on(engine.sign_out()).expect("sign_out succeeds");
+            assert!(
+                ws_handle.is_closed(),
+                "sign_out must synchronously close active notification socket"
+            );
+            assert!(engine.ws_close.borrow().is_none());
+            assert!(!engine.ui.live.get_untracked());
+            assert!(engine.startup.is_notify_suspended_signed_out());
+            // Explicit sign-out advances `sign_out_gen` and `transport_auth_epoch`, WITHOUT
+            // advancing `origin_auth_epoch` (so retry-after-auth checks never mistake sign-out
+            // for sign-in).
+            assert_eq!(engine.startup.origin_auth_epoch(), epoch_before);
+            assert_ne!(engine.startup.sign_out_gen(), sign_out_before);
+            assert_ne!(engine.startup.transport_auth_epoch(), transport_before);
+            assert_eq!(
+                crate::transport::auth_epoch(),
+                engine.startup.transport_auth_epoch()
+            );
+
+            // Stale pre-sign-out auth proof MUST NOT clear sign-out suspension.
+            assert!(
+                engine
+                    .startup
+                    .bump_origin_auth_epoch_if_current(sign_out_before)
+                    .is_none()
+            );
+            assert!(engine.startup.is_notify_suspended_signed_out());
+
+            // Re-proving origin auth under the current `sign_out_gen` clears sign-out suspension
+            // and wakes notification waiters.
+            let waiter = engine.startup.wait_notify_resumed();
+            let cur_sign_out = engine.startup.sign_out_gen();
+            assert!(
+                engine
+                    .startup
+                    .bump_origin_auth_epoch_if_current(cur_sign_out)
+                    .is_some()
+            );
+            assert_ne!(engine.startup.origin_auth_epoch(), epoch_before);
+            assert!(!engine.startup.is_notify_suspended_signed_out());
+            assert!(futures::executor::block_on(waiter).is_ok());
+        });
+    }
+
+    #[test]
+    fn sign_in_distinguishes_unconfigured_503_from_transient_503_and_formats_retry_after() {
+        use session::protocol::connect::{ObservedHeader, PostResponse};
+
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let (engine, _vault) = make_theme_engine(None);
+            // Set vault server to native test origin (`http://localhost`) so same_server passes.
+            futures::executor::block_on(async {
+                let mut g = engine.lock_inner().await;
+                g.as_mut().unwrap().server = crate::engine::origin();
+            });
+
+            // 1. Confirmed unconfigured server 503.
+            let _mock = crate::transport::mock_fetch_with_meta(|_, path, _| {
+                assert_eq!(path, "/auth/password");
+                Ok(PostResponse {
+                    status: 503,
+                    body: b"this server takes no sign-ins: it has no PASSWORD and AUTH_KEY secrets"
+                        .to_vec(),
+                    content_type: ObservedHeader::Observed(Some("text/plain".into())),
+                    retry_after_ms: None,
+                    transport_tag: 0,
+                })
+            });
+            let err = futures::executor::block_on(engine.sign_in("secret")).unwrap_err();
+            assert!(err.contains("no password set"), "unexpected err: {err}");
+
+            // 2. Intermediary / transient overload 503 with Retry-After must NOT claim unconfigured.
+            let _mock = crate::transport::mock_fetch_with_meta(|_, _, _| {
+                Ok(PostResponse {
+                    status: 503,
+                    body: b"Service Temporarily Unavailable".to_vec(),
+                    content_type: ObservedHeader::Observed(Some("text/html".into())),
+                    retry_after_ms: Some(15_000),
+                    transport_tag: 0,
+                })
+            });
+            let err = futures::executor::block_on(engine.sign_in("secret")).unwrap_err();
+            assert!(
+                err.contains("temporarily unavailable"),
+                "unexpected err: {err}"
+            );
+
+            // 3. 429 with Retry-After formats server wait seconds.
+            let _mock = crate::transport::mock_fetch_with_meta(|_, _, _| {
+                Ok(PostResponse {
+                    status: 429,
+                    body: b"rate limited".to_vec(),
+                    content_type: ObservedHeader::Observed(Some("text/plain".into())),
+                    retry_after_ms: Some(45_000),
+                    transport_tag: 0,
+                })
+            });
+            let err = futures::executor::block_on(engine.sign_in("secret")).unwrap_err();
+            assert!(err.contains("45 seconds"), "unexpected err: {err}");
+
+            // 4. Malformed `/auth` JSON fails closed instead of returning Ok(None).
+            let _mock = crate::transport::mock_fetch_with_meta(|_, path, _| {
+                assert_eq!(path, "/auth");
+                Ok(PostResponse {
+                    status: 200,
+                    body: b"<html>captive portal</html>".to_vec(),
+                    content_type: ObservedHeader::Observed(Some("text/html".into())),
+                    retry_after_ms: None,
+                    transport_tag: 0,
+                })
+            });
+            assert!(futures::executor::block_on(engine.check_signed_in()).is_err());
+        });
+    }
+
+    #[test]
+    fn ui_contacts_keyed_signals_update_single_peer_without_invalidating_order_or_siblings() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let ui = crate::state::Ui::new();
+            let p1 = pq_identity::RootPublicKey::from_bytes([0x11; 64]);
+            let p2 = pq_identity::RootPublicKey::from_bytes([0x22; 64]);
+            let mk = |pk: pq_identity::RootPublicKey, name: &str, unread: u32| {
+                crate::state::ContactView {
+                    peer: pk.account_id(),
+                    root_pk: pk,
+                    conversation_gen: 1,
+                    name: name.into(),
+                    request: false,
+                    greeting_unsent: false,
+                    greeting_uncertain: false,
+                    awaiting_acceptance: false,
+                    hello_name: String::new(),
+                    unread,
+                    last_activity: 100,
+                    last_message: None,
+                    has_active_session: true,
+                    cert_seq: 1,
+                    alert: crate::state::SecurityAlert::None,
+                }
+            };
+
+            ui.set_contacts(vec![mk(p1, "Alice", 0), mk(p2, "Bob", 0)]);
+            assert_eq!(
+                ui.contact_order.get_untracked(),
+                vec![p1.account_id(), p2.account_id()]
+            );
+            assert_eq!(ui.contact(&p1.account_id()).unwrap().name, "Alice");
+            assert_eq!(ui.contact(&p2.account_id()).unwrap().unread, 0);
+
+            // Updating only Bob's unread count updates Bob's keyed signal cleanly.
+            ui.set_contacts(vec![mk(p1, "Alice", 0), mk(p2, "Bob", 3)]);
+            assert_eq!(ui.contact(&p2.account_id()).unwrap().unread, 3);
+            assert_eq!(ui.contact(&p1.account_id()).unwrap().unread, 0);
+
+            // Removing Bob disposes Bob's signal cleanly and removes him from order & lookup.
+            ui.set_contacts(vec![mk(p1, "Alice", 0)]);
+            assert_eq!(ui.contact_order.get_untracked(), vec![p1.account_id()]);
+            assert!(ui.contact(&p2.account_id()).is_none());
+            assert!(ui.contact(&p1.account_id()).is_some());
+
+            ui.clear_contacts();
+            assert!(ui.contact_order.get_untracked().is_empty());
+            assert!(ui.contact(&p1.account_id()).is_none());
+        });
+    }
+
+    #[test]
+    fn start_chat_cancelled_during_failing_phase3_save_never_transmits_greeting() {
+        use prost::Message as _;
+        use session::protocol::connect::{ObservedHeader, PostResponse};
+        use session::protocol::handshake_v3::{
+            ClaimBundleV3Response, SendInitialV3Response, SpkUpdate,
+        };
+        use session::protocol::mailbox_v3::RegisterWriteTokenV3Response;
+
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            for cancel_during_save in [true, false] {
+                let (engine, _alice_sk, _, _, _) =
+                    super::cert_rotation_recovery_tests::make_published_engine(now_ms);
+                let vault = futures::executor::block_on(async {
+                    let g = engine.lock_inner().await;
+                    Rc::clone(&g.as_ref().unwrap().vault)
+                });
+                let bob_sk = fixture_bob_root();
+                let (mut bob, _) = make_v3_client(&bob_sk, now_ms);
+                let pub_bob = bob.prepare_publish_v3(TEST_AUDIENCE, 2).unwrap();
+                let install = match pub_bob.request.spk_update.as_ref().unwrap() {
+                    SpkUpdate::Install(i) => i.clone(),
+                    _ => panic!("expected SpkInstallV3"),
+                };
+                let claim_resp = ClaimBundleV3Response {
+                    manifest: pub_bob.request.manifest.clone(),
+                    cert_seq: 1,
+                    revoked_before_seq: 0,
+                    cert: pub_bob.request.cert.clone(),
+                    spk: install.spk,
+                    opk: None,
+                };
+                let bob_key_text = crate::util::root_pk_to_text(&bob.root_pk());
+
+                let (pause_tx, pause_rx) = futures_channel::oneshot::channel::<()>();
+                let pause_rx = Rc::new(RefCell::new(Some(pause_rx)));
+                let grant_registered = Rc::new(Cell::new(false));
+                let grant_registered_cb = Rc::clone(&grant_registered);
+                let vault_cb = Rc::clone(&vault);
+                let send_initial_calls = Rc::new(Cell::new(0usize));
+                let send_initial_calls_cb = Rc::clone(&send_initial_calls);
+
+                let _mock = crate::transport::mock_fetch_with_meta(move |_, path, _| match path {
+                    "/handshake.v3.HandshakeService/ClaimBundleV3" => Ok(PostResponse {
+                        status: 200,
+                        body: claim_resp.encode_to_vec(),
+                        content_type: ObservedHeader::Observed(Some("application/proto".into())),
+                        retry_after_ms: None,
+                        transport_tag: 0,
+                    }),
+                    "/mailbox.v3.MailboxService/RegisterWriteTokenV3" => {
+                        grant_registered_cb.set(true);
+                        // Arm a paused AND failing Phase 3 `save_state()` right as grant finishes.
+                        if let Some(rx) = pause_rx.borrow_mut().take() {
+                            vault_cb.pause_save.replace(Some(rx));
+                            vault_cb.fail_save.set(true);
+                        }
+                        Ok(PostResponse {
+                            status: 200,
+                            body: RegisterWriteTokenV3Response {}.encode_to_vec(),
+                            content_type: ObservedHeader::Observed(Some(
+                                "application/proto".into(),
+                            )),
+                            retry_after_ms: None,
+                            transport_tag: 0,
+                        })
+                    }
+                    "/handshake.v3.HandshakeService/SendInitialV3" => {
+                        send_initial_calls_cb.set(send_initial_calls_cb.get() + 1);
+                        Ok(PostResponse {
+                            status: 200,
+                            body: SendInitialV3Response {
+                                id: 1,
+                                enqueued_at: now_ms,
+                            }
+                            .encode_to_vec(),
+                            content_type: ObservedHeader::Observed(Some(
+                                "application/proto".into(),
+                            )),
+                            retry_after_ms: None,
+                            transport_tag: 0,
+                        })
+                    }
+                    other => panic!("unexpected RPC {other}"),
+                });
+
+                let draft = crate::state::PendingNewChat {
+                    key: bob_key_text.clone(),
+                    name: "Bob".into(),
+                    server: None,
+                    auto_start: true,
+                };
+                let sub_id = engine.begin_new_chat_submit(draft);
+                let waker = noop_waker();
+                let mut cx = Context::from_waker(&waker);
+                let mut start_fut = pin!(engine.start_chat(sub_id, &bob_key_text, "Bob".into(), None));
+                assert!(matches!(start_fut.as_mut().poll(&mut cx), Poll::Pending));
+                assert!(
+                    grant_registered.get(),
+                    "must be paused inside Phase 3 save_state() after grant registration"
+                );
+
+                if cancel_during_save {
+                    engine.cancel_startup_submission(sub_id);
+                }
+                pause_tx.send(()).unwrap();
+                let res = start_fut.as_mut().poll(&mut cx);
+                if cancel_during_save {
+                    assert_eq!(res, Poll::Ready(Err(StartChatError::Cancelled)));
+                } else {
+                    assert!(matches!(res, Poll::Ready(Err(StartChatError::Other(_)))));
+                }
+                engine.finish_submission(sub_id);
+
+                // Storage recovers; background greeting recovery MUST NOT transmit any greeting.
+                vault.fail_save.set(false);
+                let recovered = futures::executor::block_on(engine.retry_pending_greetings())
+                    .expect("greeting recovery should run cleanly");
+                assert!(!recovered);
+                assert_eq!(
+                    send_initial_calls.get(),
+                    0,
+                    "cancelled or failed Phase 3 start_chat must never transmit greeting (cancel={cancel_during_save})"
+                );
+                let contacts_after = futures::executor::block_on(async {
+                    let g = engine.lock_inner().await;
+                    g.as_ref()
+                        .unwrap()
+                        .contacts
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.state.provisional,
+                                c.state.request,
+                                c.state.greeting_delivery,
+                                c.session.active_handshake_id().is_some(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                });
+                // Either `forget_peer` removed the contact OR (when storage remained failed during
+                // rollback) `rollback_cancelled_start_chat` neutralized it into a non-sendable
+                // provisional request with discarded session and `CONFIRMED` greeting state.
+                assert!(
+                    contacts_after.is_empty()
+                        || contacts_after
+                            == vec![(
+                                true,
+                                true,
+                                crate::vault::GREETING_DELIVERY_CONFIRMED,
+                                false
+                            )],
+                    "contact must be removed or neutralized non-sendable (cancel={cancel_during_save}): {contacts_after:?}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn start_chat_crossed_greetings_reconcile_grants_and_honor_tie_break_both_orderings() {
+        use prost::Message as _;
+        use session::protocol::connect::ConnectClient;
+        use session::protocol::handshake_v3::{
+            AckInitialMessagesV3Response, ClaimBundleV3Response, GetManifestV3Response,
+            ListInitialMessagesV3Response, SendInitialV3Response, SpkUpdate,
+        };
+        use session::protocol::mailbox_v3::{
+            RegisterWriteTokenV3Request, RegisterWriteTokenV3Response, WRITE_TOKEN_HASH_LENGTH,
+        };
+
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            for want_peer_wins in [false, true] {
+                let alice_sk = fixture_alice_root();
+                let alice_pk = alice_sk.public_key();
+                let (mut alice_client, _) = make_v3_client(&alice_sk, now_ms);
+                let pub_alice = alice_client.prepare_publish_v3(TEST_AUDIENCE, 2).unwrap();
+                let install_alice = match pub_alice.request.spk_update.as_ref().unwrap() {
+                    SpkUpdate::Install(i) => i.clone(),
+                    _ => panic!("expected SpkInstallV3"),
+                };
+                let alice_claim_resp = ClaimBundleV3Response {
+                    manifest: pub_alice.request.manifest.clone(),
+                    cert_seq: 1,
+                    revoked_before_seq: 0,
+                    cert: pub_alice.request.cert.clone(),
+                    spk: install_alice.spk,
+                    opk: None,
+                };
+                let receipt_alice = publish_view(&pub_alice.request).receipt.unwrap();
+                alice_client
+                    .commit_publish_v3(pub_alice, &receipt_alice)
+                    .unwrap();
+                let engine = Engine::with_inner(
+                    Ui::new(),
+                    Inner::new(
+                        Rc::new(MemoryVault::default()),
+                        TEST_SERVER.into(),
+                        TEST_AUDIENCE.into(),
+                        AppState {
+                            name: "Alice".into(),
+                            server: TEST_SERVER.into(),
+                            published_at: now_ms,
+                            ..AppState::default()
+                        },
+                        alice_client,
+                        Vec::new(),
+                        DeferredRecord::default(),
+                    ),
+                    &alice_sk,
+                );
+                let bob_sk = fixture_bob_root();
+                let (mut bob, _) = make_v3_client(&bob_sk, now_ms);
+                let pub_bob = bob.prepare_publish_v3(TEST_AUDIENCE, 2).unwrap();
+                let install_bob = match pub_bob.request.spk_update.as_ref().unwrap() {
+                    SpkUpdate::Install(i) => i.clone(),
+                    _ => panic!("expected SpkInstallV3"),
+                };
+                let bob_manifest = GetManifestV3Response {
+                    manifest: pub_bob.request.manifest.clone(),
+                    cert_seq: 1,
+                    revoked_before_seq: 0,
+                    cert: pub_bob.request.cert.clone(),
+                    requested_cert: None,
+                };
+                let bob_claim_resp = ClaimBundleV3Response {
+                    manifest: pub_bob.request.manifest.clone(),
+                    cert_seq: 1,
+                    revoked_before_seq: 0,
+                    cert: pub_bob.request.cert.clone(),
+                    spk: install_bob.spk,
+                    opk: None,
+                };
+                let receipt_bob = publish_view(&pub_bob.request).receipt.unwrap();
+                bob.commit_publish_v3(pub_bob, &receipt_bob).unwrap();
+                let bob_peer = bob.account_id();
+                let bob_key_text = crate::util::root_pk_to_text(&bob.root_pk());
+
+                let (grant_pause_tx, grant_pause_rx) = futures_channel::oneshot::channel::<()>();
+                let grant_pause_rx = Rc::new(RefCell::new(Some(grant_pause_rx)));
+                let grant_hit = Rc::new(Cell::new(false));
+                let grant_hit_cb = Rc::clone(&grant_hit);
+                let registered_hashes: Rc<RefCell<Vec<[u8; WRITE_TOKEN_HASH_LENGTH]>>> =
+                    Rc::new(RefCell::new(Vec::new()));
+                let registered_hashes_cb = Rc::clone(&registered_hashes);
+                let send_initial_calls = Rc::new(Cell::new(0usize));
+                let send_initial_calls_cb = Rc::clone(&send_initial_calls);
+                let pending_inbox: Rc<RefCell<Vec<session::protocol::handshake_v3::ListedInitialV3>>> =
+                    Rc::new(RefCell::new(Vec::new()));
+                let pending_inbox_cb = Rc::clone(&pending_inbox);
+
+                let _mock = crate::transport::mock_fetch_async(move |_, path, body| {
+                    let grant_pause_rx = Rc::clone(&grant_pause_rx);
+                    let grant_hit_cb = Rc::clone(&grant_hit_cb);
+                    let registered_hashes_cb = Rc::clone(&registered_hashes_cb);
+                    let send_initial_calls_cb = Rc::clone(&send_initial_calls_cb);
+                    let pending_inbox_cb = Rc::clone(&pending_inbox_cb);
+                    let bob_claim_resp = bob_claim_resp.clone();
+                    let bob_manifest = bob_manifest.clone();
+                    async move {
+                        match path.as_str() {
+                            "/handshake.v3.HandshakeService/ClaimBundleV3" => {
+                                Ok((200, bob_claim_resp.encode_to_vec()))
+                            }
+                            "/handshake.v3.HandshakeService/GetManifestV3" => {
+                                Ok((200, bob_manifest.encode_to_vec()))
+                            }
+                            "/mailbox.v3.MailboxService/RegisterWriteTokenV3" => {
+                                let req = RegisterWriteTokenV3Request::decode(body.as_slice())
+                                    .unwrap();
+                                if let Ok(hash) =
+                                    <[u8; WRITE_TOKEN_HASH_LENGTH]>::try_from(req.token_hash.as_ref())
+                                {
+                                    registered_hashes_cb.borrow_mut().push(hash);
+                                }
+                                grant_hit_cb.set(true);
+                                let paused_rx = grant_pause_rx.borrow_mut().take();
+                                if let Some(rx) = paused_rx {
+                                    let _ = rx.await;
+                                }
+                                Ok((200, RegisterWriteTokenV3Response {}.encode_to_vec()))
+                            }
+                            "/handshake.v3.HandshakeService/ListInitialMessagesV3" => {
+                                let messages = pending_inbox_cb.borrow().clone();
+                                Ok((
+                                    200,
+                                    ListInitialMessagesV3Response {
+                                        messages,
+                                        has_more: false,
+                                        required_bytes: 0,
+                                    }
+                                    .encode_to_vec(),
+                                ))
+                            }
+                            "/handshake.v3.HandshakeService/AckInitialMessagesV3" => {
+                                let deleted = pending_inbox_cb.borrow().len() as u32;
+                                pending_inbox_cb.borrow_mut().clear();
+                                Ok((
+                                    200,
+                                    AckInitialMessagesV3Response { deleted }.encode_to_vec(),
+                                ))
+                            }
+                            "/handshake.v3.HandshakeService/SendInitialV3" => {
+                                send_initial_calls_cb.set(send_initial_calls_cb.get() + 1);
+                                Ok((
+                                    200,
+                                    SendInitialV3Response {
+                                        id: 9,
+                                        enqueued_at: now_ms,
+                                    }
+                                    .encode_to_vec(),
+                                ))
+                            }
+                            other => panic!("unexpected RPC {other}"),
+                        }
+                    }
+                });
+
+                let draft = crate::state::PendingNewChat {
+                    key: bob_key_text.clone(),
+                    name: "Bob".into(),
+                    server: None,
+                    auto_start: true,
+                };
+                let sub_id = engine.begin_new_chat_submit(draft);
+                let waker = noop_waker();
+                let mut cx = Context::from_waker(&waker);
+                let mut start_fut =
+                    pin!(engine.start_chat(sub_id, &bob_key_text, "Bob".into(), None));
+                assert!(matches!(start_fut.as_mut().poll(&mut cx), Poll::Pending));
+                assert!(grant_hit.get(), "start_chat must pause in Phase 3 grant RPC");
+
+                // Inspect Alice's provisional session ID & inbound token hash.
+                let (alice_session_id, alice_token_hash) = futures::executor::block_on(async {
+                    let g = engine.lock_inner().await;
+                    let c = g
+                        .as_ref()
+                        .unwrap()
+                        .contacts
+                        .iter()
+                        .find(|c| c.peer == bob_peer)
+                        .expect("provisional contact created");
+                    assert!(c.state.provisional);
+                    (
+                        c.session.active_handshake_id().copied().unwrap(),
+                        c.session.active_inbound_token_hash().unwrap(),
+                    )
+                });
+
+                // Construct a real Bob crossed initial with the exact desired handshake_id ordering.
+                let (bob_wire, bob_session_id) = (0..64)
+                    .find_map(|attempt| {
+                        let claimed = futures::executor::block_on(session::claim_peer_bundle_v3(
+                            &ConnectClient::new(MockPost(alice_claim_resp.clone())),
+                            bob.claim_ticket(TEST_AUDIENCE, &alice_pk).unwrap(),
+                            bob.clock(),
+                        ))
+                        .unwrap();
+                        let hello =
+                            Kind::Hello(make_v3_hello("Bob".into(), attempt + 1)).to_bytes();
+                        let prepared = bob
+                            .finish_prepare_initiate_v3(
+                                claimed,
+                                &hello,
+                                Fetch::client(TEST_SERVER),
+                            )
+                            .unwrap();
+                        let peer_wins = prepared.handshake_id > alice_session_id;
+                        if peer_wins == want_peer_wins {
+                            let wire = prepared
+                                .request
+                                .message
+                                .clone()
+                                .unwrap()
+                                .delivered(100 + attempt, now_ms);
+                            Some((wire, prepared.handshake_id))
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("deterministic handshake_id ordering");
+
+                // Deliver Bob's crossed initial while Alice's contact is still `provisional == true`.
+                pending_inbox.borrow_mut().push(bob_wire);
+                let took = futures::executor::block_on(engine.take_initial_messages())
+                    .expect("crossed initial accepted while provisional");
+                assert!(took);
+
+                // Verify that `InitialAcceptance::plan` added Bob's session to Alice's contact
+                // (yielding a second distinct inbound write-token hash on Alice's side) while
+                // skipping grant staging because `provisional == true`.
+                let crossed_inbound_token_hash = futures::executor::block_on(async {
+                    let g = engine.lock_inner().await;
+                    let c = g
+                        .as_ref()
+                        .unwrap()
+                        .contacts
+                        .iter()
+                        .find(|c| c.peer == bob_peer)
+                        .expect("provisional contact still present");
+                    assert!(c.state.provisional);
+                    assert_eq!(c.state.history_len, 2);
+                    c.session
+                        .inbound_token_hashes()
+                        .find(|h| *h != alice_token_hash)
+                        .expect("crossed session must have distinct inbound token hash on Alice")
+                });
+                assert!(
+                    !registered_hashes
+                        .borrow()
+                        .contains(&crossed_inbound_token_hash),
+                    "crossed inbound token hash must not yet be registered while provisional"
+                );
+
+                // Resume Alice's Phase 3 grant registration and drive `start_chat` to completion.
+                grant_pause_tx.send(()).unwrap();
+                let outcome = futures::executor::block_on(start_fut);
+                engine.finish_submission(sub_id);
+                assert_eq!(
+                    outcome,
+                    Ok(bob_peer),
+                    "crossed greeting must NOT falsely cancel start_chat (want_peer_wins={want_peer_wins})"
+                );
+
+                // Both Alice's local session AND Bob's crossed session inbound token hashes MUST
+                // now have been registered on Alice's relay!
+                let registered = registered_hashes.borrow();
+                assert!(
+                    registered.contains(&alice_token_hash),
+                    "local inbound token hash must be registered (want_peer_wins={want_peer_wins})"
+                );
+                assert!(
+                    registered.contains(&crossed_inbound_token_hash),
+                    "crossed inbound token hash skipped while provisional must be reconciled and registered (want_peer_wins={want_peer_wins})"
+                );
+
+                futures::executor::block_on(async {
+                    let g = engine.lock_inner().await;
+                    let c = g
+                        .as_ref()
+                        .unwrap()
+                        .contacts
+                        .iter()
+                        .find(|c| c.peer == bob_peer)
+                        .expect("contact live");
+                    assert!(!c.state.provisional);
+                    assert!(!c.state.request);
+                    assert_eq!(c.state.history_len, 2);
+                    assert!(c.session.pending_register_grants().is_empty());
+                    if want_peer_wins {
+                        assert_eq!(c.session.active_handshake_id(), Some(&bob_session_id));
+                        assert_eq!(
+                            send_initial_calls.get(),
+                            0,
+                            "superseded local session must not transmit obsolete greeting"
+                        );
+                    } else {
+                        assert_eq!(c.session.active_handshake_id(), Some(&alice_session_id));
+                        assert_eq!(
+                            send_initial_calls.get(),
+                            1,
+                            "winning local session must still transmit and confirm its greeting"
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn stale_positive_and_negative_auth_responses_respect_sign_out_and_sign_in_epochs() {
+        use leptos::prelude::Set;
+        use session::protocol::connect::{ObservedHeader, PostResponse};
+
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let (engine, _vault) = make_theme_engine(None);
+            let future_exp = crate::util::now() + 600_000;
+            let auth_json = format!(r#"{{"subject":"password","expires":{future_exp}}}"#);
+
+            // 1. Delayed positive `/auth` started before `sign_out()` completes afterward:
+            //    MUST NOT undo sign-out or resume notifications!
+            let (auth_tx, auth_rx) = futures_channel::oneshot::channel::<()>();
+            let auth_rx = Rc::new(RefCell::new(Some(auth_rx)));
+            let auth_json_cb = auth_json.clone();
+            let _mock = crate::transport::mock_fetch_async(move |_, path, _| {
+                let auth_rx = Rc::clone(&auth_rx);
+                let auth_json_cb = auth_json_cb.clone();
+                async move {
+                    match path.as_str() {
+                        "/auth" => {
+                            let paused_rx = auth_rx.borrow_mut().take();
+                            if let Some(rx) = paused_rx {
+                                let _ = rx.await;
+                            }
+                            Ok((200, auth_json_cb.into_bytes()))
+                        }
+                        "/auth/sign-out" => Ok((200, b"{}".to_vec())),
+                        other => panic!("unexpected path {other}"),
+                    }
+                }
+            });
+
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let epoch_before = engine.startup.origin_auth_epoch();
+            let mut signed_in_fut = pin!(engine.signed_in());
+            assert!(matches!(
+                signed_in_fut.as_mut().poll(&mut cx),
+                Poll::Pending
+            ));
+
+            // Sign out completes while `signed_in()`'s `/auth` response is still in flight.
+            futures::executor::block_on(engine.sign_out()).expect("sign_out succeeds");
+            assert!(engine.startup.is_notify_suspended_signed_out());
+            assert_eq!(engine.startup.origin_auth_epoch(), epoch_before);
+
+            // Now release the delayed positive `/auth` response.
+            auth_tx.send(()).unwrap();
+            assert_eq!(signed_in_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(None)));
+            assert!(
+                engine.startup.is_notify_suspended_signed_out(),
+                "stale pre-sign-out /auth response must not resume notifications"
+            );
+            assert_eq!(
+                engine.startup.origin_auth_epoch(),
+                epoch_before,
+                "stale pre-sign-out /auth response must not bump origin_auth_epoch"
+            );
+
+            // 2. Delayed positive `on_origin_auth_proven_async` whose `sign_out_gen` became stale
+            //    while awaiting `lock_inner()` MUST NOT release held rows or undo sign-out.
+            let vgen = engine.vault_gen();
+            let cur_sign_out_gen = engine.startup.sign_out_gen();
+            let stale_sign_out_gen = cur_sign_out_gen.wrapping_sub(1);
+            assert!(!futures::executor::block_on(
+                engine.on_origin_auth_proven_async(vgen, stale_sign_out_gen)
+            ));
+            assert!(engine.startup.is_notify_suspended_signed_out());
+
+            // 3. Delayed negative `/auth` probe (`Ok(None)`) started before a confirmed sign-in
+            //    MUST NOT suspend notifications after `origin_auth_epoch` advances!
+            let probe_auth_epoch = engine.startup.origin_auth_epoch();
+            assert!(futures::executor::block_on(
+                engine.on_origin_auth_proven_async(vgen, cur_sign_out_gen)
+            ));
+            assert!(!engine.startup.is_notify_suspended_signed_out());
+            assert_ne!(engine.startup.origin_auth_epoch(), probe_auth_epoch);
+            assert!(
+                !engine
+                    .startup
+                    .suspend_notify_signed_out_if_auth_unchanged(probe_auth_epoch),
+                "stale negative /auth probe must not suspend a newer sign-in"
+            );
+            assert!(!engine.startup.is_notify_suspended_signed_out());
+
+            // 4. Current negative `/auth` probe with matching `origin_auth_epoch` DOES suspend.
+            let fresh_epoch = engine.startup.origin_auth_epoch();
+            assert!(
+                engine
+                    .startup
+                    .suspend_notify_signed_out_if_auth_unchanged(fresh_epoch)
+            );
+            assert!(engine.startup.is_notify_suspended_signed_out());
+
+            // 5. Missing `Content-Type` (`Observed(None)`) on HTTP 200 `/auth` fails closed, and
+            //    intermediary 503 with substring `"takes no sign-ins"` does NOT claim unconfigured.
+            futures::executor::block_on(async {
+                let mut g = engine.lock_inner().await;
+                g.as_mut().unwrap().server = crate::engine::origin();
+            });
+            let _mock_missing_ct = crate::transport::mock_fetch_with_meta(|_, path, _| {
+                if path == "/auth" {
+                    Ok(PostResponse {
+                        status: 200,
+                        body: b"{}".to_vec(),
+                        content_type: ObservedHeader::Observed(None),
+                        retry_after_ms: None,
+                        transport_tag: 0,
+                    })
+                } else {
+                    Ok(PostResponse {
+                        status: 503,
+                        body: b"proxy: upstream takes no sign-ins temporarily".to_vec(),
+                        content_type: ObservedHeader::Observed(Some("text/plain".into())),
+                        retry_after_ms: None,
+                        transport_tag: 0,
+                    })
+                }
+            });
+            assert!(
+                futures::executor::block_on(engine.check_signed_in()).is_err(),
+                "missing Content-Type on real HTTP /auth response must fail closed"
+            );
+            let err_503 = futures::executor::block_on(engine.sign_in("pw")).unwrap_err();
+            assert!(
+                err_503.contains("temporarily unavailable"),
+                "non-exact 503 body must not trigger unconfigured guidance: {err_503}"
+            );
+            engine.ui.live.set(false);
+        });
+    }
+
+    #[test]
+    fn failed_upload_cancel_during_pending_read_is_reversible_and_never_strands_worker() {
+        let registry = Rc::new(super::super::runtime::UploadRegistry::default());
+        let peer = AccountId::from_bytes([0x44; 32]);
+        let attempt_id = [0x99; 16];
+        let guard = registry
+            .try_begin_active(attempt_id, peer, 1, None)
+            .expect("active attempt guard");
+
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // 1. Cancel latches while worker is awaiting `read_chunk()` (no `cancelled()` future yet),
+        //    then cancel fails transiently and clears its latch before `read_chunk()` completes.
+        registry.latch_cancel(attempt_id);
+        assert!(guard.is_cancelled());
+        assert!(!guard.is_aborted());
+        registry.clear_cancelling(&attempt_id);
+        assert!(!guard.is_cancelled());
+        assert!(!guard.is_aborted());
+
+        // Worker resumes from `read_chunk()` and enters `select(cancelled(), put())`: `cancelled()`
+        // MUST stay `Pending` instead of firing on a stale irreversible interrupt!
+        {
+            let mut cancel_fut = pin!(guard.cancelled());
+            assert!(matches!(cancel_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+            // 2. Microtask race: `latch_cancel` wakes the waiter, then fails transiently and
+            //    `clear_cancelling` clears the latch BEFORE the worker task is polled.
+            registry.latch_cancel(attempt_id);
+            registry.clear_cancelling(&attempt_id);
+            assert!(
+                matches!(cancel_fut.as_mut().poll(&mut cx), Poll::Pending),
+                "stale pre-commit wakeup cleared before poll must not exit surviving worker"
+            );
+        }
+
+        // 3. When cancel IS latched upon entering `select(cancelled(), put())`, polling `cancelled()`
+        //    first guarantees `put()` is NEVER polled or dispatched.
+        registry.latch_cancel(attempt_id);
+        let put_polled = Rc::new(Cell::new(false));
+        let put_polled_cb = Rc::clone(&put_polled);
+        let put_fut = futures_util::future::poll_fn(move |_| {
+            put_polled_cb.set(true);
+            Poll::<()>::Pending
+        });
+        let selected = futures::executor::block_on(futures_util::future::select(
+            Box::pin(guard.cancelled()),
+            Box::pin(put_fut),
+        ));
+        assert!(matches!(selected, futures_util::future::Either::Left(_)));
+        assert!(
+            !put_polled.get(),
+            "already-cancelled upload must never start an XHR"
+        );
+        registry.clear_cancelling(&attempt_id);
+
+        // 4. Authoritative post-commit `abort_attempt` is permanent and resolves immediately.
+        registry.abort_attempt(&attempt_id);
+        assert!(guard.is_aborted());
+        assert!(guard.is_cancelled());
+        futures::executor::block_on(guard.cancelled());
+    }
+
+    #[test]
+    fn chunk_retry_deadline_and_separate_server_retry_after_deadlines() {
+        use super::super::attachments::upload::chunk_retry_sleep_ms;
+        use session::protocol::connect::{ObservedHeader, PostResponse};
+
+        // 1. Chunk retry budget honors server Retry-After and absolute remaining budget.
+        assert_eq!(chunk_retry_sleep_ms(1_000, 120_000, 60_000), None);
+        assert_eq!(chunk_retry_sleep_ms(1_000, 60_000, 60_000), None);
+        assert_eq!(chunk_retry_sleep_ms(1_000, 10_000, 5_000), None);
+        assert_eq!(chunk_retry_sleep_ms(1_000, 0, 0), None);
+        for _ in 0..32 {
+            let sleep_ms = chunk_retry_sleep_ms(1_000, 15_000, 50_000)
+                .expect("15s Retry-After fits inside 50s remaining budget");
+            assert!(
+                (15_000..=50_000).contains(&sleep_ms),
+                "unexpected sleep_ms={sleep_ms}"
+            );
+        }
+
+        // 2. Server-imposed Retry-After on UploadRegistry survives local backoff resets from
+        //    sibling successes and immediate/dirty delete kicks!
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let (engine, _vault) = make_theme_engine(None);
+
+            // Waiting uploads: sibling success calling `reset_start_waiting_backoff()` MUST NOT
+            // wipe a server-imposed Retry-After floor.
+            engine
+                .uploads
+                .record_start_waiting_transient_failure(Some(30_000));
+            let ra_upload = engine.uploads.start_waiting_retry_after_until_ms();
+            assert!(ra_upload > crate::util::monotonic_now_ms());
+            engine.uploads.reset_start_waiting_backoff();
+            assert_eq!(
+                engine.uploads.start_waiting_retry_after_until_ms(),
+                ra_upload
+            );
+            assert!(engine.uploads.start_waiting_backoff_until_ms() >= ra_upload);
+
+            // Delete drainer: mixed batch reset AND `kick_pending_deletes(true)` MUST NOT bypass
+            // a server-imposed Retry-After floor.
+            let delete_rpc_calls = Rc::new(Cell::new(0usize));
+            let delete_rpc_calls_cb = Rc::clone(&delete_rpc_calls);
+            let _mock = crate::transport::mock_fetch_with_meta(move |_, _, _| {
+                delete_rpc_calls_cb.set(delete_rpc_calls_cb.get() + 1);
+                Ok(PostResponse {
+                    status: 503,
+                    body: Vec::new(),
+                    content_type: ObservedHeader::Observed(Some("text/plain".into())),
+                    retry_after_ms: Some(30_000),
+                    transport_tag: 0,
+                })
+            });
+            engine
+                .uploads
+                .record_delete_drain_transient_failure(Some(30_000));
+            let ra_delete = engine.uploads.delete_drain_retry_after_until_ms();
+            assert!(ra_delete > crate::util::monotonic_now_ms());
+            engine.uploads.reset_delete_drain_backoff();
+            assert_eq!(
+                engine.uploads.delete_drain_retry_after_until_ms(),
+                ra_delete
+            );
+            futures::executor::block_on(engine.kick_pending_deletes(true));
+            assert_eq!(
+                delete_rpc_calls.get(),
+                0,
+                "immediate kick must not bypass server-imposed Retry-After"
+            );
+            assert!(
+                engine.uploads.delete_drain_dirty(),
+                "blocked kick must stay dirty for retry once Retry-After expires"
+            );
+        });
+    }
+
+    #[test]
+    fn submission_completion_caller_sequences_preserve_queued_invitations() {
+        use leptos::prelude::Set;
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let (engine, _vault) = make_theme_engine(None);
+            let invite = crate::state::Dialog::NewChat {
+                key: "queued-peer-key".into(),
+                name: "Queued Peer".into(),
+                server: None,
+            };
+
+            // 1. Exact `app/auth.rs` auto-start completion sequence:
+            //    complete_auto_start_chat_succeeded -> commit -> open_queued_invitation_if_idle.
+            let submitted = crate::state::PendingNewChat {
+                key: "submitted-key".into(),
+                name: "Alice".into(),
+                server: None,
+                auto_start: true,
+            };
+            let id = engine.begin_new_chat_submit(submitted.clone());
+            engine.require_sign_in_for_new_chat(id, submitted);
+            assert_eq!(
+                engine.ui.dialog.get_untracked(),
+                Some(crate::state::Dialog::SignIn)
+            );
+            // Incoming PWA launch while SignIn is open queues the invitation.
+            assert_eq!(
+                engine.startup.on_launch_invitation(
+                    invite.clone(),
+                    true,
+                    Some(false),
+                    Some(&crate::state::Dialog::SignIn),
+                ),
+                None
+            );
+            let queued = engine.complete_auto_start_chat_succeeded(id);
+            assert_eq!(queued, Some(invite.clone()));
+            assert_eq!(
+                engine.ui.dialog.get_untracked(),
+                None,
+                "SignIn closes before history commit; queued invite is opened LAST"
+            );
+            engine.open_queued_invitation_if_idle(queued);
+            assert_eq!(engine.ui.dialog.get_untracked(), Some(invite.clone()));
+            engine.finish_submission(id);
+
+            // 2. Exact `app/dialogs.rs` direct NewChat submission sequence.
+            let direct_draft = crate::state::PendingNewChat {
+                key: "direct-key".into(),
+                name: "Bob".into(),
+                server: None,
+                auto_start: true,
+            };
+            let direct_dialog = direct_draft.clone().into_dialog();
+            engine.ui.dialog.set(Some(direct_dialog.clone()));
+            let id2 = engine.begin_new_chat_submit(direct_draft);
+            // Incoming launch while direct NewChat is submitting MUST NOT switch to SignIn.
+            assert_eq!(
+                engine.startup.on_launch_invitation(
+                    invite.clone(),
+                    true,
+                    Some(false),
+                    Some(&direct_dialog),
+                ),
+                None
+            );
+            assert_eq!(engine.ui.dialog.get_untracked(), Some(direct_dialog));
+            let queued2 = engine.complete_new_chat_submit_succeeded(id2);
+            assert_eq!(queued2, Some(invite.clone()));
+            assert_eq!(engine.ui.dialog.get_untracked(), None);
+            engine.open_queued_invitation_if_idle(queued2);
+            assert_eq!(engine.ui.dialog.get_untracked(), Some(invite));
+            engine.finish_submission(id2);
+        });
     }
 }

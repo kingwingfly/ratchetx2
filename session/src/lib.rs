@@ -33,7 +33,7 @@ use core::fmt;
 use std::collections::{BTreeMap, VecDeque};
 
 use bytes::Bytes;
-pub use clock::{DEFAULT_MAX_TRUSTED_DRIFT_MS, ServerClock};
+pub use clock::{DEFAULT_MAX_TRUSTED_DRIFT_MS, ServerClock, parse_http_date_millis};
 pub use envelope::{DecryptedMessage, Sealed};
 #[allow(unused_imports)]
 pub(crate) use envelope::{WriteToken, checked_initial_hello, extract_hello, zeroize_bytes};

@@ -483,7 +483,7 @@ fn Messages(
             </Show>
             <For
                 each=move || ui.messages.get()
-                key=|message| (message.index, std::mem::discriminant(&message.body))
+                key=|message| (message.index, std::mem::discriminant(&*message.body))
                 children=move |message| {
                     message_item(
                         peer,
@@ -528,8 +528,8 @@ fn message_item(
             .and_then(|signal| signal.try_get())
             .unwrap_or(initial_delivery)
     };
-    let content = match message.body {
-        Body::Text(text) => view! { <div class="bubble">{text}</div> }.into_any(),
+    let content = match &*message.body {
+        Body::Text(text) => view! { <div class="bubble">{text.clone()}</div> }.into_any(),
         // Small inline files keep stable identity; render directly so delivery ticks never remount them.
         Body::File(_) => match inline_media(&message.body) {
             Some((source, sort)) => view! { <InlineMedia source sort /> }.into_any(),
@@ -542,12 +542,12 @@ fn message_item(
         // (empty pointer before sign-in) transition seamlessly to live cards/inline media once
         // `start_waiting` populates their pointer, while ordinary delivery ticks never remount them.
         Body::Remote(_) => {
-            let initial_body = message.body;
+            let initial_body = std::sync::Arc::clone(&message.body);
             (move || {
                 let current = remote_body_signal
                     .and_then(|signal| signal.try_get())
-                    .unwrap_or_else(|| initial_body.clone());
-                if let Body::Remote(ref remote) = current
+                    .unwrap_or_else(|| std::sync::Arc::clone(&initial_body));
+                if let Body::Remote(ref remote) = *current
                     && remote.is_voice_note()
                     && !remote.gone
                 {
@@ -563,9 +563,12 @@ fn message_item(
             })
             .into_any()
         }
-        Body::Contact(card) => view! { <ContactCard chat_peer card /> }.into_any(),
+        Body::Contact(card) => {
+            let card = card.clone();
+            view! { <ContactCard chat_peer card /> }.into_any()
+        }
         Body::Hello(name) => {
-            let clean_name = sanitize_shared_name(&name);
+            let clean_name = sanitize_shared_name(name);
             let note = move || match (outgoing, clean_name.is_empty()) {
                 (true, _) => format!("You started this chat · {time}"),
                 (false, true) => format!("{} started this chat · {time}", label.get()),

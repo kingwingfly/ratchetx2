@@ -124,40 +124,62 @@ impl ServerClock {
         Ok((local, server))
     }
 
+    /// Learn that the server's time was `server_time` when the local clock read `local_time`
+    /// (both in milliseconds since the Unix epoch).
+    ///
+    /// Ignores invalid server or local timestamps (`0` or above [`protocol::MAX_SAFE_INTEGER`])
+    /// so a corrupted observation or broken local clock reading never overwrites a valid offset.
+    pub fn observe_at(&self, server_time: u64, local_time: u64) -> bool {
+        if server_time == 0 || server_time > protocol::MAX_SAFE_INTEGER {
+            return false;
+        }
+        if local_time == 0 || local_time > protocol::MAX_SAFE_INTEGER {
+            return false;
+        }
+        let offset = i64::try_from(server_time)
+            .expect("bounded by MAX_SAFE_INTEGER")
+            .saturating_sub(i64::try_from(local_time).expect("bounded by MAX_SAFE_INTEGER"));
+        self.offset.store(offset, Ordering::Relaxed);
+        true
+    }
+
     /// Learn that the server's time is `server_time`, in milliseconds since the Unix epoch.
     ///
     /// Ignores invalid server or local timestamps (`0` or above [`protocol::MAX_SAFE_INTEGER`])
     /// so a corrupted observation or broken local clock reading never overwrites a valid offset.
     pub fn observe(&self, server_time: u64) {
-        if server_time == 0 || server_time > protocol::MAX_SAFE_INTEGER {
-            return;
+        let _ = self.observe_at(server_time, self.local_now());
+    }
+
+    /// Learn the server's time from the `Date` header of a response observed at `local_time`
+    /// (in milliseconds since the Unix epoch), excluding any subsequent response-body download
+    /// latency. Returns whether `date` was a valid HTTP date and applied.
+    pub fn observe_date_at(&self, date: &str, local_time: u64) -> bool {
+        match parse_http_date_millis(date) {
+            // To the second: half of one went by in it, on average.
+            Some(millis) => {
+                let midpoint = millis.saturating_add(500);
+                if midpoint > protocol::MAX_SAFE_INTEGER {
+                    return false;
+                }
+                self.observe_at(midpoint, local_time)
+            }
+            None => false,
         }
-        let local = self.local_now();
-        if local == 0 || local > protocol::MAX_SAFE_INTEGER {
-            return;
-        }
-        let offset = i64::try_from(server_time)
-            .expect("bounded by MAX_SAFE_INTEGER")
-            .saturating_sub(i64::try_from(local).expect("bounded by MAX_SAFE_INTEGER"));
-        self.offset.store(offset, Ordering::Relaxed);
     }
 
     /// Learn the server's time from the `Date` header of a response it just gave, an HTTP date
     /// such as `Sun, 06 Nov 1994 08:49:37 GMT`. Returns whether it was one.
     pub fn observe_date(&self, date: &str) -> bool {
-        match parse_http_date(date) {
-            // To the second: half of one went by in it, on average.
-            Some(seconds) => {
-                let millis = seconds.saturating_mul(1000).saturating_add(500);
-                if millis > protocol::MAX_SAFE_INTEGER {
-                    return false;
-                }
-                self.observe(millis);
-                true
-            }
-            None => false,
-        }
+        self.observe_date_at(date, self.local_now())
     }
+}
+
+/// Parse an IMF-fixdate HTTP date (e.g. `Sun, 06 Nov 1994 08:49:37 GMT`) into milliseconds since
+/// the Unix epoch, bounded by [`protocol::MAX_SAFE_INTEGER`].
+pub fn parse_http_date_millis(date: &str) -> Option<u64> {
+    let millis = parse_http_date(date)?.checked_mul(1000)?;
+    (millis <= protocol::MAX_SAFE_INTEGER).then_some(millis)
 }
 
 /// Parses an exact-width unsigned ASCII decimal field (rejecting `+`, `-`, whitespace, or wrong

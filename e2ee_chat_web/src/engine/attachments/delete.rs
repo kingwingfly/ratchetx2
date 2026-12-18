@@ -35,19 +35,24 @@ enum DeleteSettleOutcome {
 /// Execute ONE [`PendingAttachmentDelete`] row against the relay strictly outside `Engine::inner`.
 ///
 /// Tries `upload_token` first (when present), falling back to `delete_token(key)` on permanent
-/// `Protocol` refusal. Returns `(outcome, optional_error_message)`.
+/// `Protocol` refusal. Returns `(outcome, optional_error_message, optional_retry_after_ms)`.
 pub(super) async fn execute_relay_delete(
     server: &str,
     row: &PendingAttachmentDelete,
     is_live: impl Fn() -> bool,
-) -> (RelayDeleteOutcome, Option<String>) {
+) -> (RelayDeleteOutcome, Option<String>, Option<u64>) {
     if !is_live() {
-        return (RelayDeleteOutcome::TransientError, Some("locked".into()));
+        return (
+            RelayDeleteOutcome::TransientError,
+            Some("locked".into()),
+            None,
+        );
     }
     let Ok(relay_id) = <[u8; 16]>::try_from(row.id.as_slice()) else {
         return (
             RelayDeleteOutcome::PermanentRefusal,
             Some("malformed attachment ID".into()),
+            None,
         );
     };
     let client = Fetch::client_without_refused_hook(server);
@@ -56,7 +61,11 @@ pub(super) async fn execute_relay_delete(
     // 1. Try `upload_token` first if present (valid for both incomplete & completed blobs).
     if let Some(token) = copy_zeroizing_array::<{ attachment::TOKEN_LENGTH }>(&row.upload_token) {
         if !is_live() {
-            return (RelayDeleteOutcome::TransientError, Some("locked".into()));
+            return (
+                RelayDeleteOutcome::TransientError,
+                Some("locked".into()),
+                None,
+            );
         }
         let upload = Upload::resume(relay_id, token, Zeroizing::new([0u8; 32]), 1);
         let res = if row.only_if_incomplete {
@@ -65,22 +74,32 @@ pub(super) async fn execute_relay_delete(
             upload.cancel(&client).await.map(|()| true)
         };
         match res {
-            Ok(true) => return (RelayDeleteOutcome::Deleted, None),
-            Ok(false) => return (RelayDeleteOutcome::PreservedComplete, None),
+            Ok(true) => return (RelayDeleteOutcome::Deleted, None, None),
+            Ok(false) => return (RelayDeleteOutcome::PreservedComplete, None, None),
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                return (RelayDeleteOutcome::Deleted, None);
+                return (RelayDeleteOutcome::Deleted, None, None);
             }
             Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
                 last_protocol_err = Some(describe(&e));
             }
-            Err(e) => return (RelayDeleteOutcome::TransientError, Some(describe(&e))),
+            Err(e) => {
+                return (
+                    RelayDeleteOutcome::TransientError,
+                    Some(describe(&e)),
+                    e.retry_after_ms(),
+                );
+            }
         }
     }
 
     // 2. Try `delete_token(key)` if present.
     if let Some(key) = copy_zeroizing_array::<{ attachment::KEY_LENGTH }>(&row.key) {
         if !is_live() {
-            return (RelayDeleteOutcome::TransientError, Some("locked".into()));
+            return (
+                RelayDeleteOutcome::TransientError,
+                Some("locked".into()),
+                None,
+            );
         }
         let res = if row.only_if_incomplete {
             attachment::delete_if_incomplete(&client, &relay_id, &key).await
@@ -90,21 +109,28 @@ pub(super) async fn execute_relay_delete(
                 .map(|()| true)
         };
         match res {
-            Ok(true) => return (RelayDeleteOutcome::Deleted, None),
-            Ok(false) => return (RelayDeleteOutcome::PreservedComplete, None),
+            Ok(true) => return (RelayDeleteOutcome::Deleted, None, None),
+            Ok(false) => return (RelayDeleteOutcome::PreservedComplete, None, None),
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                return (RelayDeleteOutcome::Deleted, None);
+                return (RelayDeleteOutcome::Deleted, None, None);
             }
             Err(e) if e.is_server_refusal() && e.kind() == ErrorKind::Protocol => {
                 last_protocol_err = Some(describe(&e));
             }
-            Err(e) => return (RelayDeleteOutcome::TransientError, Some(describe(&e))),
+            Err(e) => {
+                return (
+                    RelayDeleteOutcome::TransientError,
+                    Some(describe(&e)),
+                    e.retry_after_ms(),
+                );
+            }
         }
     }
 
     (
         RelayDeleteOutcome::PermanentRefusal,
         Some(last_protocol_err.unwrap_or_else(|| "missing delete credentials".into())),
+        None,
     )
 }
 
@@ -395,10 +421,14 @@ impl<V: VaultStore> Engine<V> {
             }
         };
 
-        let (outcome, err_msg) =
+        let (outcome, err_msg, retry_after_ms) =
             execute_relay_delete(&server, &staged_row, || self.is_live(vgen)).await;
         if !self.is_live(vgen) {
             return Err("locked".into());
+        }
+        if outcome == RelayDeleteOutcome::TransientError {
+            self.uploads
+                .record_delete_drain_transient_failure(retry_after_ms);
         }
         let settled_removed_outbox = matches!(
             self.apply_delete_outcome_locked(vgen, &staged_row, outcome)
@@ -449,6 +479,12 @@ impl<V: VaultStore> Engine<V> {
             self.uploads.mark_delete_drain_dirty();
         }
         let now_ms = crate::util::monotonic_now_ms();
+        // Never bypass a server-imposed `Retry-After` deadline (even on immediate or dirty kicks);
+        // keep the drain dirty so periodic `sync()` retries as soon as the deadline passes.
+        if now_ms < self.uploads.delete_drain_retry_after_until_ms() {
+            self.uploads.mark_delete_drain_dirty();
+            return;
+        }
         if !immediate
             && !self.uploads.delete_drain_dirty()
             && now_ms < self.uploads.delete_drain_backoff_until_ms()
@@ -491,6 +527,7 @@ impl<V: VaultStore> Engine<V> {
             std::collections::HashSet::new();
         let mut any_progress = false;
         let mut any_transient = false;
+        let mut max_retry_after_ms: Option<u64> = None;
         loop {
             let start_epoch = self.uploads.delete_drain_kick_epoch();
             self.uploads.clear_delete_drain_dirty();
@@ -569,13 +606,24 @@ impl<V: VaultStore> Engine<V> {
                 let _del_guard = scopeguard::guard(relay_id, |id| {
                     self.uploads.end_delete(&id);
                 });
-                let (outcome, _) = execute_relay_delete(&server, &row, || self.is_live(vgen)).await;
+                let (outcome, _, retry_after_ms) =
+                    execute_relay_delete(&server, &row, || self.is_live(vgen)).await;
                 if !self.is_live(vgen) {
                     return;
                 }
                 if outcome == RelayDeleteOutcome::TransientError {
                     any_transient = true;
+                    if let Some(ms) = retry_after_ms {
+                        max_retry_after_ms = Some(max_retry_after_ms.map_or(ms, |cur| cur.max(ms)));
+                        self.uploads.record_delete_drain_retry_after(ms);
+                    }
                     transient_tried.insert(row);
+                    if retry_after_ms.is_some_and(|ms| ms > 0) {
+                        // Server explicitly rate-limited deletes on this relay: pause the rest of
+                        // this pass and keep the drain dirty for retry after `Retry-After`.
+                        self.uploads.mark_delete_drain_dirty();
+                        break;
+                    }
                 } else {
                     match self.apply_delete_outcome_locked(vgen, &row, outcome).await {
                         DeleteSettleOutcome::Settled {
@@ -596,6 +644,8 @@ impl<V: VaultStore> Engine<V> {
             }
             let externally_kicked = self.uploads.delete_drain_kick_epoch() != start_epoch;
             if !self.is_live(vgen)
+                || crate::util::monotonic_now_ms()
+                    < self.uploads.delete_drain_retry_after_until_ms()
                 || (!externally_kicked && (!ran_any || !self.uploads.delete_drain_dirty()))
             {
                 break;
@@ -604,8 +654,18 @@ impl<V: VaultStore> Engine<V> {
         if self.is_live(vgen) {
             if any_progress {
                 self.uploads.reset_delete_drain_backoff();
-            } else if any_transient {
-                self.uploads.record_delete_drain_transient_failure();
+            }
+            if any_transient {
+                if any_progress {
+                    // Mixed batch: keep any server-imposed `Retry-After` floor from the failed
+                    // rows even though local exponential backoff was reset by successful siblings.
+                    if let Some(ms) = max_retry_after_ms {
+                        self.uploads.record_delete_drain_retry_after(ms);
+                    }
+                } else {
+                    self.uploads
+                        .record_delete_drain_transient_failure(max_retry_after_ms);
+                }
             }
         }
     }

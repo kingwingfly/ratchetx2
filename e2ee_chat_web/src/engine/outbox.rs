@@ -1964,6 +1964,7 @@ impl<V: VaultStore> Engine<V> {
                         target_settled_rx,
                     } = *prepared;
                     let push_auth_epoch = self.startup.origin_auth_epoch();
+                    let push_sign_out_gen = self.startup.sign_out_gen();
                     let push_res_or_settled: Option<session::Result<()>> =
                         if let Some(settled_rx) = target_settled_rx {
                             let client = Fetch::client_without_refused_hook(&server);
@@ -2048,7 +2049,7 @@ impl<V: VaultStore> Engine<V> {
                                 e.is_server_refusal() && e.kind() != ErrorKind::SignInRequired
                             }));
                     if auth_proven {
-                        self.on_origin_auth_proven_locked(vgen, inner);
+                        self.on_origin_auth_proven_locked(vgen, push_sign_out_gen, inner);
                     }
                     if inner.contact(peer).is_none() {
                         inner.in_flight_push.remove(peer);
@@ -2501,6 +2502,7 @@ impl<V: VaultStore> Engine<V> {
                                         return Ok(false);
                                     }
                                     let retry_auth_epoch = self.startup.origin_auth_epoch();
+                                    let retry_sign_out_gen = self.startup.sign_out_gen();
                                     let retry_res = if should_send_initial {
                                         Some(
                                             Fetch::client_without_refused_hook(&server)
@@ -2534,7 +2536,11 @@ impl<V: VaultStore> Engine<V> {
                                                 })
                                         })
                                     {
-                                        self.on_origin_auth_proven_locked(vgen, inner);
+                                        self.on_origin_auth_proven_locked(
+                                            vgen,
+                                            retry_sign_out_gen,
+                                            inner,
+                                        );
                                     }
                                     if inner.contact(peer).is_none() {
                                         break;
@@ -2932,11 +2938,17 @@ impl<V: VaultStore> Engine<V> {
             || self.uploads.waiting_uploads_wait_sign_in()
     }
 
-    fn on_origin_auth_proven_inner(&self, vgen: u64, wake: bool) -> bool {
+    fn on_origin_auth_proven_inner(
+        &self,
+        vgen: u64,
+        expected_sign_out_gen: u64,
+        wake: bool,
+    ) -> Option<bool> {
         if !self.is_live(vgen) {
-            return false;
+            return None;
         }
-        self.startup.bump_origin_auth_epoch();
+        self.startup
+            .bump_origin_auth_epoch_if_current(expected_sign_out_gen)?;
         let cleared_peers = self.queue.clear_all_sign_in_waits();
         let cleared_publish = self.startup.set_publish_waits_sign_in(false);
         let cleared_farewells = self.startup.set_farewells_wait_sign_in(false);
@@ -2951,61 +2963,89 @@ impl<V: VaultStore> Engine<V> {
         if wake && cleared {
             self.wake();
         }
-        cleared
+        Some(cleared)
     }
 
-    /// Record that an authenticated same-origin RPC passed the relay's sign-in gate while `vgen`
-    /// is still live (`R26-P2-1`, `R27-P2-2`, `R27-P2-3`, `R27-P3-1`, `R28-P2-2`): clears all
-    /// latched origin-wide sign-in wait flags (`publish_waits_sign_in`, `farewells_wait_sign_in`,
-    /// `waiting_uploads_wait_sign_in`, and all peers' `waits_for_sign_in`), resets
-    /// `declined_sign_in`, schedules waiting-upload promotion if any upload waited for sign-in,
-    /// and wakes `Engine::run` whenever any latched wait was actually cleared.
-    pub(super) fn on_origin_auth_proven(&self, vgen: u64) -> bool {
-        self.on_origin_auth_proven_inner(vgen, true)
+    /// Consolidated guarded transition recording that an authenticated same-origin RPC or `/auth`
+    /// check passed the relay's sign-in gate while `vgen` is live AND `expected_sign_out_gen` has
+    /// not been invalidated by an intervening `sign_out()` (`R26-P2-1`, `R27-P2-2`, `R27-P2-3`,
+    /// `R27-P3-1`, `R28-P2-2`): clears all latched origin-wide sign-in wait flags, resets
+    /// `declined_sign_in`, resumes suspended notifications, schedules waiting-upload promotion if
+    /// any upload waited for sign-in, and wakes `Engine::run` whenever any latched wait cleared.
+    ///
+    /// Returns `Some(cleared)` if the auth proof was current and applied, or `None` if stale.
+    pub(super) fn on_origin_auth_proven(
+        &self,
+        vgen: u64,
+        expected_sign_out_gen: u64,
+    ) -> Option<bool> {
+        self.on_origin_auth_proven_inner(vgen, expected_sign_out_gen, true)
     }
 
     /// Locked variant of [`Self::on_origin_auth_proven`] that also releases non-`awaits_upload`
     /// `ui.held` rows immediately under the held `Engine::inner` guard (`R27-P2-1`, `R28-P2-2`).
-    pub(super) fn on_origin_auth_proven_locked(&self, vgen: u64, inner: &Inner<V>) {
-        if !self.is_live(vgen) {
-            return;
-        }
-        let cleared = self.on_origin_auth_proven(vgen);
+    pub(super) fn on_origin_auth_proven_locked(
+        &self,
+        vgen: u64,
+        expected_sign_out_gen: u64,
+        inner: &Inner<V>,
+    ) -> bool {
+        let Some(cleared) = self.on_origin_auth_proven(vgen, expected_sign_out_gen) else {
+            return false;
+        };
         let released = self.release_non_waiting_held(inner);
         if released && !cleared {
             self.wake();
         }
+        true
     }
 
     /// Async variant of [`Self::on_origin_auth_proven`] for callers that do not currently hold any
-    /// lock (acquiring `Engine::inner` only when `ui.held` is non-empty, preserving Lock DAG).
-    pub(super) async fn on_origin_auth_proven_async(&self, vgen: u64) {
-        self.on_origin_auth_proven_async_with_wake(vgen, true).await;
+    /// lock (acquiring `Engine::inner` only when `ui.held` is non-empty, preserving Lock DAG, and
+    /// re-checking `expected_sign_out_gen` after awaiting `lock_inner()`).
+    pub(super) async fn on_origin_auth_proven_async(
+        &self,
+        vgen: u64,
+        expected_sign_out_gen: u64,
+    ) -> bool {
+        self.on_origin_auth_proven_async_with_wake(vgen, expected_sign_out_gen, true)
+            .await
     }
 
     /// Like [`Self::on_origin_auth_proven_async`] without calling `self.wake()` (used inside
     /// `Engine::sync` when the current sync round is already about to drain all unblocked work).
-    pub(super) async fn on_origin_auth_proven_async_no_wake(&self, vgen: u64) {
-        self.on_origin_auth_proven_async_with_wake(vgen, false)
-            .await;
+    pub(super) async fn on_origin_auth_proven_async_no_wake(
+        &self,
+        vgen: u64,
+        expected_sign_out_gen: u64,
+    ) -> bool {
+        self.on_origin_auth_proven_async_with_wake(vgen, expected_sign_out_gen, false)
+            .await
     }
 
-    async fn on_origin_auth_proven_async_with_wake(&self, vgen: u64, wake: bool) {
-        if !self.is_live(vgen) {
-            return;
-        }
-        let cleared = self.on_origin_auth_proven_inner(vgen, wake);
+    pub(super) async fn on_origin_auth_proven_async_with_wake(
+        &self,
+        vgen: u64,
+        expected_sign_out_gen: u64,
+        wake: bool,
+    ) -> bool {
+        let Some(cleared) = self.on_origin_auth_proven_inner(vgen, expected_sign_out_gen, wake)
+        else {
+            return false;
+        };
         if self.ui.held.with_untracked(|held| !held.is_empty()) {
             let guard = self.lock_inner().await;
-            if self.is_live(vgen)
-                && let Some(inner) = guard.as_ref()
-            {
+            if !self.is_live(vgen) || self.startup.sign_out_gen() != expected_sign_out_gen {
+                return false;
+            }
+            if let Some(inner) = guard.as_ref() {
                 let released = self.release_non_waiting_held(inner);
                 if wake && released && !cleared {
                     self.wake();
                 }
             }
         }
+        self.is_live(vgen) && self.startup.sign_out_gen() == expected_sign_out_gen
     }
 
     /// Abort any active task and drop in-memory upload/preview/stream caches for a retired
@@ -4219,6 +4259,7 @@ impl<V: VaultStore> Engine<V> {
             };
 
             let claim_auth_epoch = self.startup.origin_auth_epoch();
+            let claim_sign_out_gen = self.startup.sign_out_gen();
             let claim_res = session::claim_peer_bundle_v3(
                 &Fetch::client_without_refused_hook(&server),
                 ticket,
@@ -4239,7 +4280,7 @@ impl<V: VaultStore> Engine<V> {
             if same_server(&inner.server, &origin())
                 && (claim_res.is_ok() || claim_res.as_ref().is_err_and(is_post_auth_claim_error))
             {
-                self.on_origin_auth_proven_locked(vgen, inner);
+                self.on_origin_auth_proven_locked(vgen, claim_sign_out_gen, inner);
             }
             let Some(index) = inner.contacts.iter().position(|c| c.peer == *peer) else {
                 return Ok(RekeyOutcome::ContactGone);
@@ -4420,6 +4461,7 @@ impl<V: VaultStore> Engine<V> {
 
         let signs_in_here = same_server(&server, &origin());
         let send_auth_epoch = self.startup.origin_auth_epoch();
+        let send_sign_out_gen = self.startup.sign_out_gen();
         let send_res: session::Result<()> = Fetch::client_without_refused_hook(&server)
             .send_initial_v3(outgoing_req)
             .await
@@ -4444,7 +4486,7 @@ impl<V: VaultStore> Engine<V> {
                     .as_ref()
                     .is_err_and(|e| e.is_server_refusal() && e.kind() != ErrorKind::SignInRequired))
         {
-            self.on_origin_auth_proven_locked(vgen, inner);
+            self.on_origin_auth_proven_locked(vgen, send_sign_out_gen, inner);
         }
         let Some(contact_cur) = inner.contacts.iter().find(|c| c.peer == *peer) else {
             return Ok(RekeyOutcome::ContactGone);
@@ -4666,6 +4708,7 @@ impl<V: VaultStore> Engine<V> {
         // replaced while `PushV2` was suspended cannot open `Dialog::SignIn` or poison the new
         // chat's sign-in wait state.
         let auth_epoch = self.startup.origin_auth_epoch();
+        let push_sign_out_gen = self.startup.sign_out_gen();
         let push_res: session::Result<_> = Fetch::client_without_refused_hook(&server)
             .push_v3(push_req)
             .await
@@ -4690,7 +4733,7 @@ impl<V: VaultStore> Engine<V> {
                     .as_ref()
                     .is_err_and(|e| e.is_server_refusal() && e.kind() != ErrorKind::SignInRequired))
         {
-            self.on_origin_auth_proven_locked(vgen, inner);
+            self.on_origin_auth_proven_locked(vgen, push_sign_out_gen, inner);
         }
         if inner.contact(peer).is_none() {
             return Ok(false);
