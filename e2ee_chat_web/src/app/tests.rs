@@ -948,13 +948,19 @@ fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
             false,
             false
         ));
-        assert!(is_screen_share_disabled(pre_or_non_connected, true, false));
+        assert!(is_screen_share_disabled(
+            pre_or_non_connected,
+            false,
+            true,
+            false
+        ));
         assert!(is_rekey_button_disabled(pre_or_non_connected, false, false));
     }
 
-    // Turning camera OFF (`video_enabled == true`) needs no renegotiation and is permitted during
-    // Calling/Ringing/Connecting/Connected/Reconnecting once `media_ready == true`, never when
-    // `!media_ready` or `Ended`.
+    // Turning camera OFF (`video_enabled == true`) and stopping screen share (`screen_sharing == true`)
+    // take priority independent of connection phase and pending start renegotiation (`P2-11`),
+    // permitted during Calling/Ringing/Connecting/Connected/Reconnecting once `media_ready == true`,
+    // never when `!media_ready` or `Ended`.
     for active_phase in [
         CallPhase::Calling,
         CallPhase::Ringing,
@@ -967,8 +973,24 @@ fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
             "turning camera OFF should be allowed in {active_phase:?} once media_ready"
         );
         assert!(
+            !is_camera_control_disabled(active_phase, true, true, true, false, false),
+            "turning camera OFF must stay enabled during pending start renegotiation (`video_busy`) in {active_phase:?}"
+        );
+        assert!(
             is_camera_control_disabled(active_phase, true, false, false, false, false),
             "turning camera OFF must stay disabled while !media_ready in {active_phase:?}"
+        );
+        assert!(
+            !is_screen_share_disabled(active_phase, true, true, false),
+            "stopping screen share should be allowed in {active_phase:?} once media_ready"
+        );
+        assert!(
+            !is_screen_share_disabled(active_phase, true, true, true),
+            "stopping screen share must stay enabled during pending start renegotiation (`share_busy`) in {active_phase:?}"
+        );
+        assert!(
+            is_screen_share_disabled(active_phase, true, false, false),
+            "stopping screen share must stay disabled while !media_ready in {active_phase:?}"
         );
     }
     assert!(is_camera_control_disabled(
@@ -977,6 +999,12 @@ fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
         true,
         false,
         false,
+        false
+    ));
+    assert!(is_screen_share_disabled(
+        CallPhase::Ended,
+        true,
+        true,
         false
     ));
 
@@ -997,12 +1025,29 @@ fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
     assert!(is_rekey_button_disabled(CallPhase::Connected, true, true));
 
     assert!(can_toggle_call_media(CallPhase::Connected));
-    assert!(!is_screen_share_disabled(CallPhase::Connected, true, false));
-    assert!(is_screen_share_disabled(CallPhase::Connected, false, false));
-    assert!(is_screen_share_disabled(CallPhase::Connected, true, true));
+    assert!(!is_screen_share_disabled(
+        CallPhase::Connected,
+        false,
+        true,
+        false
+    ));
+    assert!(is_screen_share_disabled(
+        CallPhase::Connected,
+        false,
+        false,
+        false
+    ));
+    assert!(is_screen_share_disabled(
+        CallPhase::Connected,
+        false,
+        true,
+        true
+    ));
 
-    // Shared `camera_busy` cross-disables camera toggle, flip button, and camera picker whenever
-    // any camera transition (`video_busy`, `flip_busy`, or `device_busy`) is in flight.
+    // Shared `camera_busy` cross-disables starting camera, flip button, and camera picker whenever
+    // any camera transition (`video_busy`, `flip_busy`, or `device_busy`) is in flight, while
+    // turning an already-on camera OFF stays available during `video_busy` (blocked only by
+    // hardware `flip_busy` / `device_busy`).
     for v in [false, true] {
         for f in [false, true] {
             for d in [false, true] {
@@ -1014,7 +1059,7 @@ fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
                 );
                 assert_eq!(
                     is_camera_control_disabled(CallPhase::Connected, true, true, v, f, d),
-                    expected
+                    f || d
                 );
                 assert_eq!(
                     is_flip_camera_disabled(CallPhase::Connected, true, v, f, d),

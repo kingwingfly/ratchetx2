@@ -547,6 +547,9 @@ pub struct ActiveCallUi {
     pub audio_muted: bool,
     pub video_enabled: bool,
     pub screen_sharing: bool,
+    /// `true` while `start_screen_share()` is actively capturing/setting up so the Stop control
+    /// stays immediately enabled even before audio-mixer negotiation settles (`P1 #3`).
+    pub screen_share_starting: bool,
     /// `true` when captured tab/system audio is being mixed alongside local mic during screen share.
     pub screen_audio_sharing: bool,
     pub remote_audio_muted: bool,

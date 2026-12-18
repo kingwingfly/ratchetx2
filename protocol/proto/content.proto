@@ -258,6 +258,9 @@ message CallRenegotiate {
   bool video = 3;
   // Whether screen sharing is active.
   bool screen_sharing = 4;
+  // Monotonic per-call local SDP offer generation echoed in answers so delayed answers from
+  // superseded offers cannot disarm a newer negotiation or ICE restart watchdog.
+  optional uint64 offer_gen = 5;
 }
 
 // Advisory peer media state indicator.

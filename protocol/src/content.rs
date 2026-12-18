@@ -238,6 +238,7 @@ impl fmt::Debug for CallRenegotiate {
             .field("is_answer", &self.is_answer)
             .field("video", &self.video)
             .field("screen_sharing", &self.screen_sharing)
+            .field("offer_gen", &self.offer_gen)
             .field("sdp_len", &self.sdp.len())
             .finish_non_exhaustive()
     }
@@ -604,6 +605,7 @@ mod test {
                 is_answer: false,
                 video: true,
                 screen_sharing: true,
+                offer_gen: Some(7),
             }),
             CallPayload::MediaState(CallMediaState {
                 audio_muted: true,
@@ -707,6 +709,7 @@ mod test {
                 is_answer: false,
                 video: false,
                 screen_sharing: false,
+                offer_gen: None,
             })),
         };
         assert_eq!(

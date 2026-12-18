@@ -14,7 +14,7 @@ use crate::{
 };
 
 use super::{
-    common::{act_while, avatar_letters},
+    common::{act, act_while, avatar_letters},
     composer::is_touch_device,
     engine, history,
     media::cancel_pending_previews,
@@ -221,10 +221,10 @@ pub(super) fn can_toggle_call_media(phase: CallPhase) -> bool {
 
 /// Whether the camera dock toggle (`call-camera-btn`) must be disabled.
 ///
-/// Turning the camera **OFF** (`video_enabled == true`) needs no SDP renegotiation and is
-/// permitted during `Calling`/`Ringing`/`Connecting`/`Connected`/`Reconnecting` once initial local
-/// media is ready (`media_ready == true`). Turning the camera **ON** remains strictly gated on
-/// `CallPhase::Connected`.
+/// Turning the camera **OFF** (`video_enabled == true`) takes priority independent of connection
+/// phase and any in-flight start renegotiation (`video_busy`) once initial local media is ready
+/// (`P2-11`). Turning the camera **ON** remains gated on `CallPhase::Connected` and camera-busy
+/// cross-locks.
 pub(super) fn is_camera_control_disabled(
     phase: CallPhase,
     video_enabled: bool,
@@ -233,10 +233,13 @@ pub(super) fn is_camera_control_disabled(
     flip_busy: bool,
     device_busy: bool,
 ) -> bool {
-    if !media_ready || is_camera_busy(video_busy, flip_busy, device_busy) {
+    if !media_ready {
         return true;
     }
     if video_enabled {
+        if flip_busy || device_busy {
+            return true;
+        }
         !matches!(
             phase,
             CallPhase::Calling
@@ -246,7 +249,7 @@ pub(super) fn is_camera_control_disabled(
                 | CallPhase::Reconnecting
         )
     } else {
-        !can_toggle_call_media(phase)
+        !can_toggle_call_media(phase) || is_camera_busy(video_busy, flip_busy, device_busy)
     }
 }
 
@@ -264,12 +267,31 @@ pub(super) fn is_flip_camera_disabled(
 }
 
 /// Whether the screen-share dock control (`call-screen-share-btn`) must be disabled.
+///
+/// Stopping an active screen share (`screen_sharing == true`) takes priority independent of
+/// connection phase (`Connected` or `Reconnecting`) and any pending start renegotiation
+/// (`share_busy`) (`P2-11`). Starting screen share remains gated on `CallPhase::Connected`.
 pub(super) fn is_screen_share_disabled(
     phase: CallPhase,
+    screen_sharing: bool,
     media_ready: bool,
     share_busy: bool,
 ) -> bool {
-    !can_toggle_call_media(phase) || !media_ready || share_busy
+    if !media_ready {
+        return true;
+    }
+    if screen_sharing {
+        !matches!(
+            phase,
+            CallPhase::Calling
+                | CallPhase::Ringing
+                | CallPhase::Connecting
+                | CallPhase::Connected
+                | CallPhase::Reconnecting
+        )
+    } else {
+        !can_toggle_call_media(phase) || share_busy
+    }
 }
 
 /// Whether an audio/video device picker must be disabled (locked until initial
@@ -3534,6 +3556,10 @@ fn ActiveCallOverlayBody(
         ui.call
             .with(|c| c.as_ref().is_some_and(|c| c.screen_sharing))
     };
+    let screen_share_starting = move || {
+        ui.call
+            .with(|c| c.as_ref().is_some_and(|c| c.screen_share_starting))
+    };
     let screen_audio_sharing = move || {
         ui.call
             .with(|c| c.as_ref().is_some_and(|c| c.screen_audio_sharing))
@@ -3802,28 +3828,44 @@ fn ActiveCallOverlayBody(
                     device_busy.get_untracked(),
                 ) {
                     event.prevent_default();
-                    act_while(video_busy, async move {
-                        engine().toggle_call_video().await.map(|_| ())
-                    });
+                    if cur_video {
+                        act(async move { engine().toggle_call_video().await.map(|_| ()) });
+                    } else {
+                        act_while(video_busy, async move {
+                            engine().toggle_call_video().await.map(|_| ())
+                        });
+                    }
                 }
             }
             CallShortcutAction::ToggleScreenShare => {
-                let (cur_phase, cur_media_ready, cur_supported) = ui.call.with_untracked(|c| {
-                    c.as_ref().map_or((CallPhase::Ended, false, false), |c| {
-                        (c.phase, c.media_ready, c.screen_share_supported)
-                    })
-                });
+                let (cur_phase, cur_sharing_or_starting, cur_media_ready, cur_supported) =
+                    ui.call.with_untracked(|c| {
+                        c.as_ref()
+                            .map_or((CallPhase::Ended, false, false, false), |c| {
+                                (
+                                    c.phase,
+                                    c.screen_sharing || c.screen_share_starting,
+                                    c.media_ready,
+                                    c.screen_share_supported,
+                                )
+                            })
+                    });
                 if cur_supported
                     && !is_screen_share_disabled(
                         cur_phase,
+                        cur_sharing_or_starting,
                         cur_media_ready,
                         share_busy.get_untracked(),
                     )
                 {
                     event.prevent_default();
-                    act_while(share_busy, async move {
-                        engine().toggle_screen_share().await.map(|_| ())
-                    });
+                    if cur_sharing_or_starting {
+                        act(async move { engine().toggle_screen_share().await.map(|_| ()) });
+                    } else {
+                        act_while(share_busy, async move {
+                            engine().toggle_screen_share().await.map(|_| ())
+                        });
+                    }
                 }
             }
             CallShortcutAction::ToggleFullscreen => {
@@ -4722,9 +4764,13 @@ fn ActiveCallOverlayBody(
                             )
                         }
                         on:click=move |_| {
-                            act_while(video_busy, async move {
-                                engine().toggle_call_video().await.map(|_| ())
-                            });
+                            if video_enabled() {
+                                act(async move { engine().toggle_call_video().await.map(|_| ()) });
+                            } else {
+                                act_while(video_busy, async move {
+                                    engine().toggle_call_video().await.map(|_| ())
+                                });
+                            }
                         }
                     >
                         {move || icon(if video_enabled() { Icon::Video } else { Icon::VideoOff })}
@@ -4782,12 +4828,23 @@ fn ActiveCallOverlayBody(
                                 }
                             }
                             disabled=move || {
-                                is_screen_share_disabled(phase(), media_ready(), share_busy.get())
+                                is_screen_share_disabled(
+                                    phase(),
+                                    screen_sharing() || screen_share_starting(),
+                                    media_ready(),
+                                    share_busy.get(),
+                                )
                             }
                             on:click=move |_| {
-                                act_while(share_busy, async move {
-                                    engine().toggle_screen_share().await.map(|_| ())
-                                });
+                                if screen_sharing() || screen_share_starting() {
+                                    act(async move {
+                                        engine().toggle_screen_share().await.map(|_| ())
+                                    });
+                                } else {
+                                    act_while(share_busy, async move {
+                                        engine().toggle_screen_share().await.map(|_| ())
+                                    });
+                                }
                             }
                         >
                             {move || {

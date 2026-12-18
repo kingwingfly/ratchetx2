@@ -4358,6 +4358,7 @@ fn apply_decrypted_envelope(
                 .flatten();
             call_signals.push(crate::call::manager::ReceivedMailboxCallSignal {
                 peer,
+                conversation_gen: contact.state.conversation_gen,
                 signal,
                 earlier_session: decrypted.earlier,
                 handshake_id,

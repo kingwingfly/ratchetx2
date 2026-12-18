@@ -1,11 +1,13 @@
 //! 1:1 WebRTC + Pure-PQC (`ML-KEM-1024`) call state machine, deterministic glare resolution,
 //! offer staleness checks, ICE candidate batching, `/ice` response parsing, and lifecycle teardown.
 
+use core::fmt;
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 use leptos::prelude::*;
 use pq_identity::AccountId;
 use session::call::{CallInitiator, CallKeySession, CallRole};
+use zeroize::Zeroizing;
 
 use crate::{
     call::bridge::{
@@ -14,10 +16,11 @@ use crate::{
     },
     content::{
         CALL_ID_LENGTH, CallEndReason, CallHangup, CallIceCandidate, CallOffer, CallPayload,
-        CallSignal,
+        CallRekeyAnswer, CallSignal, MAX_CALL_ICE_CANDIDATE_BYTES, MAX_CALL_ICE_UFRAG_BYTES,
+        MAX_CALL_SDP_MID_BYTES,
     },
     state::{ActiveCallUi, CallLogOutcome, CallPhase, IncomingCallUi, Ui},
-    util::{Timeout, hex, monotonic_now_ms, now},
+    util::{CancelSignal, Timeout, hex, monotonic_now_ms, now},
 };
 
 /// Ringing timeout in milliseconds before unanswered outgoing/incoming calls time out (45s).
@@ -65,8 +68,24 @@ pub const CALL_HANGUP_FLUSH_MS: u32 = 300;
 /// call was already connected so an in-flight `CallHangup(Normal)` over DC or `mailbox.v3` wins
 /// over DTLS/ICE teardown.
 pub const CALL_CONNECTED_FAIL_GRACE_MS: i32 = 250;
-/// Maximum buffered remote trickle ICE candidates before `CallBridge` is ready.
+/// Maximum buffered remote trickle ICE candidates before `setRemoteDescription` completes.
 pub const MAX_BUFFERED_REMOTE_ICE: usize = 128;
+/// Maximum buffered local trickle ICE candidates before the initial Offer/Answer is sent (`P2-6`).
+pub const MAX_BUFFERED_LOCAL_ICE: usize = 128;
+/// Maximum queued outbound ICE batches waiting in the per-call FIFO sender (`P2-6`).
+pub const MAX_OUTBOUND_ICE_BATCHES: usize = 16;
+/// Maximum queued asynchronous non-blocking call side effects (ringing/reject/log) (`P2-1`).
+pub const MAX_CALL_SIDE_EFFECTS: usize = 64;
+/// Maximum recently terminated call identities cached in memory for duplicate-offer suppression (`P2-3`).
+pub const MAX_TERMINAL_CALL_CACHE: usize = 64;
+/// Retention TTL (ms) for recently terminated call identities (2 minutes, `P2-3`).
+pub const TERMINAL_CALL_CACHE_TTL_MS: u64 = 120_000;
+/// Retry interval (ms) when a rekey Responder fails to transmit `CallRekeyAnswer(N)` over both DC
+/// and mailbox (`P1-4`).
+pub const CALL_RESPONDER_REKEY_RETRY_MS: i32 = 5_000;
+/// Bounded deadline (ms) for an unanswered mid-call media SDP renegotiation offer before rolling
+/// back and releasing negotiation ownership so recovery is never permanently blocked (`P2 #8`).
+pub const CALL_NEGOTIATION_TIMEOUT_MS: i32 = 10_000;
 /// Maximum outbound control signals buffered while an epoch-`N` rekey answer is installing.
 pub const MAX_PENDING_OUTBOUND_CONTROL: usize = 64;
 /// Maximum inbound call signaling items queued while the sequential drain pump runs.
@@ -104,13 +123,22 @@ pub fn is_offer_stale(sent_at_ms: u64, now_ms: u64) -> bool {
     now_ms.saturating_sub(sent_at_ms) > CALL_OFFER_STALE_MS
 }
 
+/// Remaining local ringing budget (ms) for an incoming `CallOffer` timestamped at `sent_at_ms`
+/// relative to `now_ms`, clamped to `1s..=45s` so a nearly stale offer never gets a fresh 45s ring
+/// window (`P2-3`).
+pub fn remaining_offer_ring_timeout_ms(sent_at_ms: u64, now_ms: u64) -> i32 {
+    let age_ms = now_ms.saturating_sub(sent_at_ms);
+    let remaining = CALL_OFFER_STALE_MS.saturating_sub(age_ms);
+    remaining.clamp(1_000, CALL_RING_TIMEOUT_MS as u64) as i32
+}
+
 /// Encode a 16-byte `call_id` as lowercase 32-character hex for UI correlation.
 pub fn call_id_hex(call_id: &[u8; CALL_ID_LENGTH]) -> String {
     hex(call_id)
 }
 
 /// Parsed response from stateless `POST /ice`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct IceConfig {
     /// Canonical JSON array of `RTCIceServer` entries suitable for [`CallBridge::new`].
     pub ice_servers_json: String,
@@ -118,6 +146,139 @@ pub struct IceConfig {
     pub relay_available: bool,
     /// Ephemeral credential TTL in seconds.
     pub ttl: u64,
+}
+
+impl fmt::Debug for IceConfig {
+    /// Redacts `ice_servers_json` so ephemeral TURN credentials never appear in debug logs (`P3-5`).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IceConfig")
+            .field("ice_servers_json_len", &self.ice_servers_json.len())
+            .field("relay_available", &self.relay_available)
+            .field("ttl", &self.ttl)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Three-state outgoing/accepted signaling delivery progression (`P2-2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum OfferDeliveryState {
+    /// Initial `/ice`, local capture, or SDP creation is still running; no Offer/Answer has been
+    /// submitted to the relay yet.
+    #[default]
+    NotStarted,
+    /// Offer/Answer push is in flight (delivery to server is ambiguous if cancelled or errored).
+    Dispatching,
+    /// Offer/Answer push was acknowledged by the relay.
+    Acknowledged,
+}
+
+impl OfferDeliveryState {
+    /// Whether the peer may have received our Offer/Answer (`Dispatching` or `Acknowledged`).
+    pub(crate) fn is_sent_or_ambiguous(self) -> bool {
+        !matches!(self, Self::NotStarted)
+    }
+
+    /// Whether our Offer/Answer push was confirmed acknowledged by the relay.
+    pub(crate) fn is_acknowledged(self) -> bool {
+        matches!(self, Self::Acknowledged)
+    }
+}
+
+/// Preserved competing incoming offer when our local outgoing attempt won the initial glare
+/// tie-break while still `OfferDeliveryState::NotStarted` (`P2-4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GlareCompetingOffer {
+    pub(crate) call_id: [u8; CALL_ID_LENGTH],
+    pub(crate) conversation_gen: u64,
+}
+
+/// Consolidated coordination state owned by [`ActiveCallState`] (cancellation scope, unified remote
+/// SDP gate, bounded FIFO outbound ICE sender, SDP negotiation coordinator, responder rekey
+/// fallback/retry tracking, and device-enumeration request IDs).
+#[derive(Default)]
+pub(crate) struct CallCoordinatorState {
+    /// Per-call cooperative cancellation signal fired synchronously on teardown (`P1-2` / `P3-3`).
+    pub(crate) cancel: CancelSignal,
+    /// `true` once `setRemoteDescription` has succeeded on `bridge`, gating direct remote ICE
+    /// injection so Rust's `pending_remote_ice` remains the single authoritative pre-SDP queue (`P2-5`).
+    pub(crate) remote_sdp_applied: bool,
+    /// Preserved competing incoming offer from the same peer while our local winner is still
+    /// preparing its offer (`P2-4`).
+    pub(crate) glare_competing_offer: Option<GlareCompetingOffer>,
+    /// When a rekey Responder falls back to mailbox for `CallRekeyAnswer(N)`, keep subsequent
+    /// outbound control traffic on mailbox until an authenticated inbound frame proves peer epoch
+    /// `>= N` (`P1-4`).
+    pub(crate) prefer_mailbox_until_peer_epoch: Option<u32>,
+    /// Explicit ownership of an in-progress responder rekey answer delivery for exact epoch `E`,
+    /// distinct from generic initiator `rekey_in_flight` so delayed duplicate-offer replays can
+    /// never disarm a newer initiator rotation (`P1 #2`).
+    pub(crate) responder_rekey_pending_delivery_epoch: Option<u32>,
+    /// Bounded responder rekey answer retry state when BOTH DataChannel and mailbox failed (`P1-4`).
+    pub(crate) responder_rekey_retry_epoch: Option<u32>,
+    pub(crate) responder_rekey_retry_attempts: u8,
+    pub(crate) responder_rekey_retry_answer: Option<CallRekeyAnswer>,
+    pub(crate) responder_rekey_retry_timeout: Option<Timeout>,
+    /// Explicit screen-share startup tracking so priority Stop can cancel live display capture
+    /// even while `start_screen_share().await` is still setting up its audio mixer (`P1 #3`).
+    pub(crate) screen_share_starting: bool,
+    pub(crate) screen_share_start_gen: u64,
+    /// Single FIFO outbound ICE batch queue and single-flight drain flag (`P2-6`).
+    pub(crate) outbound_ice_queue: VecDeque<(Vec<CallIceCandidate>, bool, Option<String>)>,
+    pub(crate) outbound_ice_draining: bool,
+    /// Single SDP negotiation coordinator flags (`P2-7` / `P2-8` / `P2 #7–#10`).
+    pub(crate) negotiation_in_flight: bool,
+    pub(crate) negotiation_gen: u64,
+    pub(crate) negotiation_owner_gen: Option<u64>,
+    pub(crate) negotiation_timeout: Option<Timeout>,
+    pub(crate) ice_restart_neg_gen: Option<u64>,
+    pub(crate) pending_renegotiation: bool,
+    pub(crate) local_offer_ufrag: Option<String>,
+    /// Monotonic request ID gating `refresh_call_devices` results (`P3-4`).
+    pub(crate) device_enum_req_id: u64,
+}
+
+impl CallCoordinatorState {
+    pub(crate) fn begin_negotiation(&mut self) -> u64 {
+        self.negotiation_gen = self.negotiation_gen.wrapping_add(1).max(1);
+        self.negotiation_in_flight = true;
+        self.negotiation_owner_gen = Some(self.negotiation_gen);
+        self.negotiation_timeout = None;
+        self.negotiation_gen
+    }
+
+    pub(crate) fn clear_negotiation(&mut self, expected_gen: u64) {
+        if self.negotiation_owner_gen == Some(expected_gen) {
+            self.negotiation_in_flight = false;
+            self.negotiation_owner_gen = None;
+            self.negotiation_timeout = None;
+        }
+    }
+
+    pub(crate) fn clear_any_negotiation(&mut self) {
+        self.negotiation_in_flight = false;
+        self.negotiation_owner_gen = None;
+        self.negotiation_timeout = None;
+    }
+
+    pub(crate) fn begin_screen_share_start(&mut self) -> u64 {
+        self.screen_share_start_gen = self.screen_share_start_gen.wrapping_add(1).max(1);
+        self.screen_share_starting = true;
+        self.screen_share_start_gen
+    }
+
+    pub(crate) fn cancel_screen_share_start(&mut self) {
+        self.screen_share_start_gen = self.screen_share_start_gen.wrapping_add(1).max(1);
+        self.screen_share_starting = false;
+    }
+
+    pub(crate) fn finish_screen_share_start(&mut self, expected_gen: u64) -> bool {
+        if self.screen_share_starting && self.screen_share_start_gen == expected_gen {
+            self.screen_share_starting = false;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl IceConfig {
@@ -226,16 +387,30 @@ pub struct IceBatcher {
 }
 
 impl IceBatcher {
+    fn is_valid_candidate(candidate: &CallIceCandidate) -> bool {
+        candidate.candidate.len() <= MAX_CALL_ICE_CANDIDATE_BYTES
+            && candidate.sdp_mid.len() <= MAX_CALL_SDP_MID_BYTES
+            && candidate
+                .username_fragment
+                .as_deref()
+                .is_none_or(|u| u.len() <= MAX_CALL_ICE_UFRAG_BYTES)
+    }
+
     /// Buffer a newly gathered candidate without draining (used while `!offer_sent` so trickle
     /// ICE candidates never outrace Offer/Answer on `mailbox.v3` and `>= 16`-candidate bursts are
-    /// never dropped).
+    /// never dropped), bounded at [`MAX_BUFFERED_LOCAL_ICE`] (`P2-6`).
     pub fn buffer_candidate(&mut self, candidate: CallIceCandidate) {
+        if !Self::is_valid_candidate(&candidate) {
+            return;
+        }
         if let Some(ufrag) = candidate.username_fragment.as_deref()
             && !ufrag.is_empty()
         {
             self.last_ufrag = Some(ufrag.to_string());
         }
-        self.pending.push(candidate);
+        if self.pending.len() < MAX_BUFFERED_LOCAL_ICE {
+            self.pending.push(candidate);
+        }
     }
 
     /// Record that ICE gathering completed without draining (used when gathering finishes while
@@ -257,12 +432,17 @@ impl IceBatcher {
         &mut self,
         candidate: CallIceCandidate,
     ) -> Option<(Vec<CallIceCandidate>, bool)> {
+        if !Self::is_valid_candidate(&candidate) {
+            return None;
+        }
         if let Some(ufrag) = candidate.username_fragment.as_deref()
             && !ufrag.is_empty()
         {
             self.last_ufrag = Some(ufrag.to_string());
         }
-        self.pending.push(candidate);
+        if self.pending.len() < MAX_BUFFERED_LOCAL_ICE {
+            self.pending.push(candidate);
+        }
         if self.pending.len() >= CALL_ICE_BATCH_MAX {
             let batch: Vec<_> = self.pending.drain(..CALL_ICE_BATCH_MAX).collect();
             Some((batch, false))
@@ -307,6 +487,7 @@ impl IceBatcher {
 /// Pending incoming call ringing locally until user Accept, Decline, remote Hangup, or 45s timeout.
 pub(crate) struct IncomingCallState {
     pub(crate) seq: u64,
+    pub(crate) conversation_gen: u64,
     pub(crate) call_id: [u8; CALL_ID_LENGTH],
     pub(crate) call_id_hex: String,
     pub(crate) peer: AccountId,
@@ -325,6 +506,7 @@ pub(crate) struct IncomingCallState {
 /// Snapshot of an atomically staged accepted incoming call handed to async media/SDP setup.
 pub(crate) struct StagedAcceptedCall {
     pub(crate) seq: u64,
+    pub(crate) conversation_gen: u64,
     pub(crate) peer: AccountId,
     pub(crate) call_id: [u8; CALL_ID_LENGTH],
     pub(crate) offer: CallOffer,
@@ -369,6 +551,7 @@ impl IncomingCallState {
 /// Active outgoing or accepted 1:1 E2EE call state held in memory (strictly non-persistent).
 pub(crate) struct ActiveCallState {
     pub(crate) seq: u64,
+    pub(crate) conversation_gen: u64,
     pub(crate) call_id: [u8; CALL_ID_LENGTH],
     pub(crate) call_id_hex: String,
     pub(crate) peer: AccountId,
@@ -463,6 +646,8 @@ pub(crate) struct ActiveCallState {
     pub(crate) video_toggle_in_flight: bool,
     pub(crate) screen_share_toggle_in_flight: bool,
     pub(crate) offer_sent: bool,
+    pub(crate) offer_delivery: OfferDeliveryState,
+    pub(crate) coord: CallCoordinatorState,
 }
 
 impl ActiveCallState {
@@ -482,6 +667,7 @@ impl ActiveCallState {
             audio_muted: self.audio_muted,
             video_enabled: self.video_enabled,
             screen_sharing: self.screen_sharing,
+            screen_share_starting: self.coord.screen_share_starting,
             screen_audio_sharing: self.screen_audio_sharing,
             remote_audio_muted: self.remote_audio_muted,
             remote_video_enabled: self.remote_video_enabled,
@@ -515,7 +701,7 @@ impl ActiveCallState {
     /// Best-effort synchronous hangup frame over an already-open E2EE control DataChannel before
     /// disposing the bridge (used on `pagehide`, vault lock, and chat deletion).
     fn send_sync_hangup_if_open(&mut self) {
-        if !self.control_open {
+        if !self.control_open || self.coord.prefer_mailbox_until_peer_epoch.is_some() {
             return;
         }
         let (Some(bridge), Some(ks)) = (self.bridge.as_ref(), self.key_session.as_mut()) else {
@@ -540,9 +726,56 @@ impl ActiveCallState {
                 reason: CallEndReason::Normal.into(),
             })),
         };
-        if let Ok(frame) = ks.encrypt_control(&signal.to_bytes()) {
+        let encoded = Zeroizing::new(signal.to_bytes());
+        if let Ok(frame) = ks.encrypt_control(&encoded) {
             let _ = bridge.send_control_bytes(&frame);
         }
+    }
+
+    pub(crate) fn set_offer_delivery(&mut self, state: OfferDeliveryState) {
+        self.offer_delivery = state;
+        self.offer_sent = state.is_acknowledged();
+    }
+
+    /// Unified generation-aware cleanup for ICE restart flags, watchdog, and the matching
+    /// negotiation ownership token (`P2 #7`).
+    pub(crate) fn clear_ice_restart_state(&mut self) {
+        self.ice_restart_in_flight = false;
+        self.ice_restart_offer_sent = false;
+        self.ice_restart_timeout = None;
+        if let Some(neg_gen) = self.coord.ice_restart_neg_gen.take() {
+            self.coord.clear_negotiation(neg_gen);
+        }
+    }
+
+    /// Queue an outbound control signal while `dc_send_gated == true`, coalescing obsolete
+    /// `MediaState` snapshots and returning an explicit overflow error for indispensable controls
+    /// (`P2-10`).
+    pub(crate) fn enqueue_pending_outbound_control(
+        &mut self,
+        signal: CallSignal,
+    ) -> Result<(), String> {
+        let is_media_state = matches!(signal.payload, Some(CallPayload::MediaState(_)));
+        if is_media_state {
+            self.pending_outbound_control
+                .retain(|existing| !matches!(existing.payload, Some(CallPayload::MediaState(_))));
+        }
+        if self.pending_outbound_control.len() >= MAX_PENDING_OUTBOUND_CONTROL {
+            if let Some(pos) = self
+                .pending_outbound_control
+                .iter()
+                .position(|existing| matches!(existing.payload, Some(CallPayload::MediaState(_))))
+            {
+                let _ = self.pending_outbound_control.remove(pos);
+            } else {
+                return Err(
+                    "Call control queue is full while key rotation is in progress; please retry."
+                        .to_string(),
+                );
+            }
+        }
+        self.pending_outbound_control.push_back(signal);
+        Ok(())
     }
 
     pub(crate) fn current_elapsed_secs(&self) -> u64 {
@@ -556,20 +789,26 @@ impl ActiveCallState {
 /// Outcome returned when taking down an active call cleanly so callers can release borrows before
 /// sending signals or persisting call logs.
 pub(crate) struct TornDownCall {
+    pub(crate) conversation_gen: u64,
+    pub(crate) call_id: [u8; CALL_ID_LENGTH],
     pub(crate) peer: AccountId,
     pub(crate) video: bool,
     pub(crate) outgoing: bool,
     pub(crate) was_connected: bool,
     pub(crate) duration_secs: Option<u64>,
-    #[allow(dead_code)] // Read by Engine::start_call (Phase 2b UI entrypoint).
+    pub(crate) ended_at_ms: u64,
+    #[allow(dead_code)] // Retained for legacy callers; prefer `offer_delivery`.
     pub(crate) offer_sent: bool,
+    pub(crate) offer_delivery: OfferDeliveryState,
+    pub(crate) glare_competing_offer: Option<GlareCompetingOffer>,
     pub(crate) bridge: Option<Rc<CallBridge>>,
 }
 
-/// Validated call signal decrypted from `mailbox.v3`, carrying the decrypting session provenance
-/// so archived-session `CallOffer`s are never bound to a newly replaced session's `handshake_id`.
+/// Validated call signal decrypted from `mailbox.v3`, carrying the decrypting session and
+/// conversation generation provenance (`P1-3`).
 pub(crate) struct ReceivedMailboxCallSignal {
     pub(crate) peer: AccountId,
+    pub(crate) conversation_gen: u64,
     pub(crate) signal: CallSignal,
     /// `true` when `decrypt_envelope` decrypted this signal under an archived/replaced session.
     pub(crate) earlier_session: bool,
@@ -583,6 +822,7 @@ pub(crate) enum InboundCallItem {
     /// Decrypted signaling message received via `mailbox.v3`.
     MailboxSignal {
         peer: AccountId,
+        conversation_gen: u64,
         signal: CallSignal,
         earlier_session: bool,
         handshake_id: Option<[u8; session::HANDSHAKE_ID_LENGTH]>,
@@ -638,8 +878,9 @@ impl InboundCallItem {
 
     fn is_protected_control(&self, active: Option<&ActiveCallState>) -> bool {
         match self {
+            // P2-10: Never treat old queued control frames as protected once `active` is absent.
             Self::ControlFrame { seq, peer, .. } | Self::ControlOverflow { seq, peer } => {
-                active.is_none_or(|a| a.seq == *seq && a.peer == *peer)
+                active.is_some_and(|a| a.seq == *seq && a.peer == *peer)
             }
             Self::MailboxSignal { .. } => false,
         }
@@ -653,6 +894,91 @@ impl InboundCallItem {
     }
 }
 
+/// Non-blocking outbound side effect enqueued by inbound call signal handlers so slow network
+/// pushes (`CallRinging`, `CallReject(Busy/Unsupported)`) or storage writes never stall queued
+/// terminal `Hangup` or active-call `ControlFrame` processing (`P2-1`).
+pub(crate) enum CallSideEffect {
+    SendRinging {
+        vgen: u64,
+        conversation_gen: u64,
+        seq: u64,
+        peer: AccountId,
+        call_id: [u8; CALL_ID_LENGTH],
+        video: bool,
+    },
+    SendRejectAndLog {
+        vgen: u64,
+        conversation_gen: u64,
+        peer: AccountId,
+        call_id: [u8; CALL_ID_LENGTH],
+        reason: CallEndReason,
+        video: bool,
+        outcome: CallLogOutcome,
+        at_ms: u64,
+    },
+    RecordLog {
+        vgen: u64,
+        conversation_gen: u64,
+        peer: AccountId,
+        video: bool,
+        outgoing: bool,
+        outcome: CallLogOutcome,
+        duration_secs: Option<u64>,
+        at_ms: u64,
+    },
+    /// Decoupled renegotiation SDP answer push + 1 retry (`P2 #14`), optionally followed by
+    /// draining a consolidated follow-up offer strictly AFTER the answer is sent.
+    SendRenegotiateAnswer {
+        vgen: u64,
+        conversation_gen: u64,
+        seq: u64,
+        peer: AccountId,
+        signal: CallSignal,
+        force_mailbox: bool,
+        run_followup_after: bool,
+    },
+    /// Decoupled responder rekey mailbox fallback delivery (`P2 #14`).
+    SendResponderRekeyAnswer {
+        vgen: u64,
+        conversation_gen: u64,
+        seq: u64,
+        peer: AccountId,
+        epoch: u32,
+        answer_payload: CallRekeyAnswer,
+        signal: CallSignal,
+    },
+    /// Decoupled mailbox flush of control frames queued during responder rekey gate (`P2 #14`).
+    FlushQueuedControlMailbox {
+        vgen: u64,
+        conversation_gen: u64,
+        seq: u64,
+        peer: AccountId,
+        signals: Vec<CallSignal>,
+    },
+}
+
+impl CallSideEffect {
+    pub(crate) fn peer(&self) -> &AccountId {
+        match self {
+            Self::SendRinging { peer, .. }
+            | Self::SendRejectAndLog { peer, .. }
+            | Self::RecordLog { peer, .. }
+            | Self::SendRenegotiateAnswer { peer, .. }
+            | Self::SendResponderRekeyAnswer { peer, .. }
+            | Self::FlushQueuedControlMailbox { peer, .. } => peer,
+        }
+    }
+}
+
+/// Bounded in-memory record of a recently terminated call identity (`P2-3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TerminalCallEntry {
+    pub(crate) conversation_gen: u64,
+    pub(crate) peer: AccountId,
+    pub(crate) call_id: [u8; CALL_ID_LENGTH],
+    pub(crate) recorded_at_ms: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct CallManagerInner {
     pub(crate) next_seq: u64,
@@ -661,18 +987,92 @@ pub(crate) struct CallManagerInner {
     pub(crate) signal_queue: VecDeque<InboundCallItem>,
     pub(crate) signal_queue_bytes: usize,
     pub(crate) draining_signals: bool,
+    /// Bounded queue of non-blocking outbound side effects drained independently of
+    /// `signal_queue` so slow `Ringing`/`Busy` pushes never block queued `Hangup` or active
+    /// control frames (`P2-1`).
+    pub(crate) side_effect_queue: VecDeque<CallSideEffect>,
+    pub(crate) draining_side_effects: bool,
+    /// Bounded, expiring cache of recently terminated call IDs so delayed duplicate offers or
+    /// pre-offer hangups cannot re-ring or emit duplicate missed-call logs (`P2-3`).
+    pub(crate) recent_terminal_calls: VecDeque<TerminalCallEntry>,
     /// Bridges whose media/worker/UI are already stopped while briefly flushing a queued
     /// `CallHangup` over `RTCDataChannel` before final `dispose()`, tagged by peer so
     /// [`CallManager::teardown_peer`] never disposes an unrelated peer's draining bridge.
     pub(crate) draining_bridges: Vec<(AccountId, Rc<CallBridge>)>,
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) last_glare_staged: Option<StagedAcceptedCall>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) defer_side_effects_in_tests: bool,
 }
 
 impl CallManagerInner {
     pub(crate) fn alloc_seq(&mut self) -> u64 {
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
         self.next_seq
+    }
+
+    fn prune_expired_terminal_calls(&mut self, now_ms: u64) {
+        while let Some(front) = self.recent_terminal_calls.front() {
+            if now_ms.saturating_sub(front.recorded_at_ms) > TERMINAL_CALL_CACHE_TTL_MS {
+                self.recent_terminal_calls.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn record_terminal_call(
+        &mut self,
+        conversation_gen: u64,
+        peer: AccountId,
+        call_id: [u8; CALL_ID_LENGTH],
+        now_ms: u64,
+    ) {
+        self.prune_expired_terminal_calls(now_ms);
+        self.recent_terminal_calls.retain(|e| {
+            !(e.conversation_gen == conversation_gen && e.peer == peer && e.call_id == call_id)
+        });
+        while self.recent_terminal_calls.len() >= MAX_TERMINAL_CALL_CACHE {
+            self.recent_terminal_calls.pop_front();
+        }
+        self.recent_terminal_calls.push_back(TerminalCallEntry {
+            conversation_gen,
+            peer,
+            call_id,
+            recorded_at_ms: now_ms,
+        });
+    }
+
+    pub(crate) fn is_recent_terminal_call(
+        &mut self,
+        conversation_gen: u64,
+        peer: AccountId,
+        call_id: [u8; CALL_ID_LENGTH],
+        now_ms: u64,
+    ) -> bool {
+        self.prune_expired_terminal_calls(now_ms);
+        self.recent_terminal_calls.iter().any(|e| {
+            e.conversation_gen == conversation_gen && e.peer == peer && e.call_id == call_id
+        })
+    }
+
+    pub(crate) fn prune_control_frames_for_seq(&mut self, seq: u64) {
+        let before = self.signal_queue.len();
+        self.signal_queue.retain(|item| {
+            !matches!(
+                item,
+                InboundCallItem::ControlFrame { seq: eseq, .. }
+                    | InboundCallItem::ControlOverflow { seq: eseq, .. }
+                    if *eseq == seq
+            )
+        });
+        if self.signal_queue.len() != before {
+            self.signal_queue_bytes = self
+                .signal_queue
+                .iter()
+                .map(InboundCallItem::approx_bytes)
+                .sum();
+        }
     }
 }
 
@@ -745,28 +1145,51 @@ impl CallManager {
         let is_control = matches!(item, InboundCallItem::ControlFrame { .. });
         let is_terminal = item.is_terminal();
 
-        // Reserve headroom for active-call ordered control frames so bursty mailbox signaling
-        // cannot crowd out or drop encrypted DataChannel rekey/control traffic (`DR-16`).
-        let (max_slots, max_bytes) = if !is_control && state.active.is_some() {
-            (
-                MAX_INBOUND_CALL_SIGNALS.saturating_sub(RESERVED_ACTIVE_CONTROL_SLOTS),
-                MAX_INBOUND_CALL_SIGNAL_BYTES.saturating_sub(RESERVED_ACTIVE_CONTROL_BYTES),
-            )
-        } else {
-            (MAX_INBOUND_CALL_SIGNALS, MAX_INBOUND_CALL_SIGNAL_BYTES)
+        // P2-10: Account for mailbox occupancy independently of protected active-call control
+        // frames while enforcing the overall queue limits, so 224 protected DataChannel frames can
+        // NEVER block a matching mailbox Hangup when physical queue capacity remains.
+        let mailbox_max_slots =
+            MAX_INBOUND_CALL_SIGNALS.saturating_sub(RESERVED_ACTIVE_CONTROL_SLOTS);
+        let mailbox_max_bytes =
+            MAX_INBOUND_CALL_SIGNAL_BYTES.saturating_sub(RESERVED_ACTIVE_CONTROL_BYTES);
+        let exceeds_limits = |state: &CallManagerInner| -> bool {
+            let total_exceeded = state.signal_queue.len() >= MAX_INBOUND_CALL_SIGNALS
+                || state.signal_queue_bytes.saturating_add(item_bytes)
+                    > MAX_INBOUND_CALL_SIGNAL_BYTES;
+            if is_control || state.active.is_none() {
+                return total_exceeded;
+            }
+            if is_terminal {
+                // Terminal mailbox signals (Hangup/Reject) may use any remaining non-full physical
+                // capacity even when protected controls occupy >224 slots.
+                return total_exceeded;
+            }
+            let (mut mailbox_slots, mut mailbox_bytes) = (0usize, 0usize);
+            for existing in &state.signal_queue {
+                if matches!(existing, InboundCallItem::MailboxSignal { .. }) {
+                    mailbox_slots += 1;
+                    mailbox_bytes = mailbox_bytes.saturating_add(existing.approx_bytes());
+                }
+            }
+            total_exceeded
+                || mailbox_slots >= mailbox_max_slots
+                || mailbox_bytes.saturating_add(item_bytes) > mailbox_max_bytes
         };
 
         let mut overflowed_control: Option<(u64, AccountId)> = None;
-        if item_bytes > max_bytes {
+        let single_item_cap = if !is_control && !is_terminal && state.active.is_some() {
+            mailbox_max_bytes
+        } else {
+            MAX_INBOUND_CALL_SIGNAL_BYTES
+        };
+        if item_bytes > single_item_cap {
             if let InboundCallItem::ControlFrame { seq, peer, .. } = item {
                 overflowed_control = Some((seq, peer));
             } else {
                 return;
             }
         } else {
-            while state.signal_queue.len() >= max_slots
-                || state.signal_queue_bytes.saturating_add(item_bytes) > max_bytes
-            {
+            while exceeds_limits(state) {
                 let active = state.active.as_ref();
                 let is_unrelated_mailbox = |existing: &InboundCallItem| -> bool {
                     matches!(existing, InboundCallItem::MailboxSignal { .. })
@@ -853,6 +1276,7 @@ impl CallManager {
                 &mut state,
                 InboundCallItem::MailboxSignal {
                     peer: received.peer,
+                    conversation_gen: received.conversation_gen,
                     signal: received.signal,
                     earlier_session: received.earlier_session,
                     handshake_id: received.handshake_id,
@@ -898,6 +1322,38 @@ impl CallManager {
         self.inner.borrow_mut().draining_signals = false;
     }
 
+    /// Enqueue a non-blocking outbound call side effect, returning `true` when the caller should
+    /// start the single-flight side-effect drain pump (`P2-1`).
+    pub(crate) fn enqueue_side_effect(&self, effect: CallSideEffect) -> bool {
+        let mut state = self.inner.borrow_mut();
+        if state.side_effect_queue.len() >= MAX_CALL_SIDE_EFFECTS {
+            if let Some(pos) = state
+                .side_effect_queue
+                .iter()
+                .position(|e| matches!(e, CallSideEffect::SendRinging { .. }))
+            {
+                let _ = state.side_effect_queue.remove(pos);
+            } else {
+                let _ = state.side_effect_queue.pop_front();
+            }
+        }
+        state.side_effect_queue.push_back(effect);
+        if state.draining_side_effects {
+            false
+        } else {
+            state.draining_side_effects = true;
+            true
+        }
+    }
+
+    pub(crate) fn pop_side_effect(&self) -> Option<CallSideEffect> {
+        self.inner.borrow_mut().side_effect_queue.pop_front()
+    }
+
+    pub(crate) fn finish_draining_side_effects(&self) {
+        self.inner.borrow_mut().draining_side_effects = false;
+    }
+
     /// Atomically transition a staged `IncomingCallState` into `ActiveCallState` (`Connecting`)
     /// inside a single borrow before any async `await` runs (shared by `accept_call` and glare
     /// auto-accept).
@@ -914,6 +1370,7 @@ impl CallManager {
     ) -> StagedAcceptedCall {
         incoming.ring_timeout = None;
         let peer = incoming.peer;
+        let conversation_gen = incoming.conversation_gen;
         let call_id = incoming.call_id;
         let offer_video = incoming.offer.video;
         // SDP answers cannot add a new `m=video` section to an audio-only offer; the callee can
@@ -923,6 +1380,7 @@ impl CallManager {
         let connect_timeout = make_connect_timeout(seq);
         state.active = Some(ActiveCallState {
             seq,
+            conversation_gen,
             call_id,
             call_id_hex: call_id_hex(&call_id),
             peer,
@@ -1003,9 +1461,12 @@ impl CallManager {
             video_toggle_in_flight: false,
             screen_share_toggle_in_flight: false,
             offer_sent: false,
+            offer_delivery: OfferDeliveryState::NotStarted,
+            coord: CallCoordinatorState::default(),
         });
         StagedAcceptedCall {
             seq,
+            conversation_gen,
             peer,
             call_id,
             offer: incoming.offer,
@@ -1359,7 +1820,7 @@ impl CallManager {
         defer_bridge_dispose: bool,
         ui: &Ui,
     ) -> Option<TornDownCall> {
-        let taken = {
+        let (taken, stop_global_ringtones) = {
             let mut state = self.inner.borrow_mut();
             let matches = state
                 .active
@@ -1368,7 +1829,10 @@ impl CallManager {
             if !matches {
                 return None;
             }
-            state.active.take().map(|mut active| {
+            let taken = state.active.take().map(|mut active| {
+                // P1-2 / P3-3: Fire per-call cancellation synchronously on teardown so suspended
+                // setup futures and 5-minute background sleeps unwind immediately.
+                active.coord.cancel.cancel();
                 active.ring_timeout = None;
                 active.connect_timeout = None;
                 active.ice_flush_timer = None;
@@ -1376,9 +1840,18 @@ impl CallManager {
                 active.rekey_timeout = None;
                 active.rekey_send_activate_timeout = None;
                 active.ice_restart_timeout = None;
+                active.coord.negotiation_timeout = None;
+                active.coord.ice_restart_neg_gen = None;
+                active.coord.screen_share_starting = false;
+                active.coord.responder_rekey_pending_delivery_epoch = None;
+                active.coord.responder_rekey_retry_timeout = None;
+                active.coord.responder_rekey_retry_answer = None;
+                active.coord.outbound_ice_queue.clear();
+                active.coord.outbound_ice_draining = false;
                 active.dc_send_gated = false;
                 active.pending_rekey_dc_frame = None;
                 active.pending_outbound_control.clear();
+                let ended_at_ms = now();
                 let was_connected = active.started_at_ms.is_some();
                 let duration_secs = was_connected.then(|| active.current_elapsed_secs());
                 let bridge = active.bridge.take();
@@ -1387,19 +1860,39 @@ impl CallManager {
                         .draining_bridges
                         .push((active.peer, Rc::clone(draining)));
                 }
+                // P2-10: Prune ended-call DataChannel control frames synchronously on teardown.
+                state.prune_control_frames_for_seq(active.seq);
+                // P2-3: Record recently terminated call identity to suppress delayed duplicate offers.
+                state.record_terminal_call(
+                    active.conversation_gen,
+                    active.peer,
+                    active.call_id,
+                    ended_at_ms,
+                );
                 TornDownCall {
+                    conversation_gen: active.conversation_gen,
+                    call_id: active.call_id,
                     peer: active.peer,
                     video: active.video,
                     outgoing: active.outgoing,
                     was_connected,
                     duration_secs,
+                    ended_at_ms,
                     offer_sent: active.offer_sent,
+                    offer_delivery: active.offer_delivery,
+                    glare_competing_offer: active.coord.glare_competing_offer.take(),
                     bridge,
                 }
-            })
+            });
+            // P3-1: Preserve an already-ringing replacement incoming call's ringtone when the
+            // torn-down active call had its own bridge (whose stop/dispose stops its own token).
+            let stop_global = state.incoming.is_none();
+            (taken, stop_global)
         };
         if let Some(ref torn) = taken {
-            stop_all_ringtones();
+            if stop_global_ringtones {
+                stop_all_ringtones();
+            }
             if let Some(ref bridge) = torn.bridge {
                 if defer_bridge_dispose {
                     bridge.stop_media_and_keys();
@@ -1438,7 +1931,7 @@ impl CallManager {
     /// Synchronously tear down any active or ringing call with a deleted `peer` (no call log),
     /// disposing only `peer`'s draining bridges without cutting short unrelated peers' flushes.
     pub(crate) fn teardown_peer(&self, peer: &AccountId, ui: &Ui) {
-        let (mut active_to_drop, incoming_dropped, draining) = {
+        let (mut active_to_drop, incoming_dropped, has_remaining_incoming, draining) = {
             let mut state = self.inner.borrow_mut();
             state.signal_queue.retain(|item| item.peer() != peer);
             state.signal_queue_bytes = state
@@ -1446,8 +1939,11 @@ impl CallManager {
                 .iter()
                 .map(InboundCallItem::approx_bytes)
                 .sum();
+            state.side_effect_queue.retain(|item| item.peer() != peer);
             let active = if state.active.as_ref().is_some_and(|a| a.peer == *peer) {
-                state.active.take()
+                state.active.take().inspect(|active| {
+                    active.coord.cancel.cancel();
+                })
             } else {
                 None
             };
@@ -1456,6 +1952,8 @@ impl CallManager {
             } else {
                 None
             };
+            let has_remaining_incoming = state.incoming.is_some();
+            state.recent_terminal_calls.retain(|e| e.peer != *peer);
             let mut peer_draining = Vec::new();
             let mut i = 0;
             while i < state.draining_bridges.len() {
@@ -1465,7 +1963,12 @@ impl CallManager {
                     i += 1;
                 }
             }
-            (active, incoming.is_some(), peer_draining)
+            (
+                active,
+                incoming.is_some(),
+                has_remaining_incoming,
+                peer_draining,
+            )
         };
         for bridge in draining {
             bridge.dispose();
@@ -1475,7 +1978,9 @@ impl CallManager {
             if let Some(bridge) = active.bridge.take() {
                 bridge.dispose();
             }
-            stop_all_ringtones();
+            if !has_remaining_incoming {
+                stop_all_ringtones();
+            }
             let _ = ui.call.try_set(None);
         }
         if incoming_dropped {
@@ -1494,8 +1999,14 @@ impl CallManager {
             state.signal_queue.clear();
             state.signal_queue_bytes = 0;
             state.draining_signals = false;
+            state.side_effect_queue.clear();
+            state.draining_side_effects = false;
+            state.recent_terminal_calls.clear();
+            let active = state.active.take().inspect(|active| {
+                active.coord.cancel.cancel();
+            });
             (
-                state.active.take(),
+                active,
                 state.incoming.take(),
                 std::mem::take(&mut state.draining_bridges),
             )
@@ -1811,6 +2322,7 @@ mod tests {
         assert_eq!(alice_ks.pending_rekey_offer(), Some((epoch2, ek2, nonce2)));
         mgr.inner.borrow_mut().active = Some(ActiveCallState {
             seq,
+            conversation_gen: 1,
             call_id,
             call_id_hex: call_id_hex(&call_id),
             peer: bob_id,
@@ -1891,6 +2403,8 @@ mod tests {
             video_toggle_in_flight: false,
             screen_share_toggle_in_flight: false,
             offer_sent: true,
+            offer_delivery: OfferDeliveryState::Acknowledged,
+            coord: CallCoordinatorState::default(),
         });
 
         // Wrong seq or epoch must be ignored without mutating rekey state.
@@ -2001,6 +2515,7 @@ mod tests {
             let seq = st.alloc_seq();
             st.incoming = Some(IncomingCallState {
                 seq,
+                conversation_gen: 1,
                 call_id,
                 call_id_hex: call_id_hex(&call_id),
                 peer,
@@ -2172,6 +2687,7 @@ mod tests {
             let seq = st.alloc_seq();
             st.incoming = Some(IncomingCallState {
                 seq,
+                conversation_gen: 1,
                 call_id,
                 call_id_hex: call_id_hex(&call_id),
                 peer,
@@ -2239,6 +2755,7 @@ mod tests {
             let seq = st.alloc_seq();
             st.incoming = Some(IncomingCallState {
                 seq,
+                conversation_gen: 1,
                 call_id,
                 call_id_hex: call_id_hex(&call_id),
                 peer: active_peer,
@@ -2275,6 +2792,7 @@ mod tests {
         for i in 0..300u32 {
             flood.push(ReceivedMailboxCallSignal {
                 peer: other_peer,
+                conversation_gen: 1,
                 signal: CallSignal {
                     call_id: call_id.to_vec(),
                     sent_at_ms: u64::from(i),
@@ -2311,11 +2829,54 @@ mod tests {
             );
             assert_eq!(control_frames[0].as_slice(), &[0xAA; 128]);
             assert_eq!(control_frames[1].as_slice(), &[0xBB; 128]);
+            let mailbox_count = st
+                .signal_queue
+                .iter()
+                .filter(|item| matches!(item, InboundCallItem::MailboxSignal { .. }))
+                .count();
             assert!(
-                st.signal_queue.len() <= MAX_INBOUND_CALL_SIGNALS - RESERVED_ACTIVE_CONTROL_SLOTS,
+                mailbox_count <= MAX_INBOUND_CALL_SIGNALS - RESERVED_ACTIVE_CONTROL_SLOTS,
                 "mailbox signals must respect reserved active control slot headroom"
             );
+            assert!(
+                st.signal_queue.len() <= MAX_INBOUND_CALL_SIGNALS,
+                "total inbound signal queue must stay within MAX_INBOUND_CALL_SIGNALS"
+            );
         }
+
+        // 1b. P2-10: Even with 224 protected active-call ControlFrames already queued, a matching
+        //     terminal mailbox Hangup MUST still be accepted into remaining physical capacity.
+        while mgr.pop_inbound().is_some() {}
+        for i in 0..(MAX_INBOUND_CALL_SIGNALS - RESERVED_ACTIVE_CONTROL_SLOTS) {
+            let _ = mgr.enqueue_control_frame(seq, active_peer, vec![(i % 251) as u8; 64]);
+        }
+        let hangup = ReceivedMailboxCallSignal {
+            peer: active_peer,
+            conversation_gen: 1,
+            signal: CallSignal {
+                call_id: call_id.to_vec(),
+                sent_at_ms: 999,
+                payload: Some(CallPayload::Hangup(CallHangup {
+                    reason: CallEndReason::Normal.into(),
+                })),
+            },
+            earlier_session: false,
+            handshake_id: None,
+        };
+        let _ = mgr.enqueue_mailbox_signals(vec![hangup]);
+        assert!(
+            mgr.inner.borrow().signal_queue.iter().any(|item| matches!(
+                item,
+                InboundCallItem::MailboxSignal {
+                    signal: CallSignal {
+                        payload: Some(CallPayload::Hangup(_)),
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "matching mailbox Hangup must be accepted even when 224 protected controls are queued"
+        );
 
         // 2. Active-call ControlFrames can use the full queue capacity (evicting mailbox signals),
         //    and overflowing the ordered active control stream itself emits `ControlOverflow`.
