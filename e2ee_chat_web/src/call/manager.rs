@@ -2114,8 +2114,7 @@ impl CallManager {
         let _ = ui.call.try_set(None);
         let _ = ui.incoming_call.try_set(None);
         let _ = ui.relay_only.try_set(false);
-        let _ = ui.active_voice_id.try_set(None);
-        let _ = ui.voice_autoplay_next.try_set(None);
+        ui.clear_active_voice(true);
     }
 }
 

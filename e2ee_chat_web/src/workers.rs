@@ -332,10 +332,26 @@ thread_local! {
     static WORKER_MANIFEST: RefCell<Option<HashMap<String, String>>> = const { RefCell::new(None) };
     static RUNNING: RefCell<HashMap<Worker, Rc<Running>>> = RefCell::new(HashMap::new());
     static STARTS: Cell<u32> = const { Cell::new(0) };
+    /// Bumped synchronously in [`terminate_all`] so late async continuations captured prior to
+    /// teardown cannot spawn replacement workers or post obsolete requests (`P2-06`).
+    static LIFECYCLE_GEN: Cell<u64> = const { Cell::new(1) };
+}
+
+fn current_lifecycle_gen() -> u64 {
+    LIFECYCLE_GEN.with(Cell::get)
+}
+
+fn worker_lifecycle_closed(captured_gen: u64) -> bool {
+    crate::glue::lock_released()
+        || crate::app::is_shutting_down()
+        || current_lifecycle_gen() != captured_gen
 }
 
 /// The worker `kind`, started if it is not running (or if its previous instance was marked stopped).
-fn running(kind: Worker) -> Result<Rc<Running>, String> {
+fn running(kind: Worker, captured_gen: u64) -> Result<Rc<Running>, String> {
+    if worker_lifecycle_closed(captured_gen) {
+        return Err("page is closing".to_string());
+    }
     if let Some(running) = RUNNING.with(|running| running.borrow().get(&kind).cloned())
         && running.calls.stopped.borrow().is_none()
     {
@@ -433,6 +449,10 @@ fn stop(kind: Worker, calls: &Rc<Calls>, reason: &str) {
 /// Synchronously terminate every live preview worker, detach its event handlers, and reject all
 /// pending calls (called from `Engine::teardown_on_pagehide()`).
 pub(crate) fn terminate_all() {
+    LIFECYCLE_GEN.with(|gen_cell| {
+        let next = gen_cell.get().wrapping_add(1).max(1);
+        gen_cell.set(next);
+    });
     let all: Vec<Rc<Running>> = RUNNING.with(|running| {
         running
             .borrow_mut()
@@ -481,12 +501,16 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
     should_dispatch: Option<&dyn Fn() -> bool>,
     cancel: Option<&CancelSignal>,
 ) -> Result<(C::Reply, u32), TypedCallError> {
+    let lifecycle_gen = current_lifecycle_gen();
     let is_superseded = || {
         cancel.is_some_and(CancelSignal::is_cancelled)
             || should_dispatch.is_some_and(|check| !check())
     };
     if is_superseded() {
         return Err(TypedCallError::Superseded);
+    }
+    if worker_lifecycle_closed(lifecycle_gen) {
+        return Err(TypedCallError::Failed("page is closing".to_string()));
     }
     let kind = call.worker();
     let running = match start {
@@ -497,7 +521,7 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
             .ok_or_else(|| {
                 TypedCallError::Failed("the preview restarted: open the file again".to_string())
             })?,
-        None => running(kind).map_err(TypedCallError::Failed)?,
+        None => running(kind, lifecycle_gen).map_err(TypedCallError::Failed)?,
     };
     let turn = match cancel {
         Some(sig) => {
@@ -512,6 +536,9 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
     };
     if is_superseded() {
         return Err(TypedCallError::Superseded);
+    }
+    if worker_lifecycle_closed(lifecycle_gen) {
+        return Err(TypedCallError::Failed("page is closing".to_string()));
     }
     if let Some(reason) = running.calls.stopped.borrow().clone() {
         return Err(TypedCallError::Failed(reason));
@@ -535,6 +562,9 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
     }
     if is_superseded() {
         return Err(TypedCallError::Superseded);
+    }
+    if worker_lifecycle_closed(lifecycle_gen) {
+        return Err(TypedCallError::Failed("page is closing".to_string()));
     }
     if let Some(reason) = running.calls.stopped.borrow().clone() {
         return Err(TypedCallError::Failed(reason));
@@ -609,16 +639,54 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
         });
         let _ = result_tx.send(guarded);
     });
-    let answer = result_rx
-        .await
-        .map_err(|_| TypedCallError::Failed("preview call supervisor cancelled".to_string()))?
-        .map_err(TypedCallError::Failed)?
-        .take();
+    // Race the worker reply against caller cancellation so a disposed/superseded preview stops
+    // waiting immediately without decoding or retaining large reply buffers (`P2-06`). The
+    // spawned supervisor still keeps queue ownership, timeout supervision, and `GuardedReply`
+    // abandonment cleanup (e.g. closing an abandoned PDF doc handle) alive until the worker settles.
+    let guarded_reply = if let Some(cancel) = cancel {
+        if cancel.is_cancelled() {
+            return Err(TypedCallError::Superseded);
+        }
+        let cancelled = std::pin::pin!(cancel.cancelled());
+        match select(result_rx, cancelled).await {
+            Either::Left((res, _)) => res
+                .map_err(|_| {
+                    TypedCallError::Failed("preview call supervisor cancelled".to_string())
+                })?
+                .map_err(TypedCallError::Failed)?,
+            Either::Right(((), _)) => return Err(TypedCallError::Superseded),
+        }
+    } else {
+        result_rx
+            .await
+            .map_err(|_| TypedCallError::Failed("preview call supervisor cancelled".to_string()))?
+            .map_err(TypedCallError::Failed)?
+    };
+    if worker_lifecycle_closed(lifecycle_gen) {
+        return Err(TypedCallError::Failed("preview worker stopped".to_string()));
+    }
+    if is_superseded() {
+        return Err(TypedCallError::Superseded);
+    }
+    let answer = guarded_reply.take();
     let reply = C::decode_reply(answer).map_err(TypedCallError::Failed)?;
     Ok((reply, running.start))
 }
 
+async fn call_typed_cancellable<'a, C: RpcCall<'a>>(
+    start: Option<u32>,
+    call: C,
+    cancel: &CancelSignal,
+) -> Result<Option<(C::Reply, u32)>, String> {
+    match call_typed_with_cleanup(start, call, None, None, Some(cancel)).await {
+        Ok(ok) => Ok(Some(ok)),
+        Err(TypedCallError::Superseded) => Ok(None),
+        Err(TypedCallError::Failed(msg)) => Err(msg),
+    }
+}
+
 /// `text`, highlighted as `language`, as HTML: escaped text in spans.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn highlight(language: &Language, text: &str) -> Result<String, String> {
     let (html, _) = call_typed(
         None,
@@ -632,28 +700,114 @@ pub async fn highlight(language: &Language, text: &str) -> Result<String, String
     Ok(html)
 }
 
+/// Cancellable variant of [`highlight`] that drops queued requests when `cancel` fires (`P2-05`).
+#[allow(dead_code)]
+pub async fn highlight_cancellable(
+    language: &Language,
+    text: &str,
+    cancel: &CancelSignal,
+) -> Result<Option<String>, String> {
+    Ok(call_typed_cancellable(
+        None,
+        CodeHighlightCall {
+            group: language.group,
+            language: language.name,
+            text,
+        },
+        cancel,
+    )
+    .await?
+    .map(|(html, _)| html))
+}
+
 /// The Mermaid diagram `source`, as SVG.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn diagram(source: &str) -> Result<String, String> {
     let (svg, _) = call_typed(None, DiagramSvgCall(source)).await?;
     Ok(svg)
 }
 
+/// Cancellable variant of [`diagram`] (`P2-05`).
+#[allow(dead_code)]
+pub async fn diagram_cancellable(
+    source: &str,
+    cancel: &CancelSignal,
+) -> Result<Option<String>, String> {
+    Ok(call_typed_cancellable(None, DiagramSvgCall(source), cancel)
+        .await?
+        .map(|(svg, _)| svg))
+}
+
 /// Markdown `source`, rendered as sanitized HTML (including MathML) in the Markdown worker.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn markdown(source: &str) -> Result<String, String> {
     let (html, _) = call_typed(None, MarkdownCall(source)).await?;
     Ok(html)
 }
 
+/// Cancellable variant of [`markdown`] (`P2-05`).
+#[allow(dead_code)]
+pub async fn markdown_cancellable(
+    source: &str,
+    cancel: &CancelSignal,
+) -> Result<Option<String>, String> {
+    Ok(call_typed_cancellable(None, MarkdownCall(source), cancel)
+        .await?
+        .map(|(html, _)| html))
+}
+
 /// reveal.js Markdown `source`, rendered as columns of sanitized HTML slides in the Markdown worker.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn slides(source: &str) -> Result<Vec<Vec<String>>, String> {
     let (deck, _) = call_typed(None, SlidesCall(source)).await?;
     Ok(deck)
 }
 
+/// Cancellable variant of [`slides`] (`P2-05`).
+#[allow(dead_code)]
+pub async fn slides_cancellable(
+    source: &str,
+    cancel: &CancelSignal,
+) -> Result<Option<Vec<Vec<String>>>, String> {
+    Ok(call_typed_cancellable(None, SlidesCall(source), cancel)
+        .await?
+        .map(|(deck, _)| deck))
+}
+
+/// Host preflight check rejecting oversized audio buffers before allocating transferable JS memory.
+fn preflight_audio_size(len: usize) -> Result<(), String> {
+    if len > e2ee_chat_preview::audio::MAX_AUDIO_BYTES {
+        return Err("audio file is too large for tag preview".to_string());
+    }
+    Ok(())
+}
+
+/// Host preflight check rejecting oversized PDF buffers before allocating transferable JS memory.
+fn preflight_pdf_size(len: usize) -> Result<(), String> {
+    if len > e2ee_chat_preview::rpc::MAX_PDF_BYTES {
+        return Err("PDF file is too large to preview".to_string());
+    }
+    Ok(())
+}
+
 /// What the tags of the audio `data` say of it, if it has any.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn audio_tags(data: &[u8]) -> Result<Option<Tags>, String> {
+    preflight_audio_size(data.len())?;
     let (tags, _) = call_typed(None, AudioTagsCall(data)).await?;
     Ok(tags)
+}
+
+/// Cancellable variant of [`audio_tags`] (`P2-05`).
+#[allow(dead_code)]
+pub async fn audio_tags_cancellable(
+    data: &[u8],
+    cancel: &CancelSignal,
+) -> Result<Option<Option<Tags>>, String> {
+    preflight_audio_size(data.len())?;
+    Ok(call_typed_cancellable(None, AudioTagsCall(data), cancel)
+        .await?
+        .map(|(tags, _)| tags))
 }
 
 /// The matches of `pattern` in `text`, a regular expression unless `regex` says otherwise,
@@ -720,7 +874,9 @@ pub struct Pdf {
 }
 
 /// Open the PDF `data`: the document, and its pages' sizes, in points.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn open_pdf(data: &[u8]) -> Result<(Pdf, Vec<(f64, f64)>), String> {
+    preflight_pdf_size(data.len())?;
     fn close_abandoned_pdf(start: u32, raw: JsValue) {
         if let Ok(opened) = PdfOpenCall::decode_reply(raw) {
             close_pdf(Pdf {
@@ -750,7 +906,44 @@ pub async fn open_pdf(data: &[u8]) -> Result<(Pdf, Vec<(f64, f64)>), String> {
     ))
 }
 
+/// Cancellable variant of [`open_pdf`] (`P2-05`).
+#[allow(dead_code)]
+pub async fn open_pdf_cancellable(
+    data: &[u8],
+    cancel: &CancelSignal,
+) -> Result<Option<(Pdf, Vec<(f64, f64)>)>, String> {
+    preflight_pdf_size(data.len())?;
+    fn close_abandoned_pdf(start: u32, raw: JsValue) {
+        if let Ok(opened) = PdfOpenCall::decode_reply(raw) {
+            close_pdf(Pdf {
+                start,
+                id: opened.doc_id,
+            });
+        }
+    }
+    match call_typed_with_cleanup(
+        None,
+        PdfOpenCall(data),
+        Some(close_abandoned_pdf),
+        None,
+        Some(cancel),
+    )
+    .await
+    {
+        Ok((opened, start)) => Ok(Some((
+            Pdf {
+                start,
+                id: opened.doc_id,
+            },
+            opened.sizes,
+        ))),
+        Err(TypedCallError::Superseded) => Ok(None),
+        Err(TypedCallError::Failed(msg)) => Err(msg),
+    }
+}
+
 /// The page `index` of `pdf`, drawn `width` pixels wide.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn render_pdf(pdf: Pdf, index: usize, width: u32) -> Result<ImageData, String> {
     let page = u32::try_from(index).map_err(|_| "invalid page index")?;
     let (rendered, _) = call_typed(
@@ -767,6 +960,37 @@ pub async fn render_pdf(pdf: Pdf, index: usize, width: u32) -> Result<ImageData,
         rendered.width,
         rendered.height,
     )
+    .map_err(js_error)
+}
+
+/// Cancellable variant of [`render_pdf`] (`P2-05`).
+#[allow(dead_code)]
+pub async fn render_pdf_cancellable(
+    pdf: Pdf,
+    index: usize,
+    width: u32,
+    cancel: &CancelSignal,
+) -> Result<Option<ImageData>, String> {
+    let page = u32::try_from(index).map_err(|_| "invalid page index")?;
+    let Some((rendered, _)) = call_typed_cancellable(
+        Some(pdf.start),
+        PdfRenderCall {
+            doc_id: pdf.id,
+            page,
+            width,
+        },
+        cancel,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    ImageData::new_with_js_u8_clamped_array_and_sh(
+        &rendered.pixels,
+        rendered.width,
+        rendered.height,
+    )
+    .map(Some)
     .map_err(js_error)
 }
 
@@ -874,6 +1098,28 @@ mod tests {
                 "expected rejection for {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn worker_payload_preflight_checks_pdf_and_audio_byte_limits() {
+        assert!(preflight_pdf_size(e2ee_chat_preview::rpc::MAX_PDF_BYTES).is_ok());
+        let err = preflight_pdf_size(e2ee_chat_preview::rpc::MAX_PDF_BYTES + 1)
+            .expect_err("oversized PDF rejected");
+        assert!(err.contains("PDF"));
+
+        assert!(preflight_audio_size(e2ee_chat_preview::audio::MAX_AUDIO_BYTES).is_ok());
+        let err = preflight_audio_size(e2ee_chat_preview::audio::MAX_AUDIO_BYTES + 1)
+            .expect_err("oversized audio rejected");
+        assert!(err.contains("audio"));
+    }
+
+    #[test]
+    fn worker_lifecycle_generation_invalidates_captured_calls_on_teardown() {
+        let captured = LIFECYCLE_GEN.get();
+        assert!(!worker_lifecycle_closed(captured));
+        LIFECYCLE_GEN.set(captured.wrapping_add(1));
+        assert!(worker_lifecycle_closed(captured));
+        assert!(!worker_lifecycle_closed(LIFECYCLE_GEN.get()));
     }
 }
 

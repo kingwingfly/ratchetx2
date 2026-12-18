@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     time::Duration,
 };
 
@@ -32,6 +32,69 @@ thread_local! {
     /// Every live `blob:` object URL created by the app, tracked so `pagehide` can revoke all of
     /// them synchronously while normal `revoke_blob_url` calls keep the set leak-free.
     static LIVE_BLOB_URLS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Bounded fallback queue used ONLY when `IntersectionObserver::new` fails, so large chat
+    /// histories or file shelves never allocate unbounded concurrent media buffers (`P2-07`).
+    static FALLBACK_LOAD_QUEUE: RefCell<VecDeque<Box<dyn FnOnce()>>> = const { RefCell::new(VecDeque::new()) };
+    static FALLBACK_LOAD_DRAINING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Maximum number of near-viewport media items queued simultaneously when `IntersectionObserver`
+/// is unavailable (`P2-07`).
+const MAX_OBSERVER_FALLBACK_QUEUE: usize = 8;
+/// Vertical margin around the viewport considered near-visible for observer fallback loads.
+const OBSERVER_FALLBACK_MARGIN_PX: f64 = 200.0;
+
+/// Pure viewport check gating eager media loads when `IntersectionObserver` construction fails
+/// (`P2-07`). Offscreen or unlaid-out elements remain clickable placeholders instead of bursting
+/// concurrent attachment downloads across an entire history.
+pub(super) fn should_eager_load_without_observer(
+    top: f64,
+    bottom: f64,
+    width: f64,
+    height: f64,
+    viewport_height: f64,
+) -> bool {
+    if !top.is_finite()
+        || !bottom.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || !viewport_height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || viewport_height <= 0.0
+    {
+        return false;
+    }
+    bottom >= -OBSERVER_FALLBACK_MARGIN_PX && top <= viewport_height + OBSERVER_FALLBACK_MARGIN_PX
+}
+
+fn drain_fallback_load_queue() {
+    let next = FALLBACK_LOAD_QUEUE.with(|q| q.borrow_mut().pop_front());
+    let Some(work) = next else {
+        FALLBACK_LOAD_DRAINING.with(|d| d.set(false));
+        return;
+    };
+    work();
+    let has_more = FALLBACK_LOAD_QUEUE.with(|q| !q.borrow().is_empty());
+    if has_more {
+        set_timeout(drain_fallback_load_queue, Duration::from_millis(80));
+    } else {
+        FALLBACK_LOAD_DRAINING.with(|d| d.set(false));
+    }
+}
+
+fn enqueue_bounded_fallback_load(work: impl FnOnce() + 'static) {
+    let should_start = FALLBACK_LOAD_QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        if q.len() >= MAX_OBSERVER_FALLBACK_QUEUE {
+            return false;
+        }
+        q.push_back(Box::new(work));
+        FALLBACK_LOAD_DRAINING.with(|d| !d.replace(true))
+    });
+    if should_start {
+        set_timeout(drain_fallback_load_queue, Duration::from_millis(0));
+    }
 }
 
 pub(super) fn begin_preview_request() -> u64 {
@@ -79,6 +142,8 @@ pub(crate) fn revoke_blob_url(url: &str) {
 /// Synchronously drain and revoke every remaining `blob:` object URL created by the app (invoked
 /// inside `pagehide` teardown).
 pub(crate) fn revoke_all_blob_urls() {
+    FALLBACK_LOAD_QUEUE.with(|q| q.borrow_mut().clear());
+    FALLBACK_LOAD_DRAINING.with(|d| d.set(false));
     let urls: Vec<String> = LIVE_BLOB_URLS.with(|urls| urls.borrow_mut().drain().collect());
     #[cfg(target_arch = "wasm32")]
     for url in urls {
@@ -243,8 +308,12 @@ impl Source {
     }
 
     /// Its bytes: read from the vault, or, an attachment's, fetched as long as `shows` says it
-    /// shows; none if it stopped showing first.
-    async fn read(&self, shows: &dyn Fn() -> bool) -> Result<Option<Attachment>, String> {
+    /// shows and `cancel` has not fired; none if it stopped showing first (`P2-04`).
+    async fn read(
+        &self,
+        shows: &dyn Fn() -> bool,
+        cancel: Option<&crate::util::CancelSignal>,
+    ) -> Result<Option<Attachment>, String> {
         match self {
             Self::Local(file) => match &file.data {
                 Some(attachment) => Ok(Some(attachment.clone())),
@@ -263,7 +332,7 @@ impl Source {
                         remote.pointer.clone(),
                         remote.clock,
                         shows,
-                        None,
+                        cancel,
                     )
                     .await
             }
@@ -350,9 +419,10 @@ pub(super) fn InlineMedia(source: Source, sort: Sort) -> impl IntoView {
     let shown = RwSignal::new(None::<(String, &'static str)>);
     let read = StoredValue::new(None::<Attachment>);
     let failed = RwSignal::new(false);
-    // Gone with the media, e.g. as the chat closed: a read that ends after shows nothing, and a
-    // URL made then is let go at once.
+    // Gone with the media, e.g. as the chat closed: cancels pending network/chunk downloads
+    // immediately via `CancelSignal` (`P2-04`) and releases any URL created after unmount.
     let here = StoredValue::new(());
+    let cancel = StoredValue::new_local(crate::util::CancelSignal::default());
     let stop_active = move || {
         if let Some(video) = video_ref.try_get_untracked().flatten() {
             stop_media(&video);
@@ -412,7 +482,8 @@ pub(super) fn InlineMedia(source: Source, sort: Sort) -> impl IntoView {
                     return;
                 }
                 let shows = move || here.try_get_value().is_some();
-                match source.read(&shows).await {
+                let cancel_sig = cancel.try_get_value();
+                match source.read(&shows, cancel_sig.as_ref()).await {
                     Ok(Some(attachment)) => show(attachment),
                     Ok(None) => {}
                     Err(_) => {
@@ -427,6 +498,9 @@ pub(super) fn InlineMedia(source: Source, sort: Sort) -> impl IntoView {
         _ => when_shown(node, load),
     }
     on_cleanup(move || {
+        if let Some(sig) = cancel.try_get_value() {
+            sig.cancel();
+        }
         stop_active();
         if let Some(Some((url, _))) = shown.try_update(Option::take) {
             release(&url);
@@ -445,12 +519,13 @@ pub(super) fn InlineMedia(source: Source, sort: Sort) -> impl IntoView {
         None => opened.with_value(Source::open),
     };
     // One that turns out not to play, e.g. as it is no video after all, stops playback, releases
-    // its blob/stream URL, and falls back to a file card.
+    // its blob/stream URL and decrypted attachment bytes, and falls back to a file card (`P3-10`).
     let unplayable = move |_| {
         stop_active();
         if let Some(Some((url, _))) = shown.try_update(Option::take) {
             release(&url);
         }
+        let _ = read.try_set_value(None);
         failed.set(true);
     };
     view! {
@@ -463,7 +538,7 @@ pub(super) fn InlineMedia(source: Source, sort: Sort) -> impl IntoView {
                     (Some((url, mime)), _) if mime.starts_with("image/") => {
                         view! {
                             <button class="thumb" title=name.clone() on:click=open>
-                                <img src=url alt=name.clone() />
+                                <img src=url alt=name.clone() on:error=unplayable />
                             </button>
                         }
                             .into_any()
@@ -503,9 +578,18 @@ pub(super) fn InlineMedia(source: Source, sort: Sort) -> impl IntoView {
                         }
                             .into_any()
                     }
-                    // Holding its place, so that it shows as it scrolls in.
+                    // Holding its place while lazy-loading, still clickable to open (`P3-08`).
                     (None, Sort::Image) => {
-                        view! { <button class="thumb" title=name.clone()></button> }.into_any()
+                        view! {
+                            <button
+                                type="button"
+                                class="thumb waiting"
+                                aria-label=format!("Open {name}")
+                                title=name.clone()
+                                on:click=open
+                            ></button>
+                        }
+                        .into_any()
                     }
                     (None, Sort::Video) => {
                         view! { <div class="clip waiting">{caption.clone()}</div> }.into_any()
@@ -546,6 +630,7 @@ fn when_shown(node: NodeRef<html::Div>, action: impl Fn() + Clone + 'static) {
             return;
         };
         let action = action.clone();
+        let fallback_action = action.clone();
         let fired = Cell::new(false);
         let seen = Closure::<dyn FnMut(js_sys::Array, IntersectionObserver)>::new(
             move |entries: js_sys::Array, observer: IntersectionObserver| {
@@ -568,6 +653,26 @@ fn when_shown(node: NodeRef<html::Div>, action: impl Fn() + Clone + 'static) {
             },
         );
         let Ok(observer) = IntersectionObserver::new(seen.as_ref().unchecked_ref()) else {
+            // Bounded, near-viewport fallback if IntersectionObserver construction fails (`P2-07`).
+            let rect = element.get_bounding_client_rect();
+            let viewport_h = window()
+                .inner_height()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            if should_eager_load_without_observer(
+                rect.top(),
+                rect.bottom(),
+                rect.width(),
+                rect.height(),
+                viewport_h,
+            ) {
+                enqueue_bounded_fallback_load(move || {
+                    if watching.try_with_value(|_| ()).is_some() {
+                        fallback_action();
+                    }
+                });
+            }
             return;
         };
         observer.observe(&element);
@@ -595,9 +700,9 @@ pub(super) fn MediaThumb(source: Option<Source>, sort: Sort) -> impl IntoView {
     let video_ref = NodeRef::<html::Video>::new();
     let preview = RwSignal::new(None::<Preview>);
     let length = RwSignal::new(None::<String>);
-    // Gone with the preview: a read that ends after shows nothing, and a URL made then is let
-    // go at once.
+    // Gone with the preview: cancels pending network/worker work immediately (`P2-04`, `P2-05`).
     let here = StoredValue::new(());
+    let cancel = StoredValue::new_local(crate::util::CancelSignal::default());
     let probe_stream = StoredValue::new(None::<String>);
     let stop_active = move || {
         if let Some(video) = video_ref.try_get_untracked().flatten() {
@@ -646,15 +751,17 @@ pub(super) fn MediaThumb(source: Option<Source>, sort: Sort) -> impl IntoView {
                     if here.try_get_value().is_none() {
                         return;
                     }
+                    let cancel_sig = cancel.try_get_value();
                     if let Some(head) = head
-                        && let Some(made) = cover(&head).await
+                        && let Some(made) = cover(&head, cancel_sig.as_ref()).await
                     {
                         show(made);
                     }
                     return;
                 }
                 let shows = move || here.try_get_value().is_some();
-                let Ok(Some(attachment)) = source.read(&shows).await else {
+                let cancel_sig = cancel.try_get_value();
+                let Ok(Some(attachment)) = source.read(&shows, cancel_sig.as_ref()).await else {
                     return;
                 };
                 if here.try_get_value().is_none() {
@@ -668,7 +775,7 @@ pub(super) fn MediaThumb(source: Option<Source>, sort: Sort) -> impl IntoView {
                     Some(mime) if mime.starts_with("video/") => {
                         blob_url(data, mime).map(Preview::Video)
                     }
-                    Some(_) => cover(data).await,
+                    Some(_) => cover(data, cancel_sig.as_ref()).await,
                     None => None,
                 };
                 if let Some(made) = made {
@@ -678,6 +785,9 @@ pub(super) fn MediaThumb(source: Option<Source>, sort: Sort) -> impl IntoView {
         });
     }
     on_cleanup(move || {
+        if let Some(sig) = cancel.try_get_value() {
+            sig.cancel();
+        }
         stop_active();
         if let Some(url) = probe_stream.try_update_value(Option::take).flatten() {
             engine().end_stream(&url);
@@ -712,7 +822,9 @@ pub(super) fn MediaThumb(source: Option<Source>, sort: Sort) -> impl IntoView {
     view! {
         <div class="preview" node_ref=node>
             {move || match preview.get() {
-                Some(Preview::Image(url)) => view! { <img src=url alt="" /> }.into_any(),
+                Some(Preview::Image(url)) => {
+                    view! { <img src=url alt="" on:error=thumb_unplayable /> }.into_any()
+                }
                 // Still, at its first frames: a fragment that has it show them, and no controls.
                 Some(Preview::Video(url)) => {
                     view! {
@@ -740,8 +852,12 @@ pub(super) fn MediaThumb(source: Option<Source>, sort: Sort) -> impl IntoView {
 
 /// The cover of the audio `data`, as its tags have it, if they do: a `data:` URL, which needs no
 /// letting go, of an image, as the worker made sure.
-async fn cover(data: &[u8]) -> Option<Preview> {
-    let (mime, cover) = workers::audio_tags(data).await.ok()??.cover?;
+async fn cover(data: &[u8], cancel: Option<&crate::util::CancelSignal>) -> Option<Preview> {
+    let tags = match cancel {
+        Some(sig) => workers::audio_tags_cancellable(data, sig).await.ok()??,
+        None => workers::audio_tags(data).await.ok()?,
+    }?;
+    let (mime, cover) = tags.cover?;
     Some(Preview::Image(format!(
         "data:{mime};base64,{}",
         BASE64_STANDARD.encode(cover)
@@ -861,5 +977,42 @@ mod tests {
         assert_eq!(live_blob_url_count(), 2);
         revoke_all_blob_urls();
         assert_eq!(live_blob_url_count(), 0);
+    }
+
+    #[test]
+    fn observer_fallback_only_loads_laid_out_near_viewport_elements() {
+        // Inside viewport or within 200 px margin -> eligible.
+        assert!(should_eager_load_without_observer(
+            100.0, 220.0, 160.0, 120.0, 800.0
+        ));
+        assert!(should_eager_load_without_observer(
+            -320.0, -200.0, 160.0, 120.0, 800.0
+        ));
+        assert!(should_eager_load_without_observer(
+            1000.0, 1120.0, 160.0, 120.0, 800.0
+        ));
+
+        // Far offscreen -> skipped so large histories never burst concurrent fetches.
+        assert!(!should_eager_load_without_observer(
+            -400.0, -201.0, 160.0, 120.0, 800.0
+        ));
+        assert!(!should_eager_load_without_observer(
+            1001.0, 1121.0, 160.0, 120.0, 800.0
+        ));
+
+        // Zero-sized / unlaid-out or non-finite geometry -> skipped.
+        assert!(!should_eager_load_without_observer(
+            100.0, 100.0, 0.0, 120.0, 800.0
+        ));
+        assert!(!should_eager_load_without_observer(
+            100.0, 100.0, 160.0, 0.0, 800.0
+        ));
+        assert!(!should_eager_load_without_observer(
+            f64::NAN,
+            100.0,
+            160.0,
+            120.0,
+            800.0
+        ));
     }
 }

@@ -161,8 +161,7 @@ impl<V: VaultStore> Engine<V> {
     /// Enforce mutual exclusion with voice recording and inline voice playback.
     pub(super) fn clear_voice_playback_for_call(&self) {
         crate::voice::cancel_active();
-        let _ = self.ui.active_voice_id.try_set(None);
-        let _ = self.ui.voice_autoplay_next.try_set(None);
+        self.ui.clear_active_voice(true);
     }
 
     #[allow(dead_code)] // Used by Phase 2b device-switching methods above.

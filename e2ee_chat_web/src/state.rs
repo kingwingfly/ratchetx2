@@ -1727,6 +1727,9 @@ pub struct Ui {
     pub os_dark: RwSignal<bool>,
     /// Single-active-player coordination key for inline voice message bubbles.
     pub active_voice_id: RwSignal<Option<String>>,
+    /// Monotonic playback-attempt generation paired with `active_voice_id` so late `play()`
+    /// events or rejections from a superseded player never steal ownership (`P2-01`).
+    pub active_voice_gen: RwSignal<u64>,
     /// Next inline voice-message key queued for automatic sequential playback.
     pub voice_autoplay_next: RwSignal<Option<String>>,
 }
@@ -1793,7 +1796,85 @@ impl Ui {
             theme: RwSignal::new(read_stored_preference()),
             os_dark: RwSignal::new(os_prefers_dark()),
             active_voice_id: RwSignal::new(None),
+            active_voice_gen: RwSignal::new(0),
             voice_autoplay_next: RwSignal::new(None),
+        }
+    }
+
+    /// Claim single-active-player ownership for `player_key`, bumping `active_voice_gen`
+    /// monotonically and returning the new playback-attempt generation (`P2-01`).
+    pub fn claim_active_voice(&self, player_key: String) -> u64 {
+        let mut next = 1u64;
+        let _ = self.active_voice_gen.try_update(|g| {
+            next = g.wrapping_add(1).max(1);
+            *g = next;
+        });
+        let _ = self.active_voice_id.try_set(Some(player_key));
+        next
+    }
+
+    /// Whether `(player_key, attempt_gen)` is still the active voice playback attempt (`P2-01`).
+    pub fn is_active_voice_attempt(&self, player_key: &str, attempt_gen: u64) -> bool {
+        attempt_gen != 0
+            && self.active_voice_gen.try_get_untracked() == Some(attempt_gen)
+            && self
+                .active_voice_id
+                .try_with_untracked(|cur| cur.as_deref() == Some(player_key))
+                == Some(true)
+    }
+
+    /// Clear `active_voice_id` (and optionally `voice_autoplay_next`) only if
+    /// `(player_key, attempt_gen)` still owns playback. Bumps `active_voice_gen` on clear so any
+    /// concurrently queued callbacks for `attempt_gen` observe invalidation (`P2-01`).
+    pub fn clear_active_voice_if_attempt(
+        &self,
+        player_key: &str,
+        attempt_gen: u64,
+        clear_autoplay: bool,
+    ) -> bool {
+        if !self.is_active_voice_attempt(player_key, attempt_gen) {
+            return false;
+        }
+        let _ = self
+            .active_voice_gen
+            .try_update(|g| *g = g.wrapping_add(1).max(1));
+        let _ = self.active_voice_id.try_set(None);
+        if clear_autoplay {
+            let _ = self.voice_autoplay_next.try_set(None);
+        }
+        true
+    }
+
+    /// Clear `active_voice_id` (and optionally `voice_autoplay_next`) if `player_key` is
+    /// currently active, bumping `active_voice_gen` (`P2-01`).
+    pub fn clear_active_voice_if_key(&self, player_key: &str, clear_autoplay: bool) -> bool {
+        let is_self = self
+            .active_voice_id
+            .try_with_untracked(|cur| cur.as_deref() == Some(player_key))
+            == Some(true);
+        if !is_self {
+            return false;
+        }
+        let _ = self
+            .active_voice_gen
+            .try_update(|g| *g = g.wrapping_add(1).max(1));
+        let _ = self.active_voice_id.try_set(None);
+        if clear_autoplay {
+            let _ = self.voice_autoplay_next.try_set(None);
+        }
+        true
+    }
+
+    /// Unconditionally invalidate any active voice playback attempt (e.g. call start, recording
+    /// start/resume, or teardown), bumping `active_voice_gen` so late callbacks cannot reclaim
+    /// ownership (`P2-01`).
+    pub fn clear_active_voice(&self, clear_autoplay: bool) {
+        let _ = self
+            .active_voice_gen
+            .try_update(|g| *g = g.wrapping_add(1).max(1));
+        let _ = self.active_voice_id.try_set(None);
+        if clear_autoplay {
+            let _ = self.voice_autoplay_next.try_set(None);
         }
     }
 

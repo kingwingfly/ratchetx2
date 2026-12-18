@@ -40,8 +40,8 @@ use super::{
         validate_invited_server, writable_share_recipients,
     },
     composer::{
-        composer_enterkeyhint, merge_restored_draft, should_autofocus_composer,
-        should_submit_composer_keydown,
+        RecorderPhase, composer_enterkeyhint, merge_restored_draft, should_autofocus_composer,
+        should_submit_composer_keydown, voice_recorder_status_announcement,
     },
     dialogs::{effective_invite_server, is_point_outside_rect, next_listbox_index},
     files::file_status_suffix,
@@ -3061,6 +3061,83 @@ fn call_preview_css_keeps_uniform_16_9_aspect_ratio_across_viewports() {
     assert!(
         !css.contains("aspect-ratio: 3 / 4"),
         "preview slots must never override aspect-ratio to 3 / 4 on mobile portrait"
+    );
+}
+
+#[test]
+fn voice_css_defines_seven_theme_waveform_tokens_and_respects_paused_indicator() {
+    let css = include_str!("../../style.css");
+    assert!(
+        css.contains(".voice-bar { fill: var(--voice-wave-unplayed);"),
+        "unplayed voice waveform bars must use dedicated --voice-wave-unplayed contrast token"
+    );
+    assert!(
+        css.matches("--voice-wave-unplayed:").count() >= 8,
+        "all 7 theme palettes + system-dark fallback must define --voice-wave-unplayed"
+    );
+    assert!(
+        !css.contains(".call-live-dot, .voice-rec-dot"),
+        "paused recording indicator must not be animated by a broad .voice-rec-dot selector"
+    );
+    assert!(
+        css.contains(".voice-recorder-bar:not(.paused) .voice-rec-dot { animation:"),
+        "active unpaused recording dot must keep reduced-motion-gated pulse animation"
+    );
+    assert!(
+        css.contains(".voice-waveform[aria-disabled=\"true\"]"),
+        "disabled waveform slider must expose visual disabled styling"
+    );
+}
+
+#[test]
+fn composer_voice_status_announcements_fire_only_on_meaningful_transitions() {
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Idle, RecorderPhase::Starting, false),
+        None
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Starting, RecorderPhase::Idle, false),
+        None
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(
+            RecorderPhase::Starting,
+            RecorderPhase::Recording,
+            false
+        ),
+        Some("Recording voice message.")
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(
+            RecorderPhase::Recording,
+            RecorderPhase::Recording,
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Recording, RecorderPhase::Paused, false),
+        Some("Voice recording paused.")
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Paused, RecorderPhase::Recording, false),
+        Some("Voice recording resumed.")
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Stopping, RecorderPhase::Preview, false),
+        Some("Voice message preview ready.")
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Preview, RecorderPhase::Idle, false),
+        Some("Voice recording discarded.")
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Preview, RecorderPhase::Idle, true),
+        Some("Voice message sent.")
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Finishing, RecorderPhase::Idle, true),
+        Some("Voice message sent.")
     );
 }
 

@@ -12,7 +12,9 @@ use crate::{
 };
 
 use super::{
-    common::{capture_writable_attachment_target, send_files_to_target, send_tracked_text},
+    common::{
+        RafSlot, capture_writable_attachment_target, send_files_to_target, send_tracked_text,
+    },
     engine,
     media::release,
     ui,
@@ -72,7 +74,7 @@ pub(super) fn should_submit_composer_keydown(
 
 /// Lifecycle state of the in-composer voice message recorder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RecorderPhase {
+pub(super) enum RecorderPhase {
     Idle,
     Starting,
     Recording,
@@ -80,6 +82,31 @@ enum RecorderPhase {
     Stopping,
     Preview,
     Finishing,
+}
+
+/// Polite screen-reader status announcement emitted on meaningful recorder transitions (never on
+/// 100 ms recording timer ticks) (`P2-13`).
+pub(super) fn voice_recorder_status_announcement(
+    prev: RecorderPhase,
+    next: RecorderPhase,
+    sent: bool,
+) -> Option<&'static str> {
+    if prev == next {
+        return None;
+    }
+    match (prev, next) {
+        (RecorderPhase::Paused, RecorderPhase::Recording) => Some("Voice recording resumed."),
+        (_, RecorderPhase::Recording) => Some("Recording voice message."),
+        (_, RecorderPhase::Paused) => Some("Voice recording paused."),
+        (_, RecorderPhase::Preview) => Some("Voice message preview ready."),
+        (RecorderPhase::Starting, RecorderPhase::Idle) => None,
+        (_, RecorderPhase::Idle) => Some(if sent {
+            "Voice message sent."
+        } else {
+            "Voice recording discarded."
+        }),
+        _ => None,
+    }
 }
 
 /// Coarse UI layout mode derived from [`RecorderPhase`] so transitions within recording
@@ -153,7 +180,11 @@ pub(super) fn Composer(
     let draft_conv_gen = StoredValue::new(initial_conv_gen);
     let picker_target = StoredValue::new(None::<AttachmentTarget>);
     let textarea = NodeRef::<html::Textarea>::new();
+    let voice_record_btn = NodeRef::<html::Button>::new();
+    let rec_bar_ref = NodeRef::<html::Div>::new();
+    let preview_bar_ref = NodeRef::<html::Div>::new();
     let file_input = NodeRef::<html::Input>::new();
+    let mode_focus_raf = RafSlot::new();
 
     // Re-sync composer draft if the conversation generation changes for this peer (e.g. recreate).
     Effect::new(move || {
@@ -177,6 +208,8 @@ pub(super) fn Composer(
     let rec_gen = StoredValue::new(0u64);
     let preview_voice = StoredValue::new_local(None::<PreviewVoice>);
     let voice_supported = StoredValue::new(crate::voice::is_supported());
+    let last_voice_sent = StoredValue::new(false);
+    let voice_status_announcement = RwSignal::new("");
 
     let in_call = move || ui.call.with(Option::is_some) || ui.incoming_call.with(Option::is_some);
     let in_call_untracked = move || {
@@ -198,19 +231,14 @@ pub(super) fn Composer(
 
     let clear_preview = move || {
         if let Some(prev) = preview_voice.try_update_value(Option::take).flatten() {
-            if ui
-                .active_voice_id
-                .try_with_untracked(|cur| cur.as_deref() == Some(prev.player_id.as_str()))
-                == Some(true)
-            {
-                let _ = ui.active_voice_id.try_set(None);
-            }
+            ui.clear_active_voice_if_key(&prev.player_id, false);
             release(&prev.blob_url);
         }
     };
 
     let cancel_recording = move || {
         let _ = rec_gen.try_update_value(|g| *g = g.wrapping_add(1));
+        let _ = last_voice_sent.try_set_value(false);
         crate::voice::cancel_active();
         clear_preview();
         let _ = rec_phase.try_set(RecorderPhase::Idle);
@@ -227,8 +255,7 @@ pub(super) fn Composer(
             }
         }
         Some(RecorderPhase::Paused) => {
-            let _ = ui.active_voice_id.try_set(None);
-            let _ = ui.voice_autoplay_next.try_set(None);
+            ui.clear_active_voice(true);
             if crate::voice::resume_recording()
                 || (!crate::voice::is_paused() && crate::voice::is_recording())
             {
@@ -355,6 +382,7 @@ pub(super) fn Composer(
                         waveform,
                     ) {
                         Ok(()) => {
+                            let _ = last_voice_sent.try_set_value(true);
                             let _ = rec_phase.try_set(RecorderPhase::Idle);
                             let _ = rec_elapsed_ms.try_set(0);
                             let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
@@ -401,14 +429,9 @@ pub(super) fn Composer(
             return;
         };
         if prev.recorded.duration_ms < MIN_VOICE_DURATION_MS || prev.recorded.file.size() == 0.0 {
-            if ui
-                .active_voice_id
-                .try_with_untracked(|cur| cur.as_deref() == Some(prev.player_id.as_str()))
-                == Some(true)
-            {
-                let _ = ui.active_voice_id.try_set(None);
-            }
+            ui.clear_active_voice_if_key(&prev.player_id, false);
             release(&prev.blob_url);
+            let _ = last_voice_sent.try_set_value(false);
             let _ = rec_phase.try_set(RecorderPhase::Idle);
             let _ = rec_elapsed_ms.try_set(0);
             let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
@@ -422,14 +445,9 @@ pub(super) fn Composer(
         match engine().send_voice_note(peer, prev.recorded.file, duration_ms, waveform) {
             Ok(()) => {
                 let _ = rec_gen.try_update_value(|g| *g = g.wrapping_add(1));
-                if ui
-                    .active_voice_id
-                    .try_with_untracked(|cur| cur.as_deref() == Some(prev.player_id.as_str()))
-                    == Some(true)
-                {
-                    let _ = ui.active_voice_id.try_set(None);
-                }
+                ui.clear_active_voice_if_key(&prev.player_id, false);
                 release(&prev.blob_url);
+                let _ = last_voice_sent.try_set_value(true);
                 let _ = rec_phase.try_set(RecorderPhase::Idle);
                 let _ = rec_elapsed_ms.try_set(0);
                 let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
@@ -461,8 +479,8 @@ pub(super) fn Composer(
             return;
         }
         // Pause any active voice message bubble and clear autoplay before capturing the mic.
-        ui.active_voice_id.set(None);
-        ui.voice_autoplay_next.set(None);
+        ui.clear_active_voice(true);
+        let _ = last_voice_sent.try_set_value(false);
         clear_preview();
         let my_gen = rec_gen.with_value(|g| g.wrapping_add(1).max(1));
         rec_gen.set_value(my_gen);
@@ -758,6 +776,88 @@ pub(super) fn Composer(
         | RecorderPhase::Stopping
         | RecorderPhase::Finishing => ComposerMode::Recording,
     });
+
+    // Polite screen-reader announcements on meaningful recorder state changes (never on 100 ms
+    // elapsed ticks) (`P2-13`).
+    Effect::new(move |prev_phase: Option<RecorderPhase>| {
+        let next = rec_phase.get();
+        if let Some(prev) = prev_phase {
+            let sent = last_voice_sent
+                .try_update_value(|flag| std::mem::replace(flag, false))
+                .unwrap_or(false);
+            if let Some(msg) = voice_recorder_status_announcement(prev, next, sent) {
+                let _ = voice_status_announcement.try_set(msg);
+            }
+        }
+        next
+    });
+
+    // Keep keyboard focus anchored inside the composer across Text <-> Recording <-> Preview
+    // subtree swaps whenever focus was dropped to `<body>` or lived inside the composer (`P2-13`).
+    Effect::new(move |prev_mode: Option<ComposerMode>| {
+        let next = composer_mode.get();
+        if let Some(prev) = prev_mode
+            && prev != next
+        {
+            mode_focus_raf.schedule(move || {
+                let overlay_open = ui
+                    .dialog
+                    .try_with_untracked(Option::is_some)
+                    .unwrap_or(false)
+                    || ui
+                        .viewer
+                        .try_with_untracked(Option::is_some)
+                        .unwrap_or(false)
+                    || ui
+                        .opening
+                        .try_with_untracked(Option::is_some)
+                        .unwrap_or(false)
+                    || ui
+                        .streaming
+                        .try_with_untracked(Option::is_some)
+                        .unwrap_or(false)
+                    || ui
+                        .call
+                        .try_with_untracked(|c| c.as_ref().is_some_and(|c| !c.minimized))
+                        .unwrap_or(false);
+                if overlay_open || disabled.try_get_untracked().unwrap_or(true) {
+                    return;
+                }
+                let focus_safe_to_restore = document().active_element().is_none_or(|active| {
+                    document()
+                        .body()
+                        .is_some_and(|body| active.is_same_node(Some(body.as_ref())))
+                        || active.tag_name() == "HTML"
+                        || active.closest(".composer").ok().flatten().is_some()
+                });
+                if !focus_safe_to_restore {
+                    return;
+                }
+                match next {
+                    ComposerMode::Recording => {
+                        if let Some(bar) = rec_bar_ref.try_get_untracked().flatten() {
+                            let _ = bar.focus();
+                        }
+                    }
+                    ComposerMode::Preview => {
+                        if let Some(bar) = preview_bar_ref.try_get_untracked().flatten() {
+                            let _ = bar.focus();
+                        }
+                    }
+                    ComposerMode::Text => {
+                        if autofocus_allowed() {
+                            if let Some(ta) = textarea.try_get_untracked().flatten() {
+                                let _ = ta.focus();
+                            }
+                        } else if let Some(mic) = voice_record_btn.try_get_untracked().flatten() {
+                            let _ = mic.focus();
+                        }
+                    }
+                }
+            });
+        }
+        next
+    });
     let composer_aria_label = move || {
         let who = label.get();
         if who.is_empty() {
@@ -847,6 +947,9 @@ pub(super) fn Composer(
                 />
             </div>
         </Show>
+        <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+            {move || voice_status_announcement.get()}
+        </span>
         {move || match composer_mode.get() {
             ComposerMode::Text => view! {
                 <div class="composer">
@@ -892,6 +995,7 @@ pub(super) fn Composer(
                     <button
                         type="button"
                         class="btn icon"
+                        node_ref=voice_record_btn
                         data-testid="voice-record-btn"
                         title=voice_title
                         aria-label="Record voice message"
@@ -924,6 +1028,8 @@ pub(super) fn Composer(
                 <div
                     class="composer voice-recorder-bar"
                     class:paused=move || rec_phase.get() == RecorderPhase::Paused
+                    node_ref=rec_bar_ref
+                    tabindex="-1"
                     role="region"
                     aria-label="Voice message recording"
                     data-testid="voice-recorder-bar"
@@ -1028,6 +1134,8 @@ pub(super) fn Composer(
                 view! {
                     <div
                         class="composer voice-preview-bar"
+                        node_ref=preview_bar_ref
+                        tabindex="-1"
                         role="region"
                         aria-label="Voice message preview"
                         data-testid="voice-preview-bar"

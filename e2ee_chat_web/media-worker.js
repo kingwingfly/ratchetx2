@@ -418,20 +418,40 @@ function parseRange(header) {
 function createChunkedStream(page, token, firstBytes, initialOffset, endExclusive, signal) {
   let offset = initialOffset;
   let first = firstBytes;
+  let streamController = null;
+  let settled = false;
   const streamAbort = new AbortController();
-  const onRequestAbort = () => streamAbort.abort();
   const cleanupAbort = () => {
     if (signal) {
       signal.removeEventListener('abort', onRequestAbort);
+    }
+  };
+  const onRequestAbort = () => {
+    streamAbort.abort();
+    cleanupAbort();
+    if (!settled && streamController) {
+      settled = true;
+      try {
+        streamController.error(new DOMException('Aborted', 'AbortError'));
+      } catch {
+        // Ignore if stream was already closed or errored.
+      }
     }
   };
   if (signal) {
     signal.addEventListener('abort', onRequestAbort, { once: true });
   }
   return new ReadableStream({
+    start(controller) {
+      streamController = controller;
+      if (signal && signal.aborted) {
+        onRequestAbort();
+      }
+    },
     async pull(controller) {
       if (streamAbort.signal.aborted) {
         cleanupAbort();
+        settled = true;
         controller.error(new DOMException('Aborted', 'AbortError'));
         return;
       }
@@ -440,6 +460,7 @@ function createChunkedStream(page, token, firstBytes, initialOffset, endExclusiv
         first = null;
         if (offset >= endExclusive) {
           cleanupAbort();
+          settled = true;
           controller.close();
         }
         return;
@@ -454,12 +475,18 @@ function createChunkedStream(page, token, firstBytes, initialOffset, endExclusiv
       );
       if (next.aborted || streamAbort.signal.aborted) {
         cleanupAbort();
-        controller.error(new DOMException('Aborted', 'AbortError'));
+        if (!settled) {
+          settled = true;
+          controller.error(new DOMException('Aborted', 'AbortError'));
+        }
         return;
       }
       if (next.error !== undefined || !next.bytes || next.bytes.byteLength === 0) {
         cleanupAbort();
-        controller.error(new Error(`media stream failed (${next.error ?? 'empty'})`));
+        if (!settled) {
+          settled = true;
+          controller.error(new Error(`media stream failed (${next.error ?? 'empty'})`));
+        }
         return;
       }
       let nextChunk = new Uint8Array(next.bytes);
@@ -467,14 +494,19 @@ function createChunkedStream(page, token, firstBytes, initialOffset, endExclusiv
       if (nextChunk.byteLength > remaining) {
         nextChunk = nextChunk.subarray(0, remaining);
       }
+      if (settled) {
+        return;
+      }
       controller.enqueue(nextChunk);
       offset += nextChunk.byteLength;
       if (offset >= endExclusive) {
         cleanupAbort();
+        settled = true;
         controller.close();
       }
     },
     cancel() {
+      settled = true;
       cleanupAbort();
       streamAbort.abort();
     },

@@ -73,6 +73,7 @@ html[data-theme="liquid-glass-light"] {
   --bubble-out-line: var(--accent-line);
   --bubble-out-text: var(--text-bright);
   --bubble-out-radius: 14px 14px 4px 14px;
+  --voice-wave-unplayed: #73849c;
   --chat-wallpaper: none;
   --chat-wallpaper-size: auto;
 
@@ -184,6 +185,7 @@ html[data-theme="liquid-glass-light"] {
     --warn: #fcd37c;
     --warn-line: #84652c;
     --warn-bg: rgba(51, 39, 17, 0.82);
+    --voice-wave-unplayed: #6e84a4;
 
     --call-stage-bg: radial-gradient(circle at 50% 28%, #1c304e 0%, #0c121c 74%) #0c121c;
     --call-chrome-bg: rgba(17, 25, 39, 0.78);
@@ -276,6 +278,7 @@ html[data-theme="liquid-glass-dark"] {
   --warn: #fcd37c;
   --warn-line: #84652c;
   --warn-bg: rgba(51, 39, 17, 0.82);
+  --voice-wave-unplayed: #6e84a4;
 
   --call-stage-bg: radial-gradient(circle at 50% 28%, #1c304e 0%, #0c121c 74%) #0c121c;
   --call-chrome-bg: rgba(17, 25, 39, 0.78);
@@ -364,6 +367,7 @@ html[data-theme="atom-one-light"] {
   --warn: #855600;
   --warn-line: #d4a84e;
   --warn-bg: #fbf4df;
+  --voice-wave-unplayed: #7a808e;
 
   --theater-accent: #61afef;
   --theater-accent-fill: #61afef;
@@ -458,6 +462,7 @@ html[data-theme="atom-one-dark"] {
   --warn: #e5c07b;
   --warn-line: #877044;
   --warn-bg: #342e21;
+  --voice-wave-unplayed: #828b9c;
 
   --theater-accent: #61afef;
   --theater-accent-fill: #61afef;
@@ -564,6 +569,7 @@ html[data-theme="sakura-aqua-neko"] {
   --bubble-out-line: #8ad4e6;
   --bubble-out-text: #201421;
   --bubble-out-radius: 20px 20px 6px 20px;
+  --voice-wave-unplayed: #9e7286;
   --chat-wallpaper: url("data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='144'%20height='144'%20viewBox='0%200%20144%20144'%3E%3Cg%20transform='translate(38%2040)%20rotate(-14)'%20fill='%23e86ca3'%20fill-opacity='0.065'%3E%3Cpath%20d='M-8.5%206.5C-9%202-4.5-1%200-1s9%203%208.5%207.5c-.4%203.3-3.1%204.8-5.4%204.1-1.1-.3-2.1-.7-3.1-.7s-2%20.4-3.1.7c-2.3.7-5-.8-5.4-4.1z'/%3E%3Cellipse%20cx='-9.5'%20cy='-4.2'%20rx='3.1'%20ry='4.2'%20transform='rotate(-20%20-9.5%20-4.2)'/%3E%3Cellipse%20cx='-3.4'%20cy='-8.6'%20rx='3.1'%20ry='4.4'%20transform='rotate(-7%20-3.4%20-8.6)'/%3E%3Cellipse%20cx='3.4'%20cy='-8.6'%20rx='3.1'%20ry='4.4'%20transform='rotate(7%203.4%20-8.6)'/%3E%3Cellipse%20cx='9.5'%20cy='-4.2'%20rx='3.1'%20ry='4.2'%20transform='rotate(20%209.5%20-4.2)'/%3E%3C/g%3E%3Cg%20transform='translate(110%20112)%20rotate(16)'%20fill='%2338b6e6'%20fill-opacity='0.07'%3E%3Cpath%20d='M-8.5%206.5C-9%202-4.5-1%200-1s9%203%208.5%207.5c-.4%203.3-3.1%204.8-5.4%204.1-1.1-.3-2.1-.7-3.1-.7s-2%20.4-3.1.7c-2.3.7-5-.8-5.4-4.1z'/%3E%3Cellipse%20cx='-9.5'%20cy='-4.2'%20rx='3.1'%20ry='4.2'%20transform='rotate(-20%20-9.5%20-4.2)'/%3E%3Cellipse%20cx='-3.4'%20cy='-8.6'%20rx='3.1'%20ry='4.4'%20transform='rotate(-7%20-3.4%20-8.6)'/%3E%3Cellipse%20cx='3.4'%20cy='-8.6'%20rx='3.1'%20ry='4.4'%20transform='rotate(7%203.4%20-8.6)'/%3E%3Cellipse%20cx='9.5'%20cy='-4.2'%20rx='3.1'%20ry='4.2'%20transform='rotate(20%209.5%20-4.2)'/%3E%3C/g%3E%3C/svg%3E");
   --chat-wallpaper-size: 144px 144px;
 
@@ -660,6 +666,7 @@ html[data-theme="terminal-forest"] {
   --warn: #ffd58a;
   --warn-line: #755b2b;
   --warn-bg: #231d12;
+  --voice-wave-unplayed: #5e7c6a;
 
   --theater-accent: #9ae6b5;
   --theater-accent-fill: #95d6aa;
@@ -754,6 +761,7 @@ html[data-theme="pure-oled-black"] {
   --warn: #fde08a;
   --warn-line: #6f581d;
   --warn-bg: #1c1607;
+  --voice-wave-unplayed: #646c7c;
 
   --theater-accent: #7dd3fc;
   --theater-accent-fill: #38bdf8;
@@ -987,7 +995,8 @@ h1, h2, h3 { margin: 0; font-weight: 550; color: var(--text-bright); }
 /* Bounded by the viewport rather than the message, whose width depends on the image's. */
 .thumb img { display: block; max-width: min(320px, 70vw); max-height: 260px; }
 /* Before its image is read, a thumbnail holds its place, so that it shows as it scrolls in. */
-.thumb:empty { width: 160px; height: 120px; }
+.thumb:empty,
+.thumb.waiting { width: 160px; height: 120px; }
 /* A video or audio in the chat, with its controls, and its name, which opens it in the viewer. */
 .inline-media { max-width: 100%; }
 .clip { display: flex; flex-direction: column; gap: 4px; max-width: min(360px, 74vw); padding: 6px; border: 1px solid var(--line); border-radius: 12px; background: var(--raised); }
@@ -1061,6 +1070,7 @@ h1, h2, h3 { margin: 0; font-weight: 550; color: var(--text-bright); }
 
 /* Voice message recorder bar, preview bar, and inline waveform bubble player. */
 .composer.voice-recorder-bar, .composer.voice-preview-bar { align-items: center; }
+.voice-recorder-bar:focus:not(:focus-visible), .voice-preview-bar:focus:not(:focus-visible) { outline: none; }
 .voice-rec-status { flex: 1; min-width: 0; height: 40px; padding: 0 12px; display: flex; align-items: center; gap: 10px; overflow: hidden; border: 1px solid var(--danger-line); border-radius: 10px; background: var(--sunken); }
 .voice-recorder-bar.paused .voice-rec-status { border-color: var(--warn-line); }
 .voice-rec-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--danger); box-shadow: 0 0 10px var(--danger-glow); }
@@ -1088,8 +1098,9 @@ h1, h2, h3 { margin: 0; font-weight: 550; color: var(--text-bright); }
 .voice-spinner { border-color: color-mix(in srgb, var(--on-accent) 28%, transparent); border-top-color: var(--on-accent); }
 .voice-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
 .voice-waveform { min-height: 44px; display: flex; align-items: center; padding: 6px 0; border-radius: 4px; cursor: pointer; touch-action: pan-y; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
-.voice-wave-svg { display: block; width: 100%; height: 32px; }
-.voice-bar { fill: var(--line-strong); transition: fill .08s ease; }
+.voice-waveform[aria-disabled="true"] { cursor: default; opacity: .7; }
+.voice-wave-svg { display: block; width: 100%; height: 32px; pointer-events: none; }
+.voice-bar { fill: var(--voice-wave-unplayed); transition: fill .08s ease; }
 .voice-bar.played { fill: var(--accent); }
 .voice-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .voice-time { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 11px; font-variant-numeric: tabular-nums; color: var(--muted); }
@@ -2204,7 +2215,7 @@ html[data-theme="pure-oled-black"] .call-overlay:has(.call-remote-video:not([hid
 .btn.icon.call-ctrl.call-hangup:not(:disabled):active { background: var(--call-hangup-hover-bg); border-color: var(--call-hangup-border); color: var(--call-hangup-hover-fg); }
 
 @media (prefers-reduced-motion: no-preference) {
-  .call-live-dot, .voice-rec-dot, .chat-call-indicator.ringing { animation: call-pulse 1.4s ease-in-out infinite; }
+  .call-live-dot, .chat-call-indicator.ringing { animation: call-pulse 1.4s ease-in-out infinite; }
   .incoming-call-avatar-wrap { animation: ring-glow 1.6s ease-in-out infinite; }
   .call-device-menu { animation: call-device-menu-in .15s cubic-bezier(.2, .8, .2, 1); }
 }
@@ -2261,7 +2272,8 @@ html[data-theme="pure-oled-black"] .call-dock { box-shadow: none; border-color: 
   .theme-chip { min-height: 36px; }
   .call-device-trigger,
   .call-device-option { min-height: 44px; font-size: 14px; }
-  .btn.icon.voice-play-btn { width: 44px; height: 44px; }
+  .btn.icon.voice-play-btn,
+  .composer .btn.icon.voice-preview-play-btn { width: 44px; height: 44px; }
   .call-panel-head .btn.icon.small { width: 40px; height: 40px; }
   .call-mini-actions .btn.icon.small { width: 38px; height: 38px; }
   .call-mini-actions .btn.small { min-height: 38px; padding: 4px 12px; }
@@ -2294,8 +2306,8 @@ html[data-theme="pure-oled-black"] .call-dock { box-shadow: none; border-color: 
   .voice-rec-timer { min-width: 36px; font-size: 12px; }
   .voice-rec-paused-label { padding: 0 5px; font-size: 10px; }
   .voice-live-wave { min-width: 24px; }
-  .voice-preview-player { min-height: 44px; padding: 2px 10px 2px 4px; gap: 8px; }
-  .composer .btn.icon.voice-preview-play-btn { width: 38px; height: 38px; }
+  .voice-preview-player { min-height: 48px; padding: 2px 10px 2px 2px; gap: 8px; }
+  .composer .btn.icon.voice-preview-play-btn { width: 44px; height: 44px; }
   .voice-preview-time { font-size: 11px; }
   .voice-bubble { width: min(280px, 78vw); }
   .incoming-call-popover { top: calc(10px + env(safe-area-inset-top)); right: calc(12px + env(safe-area-inset-right)); left: calc(12px + env(safe-area-inset-left)); width: auto; }
@@ -2618,6 +2630,12 @@ html[data-theme="pure-oled-black"] .call-dock { box-shadow: none; border-color: 
   .call-device-option.highlighted,
   .call-device-option:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; background: Highlight; color: HighlightText; }
   .call-pip-btn { border: 1px solid ButtonText; background: Canvas; color: CanvasText; }
+  .voice-bar { fill: GrayText; forced-color-adjust: none; }
+  .voice-bar.played { fill: Highlight; stroke: Highlight; stroke-width: 0.6; }
+  .voice-live-bar { fill: Highlight; forced-color-adjust: none; }
+  .voice-recorder-bar.paused .voice-live-bar { fill: GrayText; }
+  .voice-waveform:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  .voice-speed.on { border: 2px solid Highlight; }
 }
 
 /* Suppress delayed JS-boot fallback when <noscript> error is rendered (`P3 #22`). */

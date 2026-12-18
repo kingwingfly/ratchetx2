@@ -6260,6 +6260,8 @@ export class JsCallController {
 const VOICE_MAX_DURATION_MS = 600000;
 const VOICE_MAX_RECORDED_BYTES = 50 * 1024 * 1024;
 const VOICE_FINALIZE_TIMEOUT_MS = 3000;
+const VOICE_INACTIVE_FLUSH_GRACE_MS = 150;
+const VOICE_TIMESLICE_MS = 1000;
 const VOICE_WAVEFORM_BARS = 40;
 const VOICE_TICK_MS = 100;
 
@@ -6623,8 +6625,8 @@ function finalizeVoiceRecording(rec) {
       rec.timer = null;
     }
     const recorder = rec.recorder;
-    if (!recorder || recorder.state === 'inactive') {
-      // Only classify an already-inactive recorder as complete when stop was explicitly
+    if (!recorder || rec.stopEventFired) {
+      // Only classify an already-stopped recorder as complete when stop was explicitly
       // requested and completed cleanly without an unsolicited stop; unsolicited inactivity
       // must be treated as incomplete so callers force preview rather than auto-sending.
       finish(
@@ -6632,15 +6634,34 @@ function finalizeVoiceRecording(rec) {
       );
       return;
     }
+    const alreadyInactiveUnexpectedly = !rec.stopRequested && recorder.state === 'inactive';
+    if (alreadyInactiveUnexpectedly) {
+      // P1-01: Recorder transitioned to `inactive` before the user requested stop (and before
+      // its queued terminal `ondataavailable` / `onstop` fired). Mark incomplete so even if
+      // `onstop` arrives during the flush grace window, callers force Preview (`stop_error`)
+      // rather than auto-sending partial audio as `'complete'`.
+      rec.unexpectedStop = true;
+    }
     rec.stopRequested = true;
     rec.finishStop = finish;
     recorder.onstop = () => {
       if (rec.cancelled) {
         return;
       }
+      rec.stopEventFired = true;
       rec.stoppedCleanly = !rec.unexpectedStop;
       finish(rec.unexpectedStop ? 'stop_error' : 'complete');
     };
+    if (recorder.state === 'inactive') {
+      // P1-01: Recorder transitioned to `inactive` before delivering its queued terminal
+      // `ondataavailable` / `onstop` events. Keep listeners attached briefly so the final chunk
+      // is retained before falling back to `stop_error`.
+      rec.stopWatchdog = setTimeout(() => {
+        rec.stopWatchdog = null;
+        finish('stop_error');
+      }, VOICE_INACTIVE_FLUSH_GRACE_MS);
+      return;
+    }
     rec.stopWatchdog = setTimeout(() => {
       rec.stopWatchdog = null;
       finish('timeout');
@@ -6715,6 +6736,7 @@ export async function js_voice_start(candidates, onTick, onMaxReached, onError) 
     stopRequested: false,
     unexpectedStop: false,
     stoppedCleanly: false,
+    stopEventFired: false,
     maxFired: false,
     interruptedNotified: false,
   };
@@ -6749,31 +6771,53 @@ export async function js_voice_start(candidates, onTick, onMaxReached, onError) 
     }
   };
 
-  const handleUnexpectedVoiceStop = () => {
-    if (rec.cancelled || rec.unexpectedStop || rec.stopRequested) {
+  const finalizeInterruptedVoiceRecording = (fallbackErrorMsg) => {
+    if (
+      rec.cancelled ||
+      activeVoiceRec !== rec ||
+      rec.unexpectedStop ||
+      rec.stopRequested
+    ) {
       return;
     }
+    // P1-01: Idempotent interrupted-finalization path shared by `track.onended`, `recorder.onerror`,
+    // and observed unexpected inactivity. Keeps `ondataavailable` / `onstop` alive until terminal
+    // chunks flush so recoverable audio enters Preview (`stopStatus: 'stop_error'`) instead of
+    // being destroyed by `js_voice_cancel_active()`.
     rec.unexpectedStop = true;
     rec.paused = false;
     rec.accumulatedMs = computeVoiceElapsedMs(rec);
     rec.segmentStartedAt = null;
-    if (rec.recorder) {
-      rec.recorder.ondataavailable = null;
-      rec.recorder.onstop = null;
-      rec.recorder.onerror = null;
-      rec.recorder = null;
-    }
-    // P2.11: Immediately release microphone tracks, analyser nodes, and timers on unexpected stop.
-    releaseVoiceResources(rec);
-    if (rec.chunks.length > 0) {
-      triggerMaxReached(true);
-    } else {
-      if (activeVoiceRec === rec) {
-        activeVoiceRec = null;
-      }
-      rec.samples.length = 0;
-      notifyErrorOnce('Voice recording stopped unexpectedly.');
-    }
+    releaseVoiceMonitorResources(rec);
+    const pendingFinal = finalizeVoiceRecording(rec);
+    pendingFinal.then(
+      (res) => {
+        if (rec.cancelled) {
+          return;
+        }
+        if (res && res.blob && res.blob.size > 0) {
+          triggerMaxReached(true);
+        } else {
+          if (activeVoiceRec === rec) {
+            activeVoiceRec = null;
+          }
+          notifyErrorOnce(fallbackErrorMsg);
+        }
+      },
+      (err) => {
+        if (rec.cancelled) {
+          return;
+        }
+        if (activeVoiceRec === rec) {
+          activeVoiceRec = null;
+        }
+        const msg =
+          err instanceof Error && err.message && err.message.includes('50 MiB')
+            ? err.message
+            : fallbackErrorMsg;
+        notifyErrorOnce(msg);
+      },
+    );
   };
 
   let stream;
@@ -6793,51 +6837,7 @@ export async function js_voice_start(candidates, onTick, onMaxReached, onError) 
 
   for (const track of stream.getAudioTracks()) {
     track.onended = () => {
-      if (
-        rec.cancelled ||
-        activeVoiceRec !== rec ||
-        rec.stopRequested ||
-        rec.unexpectedStop
-      ) {
-        return;
-      }
-      // P2 #8: When microphone capture ends unexpectedly, retain `recorder.ondataavailable` and
-      // `recorder.onstop` so any terminal audio chunk flushed by the browser can be recovered
-      // into preview (`stopStatus: 'stop_error'`) instead of destructively discarding it!
-      rec.unexpectedStop = true;
-      rec.paused = false;
-      rec.accumulatedMs = computeVoiceElapsedMs(rec);
-      rec.segmentStartedAt = null;
-      releaseVoiceMonitorResources(rec);
-      const pendingFinal = finalizeVoiceRecording(rec);
-      pendingFinal.then(
-        (res) => {
-          if (rec.cancelled) {
-            return;
-          }
-          if (res && res.blob && res.blob.size > 0) {
-            triggerMaxReached(true);
-          } else {
-            if (activeVoiceRec === rec) {
-              activeVoiceRec = null;
-            }
-            notifyErrorOnce('Microphone capture was interrupted.');
-          }
-        },
-        (err) => {
-          if (rec.cancelled) {
-            return;
-          }
-          if (activeVoiceRec === rec) {
-            activeVoiceRec = null;
-          }
-          const msg =
-            err instanceof Error && err.message && err.message.includes('50 MiB')
-              ? err.message
-              : 'Microphone capture was interrupted.';
-          notifyErrorOnce(msg);
-        },
-      );
+      finalizeInterruptedVoiceRecording('Microphone capture was interrupted.');
     };
   }
 
@@ -6904,8 +6904,33 @@ export async function js_voice_start(candidates, onTick, onMaxReached, onError) 
           if (rec.cancelled) {
             return;
           }
+          rec.stopEventFired = true;
           if (!rec.stopRequested) {
-            handleUnexpectedVoiceStop();
+            // `onstop` has already fired (after any terminal `ondataavailable`), so we can
+            // synchronously release mic resources and notify preview/error immediately (`P2.11`).
+            if (rec.unexpectedStop) {
+              return;
+            }
+            rec.unexpectedStop = true;
+            rec.paused = false;
+            rec.accumulatedMs = computeVoiceElapsedMs(rec);
+            rec.segmentStartedAt = null;
+            if (rec.recorder) {
+              rec.recorder.ondataavailable = null;
+              rec.recorder.onstop = null;
+              rec.recorder.onerror = null;
+              rec.recorder = null;
+            }
+            releaseVoiceResources(rec);
+            if (rec.chunks.length > 0) {
+              triggerMaxReached(true);
+            } else {
+              if (activeVoiceRec === rec) {
+                activeVoiceRec = null;
+              }
+              rec.samples.length = 0;
+              notifyErrorOnce('Voice recording stopped unexpectedly.');
+            }
             return;
           }
           rec.stoppedCleanly = !rec.unexpectedStop;
@@ -6917,15 +6942,31 @@ export async function js_voice_start(candidates, onTick, onMaxReached, onError) 
           if (rec.cancelled) {
             return;
           }
+          if (rec.stopRequested) {
+            // P1-01: Any encoder error — including after an explicit stop request while awaiting
+            // terminal `onstop` — marks the recording incomplete so callers force Preview.
+            rec.unexpectedStop = true;
+            rec.stoppedCleanly = false;
+            return;
+          }
           const msg = event?.error?.message || 'Voice recording failed.';
-          js_voice_cancel_active();
-          notifyErrorOnce(msg);
+          // P1-01: Recover previously flushed / terminal chunks into Preview instead of
+          // destructively discarding them via `js_voice_cancel_active()`.
+          finalizeInterruptedVoiceRecording(msg);
         };
         rec.paused = false;
         rec.accumulatedMs = 0;
         rec.segmentStartedAt = voiceMonotonicNow();
-        // Omit timeslice to avoid Safari fMP4 fragmentation (data emits cleanly on `recorder.stop()`).
-        candidateRecorder.start();
+        // Periodically flush positively identified WebM/Ogg chunks every 1s so mid-recording
+        // errors can recover audio; omit timeslice for MP4 and unknown/default MIME constructors
+        // (which Safari can resolve to MP4 after start()) to avoid fMP4 fragmentation (`P1-01`).
+        const attemptMime = (attempt.fallback || candidateRecorder.mimeType || '').toLowerCase();
+        const useTimeslice = attemptMime.includes('webm') || attemptMime.includes('ogg');
+        if (useTimeslice) {
+          candidateRecorder.start(VOICE_TIMESLICE_MS);
+        } else {
+          candidateRecorder.start();
+        }
         rec.fallbackMime = attempt.fallback;
         if (
           typeof candidateRecorder.mimeType === 'string' &&
@@ -6965,7 +7006,7 @@ export async function js_voice_start(candidates, onTick, onMaxReached, onError) 
           return;
         }
         if (rec.recorder && rec.recorder.state === 'inactive' && !rec.stopRequested) {
-          handleUnexpectedVoiceStop();
+          finalizeInterruptedVoiceRecording('Voice recording stopped unexpectedly.');
           return;
         }
         if (computeVoiceElapsedMs(rec) >= VOICE_MAX_DURATION_MS && !rec.maxFired) {
@@ -6998,7 +7039,7 @@ export async function js_voice_start(candidates, onTick, onMaxReached, onError) 
         return;
       }
       if (rec.recorder && rec.recorder.state === 'inactive' && !rec.stopRequested) {
-        handleUnexpectedVoiceStop();
+        finalizeInterruptedVoiceRecording('Voice recording stopped unexpectedly.');
         return;
       }
       const elapsedMs = computeVoiceElapsedMs(rec);
