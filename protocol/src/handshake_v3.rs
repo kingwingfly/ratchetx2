@@ -586,6 +586,9 @@ impl InitialBodyV3 {
             _ => return Err(ErrorKind::Malformed.into()),
         }
         let first = self.first_message.as_ref().ok_or(ErrorKind::Malformed)?;
+        if first.header.is_empty() || first.content.is_empty() {
+            return Err(ErrorKind::Malformed.into());
+        }
         if first.header.len() > MAX_HEADER_SIZE || self.encoded_len() > MAX_INITIAL_MESSAGE_SIZE {
             return Err(ErrorKind::LimitExceeded.into());
         }

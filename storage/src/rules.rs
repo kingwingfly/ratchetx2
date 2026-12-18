@@ -1,14 +1,17 @@
 //! Pure decisions applied under the account lock or within a SQLite transaction.
 
 use pq_identity::{
-    BatchDescriptor, DelegationCert, KemFingerprint, MAX_OPK_BATCH_SIZE, OpSignature, OpkMerkleTree,
+    AccountId, BatchDescriptor, DelegationCert, KemFingerprint, MAX_OPK_BATCH_SIZE, OpSignature,
+    OpkMerkleTree,
 };
+use sha2::{Digest, Sha512};
 use std::collections::{BTreeMap, BTreeSet};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::{
-    ErrorKind, MAX_CLOCK_SKEW_MS, MAX_OPK_CLAIMS_PER_HOUR, MAX_SAFE_INTEGER,
+    ACKED_INITIAL_TOMBSTONE_TTL_MS, ErrorKind, HandshakeId, MAX_CLOCK_SKEW_MS, MAX_HEADER_SIZE,
+    MAX_INITIAL_MESSAGE_SIZE, MAX_INLINE_MESSAGE_SIZE, MAX_OPK_CLAIMS_PER_HOUR, MAX_SAFE_INTEGER,
     OPK_CLAIM_BUDGET_WINDOW_MS, OpkBatchInputV3, OpkLeafInputV3, PrekeyId, PublishV3Record,
     PublishV3Status, RefillPrekeysV3Record, RefillV3Status, Result, SpkPublishV3,
     StoredCapabilityManifestV3, StoredSpkV3,
@@ -548,4 +551,233 @@ pub fn revoke_floors(
 ) -> Result<(u64, Option<u64>)> {
     let plan = revoke_floors_with_capture(record, old_slot, old_target, None, current_version)?;
     Ok((plan.slot_floor, plan.target_floor))
+}
+
+/// Validate structural size bounds for a v3 mailbox push (`header <= MAX_HEADER_SIZE`,
+/// `header + content <= MAX_INLINE_MESSAGE_SIZE`, and optional `carried_initial <=
+/// MAX_INITIAL_MESSAGE_SIZE`).
+pub fn validate_mailbox_push_payload(
+    header: &[u8],
+    content: &[u8],
+    carried_initial: Option<&[u8]>,
+) -> Result<()> {
+    if header.len() > MAX_HEADER_SIZE
+        || header.len().saturating_add(content.len()) > MAX_INLINE_MESSAGE_SIZE
+        || carried_initial.is_some_and(|init| init.len() > MAX_INITIAL_MESSAGE_SIZE)
+    {
+        return Err(ErrorKind::InvalidArgument.into());
+    }
+    Ok(())
+}
+
+/// Number of `u64` words in one evicted ACK tombstone Bloom bucket (`512 * 64 = 32,768` bits =
+/// 4 KiB).
+pub const EVICTED_TOMBSTONE_BUCKET_WORDS: usize = 512;
+/// Serialized byte size of one evicted ACK tombstone Bloom bucket (`4,096` bytes).
+pub const EVICTED_TOMBSTONE_BUCKET_BYTES: usize = EVICTED_TOMBSTONE_BUCKET_WORDS * 8;
+const EVICTED_TOMBSTONE_BUCKET_MASK: usize = (EVICTED_TOMBSTONE_BUCKET_WORDS * 64) - 1;
+/// Span of each independently expiring evicted-tombstone bucket (`ACKED_INITIAL_TOMBSTONE_TTL_MS / 7`
+/// = 5 days).
+pub const EVICTED_TOMBSTONE_BUCKET_SPAN_MS: u64 = ACKED_INITIAL_TOMBSTONE_TTL_MS / 7;
+/// Default saturation threshold per 5-day evicted-tombstone bucket (~2.2% false-positive rate
+/// before deterministic `InboxFull` backpressure).
+pub const MAX_EVICTED_TOMBSTONE_BUCKET_INSERTIONS: usize = 4096;
+
+/// One independently expiring 5-day time bucket (4 KiB = 32,768 bits, `k = 4` `SHA-512` probes)
+/// tracking evicted unexpired `(sender_account_id, handshake_id)` ACK tombstones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictedTombstoneBucket {
+    bucket_id: u64,
+    max_expires_at_ms: u64,
+    insertions: usize,
+    saturated: bool,
+    bits: Box<[u64; EVICTED_TOMBSTONE_BUCKET_WORDS]>,
+}
+
+impl EvictedTombstoneBucket {
+    /// Deterministic bucket identifier for a tombstone expiring at `expires_at_ms`.
+    #[must_use]
+    pub const fn bucket_id_for_expiry(expires_at_ms: u64) -> u64 {
+        expires_at_ms / EVICTED_TOMBSTONE_BUCKET_SPAN_MS
+    }
+
+    /// Create an empty bucket for `bucket_id` with initial `expires_at_ms`.
+    #[must_use]
+    pub fn new(bucket_id: u64, expires_at_ms: u64) -> Self {
+        Self {
+            bucket_id,
+            max_expires_at_ms: expires_at_ms,
+            insertions: 0,
+            saturated: false,
+            bits: Box::new([0u64; EVICTED_TOMBSTONE_BUCKET_WORDS]),
+        }
+    }
+
+    /// Reconstruct a bucket from durable storage (validating exact 4 KiB bitfield length and
+    /// safe-integer bounds).
+    pub fn from_persisted(
+        bucket_id: u64,
+        max_expires_at_ms: u64,
+        insertions: usize,
+        saturated: bool,
+        bits_bytes: &[u8],
+    ) -> Result<Self> {
+        if bucket_id > MAX_SAFE_INTEGER
+            || max_expires_at_ms == 0
+            || max_expires_at_ms > MAX_SAFE_INTEGER
+            || bits_bytes.len() != EVICTED_TOMBSTONE_BUCKET_BYTES
+        {
+            return Err(ErrorKind::Corrupt.into());
+        }
+        let mut bits = Box::new([0u64; EVICTED_TOMBSTONE_BUCKET_WORDS]);
+        let (chunks, remainder) = bits_bytes.as_chunks::<8>();
+        debug_assert!(remainder.is_empty());
+        for (word, chunk) in bits.iter_mut().zip(chunks) {
+            *word = u64::from_le_bytes(*chunk);
+        }
+        Ok(Self {
+            bucket_id,
+            max_expires_at_ms,
+            insertions,
+            saturated,
+            bits,
+        })
+    }
+
+    /// Encode this bucket's 32,768-bit filter as 4,096 little-endian bytes for durable storage.
+    #[must_use]
+    pub fn bits_to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(EVICTED_TOMBSTONE_BUCKET_BYTES);
+        for word in self.bits.iter() {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+
+    /// Bucket identifier (`expires_at_ms / EVICTED_TOMBSTONE_BUCKET_SPAN_MS`).
+    #[must_use]
+    pub const fn bucket_id(&self) -> u64 {
+        self.bucket_id
+    }
+
+    /// Latest expiry timestamp (ms since epoch) of any evicted tombstone recorded in this bucket.
+    #[must_use]
+    pub const fn max_expires_at_ms(&self) -> u64 {
+        self.max_expires_at_ms
+    }
+
+    /// Number of non-saturated insertions recorded in this bucket.
+    #[must_use]
+    pub const fn insertions(&self) -> usize {
+        self.insertions
+    }
+
+    /// Whether this bucket reached its insertion cap and rejects all probes until expiry.
+    #[must_use]
+    pub const fn is_saturated(&self) -> bool {
+        self.saturated
+    }
+
+    /// Four deterministic bit positions (`0..32_768`) for `(sender, handshake_id)`.
+    #[must_use]
+    pub fn indices(sender: &AccountId, handshake_id: &HandshakeId) -> [usize; 4] {
+        let digest = Sha512::new()
+            .chain_update(b"storage.v3/evicted-acked-initial\0")
+            .chain_update(sender.as_bytes())
+            .chain_update(handshake_id)
+            .finalize();
+        [
+            usize::from(u16::from_le_bytes([digest[0], digest[1]])) & EVICTED_TOMBSTONE_BUCKET_MASK,
+            usize::from(u16::from_le_bytes([digest[2], digest[3]])) & EVICTED_TOMBSTONE_BUCKET_MASK,
+            usize::from(u16::from_le_bytes([digest[4], digest[5]])) & EVICTED_TOMBSTONE_BUCKET_MASK,
+            usize::from(u16::from_le_bytes([digest[6], digest[7]])) & EVICTED_TOMBSTONE_BUCKET_MASK,
+        ]
+    }
+
+    /// Record an evicted unexpired tombstone in this bucket, saturating once `insertions` reaches
+    /// `max_insertions`.
+    pub fn insert(
+        &mut self,
+        sender: &AccountId,
+        handshake_id: &HandshakeId,
+        expires_at_ms: u64,
+        max_insertions: usize,
+    ) {
+        self.max_expires_at_ms = self.max_expires_at_ms.max(expires_at_ms);
+        if self.saturated || self.insertions >= max_insertions {
+            self.saturated = true;
+            return;
+        }
+        for bit in Self::indices(sender, handshake_id) {
+            self.bits[bit >> 6] |= 1u64 << (bit & 63);
+        }
+        self.insertions += 1;
+    }
+
+    /// Whether `(sender, handshake_id)` might have been evicted in this bucket (always `true` when
+    /// saturated).
+    #[must_use]
+    pub fn might_contain(&self, sender: &AccountId, handshake_id: &HandshakeId) -> bool {
+        self.saturated
+            || Self::indices(sender, handshake_id)
+                .into_iter()
+                .all(|bit| (self.bits[bit >> 6] & (1u64 << (bit & 63))) != 0)
+    }
+}
+
+/// Ring of independently expiring 5-day [`EvictedTombstoneBucket`]s (at most 8 live buckets /
+/// 32 KiB per account) shared by both in-memory and SQLite backends.
+#[derive(Debug, Default, Clone)]
+pub struct EvictedTombstoneRing {
+    buckets: Vec<EvictedTombstoneBucket>,
+}
+
+impl EvictedTombstoneRing {
+    /// Construct a ring from pre-loaded durable buckets.
+    #[must_use]
+    pub fn from_buckets(buckets: Vec<EvictedTombstoneBucket>) -> Self {
+        Self { buckets }
+    }
+
+    /// Drop buckets whose `max_expires_at_ms <= now_ms`.
+    pub fn prune(&mut self, now_ms: u64) {
+        self.buckets
+            .retain(|bucket| bucket.max_expires_at_ms > now_ms);
+    }
+
+    /// Insert an evicted unexpired `(sender, handshake_id)` tombstone into its expiry time bucket.
+    pub fn insert(
+        &mut self,
+        sender: &AccountId,
+        handshake_id: &HandshakeId,
+        expires_at_ms: u64,
+        max_insertions: usize,
+    ) {
+        let bucket_id = EvictedTombstoneBucket::bucket_id_for_expiry(expires_at_ms);
+        if let Some(bucket) = self
+            .buckets
+            .iter_mut()
+            .find(|bucket| bucket.bucket_id == bucket_id)
+        {
+            bucket.insert(sender, handshake_id, expires_at_ms, max_insertions);
+        } else {
+            let mut bucket = EvictedTombstoneBucket::new(bucket_id, expires_at_ms);
+            bucket.insert(sender, handshake_id, expires_at_ms, max_insertions);
+            self.buckets.push(bucket);
+        }
+    }
+
+    /// Whether any live bucket might contain `(sender, handshake_id)` (or is saturated).
+    #[must_use]
+    pub fn should_reject(&self, sender: &AccountId, handshake_id: &HandshakeId) -> bool {
+        self.buckets
+            .iter()
+            .any(|bucket| bucket.might_contain(sender, handshake_id))
+    }
+
+    /// Live buckets currently held by this ring.
+    #[must_use]
+    pub fn buckets(&self) -> &[EvictedTombstoneBucket] {
+        &self.buckets
+    }
 }

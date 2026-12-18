@@ -854,7 +854,7 @@ impl VaultHeader {
             self.iterations,
             self.parallelism,
         )
-        .map_err(Error::Corrupt)
+        .map_err(|err| Error::Corrupt(err.to_string()))
     }
 
     /// Unwrap `wrapped_root_key` with `kek`, drop `kek` and `root_key`, and return the three

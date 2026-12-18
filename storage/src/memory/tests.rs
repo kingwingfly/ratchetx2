@@ -1271,6 +1271,77 @@ fn pagination_impossible_budget_rejected_before_ack_and_header_limit_enforced() 
             ErrorKind::InvalidArgument
         );
 
+        // Storage rejects initial messages with empty first_header or empty first_content so
+        // accepted initials always pass the Connect list-response validator.
+        let mut empty_hdr = crate::testing::test_initial_message(alice, bob, spk_id, 0x52, 32);
+        empty_hdr.first_header = Bytes::new();
+        assert_eq!(
+            store
+                .store_initial_v3(empty_hdr, 10, now)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+        let mut empty_body = crate::testing::test_initial_message(alice, bob, spk_id, 0x53, 32);
+        empty_body.first_content = Bytes::new();
+        assert_eq!(
+            store
+                .store_initial_v3(empty_body, 10, now)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+
+        // Storage push_v3 rejects headers exceeding 8 KiB even when combined <= 64 KiB.
+        assert_eq!(
+            store
+                .push_v3(
+                    &bob,
+                    &tok,
+                    Bytes::from(vec![0xAA; crate::MAX_HEADER_SIZE + 1]),
+                    Bytes::from_static(b"body"),
+                    None,
+                    None,
+                    now,
+                )
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidArgument
+        );
+
+        // EvictedTombstoneBucket persistence round-trips cleanly and rejects corrupt lengths.
+        let mut bucket = crate::rules::EvictedTombstoneBucket::new(
+            crate::rules::EvictedTombstoneBucket::bucket_id_for_expiry(now + 1000),
+            now + 1000,
+        );
+        bucket.insert(&alice, &[0x42; 32], now + 1000, 4096);
+        let encoded = bucket.bits_to_bytes();
+        let restored = crate::rules::EvictedTombstoneBucket::from_persisted(
+            bucket.bucket_id(),
+            bucket.max_expires_at_ms(),
+            bucket.insertions(),
+            bucket.is_saturated(),
+            &encoded,
+        )
+        .unwrap();
+        assert_eq!(restored, bucket);
+        assert!(restored.might_contain(&alice, &[0x42; 32]));
+        assert_eq!(
+            crate::rules::EvictedTombstoneBucket::from_persisted(
+                bucket.bucket_id(),
+                bucket.max_expires_at_ms(),
+                bucket.insertions(),
+                bucket.is_saturated(),
+                &encoded[..16],
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Corrupt
+        );
+
         // Bounded `MemoryStore::Debug` reports counts without dumping queued message contents.
         let dbg = format!("{store:?}");
         assert!(dbg.contains("MemoryStore"), "{dbg}");

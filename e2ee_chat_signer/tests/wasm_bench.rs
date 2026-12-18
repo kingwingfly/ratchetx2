@@ -36,23 +36,21 @@ fn is_all_zero(view: &Uint8Array) -> bool {
 fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
     // 1. `"slh_keygen"` returns `[id, true, root_sk[128], root_pk[64]]` + 2 transfer buffers.
     let keygen_req = Array::of2(&JsValue::from(1u32), &JsValue::from_str(OP_SLH_KEYGEN));
-    let keygen_reply = wire::process_request(keygen_req.into());
-    assert_eq!(keygen_reply.frame.length(), 4);
-    assert_eq!(keygen_reply.frame.get(0).as_f64(), Some(1.0));
-    assert_eq!(keygen_reply.frame.get(1).as_bool(), Some(true));
-    let sk_u8 = keygen_reply
-        .frame
+    let (keygen_frame, keygen_transfer) = wire::process_request(keygen_req.into()).into_parts();
+    assert_eq!(keygen_frame.length(), 4);
+    assert_eq!(keygen_frame.get(0).as_f64(), Some(1.0));
+    assert_eq!(keygen_frame.get(1).as_bool(), Some(true));
+    let sk_u8 = keygen_frame
         .get(2)
         .dyn_into::<Uint8Array>()
         .expect("root_sk Uint8Array");
-    let pk_u8 = keygen_reply
-        .frame
+    let pk_u8 = keygen_frame
         .get(3)
         .dyn_into::<Uint8Array>()
         .expect("root_pk Uint8Array");
     assert_eq!(sk_u8.length() as usize, ROOT_SECRET_KEY_LENGTH);
     assert_eq!(pk_u8.length() as usize, ROOT_PUBLIC_KEY_LENGTH);
-    let transfer = keygen_reply.transfer.expect("keygen transfer list");
+    let transfer = keygen_transfer.expect("keygen transfer list");
     assert_eq!(transfer.length(), 2);
 
     let mut pk_bytes = [0u8; ROOT_PUBLIC_KEY_LENGTH];
@@ -69,13 +67,12 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
             &e2ee_chat_signer::OP_SLH_VALIDATE_ROOT.into(),
             &candidate,
         );
-        let reply = wire::process_request(request.into());
+        let (reply_frame, _) = wire::process_request(request.into()).into_parts();
         assert!(is_all_zero(&candidate));
-        assert_eq!(reply.frame.get(1).as_bool(), Some(!corrupt));
+        assert_eq!(reply_frame.get(1).as_bool(), Some(!corrupt));
         if !corrupt {
             assert_eq!(
-                reply
-                    .frame
+                reply_frame
                     .get(2)
                     .dyn_into::<Uint8Array>()
                     .unwrap()
@@ -100,21 +97,20 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
         &sk_u8,
         &body_u8,
     );
-    let sign_reply = wire::process_request(sign_req.into());
+    let (sign_frame, sign_transfer) = wire::process_request(sign_req.into()).into_parts();
     // Both transferred JS input buffers MUST be wiped immediately.
     assert!(is_all_zero(&sk_u8), "root_sk JS view was not zeroed");
     assert!(is_all_zero(&body_u8), "cert_body JS view was not zeroed");
 
-    assert_eq!(sign_reply.frame.length(), 3);
-    assert_eq!(sign_reply.frame.get(0).as_f64(), Some(2.0));
-    assert_eq!(sign_reply.frame.get(1).as_bool(), Some(true));
-    let sig_u8 = sign_reply
-        .frame
+    assert_eq!(sign_frame.length(), 3);
+    assert_eq!(sign_frame.get(0).as_f64(), Some(2.0));
+    assert_eq!(sign_frame.get(1).as_bool(), Some(true));
+    let sig_u8 = sign_frame
         .get(2)
         .dyn_into::<Uint8Array>()
         .expect("sig Uint8Array");
     assert_eq!(sig_u8.length() as usize, ROOT_SIGNATURE_LENGTH);
-    let sig_transfer = sign_reply.transfer.expect("sign transfer list");
+    let sig_transfer = sign_transfer.expect("sign transfer list");
     assert_eq!(sig_transfer.length(), 1);
 
     let mut sig_vec = vec![0u8; ROOT_SIGNATURE_LENGTH];
@@ -138,8 +134,8 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
         &JsValue::from_str("sign_arbitrary"),
         &bad_op_secret,
     );
-    let bad_op_reply = wire::process_request(bad_op_req.into());
-    assert_eq!(bad_op_reply.frame.get(1).as_bool(), Some(false));
+    let (bad_op_frame, _) = wire::process_request(bad_op_req.into()).into_parts();
+    assert_eq!(bad_op_frame.get(1).as_bool(), Some(false));
     assert!(
         is_all_zero(&bad_op_secret),
         "secret buffer was not zeroed on unknown op"
@@ -161,8 +157,8 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
         &ab,
         &dv,
     );
-    let bad_type_reply = wire::process_request(bad_type_req.into());
-    assert_eq!(bad_type_reply.frame.get(1).as_bool(), Some(false));
+    let (bad_type_frame, _) = wire::process_request(bad_type_req.into()).into_parts();
+    assert_eq!(bad_type_frame.get(1).as_bool(), Some(false));
     assert!(is_all_zero(&ab_view), "ArrayBuffer was not zeroed");
     assert!(
         is_all_zero(&dv_all),
@@ -173,12 +169,11 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
     let slice = backing.subarray(8, 8 + ROOT_SECRET_KEY_LENGTH as u32);
     backing.fill(0xAB, 0, 256);
     let req = Array::of4(&7.into(), &OP_SLH_SIGN_CERT.into(), &slice, &body_u8);
-    let rejected = wire::process_request(req.into());
-    assert_eq!(rejected.frame.get(0).as_f64(), Some(7.0));
-    assert_eq!(rejected.frame.get(1).as_bool(), Some(false));
+    let (rejected_frame, _) = wire::process_request(req.into()).into_parts();
+    assert_eq!(rejected_frame.get(0).as_f64(), Some(7.0));
+    assert_eq!(rejected_frame.get(1).as_bool(), Some(false));
     assert!(
-        rejected
-            .frame
+        rejected_frame
             .get(2)
             .as_string()
             .unwrap()
@@ -196,12 +191,12 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
     ] {
         backing.fill(0xAB, 0, 256);
         let req = Array::of4(&bad_id, &OP_SLH_KEYGEN.into(), &backing.buffer(), &dv);
-        let reply = wire::process_request(req.into());
+        let (reply_frame, _) = wire::process_request(req.into()).into_parts();
         assert_eq!(
-            reply.frame.get(0).as_f64(),
+            reply_frame.get(0).as_f64(),
             Some(f64::from(wire::INVALID_REQUEST_ID))
         );
-        assert_eq!(reply.frame.get(1).as_bool(), Some(false));
+        assert_eq!(reply_frame.get(1).as_bool(), Some(false));
         assert!(is_all_zero(&backing));
     }
 
@@ -213,10 +208,9 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
         let shared_view = Uint8Array::new(&shared);
         shared_view.fill(0x55, 0, shared_view.length());
         let req = Array::of4(&9.into(), &OP_SLH_SIGN_CERT.into(), &shared_view, &body_u8);
-        let reply = wire::process_request(req.into());
+        let (reply_frame, _) = wire::process_request(req.into()).into_parts();
         assert!(
-            reply
-                .frame
+            reply_frame
                 .get(2)
                 .as_string()
                 .unwrap()

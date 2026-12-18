@@ -7,9 +7,8 @@ use pq_identity::{AccountId, MAX_CLOCK_SKEW_MS, MAX_SAFE_INTEGER};
 use subtle::ConstantTimeEq;
 
 use crate::{
-    ErrorKind, MAX_GRANTS_PER_PEER, MAX_INITIAL_MESSAGE_SIZE, MIN_FETCH_BYTES, MailboxPageV3,
-    MailboxStoreV3, RegisterWriteTokenV3Record, Result, RevokeWriteTokenV3Record, StoredMessageV3,
-    WriteTokenHash,
+    ErrorKind, MAX_GRANTS_PER_PEER, MIN_FETCH_BYTES, MailboxPageV3, MailboxStoreV3,
+    RegisterWriteTokenV3Record, Result, RevokeWriteTokenV3Record, StoredMessageV3, WriteTokenHash,
 };
 
 use super::{
@@ -29,11 +28,11 @@ impl MailboxStoreV3 for MemoryStore {
         now_ms: u64,
     ) -> Result<u64> {
         check_positive_safe_int(now_ms)?;
-        if let Some(ref init) = carried_initial
-            && init.len() > MAX_INITIAL_MESSAGE_SIZE
-        {
-            return Err(ErrorKind::InvalidArgument.into());
-        }
+        crate::rules::validate_mailbox_push_payload(
+            header.as_ref(),
+            content.as_ref(),
+            carried_initial.as_deref(),
+        )?;
 
         let mut inner = self.inner.lock();
 

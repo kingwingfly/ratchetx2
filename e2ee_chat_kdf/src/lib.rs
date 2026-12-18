@@ -1,6 +1,8 @@
 //! Shared Argon2id KEK derivation with strict parameter bounds for the web client's ephemeral
 //! `vault_kdf` Web Worker and native host tests.
 
+use core::fmt;
+
 use argon2::{Algorithm, Argon2, Block, Params, Version};
 use zeroize::Zeroizing;
 
@@ -30,49 +32,105 @@ pub const KEK_LEN: usize = 32;
 /// Maximum accepted passphrase length in bytes (1 MiB) to bound memory allocation in the worker.
 pub const MAX_PASSPHRASE_BYTES: usize = 1 << 20;
 
+/// Typed errors returned by [`validate_params`] and [`derive_kek`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KdfError {
+    /// Passphrase length exceeded [`MAX_PASSPHRASE_BYTES`].
+    PassphraseTooLong,
+    /// Salt length was outside [`ARGON2_SALT_MIN`]..=[`ARGON2_SALT_MAX`].
+    InvalidSaltLength(usize),
+    /// Requested memory in KiB was outside [`ARGON2_MEMORY_MIN`]..=[`ARGON2_MEMORY_MAX`].
+    InvalidMemoryKib(u32),
+    /// Requested iterations were outside [`ARGON2_ITERATIONS_MIN`]..=[`ARGON2_ITERATIONS_MAX`].
+    InvalidIterations(u32),
+    /// Requested parallelism was outside [`ARGON2_PARALLELISM_MIN`]..=[`ARGON2_PARALLELISM_MAX`].
+    InvalidParallelism(u32),
+    /// Fallible allocation of the Argon2id working memory matrix failed.
+    OutOfMemory,
+    /// Underlying Argon2id parameter construction or hashing returned an error.
+    DerivationFailed(String),
+}
+
+impl KdfError {
+    /// Whether this error indicates invalid caller/header parameters rather than runtime failure.
+    #[must_use]
+    pub const fn is_invalid_params(&self) -> bool {
+        matches!(
+            self,
+            Self::PassphraseTooLong
+                | Self::InvalidSaltLength(_)
+                | Self::InvalidMemoryKib(_)
+                | Self::InvalidIterations(_)
+                | Self::InvalidParallelism(_)
+        )
+    }
+}
+
+impl fmt::Display for KdfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PassphraseTooLong => write!(f, "passphrase exceeds maximum allowed length"),
+            Self::InvalidSaltLength(len) => write!(f, "invalid vault salt length {len}"),
+            Self::InvalidMemoryKib(memory_kib) => write!(
+                f,
+                "Argon2 memory {memory_kib} KiB outside allowed range [{ARGON2_MEMORY_MIN}..={ARGON2_MEMORY_MAX}]"
+            ),
+            Self::InvalidIterations(iterations) => write!(
+                f,
+                "Argon2 iterations {iterations} outside allowed range [{ARGON2_ITERATIONS_MIN}..={ARGON2_ITERATIONS_MAX}]"
+            ),
+            Self::InvalidParallelism(parallelism) => write!(
+                f,
+                "Argon2 parallelism {parallelism} outside allowed range [{ARGON2_PARALLELISM_MIN}..={ARGON2_PARALLELISM_MAX}]"
+            ),
+            Self::OutOfMemory => write!(f, "out of memory allocating Argon2 working buffer"),
+            Self::DerivationFailed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for KdfError {}
+
 /// Validate Argon2id KDF parameters BEFORE allocating Argon2id memory.
 pub fn validate_params(
     salt_len: usize,
     memory_kib: u32,
     iterations: u32,
     parallelism: u32,
-) -> Result<(), String> {
+) -> Result<(), KdfError> {
     if !(ARGON2_SALT_MIN..=ARGON2_SALT_MAX).contains(&salt_len) {
-        return Err(format!("invalid vault salt length {salt_len}"));
+        return Err(KdfError::InvalidSaltLength(salt_len));
     }
     if !(ARGON2_MEMORY_MIN..=ARGON2_MEMORY_MAX).contains(&memory_kib) {
-        return Err(format!(
-            "Argon2 memory {memory_kib} KiB outside allowed range [{ARGON2_MEMORY_MIN}..={ARGON2_MEMORY_MAX}]"
-        ));
+        return Err(KdfError::InvalidMemoryKib(memory_kib));
     }
     if !(ARGON2_ITERATIONS_MIN..=ARGON2_ITERATIONS_MAX).contains(&iterations) {
-        return Err(format!(
-            "Argon2 iterations {iterations} outside allowed range [{ARGON2_ITERATIONS_MIN}..={ARGON2_ITERATIONS_MAX}]"
-        ));
+        return Err(KdfError::InvalidIterations(iterations));
     }
     if !(ARGON2_PARALLELISM_MIN..=ARGON2_PARALLELISM_MAX).contains(&parallelism) {
-        return Err(format!(
-            "Argon2 parallelism {parallelism} outside allowed range [{ARGON2_PARALLELISM_MIN}..={ARGON2_PARALLELISM_MAX}]"
-        ));
+        return Err(KdfError::InvalidParallelism(parallelism));
     }
     Ok(())
 }
 
 /// Derive a temporary 32-byte Argon2id v0x13 KEK from `passphrase` and `salt`, enforcing strict
 /// parameter bounds matching `e2ee_chat_web::vault`.
+///
+/// Note: this function borrows `passphrase` and never copies it into long-lived storage; the
+/// caller retains responsibility for wiping the passphrase buffer after use.
 pub fn derive_kek(
     passphrase: &[u8],
     salt: &[u8],
     memory_kib: u32,
     iterations: u32,
     parallelism: u32,
-) -> Result<Zeroizing<[u8; KEK_LEN]>, String> {
+) -> Result<Zeroizing<[u8; KEK_LEN]>, KdfError> {
     if passphrase.len() > MAX_PASSPHRASE_BYTES {
-        return Err("passphrase exceeds maximum allowed length".to_string());
+        return Err(KdfError::PassphraseTooLong);
     }
     validate_params(salt.len(), memory_kib, iterations, parallelism)?;
     let params = Params::new(memory_kib, iterations, parallelism, Some(KEK_LEN))
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| KdfError::DerivationFailed(e.to_string()))?;
     let mut kek = Zeroizing::new([0u8; KEK_LEN]);
     // R45-P3-6: Allocate Argon2's working block matrix in a caller-owned `Zeroizing<Vec<Block>>`
     // fallibly via `try_reserve_exact` and pass it to `hash_password_into_with_memory` so the
@@ -82,11 +140,11 @@ pub fn derive_kek(
     let mut memory = Zeroizing::new(Vec::<Block>::new());
     memory
         .try_reserve_exact(block_count)
-        .map_err(|_| "out of memory allocating Argon2 working buffer".to_string())?;
+        .map_err(|_| KdfError::OutOfMemory)?;
     memory.resize(block_count, Block::new());
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
         .hash_password_into_with_memory(passphrase, salt, kek.as_mut_slice(), memory.as_mut_slice())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| KdfError::DerivationFailed(e.to_string()))?;
     Ok(kek)
 }
 
@@ -123,26 +181,88 @@ mod tests {
         let valid_salt = [0xAAu8; 16];
 
         // Salt length bounds.
-        assert!(derive_kek(b"pass", &[], ARGON2_MEMORY_MIN, 1, 1).is_err());
-        assert!(derive_kek(b"pass", &[0u8; 15], ARGON2_MEMORY_MIN, 1, 1).is_err());
-        assert!(derive_kek(b"pass", &[0u8; 65], ARGON2_MEMORY_MIN, 1, 1).is_err());
+        assert_eq!(
+            derive_kek(b"pass", &[], ARGON2_MEMORY_MIN, 1, 1).unwrap_err(),
+            KdfError::InvalidSaltLength(0)
+        );
+        assert_eq!(
+            derive_kek(b"pass", &[0u8; 15], ARGON2_MEMORY_MIN, 1, 1).unwrap_err(),
+            KdfError::InvalidSaltLength(15)
+        );
+        assert_eq!(
+            derive_kek(b"pass", &[0u8; 65], ARGON2_MEMORY_MIN, 1, 1).unwrap_err(),
+            KdfError::InvalidSaltLength(65)
+        );
         assert!(derive_kek(b"pass", &[0u8; 64], ARGON2_MEMORY_MIN, 1, 1).is_ok());
 
         // Memory bounds.
-        assert!(derive_kek(b"pass", &valid_salt, ARGON2_MEMORY_MIN - 1, 1, 1).is_err());
-        assert!(derive_kek(b"pass", &valid_salt, ARGON2_MEMORY_MAX + 1, 1, 1).is_err());
-        assert!(derive_kek(b"pass", &valid_salt, u32::MAX, 1, 1).is_err());
+        assert_eq!(
+            derive_kek(b"pass", &valid_salt, ARGON2_MEMORY_MIN - 1, 1, 1).unwrap_err(),
+            KdfError::InvalidMemoryKib(ARGON2_MEMORY_MIN - 1)
+        );
+        assert_eq!(
+            derive_kek(b"pass", &valid_salt, ARGON2_MEMORY_MAX + 1, 1, 1).unwrap_err(),
+            KdfError::InvalidMemoryKib(ARGON2_MEMORY_MAX + 1)
+        );
+        assert_eq!(
+            derive_kek(b"pass", &valid_salt, u32::MAX, 1, 1).unwrap_err(),
+            KdfError::InvalidMemoryKib(u32::MAX)
+        );
 
         // Iteration bounds.
-        assert!(derive_kek(b"pass", &valid_salt, ARGON2_MEMORY_MIN, 0, 1).is_err());
-        assert!(derive_kek(b"pass", &valid_salt, ARGON2_MEMORY_MIN, 11, 1).is_err());
+        assert_eq!(
+            derive_kek(b"pass", &valid_salt, ARGON2_MEMORY_MIN, 0, 1).unwrap_err(),
+            KdfError::InvalidIterations(0)
+        );
+        assert_eq!(
+            derive_kek(b"pass", &valid_salt, ARGON2_MEMORY_MIN, 11, 1).unwrap_err(),
+            KdfError::InvalidIterations(11)
+        );
 
         // Parallelism bounds.
-        assert!(derive_kek(b"pass", &valid_salt, ARGON2_MEMORY_MIN, 1, 0).is_err());
-        assert!(derive_kek(b"pass", &valid_salt, ARGON2_MEMORY_MIN, 1, 5).is_err());
+        assert_eq!(
+            derive_kek(b"pass", &valid_salt, ARGON2_MEMORY_MIN, 1, 0).unwrap_err(),
+            KdfError::InvalidParallelism(0)
+        );
+        assert_eq!(
+            derive_kek(b"pass", &valid_salt, ARGON2_MEMORY_MIN, 1, 5).unwrap_err(),
+            KdfError::InvalidParallelism(5)
+        );
 
         // Passphrase upper cap.
         let huge = vec![b'a'; MAX_PASSPHRASE_BYTES + 1];
-        assert!(derive_kek(&huge, &valid_salt, ARGON2_MEMORY_MIN, 1, 1).is_err());
+        assert_eq!(
+            derive_kek(&huge, &valid_salt, ARGON2_MEMORY_MIN, 1, 1).unwrap_err(),
+            KdfError::PassphraseTooLong
+        );
+    }
+
+    #[test]
+    fn derive_kek_matches_reference_argon2id_across_lanes_and_salt_bounds() {
+        for (pass, salt, memory_kib, iterations, parallelism) in [
+            (
+                b"correct horse battery".as_slice(),
+                [0x11u8; ARGON2_SALT_MIN].as_slice(),
+                ARGON2_MEMORY_MIN,
+                1u32,
+                1u32,
+            ),
+            (
+                b"multi-lane-boundary-vector".as_slice(),
+                [0x5Au8; ARGON2_SALT_MAX].as_slice(),
+                ARGON2_MEMORY_MIN,
+                2u32,
+                ARGON2_PARALLELISM_MAX,
+            ),
+        ] {
+            let derived = derive_kek(pass, salt, memory_kib, iterations, parallelism)
+                .expect("derive_kek must succeed for boundary vectors");
+            let params = Params::new(memory_kib, iterations, parallelism, Some(KEK_LEN)).unwrap();
+            let mut expected = [0u8; KEK_LEN];
+            Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+                .hash_password_into(pass, salt, &mut expected)
+                .unwrap();
+            assert_eq!(*derived, expected);
+        }
     }
 }

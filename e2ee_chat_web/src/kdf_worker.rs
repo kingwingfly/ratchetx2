@@ -338,7 +338,13 @@ pub async fn derive_kek_async(
         }
         let derived =
             e2ee_chat_kdf::derive_kek(passphrase, salt, memory_kib, iterations, parallelism)
-                .map_err(KdfError::InvalidParams)?;
+                .map_err(|err| {
+                    if err.is_invalid_params() {
+                        KdfError::InvalidParams(err.to_string())
+                    } else {
+                        KdfError::Worker(err.to_string())
+                    }
+                })?;
         if cancel.is_cancelled() {
             return Err(KdfError::Cancelled);
         }

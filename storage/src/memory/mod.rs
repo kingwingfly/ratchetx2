@@ -15,16 +15,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use pq_identity::{AccountId, DelegationCert, OpPublicKey, RootPublicKey};
-use sha2::{Digest, Sha512};
 use zeroize::Zeroizing;
 
 use crate::{
-    ACKED_INITIAL_TOMBSTONE_TTL_MS, AttachmentId, CertBodyDigest, ErrorKind, HandshakeId,
-    INBOX_TTL_MS, MAILBOX_DEDUP_TTL_MS, MAX_ACKED_INITIAL_TOMBSTONES, MAX_AUTHORIZED_PEERS,
-    MAX_QUEUE_BYTES, MAX_QUEUE_MESSAGES, MAX_RECIPIENT_BYTES, MAX_RECIPIENT_MESSAGES,
-    MAX_SAFE_INTEGER, NOTIFY_KEY_LENGTH, PeerSlotId, PrekeyId, REVOCATION_TOMBSTONE_TTL_MS, Result,
-    StoredAttachment, StoredCapabilityManifestV3, StoredInitialMessageV3, StoredMessageV3,
-    StoredSpkV3, SupersededCertRecord, WS_REPLAY_CAPACITY, WriteTokenHash, WsReplayKey,
+    AttachmentId, CertBodyDigest, ErrorKind, HandshakeId, INBOX_TTL_MS, MAILBOX_DEDUP_TTL_MS,
+    MAX_ACKED_INITIAL_TOMBSTONES, MAX_AUTHORIZED_PEERS, MAX_QUEUE_BYTES, MAX_QUEUE_MESSAGES,
+    MAX_RECIPIENT_BYTES, MAX_RECIPIENT_MESSAGES, MAX_SAFE_INTEGER, NOTIFY_KEY_LENGTH, PeerSlotId,
+    PrekeyId, REVOCATION_TOMBSTONE_TTL_MS, Result, StoredAttachment, StoredCapabilityManifestV3,
+    StoredInitialMessageV3, StoredMessageV3, StoredSpkV3, SupersededCertRecord, WS_REPLAY_CAPACITY,
+    WriteTokenHash, WsReplayKey,
 };
 
 pub(super) fn check_safe_int(value: u64) -> Result<()> {
@@ -348,117 +347,7 @@ struct InboxEntry {
     message: StoredInitialMessageV3,
 }
 
-/// Independently expiring 5-day time buckets (4 KiB = 32,768 bits per bucket, k = 4 hashes) for
-/// evicted unexpired `(sender_account_id, handshake_id)` ACK tombstones.
-///
-/// Dividing `ACKED_INITIAL_TOMBSTONE_TTL_MS` (35 days) into 7 buckets ensures old evictions drop
-/// completely on schedule instead of accumulating stale bits under sustained traffic. At most 8
-/// live buckets (32 KiB) can exist per account. If any single 5-day bucket hits its saturation
-/// threshold (`MAX_EVICTED_TOMBSTONE_BUCKET_INSERTIONS`, ~2.2% FPR), it marks itself `saturated`
-/// and applies deterministic `InboxFull` backpressure until that bucket expires.
-const EVICTED_TOMBSTONE_BUCKET_WORDS: usize = 512; // 32,768 bits = 4 KiB
-const EVICTED_TOMBSTONE_BUCKET_MASK: usize = (EVICTED_TOMBSTONE_BUCKET_WORDS * 64) - 1;
-const EVICTED_TOMBSTONE_BUCKET_SPAN_MS: u64 = ACKED_INITIAL_TOMBSTONE_TTL_MS / 7;
-const MAX_EVICTED_TOMBSTONE_BUCKET_INSERTIONS: usize = 4096;
-
-#[derive(Debug)]
-struct EvictedTombstoneBucket {
-    bucket_id: u64,
-    max_expires_at_ms: u64,
-    insertions: usize,
-    saturated: bool,
-    bits: Box<[u64; EVICTED_TOMBSTONE_BUCKET_WORDS]>,
-}
-
-impl EvictedTombstoneBucket {
-    fn new(bucket_id: u64, expires_at_ms: u64) -> Self {
-        Self {
-            bucket_id,
-            max_expires_at_ms: expires_at_ms,
-            insertions: 0,
-            saturated: false,
-            bits: Box::new([0u64; EVICTED_TOMBSTONE_BUCKET_WORDS]),
-        }
-    }
-
-    fn indices(sender: &AccountId, handshake_id: &HandshakeId) -> [usize; 4] {
-        let digest = Sha512::new()
-            .chain_update(b"storage.v3/evicted-acked-initial\0")
-            .chain_update(sender.as_bytes())
-            .chain_update(handshake_id)
-            .finalize();
-        [
-            usize::from(u16::from_le_bytes([digest[0], digest[1]])) & EVICTED_TOMBSTONE_BUCKET_MASK,
-            usize::from(u16::from_le_bytes([digest[2], digest[3]])) & EVICTED_TOMBSTONE_BUCKET_MASK,
-            usize::from(u16::from_le_bytes([digest[4], digest[5]])) & EVICTED_TOMBSTONE_BUCKET_MASK,
-            usize::from(u16::from_le_bytes([digest[6], digest[7]])) & EVICTED_TOMBSTONE_BUCKET_MASK,
-        ]
-    }
-
-    fn insert(
-        &mut self,
-        sender: &AccountId,
-        handshake_id: &HandshakeId,
-        expires_at_ms: u64,
-        max_insertions: usize,
-    ) {
-        self.max_expires_at_ms = self.max_expires_at_ms.max(expires_at_ms);
-        if self.saturated || self.insertions >= max_insertions {
-            self.saturated = true;
-            return;
-        }
-        for bit in Self::indices(sender, handshake_id) {
-            self.bits[bit >> 6] |= 1u64 << (bit & 63);
-        }
-        self.insertions += 1;
-    }
-
-    fn might_contain(&self, sender: &AccountId, handshake_id: &HandshakeId) -> bool {
-        self.saturated
-            || Self::indices(sender, handshake_id)
-                .into_iter()
-                .all(|bit| (self.bits[bit >> 6] & (1u64 << (bit & 63))) != 0)
-    }
-}
-
-#[derive(Debug, Default)]
-struct EvictedTombstoneRing {
-    buckets: Vec<EvictedTombstoneBucket>,
-}
-
-impl EvictedTombstoneRing {
-    fn prune(&mut self, now_ms: u64) {
-        self.buckets
-            .retain(|bucket| bucket.max_expires_at_ms > now_ms);
-    }
-
-    fn insert(
-        &mut self,
-        sender: &AccountId,
-        handshake_id: &HandshakeId,
-        expires_at_ms: u64,
-        max_insertions: usize,
-    ) {
-        let bucket_id = expires_at_ms / EVICTED_TOMBSTONE_BUCKET_SPAN_MS;
-        if let Some(bucket) = self
-            .buckets
-            .iter_mut()
-            .find(|bucket| bucket.bucket_id == bucket_id)
-        {
-            bucket.insert(sender, handshake_id, expires_at_ms, max_insertions);
-        } else {
-            let mut bucket = EvictedTombstoneBucket::new(bucket_id, expires_at_ms);
-            bucket.insert(sender, handshake_id, expires_at_ms, max_insertions);
-            self.buckets.push(bucket);
-        }
-    }
-
-    fn should_reject(&self, sender: &AccountId, handshake_id: &HandshakeId) -> bool {
-        self.buckets
-            .iter()
-            .any(|bucket| bucket.might_contain(sender, handshake_id))
-    }
-}
+use crate::rules::{EvictedTombstoneRing, MAX_EVICTED_TOMBSTONE_BUCKET_INSERTIONS};
 
 #[derive(Debug, Default)]
 struct Inbox {

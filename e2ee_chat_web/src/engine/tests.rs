@@ -148,6 +148,7 @@ fn publish_view(
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn own_state_response(
     view: &session::protocol::handshake_v3::OwnerSnapshot,
     body: &[u8],

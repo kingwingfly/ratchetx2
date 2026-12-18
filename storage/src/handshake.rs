@@ -679,7 +679,10 @@ impl StoredInitialMessageV3 {
         if self.ek_a1.len() != ML_KEM_1024_EK_LENGTH {
             return Err(ErrorKind::InvalidArgument.into());
         }
-        if self.first_header.len() > crate::MAX_HEADER_SIZE {
+        if self.first_header.is_empty()
+            || self.first_content.is_empty()
+            || self.first_header.len() > crate::MAX_HEADER_SIZE
+        {
             return Err(ErrorKind::InvalidArgument.into());
         }
         let expected_hid = compute_handshake_id(&self.ct_spk, self.ct_opk.as_deref())?;

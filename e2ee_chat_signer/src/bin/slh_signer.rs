@@ -33,13 +33,8 @@ mod worker {
 
     fn handle_message(scope: &DedicatedWorkerGlobalScope, data: JsValue) {
         let reply = wire::process_request(data);
-        let send_res = match &reply.transfer {
-            Some(transfer) => scope.post_message_with_transfer(&reply.frame, transfer),
-            None => scope.post_message(&reply.frame),
-        };
-        if send_res.is_err() {
-            wire::wipe_frame(reply.frame.as_ref());
-            let id = reply.frame.get(0);
+        let id = reply.id();
+        if reply.post_to(scope).is_err() {
             let err = Array::of3(
                 &id,
                 &JsValue::FALSE,
