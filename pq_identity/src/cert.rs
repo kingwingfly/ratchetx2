@@ -432,6 +432,29 @@ impl DelegationCert {
         }
     }
 
+    /// Construct a [`DelegationCert`] from already-owned parts without copying `op_pk` or the
+    /// 49,856-byte `SLH-DSA` signature.
+    #[cfg(feature = "serde")]
+    pub(crate) fn from_owned_parts(
+        version: u32,
+        root_pk: RootPublicKey,
+        op_pk_bytes: Box<[u8; OP_PUBLIC_KEY_LENGTH]>,
+        cert_seq: u64,
+        issued_at: u64,
+        expires_at: u64,
+        signature: RootSignature,
+    ) -> Self {
+        Self {
+            version,
+            root_pk,
+            op_pk_bytes,
+            cert_seq,
+            issued_at,
+            expires_at,
+            signature,
+        }
+    }
+
     /// Construct a [`DelegationCert`] from raw wire field slices, validating exact key/signature
     /// byte lengths ONLY so callers can invoke [`validate_cheap`](Self::validate_cheap) and
     /// verification methods explicitly.

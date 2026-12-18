@@ -8,7 +8,7 @@ use std::fmt;
 
 use aes_gcm::{
     Aes256Gcm, KeyInit, KeySizeUser,
-    aead::{Aead, AeadCore, Payload, array::typenum::Unsigned},
+    aead::{Aead, AeadCore, AeadInOut, Payload, array::typenum::Unsigned},
 };
 use bytes::Bytes;
 use hkdf::Hkdf;
@@ -123,17 +123,6 @@ impl fmt::Debug for Party {
     }
 }
 
-/// Outcome of checking skipped epochs during [`Party::decrypt`].
-enum SkippedOutcome {
-    /// Decrypted a delayed message from a skipped key.
-    Decrypted(Vec<u8>),
-    /// Header opened under the active receiving epoch's header key (reused without decrypting
-    /// the header a second time).
-    CurrentChain(RatchetHeader),
-    /// Header did not match any retained skipped epoch.
-    NotMatched,
-}
-
 impl Party {
     /// Create a [`Party`] wrapping an initialized pure `ML-KEM-1024` [`Ratchet`] and binding
     /// `associated_data` to every encrypted header and message payload.
@@ -181,11 +170,13 @@ impl Party {
     }
 
     /// Associated data bound to every header and message in this session.
+    #[must_use]
     pub fn associated_data(&self) -> &[u8] {
         &self.associated_data
     }
 
     /// Read-only view of the underlying pure `ML-KEM-1024` causal [`Ratchet`].
+    #[must_use]
     pub fn ratchet(&self) -> &Ratchet {
         &self.ratchet
     }
@@ -232,33 +223,53 @@ impl Party {
         if message.header.len() > MAX_HEADER_SIZE {
             return Err(ErrorKind::InvalidHeader.into());
         }
-        match self.receive_skipped(message)? {
-            SkippedOutcome::Decrypted(content) => return Ok(content),
-            SkippedOutcome::CurrentChain(header) => {
-                return self.receive_current_chain(&header, message);
-            }
-            SkippedOutcome::NotMatched => {}
-        }
+        // Fast path: try the active receiving epoch's header key first (covers both in-order
+        // messages and skipped messages on the current epoch in a single header AEAD check).
         if let Some(header_key) = self.ratchet.header_key_receiver()
             && let Some(header) = self.open_header(header_key, message)
         {
-            return self.receive_current_chain(&header?, message);
+            let header = header?;
+            if let Some(cur_epoch) = self.ratchet.receiving_epoch_id()
+                && bool::from(header.epoch_id.ct_eq(&cur_epoch))
+                && let Some(message_key) = self
+                    .skipped_message_keys
+                    .get(&cur_epoch, header.message_number)
+            {
+                header.validate_for_skipped(&cur_epoch)?;
+                let content = open_content(&self.associated_data, message_key, message)?;
+                // Remove and zeroize the skipped key strictly after content AEAD succeeds.
+                self.skipped_message_keys
+                    .remove(&cur_epoch, header.message_number);
+                return Ok(content);
+            }
+            return self.receive_current_chain(&header, message);
         }
+        // Next most common case: a new peer turn transition (`NHK_r` is distinct from all
+        // retained skipped header keys).
         if let Some(next_header_key) = self.ratchet.next_header_key_receiver()
             && let Some(header) = self.open_header(next_header_key, message)
         {
             return self.receive_next_chain(&header?, message);
         }
+        // Fallback: delayed messages from older retained skipped epochs.
+        if let Some(content) = self.receive_skipped_older(message)? {
+            return Ok(content);
+        }
         Err(ErrorKind::Undecryptable.into())
     }
 
-    /// Attempt decryption using retained skipped epochs indexed by `(epoch_id, message_number)`.
-    fn receive_skipped(&mut self, message: &EncryptedMessage) -> Result<SkippedOutcome> {
+    /// Attempt decryption using retained older skipped epochs indexed by
+    /// `(epoch_id, message_number)` (the active receiving epoch was already checked above).
+    fn receive_skipped_older(&mut self, message: &EncryptedMessage) -> Result<Option<Vec<u8>>> {
+        let active_epoch = self.ratchet.receiving_epoch_id();
         let Some((chain_epoch, header)) = self.skipped_message_keys.chains().find_map(|chain| {
+            if active_epoch.is_some_and(|cur| bool::from(chain.epoch_id().ct_eq(&cur))) {
+                return None;
+            }
             let header = self.open_header(chain.header_key(), message)?;
             Some((chain.epoch_id(), header))
         }) else {
-            return Ok(SkippedOutcome::NotMatched);
+            return Ok(None);
         };
         let header = header?;
         if !bool::from(header.epoch_id.ct_eq(&chain_epoch)) {
@@ -275,9 +286,6 @@ impl Party {
             {
                 return Err(ErrorKind::EvictedMessage.into());
             }
-            if self.ratchet.receiving_epoch_id() == Some(chain_epoch) {
-                return Ok(SkippedOutcome::CurrentChain(header));
-            }
             header.validate_for_skipped(&chain_epoch)?;
             return Err(ErrorKind::DuplicateMessage.into());
         };
@@ -287,7 +295,7 @@ impl Party {
         // Remove and zeroize the skipped key strictly after content AEAD succeeds.
         self.skipped_message_keys
             .remove(&chain_epoch, header.message_number);
-        Ok(SkippedOutcome::Decrypted(content))
+        Ok(Some(content))
     }
 
     /// Receive a message on the active receiving epoch without re-decapsulating.
@@ -299,7 +307,12 @@ impl Party {
         let pending = match self.ratchet.prepare_receive_current(header, SkipLimit::MAX) {
             Ok(pending) => pending,
             Err(RatchetError::OutOfOrderMessage) => {
-                if self.current_chain_evicted.contains(header.message_number) {
+                let evicted_in_skipped = self.ratchet.receiving_epoch_id().is_some_and(|epoch| {
+                    self.skipped_message_keys
+                        .is_evicted(&epoch, header.message_number)
+                });
+                if self.current_chain_evicted.contains(header.message_number) || evicted_in_skipped
+                {
                     return Err(ErrorKind::EvictedMessage.into());
                 }
                 return Err(ErrorKind::DuplicateMessage.into());
@@ -420,7 +433,7 @@ impl Party {
         self.skipped_message_keys.validate(
             current_recv
                 .as_ref()
-                .map(|(epoch, hk, msg_num)| (*epoch, &**hk, *msg_num)),
+                .map(|(epoch, hk, msg_num)| (*epoch, &**hk, *msg_num, &self.current_chain_evicted)),
             next_recv_hk,
         )
     }
@@ -604,11 +617,11 @@ fn encrypt(
 
     let mut out = Vec::with_capacity(NONCE_LEN + content.len() + GCM_TAG_LEN + TAG_LEN);
     out.extend_from_slice(&nonce);
-    out.extend(
-        Aes256Gcm::new(&keys.encryption_key.into())
-            .encrypt(&keys.gcm_nonce.into(), Payload { msg: content, aad })
-            .map_err(|_| CryptoError)?,
-    );
+    out.extend_from_slice(content);
+    let gcm_tag = Aes256Gcm::new(&keys.encryption_key.into())
+        .encrypt_inout_detached(&keys.gcm_nonce.into(), aad, (&mut out[NONCE_LEN..]).into())
+        .map_err(|_| CryptoError)?;
+    out.extend_from_slice(&gcm_tag);
 
     let mut mac = Hmac::<Sha512>::new_from_slice(&keys.authentication_key)
         .expect("HMAC accepts keys of any length");
@@ -1454,6 +1467,23 @@ mod tests {
             let mut bad = crate::proto::Party::from(&bob);
             bad.current_chain_evicted
                 .push(crate::proto::EvictedRange { start: 2, end: 2 });
+            assert_eq!(
+                Party::try_from(&bad).unwrap_err().kind(),
+                ErrorKind::MalformedState
+            );
+
+            // 8. Skipped key overlapping with its own chain's evicted set or current_chain_evicted.
+            let mut bad = crate::proto::Party::from(&bob);
+            bad.skipped_chains[0]
+                .evicted
+                .push(crate::proto::EvictedRange { start: 0, end: 0 });
+            assert_eq!(
+                Party::try_from(&bad).unwrap_err().kind(),
+                ErrorKind::MalformedState
+            );
+            let mut bad = crate::proto::Party::from(&bob);
+            bad.current_chain_evicted
+                .push(crate::proto::EvictedRange { start: 0, end: 0 });
             assert_eq!(
                 Party::try_from(&bad).unwrap_err().kind(),
                 ErrorKind::MalformedState

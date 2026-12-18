@@ -68,6 +68,7 @@ pub struct BatchDescriptor {
 
 impl BatchDescriptor {
     /// Canonical operational signing input for this account and batch.
+    #[must_use]
     pub fn signing_bytes(&self, account: &AccountId) -> [u8; OPK_BATCH_SIGNING_BYTES_LENGTH] {
         opk_batch_signing_bytes(
             account,
@@ -85,11 +86,13 @@ pub struct KemFingerprint([u8; 64]);
 
 impl KemFingerprint {
     /// Hash canonical encapsulation-key bytes without an SPK or OPK domain prefix.
+    #[must_use]
     pub fn from_ek(ek: &[u8; ML_KEM_1024_EK_LENGTH]) -> Self {
         Self(Sha512::digest(ek).into())
     }
 
     /// Borrow the 64-byte fingerprint.
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8; 64] {
         &self.0
     }

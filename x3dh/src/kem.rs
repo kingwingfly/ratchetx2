@@ -4,7 +4,12 @@ use ml_kem::{
     DecapsulationKey1024, EncapsulationKey1024,
     kem::{Decapsulate, KeyExport, TryKeyInit},
 };
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+const _: () = {
+    const fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<DecapsulationKey1024>();
+};
 
 use crate::{
     ErrorKind, ML_KEM_1024_CT_LENGTH, ML_KEM_1024_EK_LENGTH, ML_KEM_1024_SEED_LENGTH,

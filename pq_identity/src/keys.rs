@@ -557,20 +557,28 @@ impl OpPublicKey {
         Self { raw, verifying_key }
     }
 
+    /// Construct an [`OpPublicKey`] from a heap `Vec<u8>`, requiring exact length
+    /// [`OP_PUBLIC_KEY_LENGTH`], without copying the key bytes a second time.
+    pub fn from_vec(bytes: Vec<u8>) -> Result<Self> {
+        if bytes.len() != OP_PUBLIC_KEY_LENGTH {
+            return Err(Error::InvalidOpPublicKey);
+        }
+        let verifying_key = ml_dsa::VerifyingKey::<MlDsa87>::new_from_slice(&bytes)
+            .map_err(|_| Error::InvalidOpPublicKey)?;
+        let raw: Box<[u8; OP_PUBLIC_KEY_LENGTH]> = bytes
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| Error::InvalidOpPublicKey)?;
+        Ok(Self { raw, verifying_key })
+    }
+
     /// Construct an [`OpPublicKey`] from a byte slice, requiring exact length
     /// [`OP_PUBLIC_KEY_LENGTH`].
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != OP_PUBLIC_KEY_LENGTH {
             return Err(Error::InvalidOpPublicKey);
         }
-        let verifying_key = ml_dsa::VerifyingKey::<MlDsa87>::new_from_slice(bytes)
-            .map_err(|_| Error::InvalidOpPublicKey)?;
-        let raw: Box<[u8; OP_PUBLIC_KEY_LENGTH]> = bytes
-            .to_vec()
-            .into_boxed_slice()
-            .try_into()
-            .map_err(|_| Error::InvalidOpPublicKey)?;
-        Ok(Self { raw, verifying_key })
+        Self::from_vec(bytes.to_vec())
     }
 
     /// Borrow the raw 2,592-byte verifying key array.
@@ -656,18 +664,26 @@ impl OpSignature {
         Self(bytes)
     }
 
+    /// Construct an [`OpSignature`] from a heap `Vec<u8>`, requiring exact length
+    /// [`OP_SIGNATURE_LENGTH`], without copying the signature bytes a second time.
+    pub fn from_vec(bytes: Vec<u8>) -> Result<Self> {
+        if bytes.len() != OP_SIGNATURE_LENGTH {
+            return Err(Error::InvalidSignature);
+        }
+        let boxed: Box<[u8; OP_SIGNATURE_LENGTH]> = bytes
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| Error::InvalidSignature)?;
+        Ok(Self(boxed))
+    }
+
     /// Construct an [`OpSignature`] from a byte slice, requiring exact length
     /// [`OP_SIGNATURE_LENGTH`].
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != OP_SIGNATURE_LENGTH {
             return Err(Error::InvalidSignature);
         }
-        let boxed: Box<[u8; OP_SIGNATURE_LENGTH]> = bytes
-            .to_vec()
-            .into_boxed_slice()
-            .try_into()
-            .map_err(|_| Error::InvalidSignature)?;
-        Ok(Self(boxed))
+        Self::from_vec(bytes.to_vec())
     }
 
     /// Borrow the raw 4,627-byte signature array.

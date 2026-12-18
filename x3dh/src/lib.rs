@@ -429,12 +429,13 @@ impl LocalPrekeys {
             .flatten()
     }
 
-    /// `spk_id`s that [`prune_to_kept`](Self::prune_to_kept) would retain without mutating `self`.
-    #[must_use]
-    pub fn retained_spk_ids_after_prune(&self, preserve_spk_ids: &[PrekeyId]) -> Vec<PrekeyId> {
+    fn retained_spk_ids_for_total(
+        &self,
+        total_len: usize,
+        preserve_spk_ids: &[PrekeyId],
+    ) -> Vec<PrekeyId> {
         let mut start = 0;
-        let len = self.generations.len();
-        while len - start > KEPT_GENERATIONS {
+        while total_len.saturating_sub(start) > KEPT_GENERATIONS && start < self.generations.len() {
             if preserve_spk_ids.contains(&self.generations[start].signed_prekey.id) {
                 break;
             }
@@ -447,23 +448,17 @@ impl LocalPrekeys {
             .collect()
     }
 
+    /// `spk_id`s that [`prune_to_kept`](Self::prune_to_kept) would retain without mutating `self`.
+    #[must_use]
+    pub fn retained_spk_ids_after_prune(&self, preserve_spk_ids: &[PrekeyId]) -> Vec<PrekeyId> {
+        self.retained_spk_ids_for_total(self.generations.len(), preserve_spk_ids)
+    }
+
     /// Existing `spk_id`s that [`prune_to_kept`](Self::prune_to_kept) would retain after pushing
     /// one new rotated generation on top of `self`.
     #[must_use]
     pub fn retained_spk_ids_after_rotation(&self, preserve_spk_ids: &[PrekeyId]) -> Vec<PrekeyId> {
-        let mut start = 0;
-        let len = self.generations.len();
-        while (len + 1) - start > KEPT_GENERATIONS {
-            if preserve_spk_ids.contains(&self.generations[start].signed_prekey.id) {
-                break;
-            }
-            start += 1;
-        }
-        self.generations
-            .iter()
-            .skip(start)
-            .map(|g| g.signed_prekey.id)
-            .collect()
+        self.retained_spk_ids_for_total(self.generations.len() + 1, preserve_spk_ids)
     }
 
     /// Generate a new `ML-KEM-1024` SPK generation (auto-incrementing `generation` from the latest

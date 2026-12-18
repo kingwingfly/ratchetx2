@@ -85,11 +85,26 @@ impl ManifestBody<'_> {
 
     /// The exact 64-byte transcript commitment to the signed fields.
     pub fn digest(&self) -> Result<[u8; 64]> {
-        Ok(Sha512::new()
+        if self.audience.is_empty() || self.audience.len() > MAX_AUDIENCE_LENGTH {
+            return Err(Error::InvalidManifest);
+        }
+        let mut hasher = Sha512::new()
             .chain_update(MANIFEST_DIGEST_DOMAIN)
-            .chain_update(self.signing_input()?.as_slice())
-            .finalize()
-            .into())
+            .chain_update(self.version.to_be_bytes())
+            .chain_update((self.audience.len() as u32).to_be_bytes())
+            .chain_update(self.audience.as_bytes())
+            .chain_update(self.account_id.as_bytes());
+        for value in [
+            self.cert_seq,
+            self.manifest_seq,
+            self.generation,
+            self.issued_at,
+            self.expires_at,
+        ] {
+            hasher.update(value.to_be_bytes());
+        }
+        hasher.update(self.spk_id);
+        Ok(hasher.finalize().into())
     }
 
     /// Check the issuance skew allowance and strict expiry at relay time.
@@ -188,18 +203,22 @@ impl VerifiedLiveCert {
     }
 
     /// The verified root key.
+    #[must_use]
     pub fn root_pk(&self) -> &RootPublicKey {
         &self.root_pk
     }
     /// The verified account derived from the root key.
+    #[must_use]
     pub fn account_id(&self) -> &AccountId {
         &self.account_id
     }
     /// The certified operational key.
+    #[must_use]
     pub fn op_pk(&self) -> &OpPublicKey {
         &self.op_pk
     }
     /// Sequence of the verified certificate.
+    #[must_use]
     pub fn cert_seq(&self) -> u64 {
         self.cert_seq
     }
@@ -214,15 +233,58 @@ pub struct VerifiedManifest<'a> {
 
 impl VerifiedManifest<'_> {
     /// The certificate proof authenticating the manifest's operational key.
+    #[must_use]
     pub fn cert(&self) -> &VerifiedLiveCert {
         self.cert
     }
     /// The authenticated audience, generation, SPK ID and publication fields.
+    #[must_use]
     pub fn body(&self) -> &ManifestBody<'_> {
         &self.body
     }
     /// The digest to bind into the prekey transcript.
+    #[must_use]
     pub fn digest(&self) -> &[u8; 64] {
         &self.digest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_digest_matches_streaming_signing_input_and_rejects_bad_audience() {
+        let body = ManifestBody {
+            version: 3,
+            audience: "https://chat.example.com",
+            account_id: AccountId::from_bytes([0x11; 32]),
+            cert_seq: 1,
+            manifest_seq: 2,
+            generation: 3,
+            issued_at: 1_000,
+            expires_at: 2_000,
+            spk_id: [0x22; PREKEY_ID_LENGTH],
+        };
+        let signing = body.signing_input().unwrap();
+        let expected: [u8; 64] = Sha512::new()
+            .chain_update(MANIFEST_DIGEST_DOMAIN)
+            .chain_update(signing.as_slice())
+            .finalize()
+            .into();
+        assert_eq!(body.digest().unwrap(), expected);
+
+        let empty = ManifestBody {
+            audience: "",
+            ..body
+        };
+        assert_eq!(empty.digest().unwrap_err(), Error::InvalidManifest);
+
+        let oversized_aud = "a".repeat(MAX_AUDIENCE_LENGTH + 1);
+        let oversized = ManifestBody {
+            audience: &oversized_aud,
+            ..body
+        };
+        assert_eq!(oversized.digest().unwrap_err(), Error::InvalidManifest);
     }
 }

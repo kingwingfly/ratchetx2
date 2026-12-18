@@ -9,6 +9,7 @@ use core::fmt;
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{self, SeqAccess, Visitor},
+    ser::SerializeSeq,
 };
 
 use crate::{
@@ -124,7 +125,7 @@ impl Serialize for OpPublicKey {
 impl<'de> Deserialize<'de> for OpPublicKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let vec = deserialize_vec_exact(deserializer, OP_PUBLIC_KEY_LENGTH)?;
-        Self::from_slice(&vec).map_err(de::Error::custom)
+        Self::from_vec(vec).map_err(de::Error::custom)
     }
 }
 
@@ -137,20 +138,30 @@ impl Serialize for OpSignature {
 impl<'de> Deserialize<'de> for OpSignature {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let vec = deserialize_vec_exact(deserializer, OP_SIGNATURE_LENGTH)?;
-        Self::from_slice(&vec).map_err(de::Error::custom)
+        Self::from_vec(vec).map_err(de::Error::custom)
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+#[serde(rename = "CertWire")]
+struct CertWireRef<'a> {
+    version: u32,
+    root_pk: RootPublicKey,
+    #[serde(serialize_with = "serialize_op_pk_bytes")]
+    op_pk: &'a [u8],
+    cert_seq: u64,
+    issued_at: u64,
+    expires_at: u64,
+    signature: &'a RootSignature,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CertWire {
     version: u32,
     root_pk: RootPublicKey,
-    #[serde(
-        serialize_with = "serialize_op_pk_bytes",
-        deserialize_with = "deserialize_op_pk_bytes"
-    )]
-    op_pk: Vec<u8>,
+    #[serde(deserialize_with = "deserialize_op_pk_bytes")]
+    op_pk: Box<[u8; OP_PUBLIC_KEY_LENGTH]>,
     cert_seq: u64,
     issued_at: u64,
     expires_at: u64,
@@ -163,38 +174,40 @@ fn serialize_op_pk_bytes<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S
 
 fn deserialize_op_pk_bytes<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Vec<u8>, D::Error> {
-    deserialize_vec_exact(deserializer, OP_PUBLIC_KEY_LENGTH)
+) -> Result<Box<[u8; OP_PUBLIC_KEY_LENGTH]>, D::Error> {
+    let vec = deserialize_vec_exact(deserializer, OP_PUBLIC_KEY_LENGTH)?;
+    vec.into_boxed_slice()
+        .try_into()
+        .map_err(|_| de::Error::custom("invalid ML-DSA-87 operational public key length"))
 }
 
 impl Serialize for DelegationCert {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let wire = CertWire {
+        CertWireRef {
             version: self.version(),
             root_pk: self.root_pk(),
-            op_pk: self.op_pk_bytes().as_slice().to_vec(),
+            op_pk: self.op_pk_bytes().as_slice(),
             cert_seq: self.cert_seq(),
             issued_at: self.issued_at(),
             expires_at: self.expires_at(),
-            signature: self.signature().clone(),
-        };
-        wire.serialize(serializer)
+            signature: self.signature(),
+        }
+        .serialize(serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for DelegationCert {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let wire = CertWire::deserialize(deserializer)?;
-        let cert = Self::from_raw_parts(
+        let cert = Self::from_owned_parts(
             wire.version,
-            wire.root_pk.as_bytes(),
-            &wire.op_pk,
+            wire.root_pk,
+            wire.op_pk,
             wire.cert_seq,
             wire.issued_at,
             wire.expires_at,
-            wire.signature.as_slice(),
-        )
-        .map_err(de::Error::custom)?;
+            wire.signature,
+        );
         cert.validate_cheap(None, None).map_err(de::Error::custom)?;
         Ok(cert)
     }
@@ -244,20 +257,29 @@ impl<'de> Deserialize<'de> for CertPin {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct MerkleNodeWire(
-    #[serde(
-        serialize_with = "serialize_merkle_hash",
-        deserialize_with = "deserialize_merkle_hash"
-    )]
-    [u8; MERKLE_HASH_LENGTH],
+    #[serde(deserialize_with = "deserialize_merkle_hash")] [u8; MERKLE_HASH_LENGTH],
 );
 
-fn serialize_merkle_hash<S: Serializer>(
-    bytes: &[u8; MERKLE_HASH_LENGTH],
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    serialize_fixed_bytes(bytes, serializer)
+struct MerkleNodeRef<'a>(&'a [u8; MERKLE_HASH_LENGTH]);
+
+impl Serialize for MerkleNodeRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_fixed_bytes(self.0, serializer)
+    }
+}
+
+struct MerkleNodesRef<'a>(&'a [[u8; MERKLE_HASH_LENGTH]]);
+
+impl Serialize for MerkleNodesRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for node in self.0 {
+            seq.serialize_element(&MerkleNodeRef(node))?;
+        }
+        seq.end()
+    }
 }
 
 fn deserialize_merkle_hash<'de, D: Deserializer<'de>>(
@@ -356,7 +378,15 @@ fn deserialize_bounded_siblings<'de, D: Deserializer<'de>>(
     deserializer.deserialize_seq(BoundedSiblingsVisitor)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+#[serde(rename = "MerkleProofWire")]
+struct MerkleProofWireRef<'a> {
+    leaf_index: u32,
+    leaf_count: u32,
+    siblings: MerkleNodesRef<'a>,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MerkleProofWire {
     leaf_index: u32,
@@ -367,12 +397,12 @@ struct MerkleProofWire {
 
 impl Serialize for OpkMerkleProof {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let wire = MerkleProofWire {
+        MerkleProofWireRef {
             leaf_index: self.leaf_index,
             leaf_count: self.leaf_count,
-            siblings: self.siblings.iter().copied().map(MerkleNodeWire).collect(),
-        };
-        wire.serialize(serializer)
+            siblings: MerkleNodesRef(&self.siblings),
+        }
+        .serialize(serializer)
     }
 }
 

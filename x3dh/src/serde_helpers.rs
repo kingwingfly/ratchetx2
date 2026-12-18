@@ -15,16 +15,18 @@ use pq_identity::{
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{self, SeqAccess, Visitor},
+    ser::SerializeSeq,
 };
 use zeroize::Zeroizing;
 
 use crate::{
-    ClaimedOpk, InitialInnerPayload, InitialMessage, LocalPrekeys, MANIFEST_DIGEST_LENGTH,
-    MAX_CONFIRMED_PER_GENERATION, MAX_OPK_BATCHES_PER_GENERATION, MAX_STORED_GENERATIONS,
-    MAX_USER_PAYLOAD_LEN, ML_KEM_1024_CT_LENGTH, ML_KEM_1024_EK_LENGTH, ML_KEM_1024_SEED_LENGTH,
-    PrekeyId, PublishedOpkBatch, PublishedOpkLeaf, PublishedSpk, REPLAY_DIGEST_LENGTH,
-    RawPrekeyBundle, ResignedOpkBatch, ValidatedBatchInput, ValidatedGenerationInput,
-    ValidatedSecretInput, build_validated_local_prekeys, handshake::validate_seq, kem,
+    ClaimedOpk, Generation, InitialInnerPayload, InitialMessage, LocalPrekeys,
+    MANIFEST_DIGEST_LENGTH, MAX_CONFIRMED_PER_GENERATION, MAX_OPK_BATCHES_PER_GENERATION,
+    MAX_STORED_GENERATIONS, MAX_USER_PAYLOAD_LEN, ML_KEM_1024_CT_LENGTH, ML_KEM_1024_EK_LENGTH,
+    ML_KEM_1024_SEED_LENGTH, OpkBatchState, PrekeyId, PrekeySecret, PublishedOpkBatch,
+    PublishedOpkLeaf, PublishedSpk, REPLAY_DIGEST_LENGTH, RawPrekeyBundle, ResignedOpkBatch,
+    ValidatedBatchInput, ValidatedGenerationInput, ValidatedSecretInput,
+    build_validated_local_prekeys, handshake::validate_seq, kem,
 };
 
 fn serialize_bytes_slice<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
@@ -183,14 +185,40 @@ where
     deserializer.deserialize_seq(BoundedSeqVisitor::<T, MAX>(core::marker::PhantomData))
 }
 
-#[derive(Clone, Copy)]
-struct Fixed64([u8; 64]);
+struct Fixed64Ref<'a>(&'a [u8; 64]);
 
-impl Serialize for Fixed64 {
+impl Serialize for Fixed64Ref<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serialize_bytes_slice(&self.0, serializer)
+        serialize_bytes_slice(self.0, serializer)
     }
 }
+
+struct Fixed64SliceRef<'a>(&'a [[u8; 64]]);
+
+impl Serialize for Fixed64SliceRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for item in self.0 {
+            seq.serialize_element(&Fixed64Ref(item))?;
+        }
+        seq.end()
+    }
+}
+
+struct Fixed64SetRef<'a>(&'a BTreeSet<[u8; 64]>);
+
+impl Serialize for Fixed64SetRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for item in self.0 {
+            seq.serialize_element(&Fixed64Ref(item))?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Fixed64([u8; 64]);
 
 impl<'de> Deserialize<'de> for Fixed64 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -198,14 +226,16 @@ impl<'de> Deserialize<'de> for Fixed64 {
     }
 }
 
-#[derive(Clone)]
-struct Kem1568(Box<[u8; ML_KEM_1024_EK_LENGTH]>);
+struct Kem1568Ref<'a>(&'a [u8; ML_KEM_1024_EK_LENGTH]);
 
-impl Serialize for Kem1568 {
+impl Serialize for Kem1568Ref<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serialize_bytes_slice(self.0.as_slice(), serializer)
     }
 }
+
+#[derive(Clone)]
+struct Kem1568(Box<[u8; ML_KEM_1024_EK_LENGTH]>);
 
 impl<'de> Deserialize<'de> for Kem1568 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -215,13 +245,15 @@ impl<'de> Deserialize<'de> for Kem1568 {
     }
 }
 
-struct Seed64(Zeroizing<[u8; ML_KEM_1024_SEED_LENGTH]>);
+struct Seed64Ref<'a>(&'a [u8; ML_KEM_1024_SEED_LENGTH]);
 
-impl Serialize for Seed64 {
+impl Serialize for Seed64Ref<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serialize_bytes_slice(self.0.as_slice(), serializer)
     }
 }
+
+struct Seed64(Zeroizing<[u8; ML_KEM_1024_SEED_LENGTH]>);
 
 impl<'de> Deserialize<'de> for Seed64 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -294,27 +326,35 @@ fn deserialize_user_payload<'de, D: Deserializer<'de>>(
     deserialize_vec_bounded(deserializer, MAX_USER_PAYLOAD_LEN)
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+#[serde(rename = "PublishedSpkWire")]
+struct PublishedSpkWireRef<'a> {
+    generation: u64,
+    #[serde(serialize_with = "serialize_64")]
+    spk_id: &'a PrekeyId,
+    #[serde(serialize_with = "serialize_1568")]
+    spk_ek: &'a [u8; ML_KEM_1024_EK_LENGTH],
+    signature: &'a OpSignature,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublishedSpkWire {
     generation: u64,
-    #[serde(serialize_with = "serialize_64", deserialize_with = "deserialize_64")]
+    #[serde(deserialize_with = "deserialize_64")]
     spk_id: PrekeyId,
-    #[serde(
-        serialize_with = "serialize_1568",
-        deserialize_with = "deserialize_1568"
-    )]
+    #[serde(deserialize_with = "deserialize_1568")]
     spk_ek: Box<[u8; ML_KEM_1024_EK_LENGTH]>,
     signature: OpSignature,
 }
 
 impl Serialize for PublishedSpk {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        PublishedSpkWire {
+        PublishedSpkWireRef {
             generation: self.generation,
-            spk_id: self.spk_id,
-            spk_ek: self.spk_ek.clone(),
-            signature: self.signature.clone(),
+            spk_id: &self.spk_id,
+            spk_ek: &self.spk_ek,
+            signature: &self.signature,
         }
         .serialize(serializer)
     }
@@ -334,25 +374,32 @@ impl<'de> Deserialize<'de> for PublishedSpk {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+#[serde(rename = "PublishedOpkLeafWire")]
+struct PublishedOpkLeafWireRef<'a> {
+    leaf_index: u32,
+    #[serde(serialize_with = "serialize_64")]
+    opk_id: &'a PrekeyId,
+    #[serde(serialize_with = "serialize_1568")]
+    opk_ek: &'a [u8; ML_KEM_1024_EK_LENGTH],
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublishedOpkLeafWire {
     leaf_index: u32,
-    #[serde(serialize_with = "serialize_64", deserialize_with = "deserialize_64")]
+    #[serde(deserialize_with = "deserialize_64")]
     opk_id: PrekeyId,
-    #[serde(
-        serialize_with = "serialize_1568",
-        deserialize_with = "deserialize_1568"
-    )]
+    #[serde(deserialize_with = "deserialize_1568")]
     opk_ek: Box<[u8; ML_KEM_1024_EK_LENGTH]>,
 }
 
 impl Serialize for PublishedOpkLeaf {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        PublishedOpkLeafWire {
+        PublishedOpkLeafWireRef {
             leaf_index: self.leaf_index,
-            opk_id: self.opk_id,
-            opk_ek: self.opk_ek.clone(),
+            opk_id: &self.opk_id,
+            opk_ek: &self.opk_ek,
         }
         .serialize(serializer)
     }
@@ -373,13 +420,26 @@ impl<'de> Deserialize<'de> for PublishedOpkLeaf {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+#[serde(rename = "PublishedOpkBatchWire")]
+struct PublishedOpkBatchWireRef<'a> {
+    generation: u64,
+    batch_id: u64,
+    leaf_count: u32,
+    #[serde(serialize_with = "serialize_64")]
+    merkle_root: &'a [u8; MERKLE_HASH_LENGTH],
+    leaf_hashes: Fixed64SliceRef<'a>,
+    opks: &'a [PublishedOpkLeaf],
+    batch_signature: &'a OpSignature,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublishedOpkBatchWire {
     generation: u64,
     batch_id: u64,
     leaf_count: u32,
-    #[serde(serialize_with = "serialize_64", deserialize_with = "deserialize_64")]
+    #[serde(deserialize_with = "deserialize_64")]
     merkle_root: [u8; MERKLE_HASH_LENGTH],
     #[serde(deserialize_with = "deserialize_bounded_seq::<_, _, MAX_OPK_BATCH_SIZE>")]
     leaf_hashes: Vec<Fixed64>,
@@ -390,14 +450,14 @@ struct PublishedOpkBatchWire {
 
 impl Serialize for PublishedOpkBatch {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        PublishedOpkBatchWire {
+        PublishedOpkBatchWireRef {
             generation: self.generation,
             batch_id: self.batch_id,
             leaf_count: self.leaf_count,
-            merkle_root: self.merkle_root,
-            leaf_hashes: self.leaf_hashes.iter().copied().map(Fixed64).collect(),
-            opks: self.opks.clone(),
-            batch_signature: self.batch_signature.clone(),
+            merkle_root: &self.merkle_root,
+            leaf_hashes: Fixed64SliceRef(&self.leaf_hashes),
+            opks: &self.opks,
+            batch_signature: &self.batch_signature,
         }
         .serialize(serializer)
     }
@@ -424,25 +484,36 @@ impl<'de> Deserialize<'de> for PublishedOpkBatch {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+#[serde(rename = "ResignedOpkBatchWire")]
+struct ResignedOpkBatchWireRef<'a> {
+    generation: u64,
+    batch_id: u64,
+    leaf_count: u32,
+    #[serde(serialize_with = "serialize_64")]
+    merkle_root: &'a [u8; MERKLE_HASH_LENGTH],
+    batch_signature: &'a OpSignature,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResignedOpkBatchWire {
     generation: u64,
     batch_id: u64,
     leaf_count: u32,
-    #[serde(serialize_with = "serialize_64", deserialize_with = "deserialize_64")]
+    #[serde(deserialize_with = "deserialize_64")]
     merkle_root: [u8; MERKLE_HASH_LENGTH],
     batch_signature: OpSignature,
 }
 
 impl Serialize for ResignedOpkBatch {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        ResignedOpkBatchWire {
+        ResignedOpkBatchWireRef {
             generation: self.generation,
             batch_id: self.batch_id,
             leaf_count: self.leaf_count,
-            merkle_root: self.merkle_root,
-            batch_signature: self.batch_signature.clone(),
+            merkle_root: &self.merkle_root,
+            batch_signature: &self.batch_signature,
         }
         .serialize(serializer)
     }
@@ -466,16 +537,25 @@ impl<'de> Deserialize<'de> for ResignedOpkBatch {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+#[serde(rename = "ClaimedOpkWire")]
+struct ClaimedOpkWireRef<'a> {
+    batch_id: u64,
+    #[serde(serialize_with = "serialize_64")]
+    opk_id: &'a PrekeyId,
+    #[serde(serialize_with = "serialize_1568")]
+    opk_ek: &'a [u8; ML_KEM_1024_EK_LENGTH],
+    proof: &'a OpkMerkleProof,
+    batch_signature: &'a OpSignature,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClaimedOpkWire {
     batch_id: u64,
-    #[serde(serialize_with = "serialize_64", deserialize_with = "deserialize_64")]
+    #[serde(deserialize_with = "deserialize_64")]
     opk_id: PrekeyId,
-    #[serde(
-        serialize_with = "serialize_1568",
-        deserialize_with = "deserialize_1568"
-    )]
+    #[serde(deserialize_with = "deserialize_1568")]
     opk_ek: Box<[u8; ML_KEM_1024_EK_LENGTH]>,
     proof: OpkMerkleProof,
     batch_signature: OpSignature,
@@ -483,12 +563,12 @@ struct ClaimedOpkWire {
 
 impl Serialize for ClaimedOpk {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        ClaimedOpkWire {
+        ClaimedOpkWireRef {
             batch_id: self.batch_id,
-            opk_id: self.opk_id,
-            opk_ek: self.opk_ek.clone(),
-            proof: self.proof.clone(),
-            batch_signature: self.batch_signature.clone(),
+            opk_id: &self.opk_id,
+            opk_ek: &self.opk_ek,
+            proof: &self.proof,
+            batch_signature: &self.batch_signature,
         }
         .serialize(serializer)
     }
@@ -510,12 +590,23 @@ impl<'de> Deserialize<'de> for ClaimedOpk {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+#[serde(rename = "RawPrekeyBundleWire")]
+struct RawPrekeyBundleWireRef<'a> {
+    root_pk: RootPublicKey,
+    generation: u64,
+    #[serde(serialize_with = "serialize_64")]
+    manifest_digest: &'a [u8; MANIFEST_DIGEST_LENGTH],
+    spk: &'a PublishedSpk,
+    opk: Option<&'a ClaimedOpk>,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPrekeyBundleWire {
     root_pk: RootPublicKey,
     generation: u64,
-    #[serde(serialize_with = "serialize_64", deserialize_with = "deserialize_64")]
+    #[serde(deserialize_with = "deserialize_64")]
     manifest_digest: [u8; MANIFEST_DIGEST_LENGTH],
     spk: PublishedSpk,
     opk: Option<ClaimedOpk>,
@@ -523,12 +614,12 @@ struct RawPrekeyBundleWire {
 
 impl Serialize for RawPrekeyBundle {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        RawPrekeyBundleWire {
+        RawPrekeyBundleWireRef {
             root_pk: self.root_pk,
             generation: self.generation,
-            manifest_digest: self.manifest_digest,
-            spk: self.spk.clone(),
-            opk: self.opk.clone(),
+            manifest_digest: &self.manifest_digest,
+            spk: &self.spk,
+            opk: self.opk.as_ref(),
         }
         .serialize(serializer)
     }
@@ -548,40 +639,51 @@ impl<'de> Deserialize<'de> for RawPrekeyBundle {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+#[serde(rename = "InitialMessageWire")]
+struct InitialMessageWireRef<'a> {
+    version: u32,
+    sender_account_id: AccountId,
+    #[serde(serialize_with = "serialize_64")]
+    manifest_digest: &'a [u8; MANIFEST_DIGEST_LENGTH],
+    #[serde(serialize_with = "serialize_64")]
+    spk_id: &'a PrekeyId,
+    #[serde(serialize_with = "serialize_1568")]
+    ct_spk: &'a [u8; ML_KEM_1024_CT_LENGTH],
+    opk_id: Option<Fixed64Ref<'a>>,
+    ct_opk: Option<Kem1568Ref<'a>>,
+    #[serde(serialize_with = "serialize_1568")]
+    ek_a1: &'a [u8; ML_KEM_1024_EK_LENGTH],
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InitialMessageWire {
     version: u32,
     sender_account_id: AccountId,
-    #[serde(serialize_with = "serialize_64", deserialize_with = "deserialize_64")]
+    #[serde(deserialize_with = "deserialize_64")]
     manifest_digest: [u8; MANIFEST_DIGEST_LENGTH],
-    #[serde(serialize_with = "serialize_64", deserialize_with = "deserialize_64")]
+    #[serde(deserialize_with = "deserialize_64")]
     spk_id: PrekeyId,
-    #[serde(
-        serialize_with = "serialize_1568",
-        deserialize_with = "deserialize_1568"
-    )]
+    #[serde(deserialize_with = "deserialize_1568")]
     ct_spk: Box<[u8; ML_KEM_1024_CT_LENGTH]>,
     opk_id: Option<Fixed64>,
     ct_opk: Option<Kem1568>,
-    #[serde(
-        serialize_with = "serialize_1568",
-        deserialize_with = "deserialize_1568"
-    )]
+    #[serde(deserialize_with = "deserialize_1568")]
     ek_a1: Box<[u8; ML_KEM_1024_EK_LENGTH]>,
 }
 
 impl Serialize for InitialMessage {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        InitialMessageWire {
+        InitialMessageWireRef {
             version: self.version,
             sender_account_id: self.sender_account_id,
-            manifest_digest: self.manifest_digest,
-            spk_id: self.spk_id,
-            ct_spk: self.ct_spk.clone(),
-            opk_id: self.opk_id.map(Fixed64),
-            ct_opk: self.ct_opk.clone().map(Kem1568),
-            ek_a1: self.ek_a1.clone(),
+            manifest_digest: &self.manifest_digest,
+            spk_id: &self.spk_id,
+            ct_spk: &self.ct_spk,
+            opk_id: self.opk_id.as_ref().map(Fixed64Ref),
+            ct_opk: self.ct_opk.as_deref().map(Kem1568Ref),
+            ek_a1: &self.ek_a1,
         }
         .serialize(serializer)
     }
@@ -605,27 +707,35 @@ impl<'de> Deserialize<'de> for InitialMessage {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+#[serde(rename = "InitialInnerPayloadWire")]
+struct InitialInnerPayloadWireRef<'a> {
+    cert_seq_a: u64,
+    #[serde(serialize_with = "serialize_64")]
+    cert_digest_a: &'a [u8; CERT_DIGEST_LENGTH],
+    sig_a: &'a OpSignature,
+    #[serde(serialize_with = "serialize_user_payload")]
+    user_payload: &'a [u8],
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InitialInnerPayloadWire {
     cert_seq_a: u64,
-    #[serde(serialize_with = "serialize_64", deserialize_with = "deserialize_64")]
+    #[serde(deserialize_with = "deserialize_64")]
     cert_digest_a: [u8; CERT_DIGEST_LENGTH],
     sig_a: OpSignature,
-    #[serde(
-        serialize_with = "serialize_user_payload",
-        deserialize_with = "deserialize_user_payload"
-    )]
+    #[serde(deserialize_with = "deserialize_user_payload")]
     user_payload: Vec<u8>,
 }
 
 impl Serialize for InitialInnerPayload {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        InitialInnerPayloadWire {
+        InitialInnerPayloadWireRef {
             cert_seq_a: self.cert_seq_a,
-            cert_digest_a: self.cert_digest_a,
-            sig_a: self.sig_a.clone(),
-            user_payload: self.user_payload.clone(),
+            cert_digest_a: &self.cert_digest_a,
+            sig_a: &self.sig_a,
+            user_payload: &self.user_payload,
         }
         .serialize(serializer)
     }
@@ -647,26 +757,126 @@ impl<'de> Deserialize<'de> for InitialInnerPayload {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
+#[serde(rename = "PrekeySecretWire")]
+struct PrekeySecretWireRef<'a> {
+    #[serde(serialize_with = "serialize_64")]
+    id: &'a PrekeyId,
+    #[serde(serialize_with = "serialize_1568")]
+    encapsulation_key: &'a [u8; ML_KEM_1024_EK_LENGTH],
+    seed: Seed64Ref<'a>,
+    leaf_index: Option<u32>,
+}
+
+struct RemainingOpksRef<'a>(&'a std::collections::BTreeMap<PrekeyId, (u32, PrekeySecret)>);
+
+impl Serialize for RemainingOpksRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for (index, opk) in self.0.values() {
+            seq.serialize_element(&PrekeySecretWireRef {
+                id: &opk.id,
+                encapsulation_key: &opk.ek,
+                seed: Seed64Ref(&opk.seed),
+                leaf_index: Some(*index),
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename = "OpkBatchWire")]
+struct OpkBatchWireRef<'a> {
+    batch_id: u64,
+    leaf_count: u32,
+    #[serde(serialize_with = "serialize_64")]
+    merkle_root: &'a [u8; MERKLE_HASH_LENGTH],
+    remaining_opks: RemainingOpksRef<'a>,
+    leaf_hashes: Fixed64SliceRef<'a>,
+    batch_sig: &'a OpSignature,
+    signer: &'a OpPublicKey,
+}
+
+struct OpkBatchesRef<'a>(&'a [OpkBatchState]);
+
+impl Serialize for OpkBatchesRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for b in self.0 {
+            seq.serialize_element(&OpkBatchWireRef {
+                batch_id: b.descriptor.batch_id,
+                leaf_count: b.descriptor.leaf_count,
+                merkle_root: &b.descriptor.merkle_root,
+                remaining_opks: RemainingOpksRef(&b.remaining_opks),
+                leaf_hashes: Fixed64SliceRef(&b.leaf_hashes),
+                batch_sig: &b.signature,
+                signer: &b.signer,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename = "GenerationWire")]
+struct GenerationWireRef<'a> {
+    account_id: AccountId,
+    any_opk_consumed: bool,
+    generation: u64,
+    signed_prekey: PrekeySecretWireRef<'a>,
+    opk_batches: OpkBatchesRef<'a>,
+    spk_only_replay_digests: Fixed64SetRef<'a>,
+}
+
+struct GenerationsRef<'a>(&'a std::collections::VecDeque<Generation>);
+
+impl Serialize for GenerationsRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for g in self.0 {
+            seq.serialize_element(&GenerationWireRef {
+                account_id: g.account_id,
+                any_opk_consumed: g.any_opk_consumed,
+                generation: g.generation,
+                signed_prekey: PrekeySecretWireRef {
+                    id: &g.signed_prekey.id,
+                    encapsulation_key: &g.signed_prekey.ek,
+                    seed: Seed64Ref(&g.signed_prekey.seed),
+                    leaf_index: None,
+                },
+                opk_batches: OpkBatchesRef(&g.opk_batches),
+                spk_only_replay_digests: Fixed64SetRef(&g.spk_only_replay),
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename = "LocalPrekeysWire")]
+struct LocalPrekeysWireRef<'a> {
+    generations: GenerationsRef<'a>,
+    next_batch_id: u64,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PrekeySecretWire {
-    #[serde(serialize_with = "serialize_64", deserialize_with = "deserialize_64")]
+    #[serde(deserialize_with = "deserialize_64")]
     id: PrekeyId,
-    #[serde(
-        serialize_with = "serialize_1568",
-        deserialize_with = "deserialize_1568"
-    )]
+    #[serde(deserialize_with = "deserialize_1568")]
     encapsulation_key: Box<[u8; ML_KEM_1024_EK_LENGTH]>,
     seed: Seed64,
     leaf_index: Option<u32>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OpkBatchWire {
     batch_id: u64,
     leaf_count: u32,
-    #[serde(serialize_with = "serialize_64", deserialize_with = "deserialize_64")]
+    #[serde(deserialize_with = "deserialize_64")]
     merkle_root: [u8; MERKLE_HASH_LENGTH],
     #[serde(deserialize_with = "deserialize_bounded_seq::<_, _, MAX_OPK_BATCH_SIZE>")]
     remaining_opks: Vec<PrekeySecretWire>,
@@ -676,7 +886,7 @@ struct OpkBatchWire {
     signer: OpPublicKey,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GenerationWire {
     account_id: AccountId,
@@ -689,7 +899,7 @@ struct GenerationWire {
     spk_only_replay_digests: Vec<Fixed64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocalPrekeysWire {
     #[serde(deserialize_with = "deserialize_bounded_seq::<_, _, MAX_STORED_GENERATIONS>")]
@@ -699,46 +909,8 @@ struct LocalPrekeysWire {
 
 impl Serialize for LocalPrekeys {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let generations = self
-            .generations
-            .iter()
-            .map(|g| GenerationWire {
-                generation: g.generation,
-                account_id: g.account_id,
-                any_opk_consumed: g.any_opk_consumed,
-                signed_prekey: PrekeySecretWire {
-                    leaf_index: None,
-                    id: g.signed_prekey.id,
-                    encapsulation_key: g.signed_prekey.ek.clone(),
-                    seed: Seed64(g.signed_prekey.seed.clone()),
-                },
-                opk_batches: g
-                    .opk_batches
-                    .iter()
-                    .map(|b| OpkBatchWire {
-                        batch_id: b.descriptor.batch_id,
-                        leaf_count: b.descriptor.leaf_count,
-                        merkle_root: b.descriptor.merkle_root,
-                        leaf_hashes: b.leaf_hashes.iter().copied().map(Fixed64).collect(),
-                        signer: b.signer.clone(),
-                        batch_sig: b.signature.clone(),
-                        remaining_opks: b
-                            .remaining_opks
-                            .values()
-                            .map(|(index, opk)| PrekeySecretWire {
-                                leaf_index: Some(*index),
-                                id: opk.id,
-                                encapsulation_key: opk.ek.clone(),
-                                seed: Seed64(opk.seed.clone()),
-                            })
-                            .collect(),
-                    })
-                    .collect(),
-                spk_only_replay_digests: g.spk_only_replay.iter().copied().map(Fixed64).collect(),
-            })
-            .collect();
-        LocalPrekeysWire {
-            generations,
+        LocalPrekeysWireRef {
+            generations: GenerationsRef(&self.generations),
             next_batch_id: self.next_batch_id,
         }
         .serialize(serializer)

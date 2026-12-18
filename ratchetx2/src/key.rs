@@ -33,6 +33,10 @@ pub(crate) const SHA512_LENGTH: usize = 64;
 
 const _: () = assert!(core::mem::size_of::<Seed>() == KEM_SEED_LENGTH);
 const _: () = assert!(core::mem::size_of::<B32>() == KEM_SHARED_SECRET_LENGTH);
+const _: () = {
+    const fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<DecapsulationKey<MlKem1024>>();
+};
 
 /// Domain separator for [`ek_id`].
 pub(crate) const EK_ID_DOMAIN: &[u8] = b"ratchetx2.v3/ek-id\0";
@@ -53,6 +57,7 @@ macro_rules! symmetric_key {
 
         impl $name {
             /// Borrow the secret bytes for a cryptographic operation.
+            #[must_use]
             pub fn as_bytes(&self) -> &[u8; KEY_LENGTH] { &self.0 }
         }
 
@@ -140,6 +145,7 @@ pub type KemSharedSecret = Zeroizing<[u8; KEM_SHARED_SECRET_LENGTH]>;
 
 /// Compute the deterministic 16-byte identifier for a 1,568-byte `ML-KEM-1024` encapsulation key:
 /// `SHA-512(b"ratchetx2.v3/ek-id\0" || ek[1568])[..16]`.
+#[must_use]
 pub fn ek_id(ek: &[u8; KEM_EK_LENGTH]) -> EkId {
     let mut hasher = Sha512::new();
     hasher.update(EK_ID_DOMAIN);
@@ -152,6 +158,7 @@ pub fn ek_id(ek: &[u8; KEM_EK_LENGTH]) -> EkId {
 
 /// Compute the deterministic 16-byte epoch identifier for Turn 2 and later:
 /// `SHA-512(b"ratchetx2.v3/epoch\0" || target_ek_id[16] || ct[1568] || sender_ek_id[16])[..16]`.
+#[must_use]
 pub fn epoch_id(target_ek_id: &EkId, ct: &[u8; KEM_CT_LENGTH], sender_ek_id: &EkId) -> EpochId {
     compute_epoch_id_raw(target_ek_id, ct, sender_ek_id)
 }
@@ -159,6 +166,7 @@ pub fn epoch_id(target_ek_id: &EkId, ct: &[u8; KEM_CT_LENGTH], sender_ek_id: &Ek
 /// Compute the deterministic 16-byte epoch identifier for Turn 1 (where `target_ek_id` and `kem_ct`
 /// are empty):
 /// `SHA-512(b"ratchetx2.v3/epoch\0" || sender_ek_id[16])[..16]`.
+#[must_use]
 pub fn initial_epoch_id(sender_ek_id: &EkId) -> EpochId {
     compute_epoch_id_raw(&[], &[], sender_ek_id)
 }
@@ -253,29 +261,45 @@ impl KemSeed {
     }
 
     /// Construct a seed from raw 64-byte FIPS 203 `(d, z)` bytes.
+    #[must_use]
     pub const fn from_bytes(bytes: [u8; KEM_SEED_LENGTH]) -> Self {
         Self(bytes)
     }
 
     /// View the raw 64-byte seed.
+    #[must_use]
     pub const fn as_bytes(&self) -> &[u8; KEM_SEED_LENGTH] {
         &self.0
     }
 
     /// Deterministically expand this seed to its validated 1,568-byte `ML-KEM-1024` encapsulation
     /// key.
+    #[must_use]
     pub fn encapsulation_key(&self) -> KemEncapsulationKey {
         let seed = Zeroizing::new(Seed::from(self.0));
         let dk = DecapsulationKey::<MlKem1024>::from_seed(*seed);
         let ek_bytes = dk.encapsulation_key().to_bytes();
-        let mut out = Box::new([0u8; KEM_EK_LENGTH]);
-        out.copy_from_slice(ek_bytes.as_slice());
+        let out: Box<[u8; KEM_EK_LENGTH]> = ek_bytes
+            .as_slice()
+            .to_vec()
+            .into_boxed_slice()
+            .try_into()
+            .expect("ML-KEM-1024 encapsulation key is 1,568 bytes");
         KemEncapsulationKey(out)
     }
 
-    /// Compute the 16-byte [`EkId`] of this seed's encapsulation key.
+    /// Compute the 16-byte [`EkId`] of this seed's encapsulation key without allocating a boxed
+    /// key copy.
+    #[must_use]
     pub fn ek_id(&self) -> EkId {
-        self.encapsulation_key().id()
+        let seed = Zeroizing::new(Seed::from(self.0));
+        let dk = DecapsulationKey::<MlKem1024>::from_seed(*seed);
+        let ek_bytes = dk.encapsulation_key().to_bytes();
+        let arr: &[u8; KEM_EK_LENGTH] = ek_bytes
+            .as_slice()
+            .try_into()
+            .expect("ML-KEM-1024 encapsulation key is 1,568 bytes");
+        ek_id(arr)
     }
 
     /// Decapsulate a 1,568-byte `ML-KEM-1024` ciphertext.
@@ -335,22 +359,28 @@ impl KemEncapsulationKey {
         let arr: &[u8; KEM_EK_LENGTH] = bytes.try_into().map_err(|_| CryptoError)?;
         let _: EncapsulationKey<MlKem1024> =
             EncapsulationKey::<MlKem1024>::new_from_slice(arr).map_err(|_| CryptoError)?;
-        let mut boxed = Box::new([0u8; KEM_EK_LENGTH]);
-        boxed.copy_from_slice(arr);
+        let boxed: Box<[u8; KEM_EK_LENGTH]> = arr
+            .to_vec()
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| CryptoError)?;
         Ok(Self(boxed))
     }
 
     /// Borrow the 1,568-byte encoded encapsulation key.
+    #[must_use]
     pub fn as_bytes(&self) -> &[u8; KEM_EK_LENGTH] {
         &self.0
     }
 
     /// Borrow the encoded encapsulation key as a slice.
+    #[must_use]
     pub fn as_slice(&self) -> &[u8] {
         self.0.as_slice()
     }
 
     /// Compute the deterministic 16-byte [`EkId`] of this encapsulation key.
+    #[must_use]
     pub fn id(&self) -> EkId {
         ek_id(&self.0)
     }
@@ -358,18 +388,28 @@ impl KemEncapsulationKey {
     /// Encapsulate a fresh 32-byte shared secret to this `ML-KEM-1024` encapsulation key,
     /// returning `(ciphertext[1568], shared_secret[32])`.
     pub fn encapsulate(&self) -> Result<(Vec<u8>, KemSharedSecret), CryptoError> {
-        let mut m = Zeroizing::new(B32::default());
-        getrandom::fill(m.as_mut_slice()).map_err(|_| CryptoError)?;
-        let ek = EncapsulationKey::<MlKem1024>::new_from_slice(self.0.as_slice())
-            .map_err(|_| CryptoError)?;
-        let (ct, mut ss) = ek.encapsulate_deterministic(&m);
-        let mut out_ss = Zeroizing::new([0u8; KEM_SHARED_SECRET_LENGTH]);
-        out_ss.copy_from_slice(ss.as_slice());
-        ss.zeroize();
-        let mut out_ct = vec![0u8; KEM_CT_LENGTH];
-        out_ct.copy_from_slice(ct.as_slice());
-        Ok((out_ct, out_ss))
+        encapsulate_ek_bytes(self.0.as_slice())
     }
+}
+
+/// Validate `ek_bytes` as a FIPS 203 `ML-KEM-1024` encapsulation key and encapsulate a fresh
+/// 32-byte shared secret in a single pass without boxing an intermediate key copy.
+pub(crate) fn encapsulate_ek_bytes(
+    ek_bytes: &[u8],
+) -> Result<(Vec<u8>, KemSharedSecret), CryptoError> {
+    if ek_bytes.len() != KEM_EK_LENGTH {
+        return Err(CryptoError);
+    }
+    let ek = EncapsulationKey::<MlKem1024>::new_from_slice(ek_bytes).map_err(|_| CryptoError)?;
+    let mut m = Zeroizing::new(B32::default());
+    getrandom::fill(m.as_mut_slice()).map_err(|_| CryptoError)?;
+    let (ct, mut ss) = ek.encapsulate_deterministic(&m);
+    let mut out_ss = Zeroizing::new([0u8; KEM_SHARED_SECRET_LENGTH]);
+    out_ss.copy_from_slice(ss.as_slice());
+    ss.zeroize();
+    let mut out_ct = vec![0u8; KEM_CT_LENGTH];
+    out_ct.copy_from_slice(ct.as_slice());
+    Ok((out_ct, out_ss))
 }
 
 impl AsRef<[u8]> for KemEncapsulationKey {
@@ -468,7 +508,7 @@ pub(crate) mod serde_helpers {
 
     impl<'de> serde::Deserialize<'de> for KemSeed {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            deserialize_fixed_bytes::<D, KEM_SEED_LENGTH>(deserializer).map(KemSeed)
+            deserialize_fixed_bytes::<D, KEM_SEED_LENGTH>(deserializer).map(|b| KemSeed(*b))
         }
     }
 
@@ -480,35 +520,38 @@ pub(crate) mod serde_helpers {
 
     impl<'de> serde::Deserialize<'de> for Digest512 {
         fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            deserialize_fixed_bytes::<D, SHA512_LENGTH>(deserializer).map(Digest512)
+            deserialize_fixed_bytes::<D, SHA512_LENGTH>(deserializer).map(|b| Digest512(*b))
         }
     }
 
-    fn deserialize_fixed_bytes<'de, D, const N: usize>(deserializer: D) -> Result<[u8; N], D::Error>
+    fn deserialize_fixed_bytes<'de, D, const N: usize>(
+        deserializer: D,
+    ) -> Result<Zeroizing<[u8; N]>, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
         struct FixedBytesVisitor<const N: usize>;
 
         impl<'de, const N: usize> serde::de::Visitor<'de> for FixedBytesVisitor<N> {
-            type Value = [u8; N];
+            type Value = Zeroizing<[u8; N]>;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(f, "{N} bytes")
             }
 
             fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
-                v.try_into().map_err(|_| E::invalid_length(v.len(), &self))
+                let mut out = Zeroizing::new([0u8; N]);
+                if v.len() != N {
+                    return Err(E::invalid_length(v.len(), &self));
+                }
+                out.copy_from_slice(v);
+                Ok(out)
             }
 
             fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
-                let mut v = Zeroizing::new(v);
-                let out: [u8; N] = v
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| E::invalid_length(v.len(), &self))?;
-                v.clear();
-                Ok(out)
+                // Keep `v` populated until `Zeroizing` drops so `Vec::zeroize` wipes `0..len`.
+                let v = Zeroizing::new(v);
+                self.visit_bytes(v.as_slice())
             }
 
             fn visit_seq<A: serde::de::SeqAccess<'de>>(
@@ -524,7 +567,7 @@ pub(crate) mod serde_helpers {
                 if seq.next_element::<u8>()?.is_some() {
                     return Err(serde::de::Error::invalid_length(N + 1, &self));
                 }
-                Ok(*bytes)
+                Ok(bytes)
             }
         }
 

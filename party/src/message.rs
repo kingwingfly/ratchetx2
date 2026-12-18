@@ -131,16 +131,15 @@ mod header {
             {
                 return Err(de::Error::invalid_length(n, &self));
             }
-            let mut bytes = [0; MAX_HEADER_SIZE];
-            let mut len = 0;
+            let cap = seq.size_hint().unwrap_or(0).min(MAX_HEADER_SIZE);
+            let mut bytes = Vec::with_capacity(cap);
             while let Some(byte) = seq.next_element::<u8>()? {
-                let slot = bytes
-                    .get_mut(len)
-                    .ok_or_else(|| de::Error::invalid_length(len + 1, &self))?;
-                *slot = byte;
-                len += 1;
+                if bytes.len() >= MAX_HEADER_SIZE {
+                    return Err(de::Error::invalid_length(MAX_HEADER_SIZE + 1, &self));
+                }
+                bytes.push(byte);
             }
-            Ok(Bytes::copy_from_slice(&bytes[..len]))
+            Ok(Bytes::from(bytes))
         }
 
         fn visit_newtype_struct<D: Deserializer<'de>>(self, d: D) -> Result<Bytes, D::Error> {
