@@ -26,9 +26,7 @@ export default defineConfig({
   plugins: [
     workerdWasmSourceImport(),
     cloudflareTest({
-      wrangler: {
-        configPath: "./wrangler.test.toml",
-      },
+      config: true,
     }),
   ],
   test: {

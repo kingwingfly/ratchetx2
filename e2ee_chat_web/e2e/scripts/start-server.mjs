@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Starts a local `wrangler dev` instance backed by `e2ee_chat_worker/wrangler.test.toml` and
-// serving the built `e2ee_chat_web/dist` assets, with ephemeral `--persist-to` storage cleaned up
-// on exit.
+// Starts a local `cf dev --mode test` instance backed by `e2ee_chat_worker/cloudflare.config.ts`
+// and serving the built `e2ee_chat_web/dist` assets, with ephemeral `--persist-to` storage cleaned
+// up on exit.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,9 +12,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 const workerDir = path.join(repoRoot, 'e2ee_chat_worker');
 const webDistDir = path.join(repoRoot, 'e2ee_chat_web', 'dist');
-const wranglerConfig = path.join(workerDir, 'wrangler.test.toml');
 const workerEntry = path.join(workerDir, 'build', 'worker', 'shim.mjs');
-const wranglerBin = path.join(workerDir, 'node_modules', '.bin', 'wrangler');
+const cfBin = path.join(workerDir, 'node_modules', '.bin', 'cf');
 
 if (!fs.existsSync(workerEntry)) {
   console.error(
@@ -28,9 +27,9 @@ if (!fs.existsSync(path.join(webDistDir, 'index.html'))) {
   );
   process.exit(1);
 }
-if (!fs.existsSync(wranglerBin)) {
+if (!fs.existsSync(cfBin)) {
   console.error(
-    `Missing wrangler binary at ${wranglerBin}. Run \`npm ci\` in e2ee_chat_worker first.`,
+    `Missing cf binary at ${cfBin}. Run \`npm ci\` in e2ee_chat_worker first.`,
   );
   process.exit(1);
 }
@@ -41,17 +40,18 @@ const tempRoot = process.env.TMPDIR || path.join(os.homedir(), '.cache', 'ratche
 fs.mkdirSync(tempRoot, { recursive: true });
 const persistDir = fs.mkdtempSync(path.join(tempRoot, 'e2ee-chat-schema-v7-'));
 // Isolate the E2E server from any local developer `e2ee_chat_worker/.dev.vars` file so
-// `[vars]` from `wrangler.test.toml` are always deterministic.
+// test bindings from `cloudflare.config.ts` (`mode === "test"`) are always deterministic.
 const emptyEnvFile = path.join(persistDir, 'empty.env');
 fs.writeFileSync(emptyEnvFile, '');
 
 const child = spawn(
-  wranglerBin,
+  cfBin,
   [
     'dev',
+    '--mode',
+    'test',
+    '--',
     '--local',
-    '--config',
-    wranglerConfig,
     '--env-file',
     emptyEnvFile,
     '--var',
@@ -73,7 +73,7 @@ const child = spawn(
     stdio: 'inherit',
     env: {
       ...process.env,
-      WRANGLER_SEND_METRICS: 'false',
+      CF_SEND_TELEMETRY: 'false',
     },
   },
 );
@@ -105,7 +105,7 @@ child.on('exit', (code, signal) => {
 });
 
 child.on('error', (err) => {
-  console.error('Failed to spawn wrangler dev:', err);
+  console.error('Failed to spawn cf dev:', err);
   cleanup();
   process.exit(1);
 });

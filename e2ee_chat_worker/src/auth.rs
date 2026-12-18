@@ -789,18 +789,18 @@ mod tests {
         assert!(!ws_origin_matches("wss://chat.example", &wss_url));
         assert!(!ws_origin_matches("null", &https_url));
 
-        let wrangler_dev = Url::parse("http://localhost:8787/notifications").unwrap();
+        let cf_dev = Url::parse("http://localhost:8787/notifications").unwrap();
         assert!(ws_upgrade_origin_allowed(None, None, &https_url, None));
         assert!(ws_upgrade_origin_allowed(
             Some("http://localhost:8080"),
             Some("same-origin"),
-            &wrangler_dev,
+            &cf_dev,
             None
         ));
         assert!(!ws_upgrade_origin_allowed(
             Some("http://localhost:8080"),
             Some("cross-site"),
-            &wrangler_dev,
+            &cf_dev,
             None
         ));
         assert!(ws_upgrade_origin_allowed(

@@ -11,7 +11,7 @@ inject_scripts = false
 addresses = ["127.0.0.1"]
 port = 8080
 
-# During `trunk serve`, the Connect calls go to `wrangler dev`, as they would to the Worker.
+# During `trunk serve`, the Connect calls go to `cf dev`, as they would to the Worker.
 [[proxy]]
 backend = "http://127.0.0.1:8787/handshake.v3.HandshakeService/"
 

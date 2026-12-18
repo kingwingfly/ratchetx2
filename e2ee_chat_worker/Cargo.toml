@@ -42,5 +42,5 @@ x3dh = { path = "../x3dh" }
 
 [features]
 # `POST /conformance` runs the storage conformance suites against the bindings, which must be
-# empty, e.g. a fresh `wrangler dev`. Never deploy it.
+# empty, e.g. a fresh `cf dev`. Never deploy it.
 conformance = ["storage/testing", "dep:party", "dep:x3dh"]

@@ -17,8 +17,8 @@ The E2EE chat server as a [Cloudflare Worker](https://developers.cloudflare.com/
   - A per-isolate `LargeBodyPermit` caps concurrent `PutChunk`, `GetChunk`, `FetchSignedV3`, and `ListInitialMessagesV3` calls at 4 (acquired before reading the body, returning Connect `Code::Unavailable` `503` + `Retry-After: 1`).
   - **Operational caveats**: Cloudflare `[[ratelimits]]` counters are **per-colo and eventually consistent**, so operators **MUST** use a high-entropy random `PASSWORD` (`>= 128` bits, e.g. `openssl rand -base64 24`, never a weak passphrase) and pair with [Cloudflare WAF Rate Limiting rules](https://developers.cloudflare.com/waf/rate-limiting-rules/) for global cross-colo enforcement. When `PASSWORD` is configured, `check_rate_limit` fails **closed** uniformly on missing/misconfigured bindings, runtime throws/rejections, or malformed outcomes.
 - **Stateless ICE Credentials (`POST /ice`)**: Same-origin, cookie-authenticated, rate-limited endpoint returning `{ "iceServers": [...], "relayAvailable": <bool>, "ttl": <secs> }` with `Cache-Control: no-store` and `Pragma: no-cache`. Keeps the Worker 100% zero-knowledge about calls (no `account_id`, peer, or `call_id` parameters; no Durable Object or SQLite state). All ICE variables/secrets are optional:
-  - **Cloudflare Realtime TURN**: set `TURN_KEY_ID` (var or secret) and `TURN_API_TOKEN` (secret via `npx wrangler secret put TURN_API_TOKEN`) to mint short-lived credentials from Cloudflare Realtime TURN (`relayAvailable: true`).
-  - **Self-hosted coturn**: set `TURN_URLS` (comma-separated `turn:`/`turns:` URIs) and `TURN_SECRET` (secret via `npx wrangler secret put TURN_SECRET`) to mint ephemeral `HMAC-SHA1` credentials (`username = "<expiry>:<16-byte-random-hex>"`, `relayAvailable: true`).
+  - **Cloudflare Realtime TURN**: set `TURN_KEY_ID` (var or secret) and `TURN_API_TOKEN` (secret via `npx cf workers secrets update TURN_API_TOKEN --worker e2ee-chat --type secret_text --text ...`) to mint short-lived credentials from Cloudflare Realtime TURN (`relayAvailable: true`).
+  - **Self-hosted coturn**: set `TURN_URLS` (comma-separated `turn:`/`turns:` URIs) and `TURN_SECRET` (secret via `npx cf workers secrets update TURN_SECRET --worker e2ee-chat --type secret_text --text ...`) to mint ephemeral `HMAC-SHA1` credentials (`username = "<expiry>:<16-byte-random-hex>"`, `relayAvailable: true`).
   - **STUN**: set `STUN_URLS` (comma-separated `stun:`/`stuns:` URIs) standalone or alongside TURN.
   - **TTL**: set `TURN_TTL_SECONDS` (default `3600`, clamped to `60..=86400`).
   - When none are configured (local dev / E2E), returns `200 OK` with `{ "iceServers": [], "relayAvailable": false, "ttl": 3600 }`.
@@ -27,35 +27,35 @@ The E2EE chat server as a [Cloudflare Worker](https://developers.cloudflare.com/
 
 # Run it locally
 
-Needs the `wasm32-unknown-unknown` target, [trunk](https://trunkrs.dev) and [worker-build](https://crates.io/crates/worker-build) (`cargo install trunk worker-build`), Node.js for wrangler, and clang with its WebAssembly target and `llvm-ar`, for the grammars of the web client's code previews.
+Needs the `wasm32-unknown-unknown` target, [trunk](https://trunkrs.dev) and [worker-build](https://crates.io/crates/worker-build) (`cargo install trunk worker-build`), Node.js (>=22.23 / >=24.22 / >=26.12) for the Cloudflare `cf` CLI, and clang with its WebAssembly target and `llvm-ar`, for the grammars of the web client's code previews.
 
 ```sh
 cd e2ee_chat_worker
 npm install
 printf 'PASSWORD="%s"\nAUTH_KEY="%s"\n' "$(openssl rand -base64 24)" "$(openssl rand -base64 32)" > .dev.vars
-npx wrangler dev
+npx cf dev
 ```
 
-`.dev.vars` holds the secrets for `wrangler dev`, which warns if one is missing; git ignores it. The objects create their tables themselves.
+`.dev.vars` holds the secrets for `cf dev`, which warns if one is missing; git ignores it. The objects create their tables themselves.
 
 # Deploy
 
-`wrangler.toml` sets `workers_dev = false`: configure a custom domain under `routes` and matching `SERVER_ID` under `[vars]` before deploying.
+`cloudflare.config.ts` sets `workersDev: false`: configure a custom domain under `domains` and matching `SERVER_ID` under `env` before deploying.
 
 ```sh
-npx wrangler login
-npx wrangler r2 bucket create e2ee-chat
-npx wrangler r2 bucket lifecycle add e2ee-chat attachments-v2 v2/attachments/ --expire-days 97
-openssl rand -base64 24 | npx wrangler secret put PASSWORD
-openssl rand -base64 32 | npx wrangler secret put AUTH_KEY
-npx wrangler deploy
+npx cf auth login
+npx cf r2 buckets create --name e2ee-chat
+npx cf r2 buckets lifecycle replace e2ee-chat --rules '[{"id":"attachments-v2","enabled":true,"conditions":{"prefix":"v2/attachments/"},"deleteObjectsTransition":{"condition":{"type":"Age","maxAge":8380800}}}]'
+npx cf workers secrets update PASSWORD --worker e2ee-chat --type secret_text --text "$(openssl rand -base64 24)"
+npx cf workers secrets update AUTH_KEY --worker e2ee-chat --type secret_text --text "$(openssl rand -base64 32)"
+npx cf deploy
 ```
 
-Without both secrets, nobody can sign in, so nobody can use the server. Keep the `v2/attachments/` R2 lifecycle rule at least `FILE_RETENTION_DAYS + 7` (97 days by default) so orphaned chunks from failed alarms are garbage-collected safely after DO expiry. Changing `AUTH_KEY` signs everyone out.
+Without both secrets, nobody can sign in, so nobody can use the server (you can also pass `--secrets-file .dev.vars` to `npx cf deploy`). Keep the `v2/attachments/` R2 lifecycle rule at least `FILE_RETENTION_DAYS + 7` (97 days / 8,380,800 s by default) so orphaned chunks from failed alarms are garbage-collected safely after DO expiry. Changing `AUTH_KEY` signs everyone out.
 
 ## Upgrading from v2 (`IdentityV2`) to Pure-PQC v3 (`IdentityV3`)
 
-`wrangler.toml` includes the `[[migrations]] tag = "v2"` stanza that creates `IdentityV3` (`new_sqlite_classes = ["IdentityV3"]`) and cleanly deletes the legacy `IdentityV2` Durable Object class (`deleted_classes = ["IdentityV2"]`), while preserving `AttachmentV2` and R2 attachment objects intact.
+`cloudflare.config.ts` declares `IdentityV3` and `AttachmentV2` under `worker.exports` (`storage: "sqlite"`) along with the `IdentityV2` deleted tombstone (`state: "deleted"`), which creates `IdentityV3` and cleanly deletes the legacy `IdentityV2` Durable Object class while preserving `AttachmentV2` and R2 attachment objects intact.
 
 # Limits
 
@@ -65,7 +65,7 @@ The v3 servers' default limits apply: up to 64 `ML-KEM-1024` OPKs per RFC 9162 M
 
 ```sh
 worker-build --dev --features conformance
-npx wrangler dev --config wrangler.test.toml --persist-to /home/ai/target/conformance --no-bundle
+npx cf dev --mode test -- --persist-to /home/ai/target/conformance --no-bundle
 curl -X POST -H "Authorization: Bearer $CONFORMANCE_TOKEN" http://localhost:8787/conformance
 ```
 
