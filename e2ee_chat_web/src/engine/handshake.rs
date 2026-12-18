@@ -1593,6 +1593,11 @@ impl<V: VaultStore> Engine<V> {
                     force_new_generation: needs_new_spk_generation,
                 },
             )),
+            ReconcileOutcome::ActiveMatchesServer {
+                publish_landed: false,
+                has_unlanded_pending_cert: false,
+                ..
+            } => Ok(ReconcilePendingPublish::NoOp),
             _ => Ok(ReconcilePendingPublish::Landed),
         }
     }
@@ -2123,6 +2128,7 @@ impl<V: VaultStore> Engine<V> {
             ErrorKind::CertRevoked => StartChatError::CertRevoked,
             ErrorKind::CertEquivocation => StartChatError::CertEquivocation,
             ErrorKind::DowngradeDetected => StartChatError::DowngradeDetected,
+            ErrorKind::PeerCertExpired => StartChatError::PeerCertExpired,
             ErrorKind::PeerManifestExpired | ErrorKind::CertExpired => {
                 StartChatError::PeerManifestExpired
             }

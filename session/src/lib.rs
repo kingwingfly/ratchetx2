@@ -178,6 +178,11 @@ fn generate_peer_slot_key() -> Result<Zeroizing<[u8; PEER_SLOT_KEY_LENGTH]>> {
 /// Web Worker, or [`Client::restore`] to resume from persisted [`ClientState`].
 pub struct Client<H> {
     live_batch_ids: Option<(protocol::handshake_v3::OwnerBase, Vec<u64>)>,
+    /// Tracks an already-committed empty-install cert rotation `(receipt, compromise_revoke)`
+    /// whose follow-up OPK refill has not yet completed, so retrying `rotate_cert_with_root`
+    /// resumes the refill without minting another certificate.
+    pub(crate) pending_post_rotation_refill:
+        Option<(protocol::handshake_v3::PublishV3Response, bool)>,
     pub(crate) handshake: H,
     pub(crate) state: ClientState,
     pub(crate) root_pk: RootPublicKey,
@@ -422,6 +427,27 @@ impl ClientState {
             self.processed_initial_digests.pop_front();
         }
         self.processed_initial_digests.push_back(digest);
+    }
+
+    pub(crate) fn prepare_peer_pin_upsert(
+        &self,
+        pin: PeerCertPin,
+    ) -> Result<(AccountId, PeerCertPin)> {
+        let id = pin.account_id();
+        if let Some(existing) = self.peer_pins.get(&id) {
+            let mut merged = existing.clone();
+            merged.merge_from_owned(pin)?;
+            return Ok((id, merged));
+        }
+        pin.validate()?;
+        if self.peer_pins.len() >= MAX_PEER_PINS {
+            return Err(ErrorKind::LimitExceeded.into());
+        }
+        Ok((id, pin))
+    }
+
+    pub(crate) fn install_validated_peer_pin(&mut self, id: AccountId, pin: PeerCertPin) {
+        self.peer_pins.insert(id, pin);
     }
 
     pub(crate) fn upsert_peer_pin(&mut self, pin: PeerCertPin) -> Result<()> {
@@ -916,6 +942,7 @@ impl<H> Client<H> {
         Self {
             handshake,
             live_batch_ids: None,
+            pending_post_rotation_refill: None,
             state,
             root_pk,
             account_id,

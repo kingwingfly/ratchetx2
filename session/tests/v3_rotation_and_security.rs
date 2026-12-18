@@ -206,7 +206,8 @@ async fn provisional_receive_consumes_nothing_on_every_failure_mode() {
     };
     let err = verify_sender_cert_offline(*expired_prov, alice.active_cert().clone(), None, 0, None)
         .expect_err("expired cert at enqueue rejected");
-    assert_eq!(err.kind(), ErrorKind::CertExpired);
+    assert_eq!(err.kind(), ErrorKind::PeerCertExpired);
+    assert!(!err.needs_cert_renewal());
     assert_eq!(bob.current_opk_count(), 4);
 
     // 3. After ALL those failed provisional attempts, the genuine initial STILL commits cleanly
@@ -986,7 +987,8 @@ async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propa
     let err = fetch_and_verify_sender_cert_v3(&scripted_expired, *expired_prov, None, bob.clock())
         .await
         .expect_err("authenticated initial expired at enqueue");
-    assert_eq!(err.kind(), ErrorKind::CertExpired);
+    assert_eq!(err.kind(), ErrorKind::PeerCertExpired);
+    assert!(!err.needs_cert_renewal());
 
     // 2. Rotated peer (`resp.cert_seq = 2 > cert_seq_a = 1`) where BOTH active cert AND requested
     //    cert have corrupted SLH-DSA signatures AND requested cert has wrong digest -> MUST fail
@@ -1801,4 +1803,792 @@ async fn expired_pending_publish_rebuilds_snapshot_validation_is_atomic_and_ambi
             .stage_pending_cert_with_new_generation(AUDIENCE, cand3, 0, false)
             .is_ok()
     );
+}
+
+#[cfg(feature = "prost")]
+// Helper transport that forwards everything to a real MemoryStore handshake server, with
+// optional fault injection on `refill_prekeys_v3` or `get_manifest_v3` / scripted manifests.
+#[derive(Clone)]
+struct FaultHandshake {
+    inner: common::TestHandshake,
+    fail_refill_once: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fail_manifest_transient: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    scripted_manifests: std::sync::Arc<
+        std::sync::Mutex<std::collections::VecDeque<protocol::handshake_v3::GetManifestV3Response>>,
+    >,
+}
+
+impl FaultHandshake {
+    fn new(inner: common::TestHandshake) -> Self {
+        Self {
+            inner,
+            fail_refill_once: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_manifest_transient: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            scripted_manifests: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+        }
+    }
+}
+
+impl protocol::handshake_v3::LocalHandshakeV3 for FaultHandshake {
+    async fn get_server_info_v3(
+        &self,
+        req: protocol::handshake_v3::GetServerInfoV3Request,
+    ) -> protocol::Result<protocol::handshake_v3::GetServerInfoV3Response> {
+        self.inner.get_server_info_v3(req).await
+    }
+    async fn publish_v3(
+        &self,
+        req: protocol::handshake_v3::PublishV3Request,
+    ) -> protocol::Result<protocol::handshake_v3::PublishV3Response> {
+        self.inner.publish_v3(req).await
+    }
+    async fn refill_prekeys_v3(
+        &self,
+        req: protocol::handshake_v3::RefillPrekeysV3Request,
+    ) -> protocol::Result<protocol::handshake_v3::RefillPrekeysV3Response> {
+        if self
+            .fail_refill_once
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(protocol::ErrorKind::Server.into());
+        }
+        self.inner.refill_prekeys_v3(req).await
+    }
+    async fn get_manifest_v3(
+        &self,
+        req: protocol::handshake_v3::GetManifestV3Request,
+    ) -> protocol::Result<protocol::handshake_v3::GetManifestV3Response> {
+        if let Some(scripted) = self.scripted_manifests.lock().unwrap().pop_front() {
+            return Ok(scripted);
+        }
+        if self
+            .fail_manifest_transient
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(protocol::ErrorKind::Server.into());
+        }
+        self.inner.get_manifest_v3(req).await
+    }
+    async fn get_own_state_v3(
+        &self,
+        req: protocol::handshake_v3::GetOwnStateV3Request,
+    ) -> protocol::Result<protocol::handshake_v3::GetOwnStateV3Response> {
+        self.inner.get_own_state_v3(req).await
+    }
+    async fn claim_bundle_v3(
+        &self,
+        req: protocol::handshake_v3::ClaimBundleV3Request,
+    ) -> protocol::Result<protocol::handshake_v3::ClaimBundleV3Response> {
+        self.inner.claim_bundle_v3(req).await
+    }
+    async fn send_initial_v3(
+        &self,
+        req: protocol::handshake_v3::SendInitialV3Request,
+    ) -> protocol::Result<protocol::handshake_v3::SendInitialV3Response> {
+        self.inner.send_initial_v3(req).await
+    }
+    async fn list_initial_messages_v3(
+        &self,
+        req: protocol::handshake_v3::ListInitialMessagesV3Request,
+    ) -> protocol::Result<protocol::handshake_v3::ListInitialMessagesV3Response> {
+        self.inner.list_initial_messages_v3(req).await
+    }
+    async fn ack_initial_messages_v3(
+        &self,
+        req: protocol::handshake_v3::AckInitialMessagesV3Request,
+    ) -> protocol::Result<protocol::handshake_v3::AckInitialMessagesV3Response> {
+        self.inner.ack_initial_messages_v3(req).await
+    }
+}
+
+#[tokio::test]
+async fn round3b3_rotation_recovery_and_genesis_hardening() {
+    use protocol::handshake_v3::{GetManifestV3Request, LocalHandshakeV3};
+
+    // -----------------------------------------------------------------------------------------
+    // Finding #2: Expired uncommitted PublishV3 (genesis AND post-genesis) unblocks cleanly.
+    let env = TestEnv::new();
+    let mut genesis = env.client_from_root(alice_root());
+    let _expired_genesis = genesis.prepare_publish_v3(AUDIENCE, 2).unwrap();
+    env.clock.advance(31 * DAY_MS);
+    genesis.clock().observe(env.clock.now());
+    let receipt = genesis
+        .publish_v3(AUDIENCE, 2)
+        .await
+        .expect("expired unlanded genesis publish must rebuild cleanly");
+    assert_eq!(receipt.manifest_seq, 1);
+    assert!(genesis.pending_mutation().is_none());
+
+    // Post-genesis expired pending PublishV3 at the same base also unblocks via publish_v3:
+    let _expired_spk = genesis.prepare_publish_v3(AUDIENCE, 2).unwrap();
+    env.clock.advance(31 * DAY_MS);
+    genesis.clock().observe(env.clock.now());
+    let receipt2 = genesis
+        .publish_v3(AUDIENCE, 2)
+        .await
+        .expect("expired post-genesis publish must reconcile and rebuild cleanly");
+    assert_eq!(receipt2.manifest_seq, 2);
+
+    // Diff-review #3: Expired genesis OwnerMutation::Rotate (with compromise_revoke = true) MUST
+    // NOT be discarded by NotFound genesis cleanup; its candidate cert and revocation intent are
+    // preserved and rebuilt cleanly!
+    let env_gen_rot = TestEnv::new();
+    let mut gen_rot = env_gen_rot.client_from_root(dave_root());
+    let gen_cand2 = gen_rot
+        .prepare_cert_rotation(None)
+        .unwrap()
+        .sign_with_root(dave_root())
+        .unwrap();
+    let staged_gen_rot = gen_rot
+        .stage_pending_cert_with_new_generation(AUDIENCE, gen_cand2, 2, true)
+        .unwrap();
+    assert!(staged_gen_rot.compromise_revoke);
+    env_gen_rot.clock.advance(31 * DAY_MS);
+    gen_rot.clock().observe(env_gen_rot.clock.now());
+    assert!(gen_rot.has_expired_pending_publish());
+    let gen_rot_receipt = gen_rot
+        .publish_v3(AUDIENCE, 2)
+        .await
+        .expect("expired genesis rotation must rebuild preserving candidate & compromise_revoke");
+    assert_eq!(gen_rot_receipt.cert_seq, 2);
+    assert_eq!(gen_rot_receipt.revoked_before_seq, 2);
+    assert_eq!(gen_rot.active_cert_seq(), 2);
+
+    // -----------------------------------------------------------------------------------------
+    // Finding #3 & Diff-review #6: Explicitly preserved SPK is never evicted at
+    // MAX_STORED_GENERATIONS capacity, AND cancelling a non-preserving prepare at 3 generations
+    // restores the oldest retained generation losslessly!
+    let env3 = TestEnv::new();
+    let mut spk_owner = env3.published_client(bob_root(), 1).await;
+    let spk1 = spk_owner.current_spk_id().unwrap();
+    let p2 = spk_owner
+        .prepare_publish_v3_preserving(AUDIENCE, 1, &[spk1], &[])
+        .unwrap();
+    let r2 = spk_owner.transmit_publish_v3(&p2.request).await.unwrap();
+    spk_owner.commit_publish_v3(p2, &r2).unwrap();
+    let p3 = spk_owner
+        .prepare_publish_v3_preserving(AUDIENCE, 1, &[spk1], &[])
+        .unwrap();
+    let r3 = spk_owner.transmit_publish_v3(&p3.request).await.unwrap();
+    spk_owner.commit_publish_v3(p3, &r3).unwrap();
+    // Now 3 generations (MAX_STORED_GENERATIONS) are retained with spk1 preserved at the front.
+    assert_eq!(
+        spk_owner
+            .prepare_publish_v3_preserving(AUDIENCE, 1, &[spk1], &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert!(spk_owner.pending_mutation().is_none());
+    // Preparing without preserving spk1 and then cancelling before send MUST restore spk1!
+    let p4_cancelled = spk_owner
+        .prepare_publish_v3_preserving(AUDIENCE, 1, &[], &[])
+        .unwrap();
+    spk_owner.cancel_publish_before_send(p4_cancelled);
+    assert_eq!(
+        spk_owner
+            .prepare_publish_v3_preserving(AUDIENCE, 1, &[spk1], &[])
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitExceeded,
+        "cancel_publish_before_send must restore evicted oldest generation at capacity 3"
+    );
+
+    // -----------------------------------------------------------------------------------------
+    // Finding #4 & Diff-review #5: Cancelling a recovery rotation restores the displaced prior
+    // PendingMutation, AND staging an off-thread candidate behind discovered `relay_cert_seq`
+    // rejects with CertEquivocation.
+    let env4 = TestEnv::new();
+    let mut writer = env4.published_client(carol_root(), 2).await;
+    let mut recovered = restore_client(&env4, &session::proto::ClientState::from(writer.state()));
+    // Stage a CompromiseRevoke rotation on `recovered` (cert_seq = 2).
+    let cand2 = recovered
+        .prepare_cert_rotation(None)
+        .unwrap()
+        .sign_with_root(carol_root())
+        .unwrap();
+    let _staged2 = recovered.stage_pending_cert(AUDIENCE, cand2, true).unwrap();
+    let orig_op_id = recovered.pending_mutation().unwrap().operation_id;
+    // Meanwhile `writer` rotates to cert_seq = 2 and then cert_seq = 3 on the relay.
+    writer
+        .rotate_cert_with_root(AUDIENCE, carol_root(), false)
+        .await
+        .unwrap();
+    writer
+        .rotate_cert_with_root(AUDIENCE, carol_root(), false)
+        .await
+        .unwrap();
+    let pub3 = env4
+        .handshake
+        .get_manifest_v3(GetManifestV3Request {
+            account_id: bytes::Bytes::copy_from_slice(writer.account_id().as_bytes()),
+            known_cert_seq: 0,
+            requested_cert_seq: 0,
+        })
+        .await
+        .unwrap();
+    // Prepare an off-thread candidate at cert_seq = 3 BEFORE reconciling `pub3` (which discovers
+    // relay_cert_seq = 3). Staging that obsolete seq = 3 candidate after discovery MUST fail!
+    let stale_cand3 = recovered
+        .prepare_cert_rotation(Some(2))
+        .unwrap()
+        .sign_with_root(carol_root())
+        .unwrap();
+    assert_eq!(stale_cand3.cert().cert_seq(), 3);
+    let rec_out = recovered
+        .reconcile_with_manifest_v3(&pub3, AUDIENCE)
+        .unwrap();
+    assert!(matches!(
+        rec_out,
+        ReconcileOutcome::RotationRequired {
+            server_cert_seq: 3,
+            next_cert_seq: 4,
+            ..
+        }
+    ));
+    assert_eq!(
+        recovered
+            .stage_pending_cert_with_new_generation(AUDIENCE, stale_cand3, 0, false)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::CertEquivocation
+    );
+    let cand4 = recovered
+        .prepare_cert_rotation(Some(3))
+        .unwrap()
+        .sign_with_root(carol_root())
+        .unwrap();
+    let staged4 = recovered
+        .stage_pending_cert_with_new_generation(AUDIENCE, cand4, 0, false)
+        .unwrap();
+    assert!(staged4.compromise_revoke, "inherited compromise intent");
+    // Now cancel `staged4` before send -> MUST restore original `orig_op_id` mutation!
+    recovered.cancel_pending_cert_before_send(staged4);
+    assert_eq!(
+        recovered.pending_mutation().unwrap().operation_id,
+        orig_op_id
+    );
+    assert_eq!(recovered.pending_cert().unwrap().cert_seq(), 2);
+
+    // -----------------------------------------------------------------------------------------
+    // Finding #7 & #8: Owner reconciliation rejects regression below discovered `relay_cert_seq`,
+    // and rotation paths enforce trusted-clock ClockSkew policy while `prepare_cert_rotation_at`
+    // stays explicit.
+    let env7 = TestEnv::new();
+    let mut writer7 = env7.published_client(alice_root(), 2).await;
+    let saved7 = session::proto::ClientState::from(writer7.state());
+    writer7
+        .rotate_cert_with_root(AUDIENCE, alice_root(), false)
+        .await
+        .unwrap();
+    let pub2 = env7
+        .handshake
+        .get_manifest_v3(GetManifestV3Request {
+            account_id: bytes::Bytes::copy_from_slice(writer7.account_id().as_bytes()),
+            known_cert_seq: 0,
+            requested_cert_seq: 0,
+        })
+        .await
+        .unwrap();
+    writer7
+        .rotate_cert_with_root(AUDIENCE, alice_root(), false)
+        .await
+        .unwrap();
+    let pub3 = env7
+        .handshake
+        .get_manifest_v3(GetManifestV3Request {
+            account_id: bytes::Bytes::copy_from_slice(writer7.account_id().as_bytes()),
+            known_cert_seq: 0,
+            requested_cert_seq: 0,
+        })
+        .await
+        .unwrap();
+    let mut lagged7 = restore_client(&env7, &saved7);
+    let out3 = lagged7.reconcile_with_manifest_v3(&pub3, AUDIENCE).unwrap();
+    assert!(matches!(
+        out3,
+        ReconcileOutcome::RotationRequired {
+            server_cert_seq: 3,
+            next_cert_seq: 4,
+            ..
+        }
+    ));
+    assert_eq!(
+        lagged7
+            .reconcile_with_manifest_v3(&pub2, AUDIENCE)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::CertEquivocation
+    );
+    assert_eq!(lagged7.next_cert_seq_for_server(1).unwrap(), 4);
+
+    let skewed_clock = session::ServerClock::with_local_clock({
+        let now = env7.clock.now();
+        move || now + 48 * 60 * 60 * 1000
+    });
+    skewed_clock.observe(env7.clock.now());
+    let skewed_client = restore_client(&env7, &saved7).with_clock(skewed_clock);
+    assert_eq!(
+        skewed_client
+            .prepare_cert_rotation(None)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ClockSkew
+    );
+    assert!(
+        skewed_client
+            .prepare_cert_rotation_at(env7.clock.now(), None)
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn round3b3_post_rotation_refill_and_recovered_receipt_hardening() {
+    use protocol::handshake_v3::{GetManifestV3Request, LocalHandshakeV3};
+    use std::sync::atomic::Ordering;
+
+    // -----------------------------------------------------------------------------------------
+    // Finding #6: Committed empty-install rotation followed by failed refill is retry-idempotent
+    // (does NOT rotate again on retry!).
+    let env6 = TestEnv::new();
+    let mut writer6 = env6.published_client(dave_root(), 2).await;
+    let saved6 = session::proto::ClientState::from(writer6.state());
+    writer6
+        .rotate_cert_with_root(AUDIENCE, dave_root(), false)
+        .await
+        .unwrap();
+    let fault_hs = FaultHandshake::new(env6.handshake.clone());
+    fault_hs.fail_refill_once.store(true, Ordering::SeqCst);
+    let mut lagged6 = Client::restore(fault_hs, session::ClientState::try_from(&saved6).unwrap())
+        .with_clock(env6.clock.server_clock());
+    // First attempt: empty-install rotation commits cert_seq = 3, then refill fails transiently!
+    let err6 = lagged6
+        .rotate_cert_with_root(AUDIENCE, dave_root(), false)
+        .await
+        .unwrap_err();
+    assert_eq!(err6.kind(), ErrorKind::Server);
+    assert_eq!(lagged6.active_cert_seq(), 3);
+    assert!(lagged6.has_pending_post_rotation_refill());
+    // Retry `rotate_cert_with_root` MUST resume ONLY the refill and return cert_seq = 3 (NOT 4)!
+    let receipt6 = lagged6
+        .rotate_cert_with_root(AUDIENCE, dave_root(), false)
+        .await
+        .unwrap();
+    assert_eq!(receipt6.cert_seq, 3);
+    assert_eq!(lagged6.active_cert_seq(), 3);
+    assert!(!lagged6.has_pending_post_rotation_refill());
+    assert_eq!(lagged6.current_opk_count(), pq_identity::MAX_OPK_BATCH_SIZE);
+
+    // -----------------------------------------------------------------------------------------
+    // Diff-review #1: Lost ACK on an empty recovery install recovered via `apply_owner_snapshot`
+    // (`view.receipt`) MUST return the refill error inside `CompletedCertRotation.refill`, keep
+    // `pending_post_rotation_refill`, and succeed on retry without minting a second cert!
+    let env_rec = TestEnv::new();
+    let mut writer_rec = env_rec.published_client(alice_root(), 2).await;
+    let saved_rec = session::proto::ClientState::from(writer_rec.state());
+    writer_rec
+        .rotate_cert_with_root(AUDIENCE, alice_root(), false)
+        .await
+        .unwrap();
+    let pub_rec = env_rec
+        .handshake
+        .get_manifest_v3(GetManifestV3Request {
+            account_id: bytes::Bytes::copy_from_slice(writer_rec.account_id().as_bytes()),
+            known_cert_seq: 0,
+            requested_cert_seq: 0,
+        })
+        .await
+        .unwrap();
+    let fault_rec = FaultHandshake::new(env_rec.handshake.clone());
+    let mut lagged_rec = Client::restore(
+        fault_rec.clone(),
+        session::ClientState::try_from(&saved_rec).unwrap(),
+    )
+    .with_clock(env_rec.clock.server_clock());
+    let _ = lagged_rec
+        .reconcile_with_manifest_v3(&pub_rec, AUDIENCE)
+        .unwrap();
+    let cand3 = lagged_rec
+        .prepare_cert_rotation(Some(2))
+        .unwrap()
+        .sign_with_root(alice_root())
+        .unwrap();
+    let staged3 = lagged_rec
+        .stage_pending_cert_with_new_generation(AUDIENCE, cand3, 0, false)
+        .unwrap();
+    // Transmit directly to relay and DROP the ACK so `lagged_rec` still has staged3 pending, then
+    // expire the staged manifest so `rotate_cert_with_root_separated` takes the snapshot recovery
+    // path (`apply_owner_snapshot` -> stages Refill)!
+    let _lost_ack = env_rec
+        .handshake
+        .publish_v3(staged3.request.clone())
+        .await
+        .unwrap();
+    env_rec.clock.advance(31 * DAY_MS);
+    lagged_rec.clock().observe(env_rec.clock.now());
+    fault_rec.fail_refill_once.store(true, Ordering::SeqCst);
+    let completed1 = lagged_rec
+        .rotate_cert_with_root_separated(AUDIENCE, alice_root(), false)
+        .await
+        .expect(
+            "recovered rotation receipt must surface refill error via CompletedCertRotation.refill",
+        );
+    assert_eq!(completed1.receipt.cert_seq, 3);
+    assert_eq!(lagged_rec.active_cert_seq(), 3);
+    assert!(matches!(completed1.refill, Some(Err(ref e)) if e.kind() == ErrorKind::Server));
+    assert!(lagged_rec.has_pending_post_rotation_refill());
+    // Retry resumes ONLY the refill and returns `CompletedCertRotation.refill == Some(Ok(_))`!
+    let completed2 = lagged_rec
+        .rotate_cert_with_root_separated(AUDIENCE, alice_root(), false)
+        .await
+        .unwrap();
+    assert_eq!(completed2.receipt.cert_seq, 3);
+    assert!(matches!(completed2.refill, Some(Ok(_))));
+    assert_eq!(lagged_rec.active_cert_seq(), 3);
+    assert!(!lagged_rec.has_pending_post_rotation_refill());
+
+    // -----------------------------------------------------------------------------------------
+    // Diff-review #2: If another writer rotates ahead while `pending_post_rotation_refill` is set,
+    // retrying `rotate_cert_with_root_separated` invalidates the stale marker and recovers via
+    // normal rotation rather than getting stuck on credential refusals!
+    let env_stale = TestEnv::new();
+    let mut writer_stale = env_stale.published_client(bob_root(), 2).await;
+    let saved_stale = session::proto::ClientState::from(writer_stale.state());
+    writer_stale
+        .rotate_cert_with_root(AUDIENCE, bob_root(), false)
+        .await
+        .unwrap();
+    let fault_stale = FaultHandshake::new(env_stale.handshake.clone());
+    fault_stale.fail_refill_once.store(true, Ordering::SeqCst);
+    let mut lagged_stale = Client::restore(
+        fault_stale,
+        session::ClientState::try_from(&saved_stale).unwrap(),
+    )
+    .with_clock(env_stale.clock.server_clock());
+    let first_stale = lagged_stale
+        .rotate_cert_with_root_separated(AUDIENCE, bob_root(), false)
+        .await
+        .unwrap();
+    assert_eq!(first_stale.receipt.cert_seq, 3);
+    assert!(first_stale.refill.unwrap().is_err());
+    assert!(lagged_stale.has_pending_post_rotation_refill());
+    // Meanwhile `writer_stale` rotates the relay ahead to cert_seq = 4!
+    writer_stale
+        .rotate_cert_with_root(AUDIENCE, bob_root(), false)
+        .await
+        .unwrap();
+    assert_eq!(writer_stale.active_cert_seq(), 4);
+    // Retrying `lagged_stale` MUST clear the stale refill marker and recover cleanly to cert_seq 5!
+    let recovered_stale = lagged_stale
+        .rotate_cert_with_root_separated(AUDIENCE, bob_root(), false)
+        .await
+        .unwrap();
+    assert_eq!(recovered_stale.receipt.cert_seq, 5);
+    assert!(matches!(recovered_stale.refill, Some(Ok(_))));
+    assert_eq!(lagged_stale.active_cert_seq(), 5);
+    assert!(!lagged_stale.has_pending_post_rotation_refill());
+}
+
+#[tokio::test]
+async fn round3b3_receive_and_pin_hardening() {
+    use protocol::handshake_v3::{
+        DelegationCert as WireCert, GetManifestV3Response, RequestedCertV3,
+    };
+    use session::fetch_and_verify_sender_cert_v3;
+    use std::sync::atomic::Ordering;
+
+    // -----------------------------------------------------------------------------------------
+    // Finding #5: Graceful rotation during split provisional receive returns transient StaleVersion
+    // without consuming OPK, and retry against updated live pin succeeds; compromise revoke stays
+    // terminal CertRevoked.
+    let env5 = TestEnv::new();
+    let mut alice5 = env5.published_client(alice_root(), 4).await;
+    let mut bob5 = env5.published_client(bob_root(), 4).await;
+    alice5
+        .initiate_v3(
+            AUDIENCE,
+            &bob5.root_pk(),
+            b"in-flight-graceful",
+            env5.mailbox.clone(),
+        )
+        .await
+        .unwrap();
+    let listed5 = bob5.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+    // Step 1 & Step 2 while Alice's cert_seq = 1 is still active (so verified.superseded_at = None).
+    let ProvisionalInitialOutcome::Provisional(prov5) = bob5
+        .begin_accept_initial_v3(AUDIENCE, &listed5.messages[0])
+        .unwrap()
+    else {
+        panic!("expected Provisional");
+    };
+    let verified5 = fetch_and_verify_sender_cert_v3(&env5.handshake, *prov5, None, bob5.clock())
+        .await
+        .unwrap();
+    // Concurrently, Alice performs a graceful rotation to cert_seq = 2 and Bob's live pin advances!
+    env5.clock.advance(MINUTE_MS);
+    alice5.clock().observe(env5.clock.now());
+    bob5.clock().observe(env5.clock.now());
+    alice5
+        .rotate_cert_with_root(AUDIENCE, alice_root(), false)
+        .await
+        .unwrap();
+    bob5.get_peer_manifest_v3(AUDIENCE, &alice5.root_pk())
+        .await
+        .unwrap();
+    assert_eq!(
+        bob5.peer_pin(&alice5.account_id())
+            .unwrap()
+            .highest_cert_seq,
+        2
+    );
+    // Step 3 detects the graceful rotation race -> transient StaleVersion, OPK preserved!
+    let race_err = bob5
+        .commit_accept_initial_v3(verified5, env5.mailbox.clone())
+        .unwrap_err();
+    assert_eq!(race_err.kind(), ErrorKind::StaleVersion);
+    assert!(race_err.is_transient_inbox_error());
+    assert_eq!(bob5.current_opk_count(), 4);
+    // Retrying with latest pin fetches `superseded_at` and commits cleanly!
+    let retry_ok = bob5
+        .accept_initial_v3(AUDIENCE, &listed5.messages[0], env5.mailbox.clone())
+        .await
+        .unwrap();
+    assert!(matches!(retry_ok, AcceptInitialOutcome::Accepted(_)));
+    assert_eq!(bob5.current_opk_count(), 3);
+
+    // Compromise revocation during the same window MUST stay terminal CertRevoked!
+    alice5
+        .initiate_v3(
+            AUDIENCE,
+            &bob5.root_pk(),
+            b"in-flight-revoked",
+            env5.mailbox.clone(),
+        )
+        .await
+        .unwrap();
+    let listed5b = bob5
+        .list_initial_messages_v3(AUDIENCE, listed5.next_after_id.unwrap(), 0)
+        .await
+        .unwrap();
+    let ProvisionalInitialOutcome::Provisional(prov5b) = bob5
+        .begin_accept_initial_v3(AUDIENCE, &listed5b.messages[0])
+        .unwrap()
+    else {
+        panic!("expected Provisional");
+    };
+    let pin5b = bob5.peer_pin(&alice5.account_id()).cloned();
+    let verified5b =
+        fetch_and_verify_sender_cert_v3(&env5.handshake, *prov5b, pin5b.as_ref(), bob5.clock())
+            .await
+            .unwrap();
+    alice5
+        .rotate_cert_with_root(AUDIENCE, alice_root(), true)
+        .await
+        .unwrap();
+    bob5.get_peer_manifest_v3(AUDIENCE, &alice5.root_pk())
+        .await
+        .unwrap();
+    let rev_err = bob5
+        .commit_accept_initial_v3(verified5b, env5.mailbox.clone())
+        .unwrap_err();
+    assert_eq!(rev_err.kind(), ErrorKind::CertRevoked);
+    assert!(!rev_err.is_transient_inbox_error());
+    assert_eq!(bob5.current_opk_count(), 3);
+
+    // -----------------------------------------------------------------------------------------
+    // Finding #10: Sender cert reconciliation adopts newest cert_seq = 3 returned on follow-up
+    // GetManifestV3 instead of pinning outdated intermediate cert_seq = 2.
+    let env10 = TestEnv::new();
+    let mut alice10 = env10.published_client(alice_root(), 2).await;
+    let mut bob10 = env10.published_client(bob_root(), 2).await;
+    let cert1 = alice10.active_cert().clone();
+    bob10
+        .upsert_peer_pin(PeerCertPin::from_verified_cert(cert1.clone(), 0).unwrap())
+        .unwrap();
+    alice10
+        .initiate_v3(
+            AUDIENCE,
+            &bob10.root_pk(),
+            b"double-rot",
+            env10.mailbox.clone(),
+        )
+        .await
+        .unwrap();
+    let listed10 = bob10
+        .list_initial_messages_v3(AUDIENCE, 0, 0)
+        .await
+        .unwrap();
+    env10.clock.advance(MINUTE_MS);
+    alice10.clock().observe(env10.clock.now());
+    bob10.clock().observe(env10.clock.now());
+    alice10
+        .rotate_cert_with_root(AUDIENCE, alice_root(), false)
+        .await
+        .unwrap();
+    let cert2 = alice10.active_cert().clone();
+    env10.clock.advance(MINUTE_MS);
+    alice10.clock().observe(env10.clock.now());
+    bob10.clock().observe(env10.clock.now());
+    alice10
+        .rotate_cert_with_root(AUDIENCE, alice_root(), false)
+        .await
+        .unwrap();
+    let cert3 = alice10.active_cert().clone();
+
+    let scripted10 = FaultHandshake::new(env10.handshake.clone());
+    scripted10.scripted_manifests.lock().unwrap().extend([
+        // First response: relay at cert_seq = 2, no requested_cert because Bob sent requested_cert_seq = 0.
+        GetManifestV3Response {
+            manifest: None,
+            cert_seq: 2,
+            revoked_before_seq: 0,
+            cert: Some(WireCert::from(&cert2)),
+            requested_cert: None,
+        },
+        // Follow-up response: relay rotated AGAIN to cert_seq = 3, returning cert3 + superseded cert1!
+        GetManifestV3Response {
+            manifest: None,
+            cert_seq: 3,
+            revoked_before_seq: 0,
+            cert: Some(WireCert::from(&cert3)),
+            requested_cert: Some(RequestedCertV3 {
+                cert: Some(WireCert::from(&cert1)),
+                superseded_at: env10.clock.now(),
+            }),
+        },
+    ]);
+    let ProvisionalInitialOutcome::Provisional(prov10) = bob10
+        .begin_accept_initial_v3(AUDIENCE, &listed10.messages[0])
+        .unwrap()
+    else {
+        panic!("expected Provisional");
+    };
+    let verified10 = fetch_and_verify_sender_cert_v3(
+        &scripted10,
+        *prov10,
+        bob10.peer_pin(&alice10.account_id()),
+        bob10.clock(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        verified10.updated_pin().highest_cert_seq,
+        3,
+        "must pin newest active cert_seq = 3 from follow-up response rather than intermediate cert_seq = 2"
+    );
+
+    // -----------------------------------------------------------------------------------------
+    // Finding #11: Peer cert expiry during claim/initiate maps to PeerCertExpired (never signaling
+    // local renewal!), and manifest digest conflict maps to DowngradeDetected.
+    let env11 = TestEnv::new();
+    let mut alice11 = env11.published_client(alice_root(), 2).await;
+    let mut bob11 = env11.published_client(bob_root(), 2).await;
+    // Advance to day 80: Alice rotates her cert (new 90d TTL -> expires day 170) while Bob only
+    // publishes a fresh 30d manifest (expires day 110) under his day-0 cert (expires day 90).
+    env11.clock.advance(80 * DAY_MS);
+    alice11.clock().observe(env11.clock.now());
+    bob11.clock().observe(env11.clock.now());
+    alice11
+        .rotate_cert_with_root(AUDIENCE, alice_root(), false)
+        .await
+        .unwrap();
+    bob11.publish_v3(AUDIENCE, 2).await.unwrap();
+    let ticket11 = alice11.claim_ticket(AUDIENCE, &bob11.root_pk()).unwrap();
+    let claimed11 = session::claim_peer_bundle_v3(&env11.handshake, ticket11, alice11.clock())
+        .await
+        .unwrap();
+    // Advance 11 more days (day 91): Alice's cert has 79d left, Bob's manifest still has 19d left,
+    // while Bob's cert expired on day 90 -> BOTH Phase 2 and a fresh claim return PeerCertExpired!
+    env11.clock.advance(11 * DAY_MS);
+    alice11.clock().observe(env11.clock.now());
+    let peer_exp_err = alice11
+        .finish_prepare_initiate_v3(claimed11, b"hi", env11.mailbox.clone())
+        .unwrap_err();
+    assert_eq!(peer_exp_err.kind(), ErrorKind::PeerCertExpired);
+    assert!(!peer_exp_err.needs_cert_renewal());
+    let ticket11_claim = alice11.claim_ticket(AUDIENCE, &bob11.root_pk()).unwrap();
+    let claim_exp_err =
+        session::claim_peer_bundle_v3(&env11.handshake, ticket11_claim, alice11.clock())
+            .await
+            .unwrap_err();
+    assert_eq!(claim_exp_err.kind(), ErrorKind::PeerCertExpired);
+    assert!(!claim_exp_err.needs_cert_renewal());
+
+    // Manifest digest conflict at equal manifest_seq reports DowngradeDetected (not CertEquivocation).
+    let env11b = TestEnv::new();
+    let mut alice11b = env11b.published_client(alice_root(), 2).await;
+    let bob11b = env11b.published_client(bob_root(), 2).await;
+    let ticket11b = alice11b.claim_ticket(AUDIENCE, &bob11b.root_pk()).unwrap();
+    let claimed11b = session::claim_peer_bundle_v3(&env11b.handshake, ticket11b, alice11b.clock())
+        .await
+        .unwrap();
+    let mut conflicting_pin = claimed11b.updated_pin().clone();
+    conflicting_pin.manifest_digest = Some([0xFF; 64]);
+    alice11b.upsert_peer_pin(conflicting_pin).unwrap();
+    assert_eq!(
+        alice11b
+            .finish_prepare_initiate_v3(claimed11b, b"hi", env11b.mailbox.clone())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::DowngradeDetected
+    );
+
+    // -----------------------------------------------------------------------------------------
+    // Finding #12: Batch deduplication does NOT mark duplicates as replayed/acked after a
+    // transient failure!
+    let env12 = TestEnv::new();
+    let mut alice12 = env12.published_client(alice_root(), 2).await;
+    let bob12 = env12.published_client(bob_root(), 2).await;
+    alice12
+        .initiate_v3(
+            AUDIENCE,
+            &bob12.root_pk(),
+            b"dup-transient",
+            env12.mailbox.clone(),
+        )
+        .await
+        .unwrap();
+    let mut listed12 = {
+        let mut bob_tmp = restore_client(&env12, &session::proto::ClientState::from(bob12.state()));
+        bob_tmp
+            .list_initial_messages_v3(AUDIENCE, 0, 0)
+            .await
+            .unwrap()
+    };
+    assert_eq!(listed12.messages.len(), 1);
+    let mut dup_row = listed12.messages[0].clone();
+    dup_row.id += 1;
+    listed12.messages.push(dup_row);
+
+    let fault_hs12 = FaultHandshake::new(env12.handshake.clone());
+    fault_hs12
+        .fail_manifest_transient
+        .store(true, Ordering::SeqCst);
+    let mut bob12_fault = Client::restore(
+        fault_hs12.clone(),
+        session::ClientState::try_from(&session::proto::ClientState::from(bob12.state())).unwrap(),
+    )
+    .with_clock(env12.clock.server_clock());
+
+    let batch_transient = bob12_fault
+        .accept_listed_v3(AUDIENCE, &listed12, env12.mailbox.clone())
+        .await;
+    assert!(batch_transient.accepted.is_empty());
+    assert!(batch_transient.replayed_ids.is_empty());
+    assert!(batch_transient.ack_ids.is_empty());
+    assert_eq!(batch_transient.transient_errors.len(), 2);
+
+    // Once the relay recovers, the first row accepts and the second row is classified as replayed!
+    fault_hs12
+        .fail_manifest_transient
+        .store(false, Ordering::SeqCst);
+    let batch_ok = bob12_fault
+        .accept_listed_v3(AUDIENCE, &listed12, env12.mailbox.clone())
+        .await;
+    assert_eq!(batch_ok.accepted.len(), 1);
+    assert_eq!(batch_ok.replayed_ids.len(), 1);
+    assert_eq!(batch_ok.ack_ids.len(), 2);
+    assert!(batch_ok.transient_errors.is_empty());
 }

@@ -46,7 +46,8 @@ pub(super) fn security_badge_parts(
         SecurityAlert::ManifestExpired => (
             "sec-badge warn",
             "Manifest expired".to_string(),
-            "This peer's signed post-quantum capability manifest has expired".to_string(),
+            "This peer's signed post-quantum certificate or capability manifest has expired"
+                .to_string(),
         ),
         SecurityAlert::None => {
             if !contact.has_active_session {
@@ -221,7 +222,7 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
                     ),
                     SecurityAlert::ManifestExpired => (
                         "banner warn",
-                        "This peer's signed post-quantum capability manifest has expired (they may have been offline for a while).",
+                        "This peer's post-quantum signing certificate or capability manifest has expired (they may have been offline for a while).",
                     ),
                 };
                 Some(

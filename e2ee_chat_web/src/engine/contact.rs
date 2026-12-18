@@ -342,9 +342,9 @@ impl Contact {
         self.state.security_alert = match kind {
             ErrorKind::CertRevoked => SECURITY_ALERT_CERT_REVOKED,
             ErrorKind::CertEquivocation => SECURITY_ALERT_CERT_EQUIVOCATION,
-            ErrorKind::CertExpired | ErrorKind::PeerManifestExpired => {
-                SECURITY_ALERT_MANIFEST_EXPIRED
-            }
+            ErrorKind::CertExpired
+            | ErrorKind::PeerCertExpired
+            | ErrorKind::PeerManifestExpired => SECURITY_ALERT_MANIFEST_EXPIRED,
             ErrorKind::DowngradeDetected => SECURITY_ALERT_DOWNGRADE,
             _ => return false,
         };

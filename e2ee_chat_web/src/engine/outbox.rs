@@ -8324,6 +8324,7 @@ pub(super) fn is_post_auth_claim_error(e: &session::Error) -> bool {
             | ErrorKind::CertEquivocation
             | ErrorKind::DowngradeDetected
             | ErrorKind::PeerManifestExpired
+            | ErrorKind::PeerCertExpired
             | ErrorKind::CertExpired
             | ErrorKind::ClockSkew
     ) || (e.is_server_refusal() && e.kind() != ErrorKind::SignInRequired)

@@ -764,6 +764,38 @@ impl<V: VaultStore> Engine<V> {
                     .await
             }
             Err(e) if e.kind() == session::protocol::ErrorKind::NotFound => {
+                let recovered_clear = {
+                    let mut guard = self.lock_inner().await;
+                    if !self.is_live(vgen) {
+                        return Err("locked".into());
+                    }
+                    let inner = guard.as_mut().ok_or("locked")?;
+                    if inner.client.has_expired_pending_publish() {
+                        let recovered = inner
+                            .client
+                            .recover_unlanded_genesis_publish(&audience)
+                            .map_err(|e| describe(&e))?;
+                        if recovered {
+                            inner.save_state().await.map_err(|e| describe(&e))?;
+                            inner
+                                .client
+                                .pending_mutation()
+                                .is_none()
+                                .then_some(inner.client.active_cert_seq())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(cert_seq) = recovered_clear {
+                    return Ok(ReconcileOutcome::ActiveMatchesServer {
+                        cert_seq,
+                        publish_landed: false,
+                        has_unlanded_pending_cert: false,
+                    });
+                }
                 let r = self
                     .resume_owner_mutation(vgen)
                     .await?

@@ -211,6 +211,12 @@ fn apply_start_chat_error(err: StartChatError, progress: Progress) {
                 "Protocol downgrade detected: pure post-quantum v3 verification failed for this peer.",
             );
         }
+        StartChatError::PeerCertExpired => {
+            progress.try_fail(
+                "This peer's post-quantum signing certificate has expired. Try again after they \
+                 come online and renew it.",
+            );
+        }
         StartChatError::PeerManifestExpired => {
             progress.try_fail(
                 "This peer's signed post-quantum capability manifest has expired. Try again after \

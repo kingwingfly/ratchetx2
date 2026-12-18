@@ -97,6 +97,7 @@ impl Error {
                 | ErrorKind::SignInRequired
                 | ErrorKind::ClockSkew
                 | ErrorKind::LimitExceeded
+                | ErrorKind::StaleVersion
         )
     }
 

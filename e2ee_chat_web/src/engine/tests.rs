@@ -148,6 +148,25 @@ fn publish_view(
     }
 }
 
+fn own_state_response(
+    view: &session::protocol::handshake_v3::OwnerSnapshot,
+    body: &[u8],
+) -> Vec<u8> {
+    use prost::Message as _;
+    use session::protocol::handshake_v3::GetOwnStateV3Request;
+    let req = GetOwnStateV3Request::decode(body).unwrap();
+    let mut out = view.clone();
+    if req.operation_id.is_empty()
+        || out
+            .receipt
+            .as_ref()
+            .is_none_or(|r| r.operation_id != req.operation_id)
+    {
+        out.receipt = None;
+    }
+    out.encode_to_vec()
+}
+
 /// Complete a real Pure-PQC v3 handshake in-memory between Alice and Bob and return
 /// `(alice_client, bob_client, alice_session, bob_session, wire_initial)`.
 fn v3_handshake_pair(
@@ -1725,12 +1744,12 @@ mod cert_rotation_recovery_tests {
             peer,
             ..
         } = InboxFixture::with_sender_rotation(true);
+        let now = crate::util::now();
+        let mut revoked_seq2 =
+            make_signed_server_manifest(&fixture_alice_root(), 2, 2, 1, [1; 64], now);
+        revoked_seq2.revoked_before_seq = 2;
         let delivery = Rc::new(RefCell::new(messages[0].clone()));
-        let response = Rc::new(RefCell::new(GetManifestV3Response {
-            cert_seq: 2,
-            revoked_before_seq: 2,
-            ..Default::default()
-        }));
+        let response = Rc::new(RefCell::new(revoked_seq2));
         let listed = delivery.clone();
         let manifest = response.clone();
         let _mock = mock_fetch(move |_, path, _| {
@@ -1817,11 +1836,10 @@ mod cert_rotation_recovery_tests {
                 live.save_state().await.unwrap();
             }
             // The pin already covers the relay's floor, even before it has learned of the revocation.
-            response.replace(GetManifestV3Response {
-                cert_seq: 3,
-                revoked_before_seq: 3,
-                ..Default::default()
-            });
+            let mut revoked_seq3 =
+                make_signed_server_manifest(&fixture_alice_root(), 3, 3, 1, [1; 64], now);
+            revoked_seq3.revoked_before_seq = 3;
+            response.replace(revoked_seq3);
             engine.take_initial_messages().await.unwrap();
             assert_eq!(
                 vault.state.borrow().contacts[0].security_alert,
@@ -1836,11 +1854,10 @@ mod cert_rotation_recovery_tests {
                     .any(|(_, line)| line.contains("delegation certificate revoked"))
             );
             // A higher floor actually revokes the contact's pinned certificate.
-            response.replace(GetManifestV3Response {
-                cert_seq: 4,
-                revoked_before_seq: 4,
-                ..Default::default()
-            });
+            let mut revoked_seq4 =
+                make_signed_server_manifest(&fixture_alice_root(), 4, 4, 1, [1; 64], now);
+            revoked_seq4.revoked_before_seq = 4;
+            response.replace(revoked_seq4);
             engine.take_initial_messages().await.unwrap();
             assert_eq!(
                 vault.state.borrow().contacts[0].security_alert,
@@ -2088,7 +2105,7 @@ mod cert_rotation_recovery_tests {
         let _mock = mock_fetch(move |_server, path, body| {
             let proc = ProcedureV3::from_path(path).expect("known v3 path");
             match proc {
-                ProcedureV3::GetOwnStateV3 => Ok((200, view.borrow().encode_to_vec())),
+                ProcedureV3::GetOwnStateV3 => Ok((200, own_state_response(&view.borrow(), &body))),
                 ProcedureV3::GetManifestV3 => Ok((200, relay_manifest_cb.borrow().encode_to_vec())),
                 ProcedureV3::PublishV3 => {
                     let req = PublishV3Request::decode(body.as_slice()).unwrap();
@@ -2214,11 +2231,15 @@ mod cert_rotation_recovery_tests {
                         FetchSignedV3Response {
                             messages: vec![EnvelopeV3 {
                                 sequence: 1,
+                                enqueued_at: crate::util::now(),
                                 token_hash: Bytes::from(vec![
                                     0x77;
                                     session::protocol::mailbox_v3::WRITE_TOKEN_HASH_LENGTH
                                 ]),
-                                message: Some(Default::default()),
+                                message: Some(party::EncryptedMessage {
+                                    header: Bytes::from_static(b"h"),
+                                    content: Bytes::from_static(b"c"),
+                                }),
                                 ..Default::default()
                             }],
                             has_more: false,
@@ -2326,7 +2347,7 @@ mod cert_rotation_recovery_tests {
         let _mock_a = mock_fetch(move |_server, path, body| {
             let proc = ProcedureV3::from_path(path).expect("known v3 path");
             match proc {
-                ProcedureV3::GetOwnStateV3 => Ok((200, view.borrow().encode_to_vec())),
+                ProcedureV3::GetOwnStateV3 => Ok((200, own_state_response(&view.borrow(), &body))),
                 ProcedureV3::GetManifestV3 => Ok((200, manifest_cb.borrow().encode_to_vec())),
                 ProcedureV3::PublishV3 => {
                     let req = PublishV3Request::decode(body.as_slice()).unwrap();
@@ -2397,15 +2418,20 @@ mod cert_rotation_recovery_tests {
         // --- Case B: Interrupted `prepare_publish_v3` + day-50 renewal ---
         let (eng_b, _root_sk_b, clock_b, initial_manifest_b, initial_view) =
             make_published_engine(now_ms);
+        // Advance clock to day 51 so `needs_cert_renewal()` becomes true, then simulate an
+        // interrupted SPK publish whose 30-day manifest is still live at renewal time.
+        clock_b.store(now_ms + 51 * 24 * 60 * 60 * 1000, Ordering::Relaxed);
         futures::executor::block_on(async {
             let mut g = eng_b.lock_inner().await;
             let inner = g.as_mut().unwrap();
+            inner
+                .client
+                .clock()
+                .observe(clock_b.load(Ordering::Relaxed));
             // Stage an SPK publish that never reached the relay (`has_unreconciled_publish() == true`).
             let _prepared = inner.client.prepare_publish_v3(TEST_AUDIENCE, 2).unwrap();
             assert!(inner.client.has_unreconciled_publish());
         });
-        // Advance clock to day 51 so `needs_cert_renewal()` becomes true.
-        clock_b.store(now_ms + 51 * 24 * 60 * 60 * 1000, Ordering::Relaxed);
 
         let observed_b: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
         let obs_b_cb = Rc::clone(&observed_b);
@@ -2415,7 +2441,7 @@ mod cert_rotation_recovery_tests {
         let _mock_b = mock_fetch(move |_server, path, body| {
             let proc = ProcedureV3::from_path(path).expect("known v3 path");
             match proc {
-                ProcedureV3::GetOwnStateV3 => Ok((200, view.borrow().encode_to_vec())),
+                ProcedureV3::GetOwnStateV3 => Ok((200, own_state_response(&view.borrow(), &body))),
                 ProcedureV3::GetManifestV3 => Ok((200, manifest_b_cb.borrow().encode_to_vec())),
                 ProcedureV3::PublishV3 => {
                     let req = PublishV3Request::decode(body.as_slice()).unwrap();
@@ -2478,7 +2504,7 @@ mod cert_rotation_recovery_tests {
         let _mock = mock_fetch(move |_server, path, body| {
             let proc = ProcedureV3::from_path(path).expect("known v3 path");
             match proc {
-                ProcedureV3::GetOwnStateV3 => Ok((200, view.borrow().encode_to_vec())),
+                ProcedureV3::GetOwnStateV3 => Ok((200, own_state_response(&view.borrow(), &body))),
                 ProcedureV3::GetManifestV3 => Ok((200, manifest_cb.borrow().encode_to_vec())),
                 ProcedureV3::AckInitialMessagesV3 => {
                     let req = AckInitialMessagesV3Request::decode(body.as_slice()).unwrap();
@@ -2830,6 +2856,7 @@ mod cert_rotation_recovery_tests {
                         FetchSignedV3Response {
                             messages: vec![EnvelopeV3 {
                                 sequence: 1,
+                                enqueued_at: crate::util::now(),
                                 token_hash: Bytes::from(bob_inbound_hash.to_vec()),
                                 message: pushed.message.take(),
                                 ..Default::default()
@@ -3330,6 +3357,7 @@ mod cert_rotation_recovery_tests {
                         FetchSignedV3Response {
                             messages: vec![EnvelopeV3 {
                                 sequence: 1,
+                                enqueued_at: crate::util::now(),
                                 token_hash: Bytes::from(bob_inbound_hash.to_vec()),
                                 message: pushed.message.take(),
                                 ..Default::default()
@@ -6860,6 +6888,7 @@ mod cert_rotation_recovery_tests {
                         .drain(..)
                         .map(|(sequence, mut req)| EnvelopeV3 {
                             sequence,
+                            enqueued_at: crate::util::now(),
                             token_hash: Bytes::from(alice_inbound_hash.to_vec()),
                             message: req.message.take(),
                             ..Default::default()

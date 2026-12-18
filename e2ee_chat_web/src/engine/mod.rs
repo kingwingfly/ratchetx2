@@ -109,6 +109,7 @@ pub enum StartChatError {
     /// Certificate rollback or equivocation was detected for this peer.
     CertEquivocation,
     DowngradeDetected,
+    PeerCertExpired,
     PeerManifestExpired,
     /// The user dismissed or backed out of the startup form before the chat was created.
     Cancelled,

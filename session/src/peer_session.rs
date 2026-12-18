@@ -1115,6 +1115,11 @@ impl<M> Session<M> {
     ///
     /// On active-session decryption, marks `known_by_peer = true`, clears any carried
     /// `initial_message`, and resets `direction_changes` to `0`.
+    ///
+    /// **Crossed-start ordering**: if `!self.is_known_by_peer()`, callers should process any
+    /// pending handshake inbox initials from this peer before decrypting newly fetched mailbox
+    /// replies so simultaneous crossed starts settle deterministically by `handshake_id` prior to
+    /// `known_by_peer` becoming `true`.
     pub fn decrypt_envelope(&mut self, message: &EncryptedMessage) -> Result<DecryptedMessage> {
         let state = &mut self.state;
         let mut error = None;

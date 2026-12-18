@@ -209,15 +209,33 @@ impl<H> Client<H> {
             )
         })
     }
-    pub(crate) fn stage_mutation(&mut self, operation: OwnerMutation) -> Result<()> {
+    /// Whether a staged `PublishV3` (ordinary SPK publish or certificate rotation) carries a
+    /// signed manifest whose validity window has expired or is skewed ahead of the current clock.
+    #[must_use]
+    pub fn has_expired_pending_publish(&self) -> bool {
+        let Ok(now) = self.current_timestamp() else {
+            return false;
+        };
+        self.pending_mutation()
+            .and_then(PendingMutation::publish)
+            .and_then(|r| r.manifest.as_ref())
+            .is_some_and(|m| {
+                m.expires_at <= now || m.issued_at > now.saturating_add(protocol::MAX_CLOCK_SKEW)
+            })
+    }
+
+    pub(crate) fn stage_mutation(
+        &mut self,
+        operation: OwnerMutation,
+    ) -> Result<Option<PendingMutation>> {
         if self.pending_mutation().is_some()
             && !(self.recovery_base_available()
                 && matches!(operation, OwnerMutation::Rotate { .. }))
         {
             return Err(ErrorKind::StaleVersion.into());
         }
-        self.state.pending_mutation = Some(PendingMutation::new(operation)?);
-        Ok(())
+        let next = PendingMutation::new(operation)?;
+        Ok(self.state.pending_mutation.replace(next))
     }
     /// Create a fresh authorization for the same operation ID, base and effect.
     pub fn pending_request(&self) -> Result<Option<OwnerRequest>> {
@@ -450,6 +468,7 @@ impl<H> Client<H> {
         self.state.manifest_seq = r.manifest_seq;
         self.state.relay_cert_seq = r.cert_seq;
         self.state.max_batch_id = Some(r.max_batch_id);
+        self.pending_post_rotation_refill = None;
         Ok(true)
     }
 
@@ -846,6 +865,7 @@ impl<H> Client<H> {
                             .prekeys
                             .advance_batch_id_floor(view.max_batch_id)?;
                         self.state.max_batch_id = None;
+                        self.pending_post_rotation_refill = None;
                         return Ok(crate::ReconcileOutcome::RotationRequired {
                             server_cert_seq: view.cert_seq,
                             next_cert_seq,
