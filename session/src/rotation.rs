@@ -339,8 +339,14 @@ pub enum ReconcileOutcome {
 /// Generate a fresh 32-byte random `notify_key`.
 pub(crate) fn generate_notify_key() -> Result<Zeroizing<[u8; NOTIFY_KEY_LENGTH]>> {
     let mut key = Zeroizing::new([0u8; NOTIFY_KEY_LENGTH]);
-    getrandom::fill(key.as_mut_slice()).map_err(|_| ErrorKind::Protocol)?;
+    getrandom::fill(key.as_mut_slice())
+        .map_err(|e| crate::Error::new(ErrorKind::RandomnessUnavailable, e))?;
     Ok(key)
+}
+
+/// Generate a fresh 16-byte random owner mutation `operation_id`.
+fn generate_operation_id() -> Result<[u8; 16]> {
+    new_operation_id().map_err(|e| crate::Error::new(ErrorKind::RandomnessUnavailable, e))
 }
 
 /// Lock-free transmission of a prepared `PublishV3Request` (after persisting [`Client::state`]).
@@ -358,6 +364,16 @@ pub async fn transmit_refill_v3_with(
     request: &RefillPrekeysV3Request,
 ) -> Result<RefillPrekeysV3Response> {
     Ok(handshake.refill_prekeys_v3(request.clone()).await?)
+}
+
+pub(crate) struct BuiltCertPublish {
+    pub(crate) manifest_seq: u64,
+    pub(crate) generation: u64,
+    pub(crate) spk_id: [u8; 64],
+    pub(crate) manifest_digest: [u8; MANIFEST_DIGEST_LENGTH],
+    pub(crate) compromise_revoke: bool,
+    pub(crate) evicted: Option<x3dh::EvictedGeneration>,
+    pub(crate) request: PublishV3Request,
 }
 
 impl<H> Client<H> {
@@ -398,7 +414,7 @@ impl<H> Client<H> {
         let base = self.state.highest_local_cert_seq().max(server_cert_seq);
         base.checked_add(1)
             .filter(|&seq| seq <= MAX_SAFE_INTEGER)
-            .ok_or_else(|| ErrorKind::Protocol.into())
+            .ok_or_else(|| ErrorKind::CounterExhausted.into())
     }
 
     /// Phase 1 of non-blocking `DelegationCert` rotation (read-only, safe outside engine locks):
@@ -424,26 +440,14 @@ impl<H> Client<H> {
         prepare_cert_rotation_for_root(self.root_pk, next_seq, issued_at)
     }
 
-    /// Phase 2 of `{active, pending}` `DelegationCert` rotation (after off-thread `slh_signer`
-    /// signing or [`PreparedCertRotation::sign_with_root`]):
-    ///
-    /// - Re-signs the active SPK and every outstanding OPK batch Merkle root under the candidate
-    ///   `op_sk_pending` via [`x3dh::LocalPrekeys::resign_for_rotation`] (never incrementing SPK
-    ///   `generation` and never evicting retained decapsulation keys).
-    /// - Generates a fresh private 32-byte `notify_key` and builds a `PublishV3Request` with
-    ///   `compromise_revoke`.
-    /// - Journals the mode, candidate and exact publish effect in [`Client::state`]. Routine RPCs
-    ///   continue signing with the active operational key until the receipt promotes the candidate.
-    ///
-    /// Persist [`Client::state`] BEFORE transmitting [`PreparedCertPublishV3::request`].
-    pub fn stage_pending_cert(
-        &mut self,
+    pub(crate) fn build_pending_cert_resign(
+        &self,
         audience: &str,
-        signed: SignedCertRotation,
+        signed: &SignedCertRotation,
         compromise_revoke: bool,
-    ) -> Result<PreparedCertPublishV3> {
+    ) -> Result<BuiltCertPublish> {
         let norm_audience = owner::audience(audience)?;
-        self.validate_candidate_cert(&signed)?;
+        self.validate_candidate_cert(signed)?;
         if self.state.prekeys.generation_count() == 0 || self.state.prekey_generation == 0 {
             return Err(ErrorKind::Protocol.into());
         }
@@ -472,11 +476,12 @@ impl<H> Client<H> {
         let generation = resign.spk.generation;
         let spk_id = resign.spk.spk_id;
 
-        let prev_manifest_seq = self.state.manifest_seq;
-        let manifest_seq = prev_manifest_seq
+        let manifest_seq = self
+            .state
+            .manifest_seq
             .checked_add(1)
             .filter(|&s| s <= MAX_SAFE_INTEGER)
-            .ok_or(ErrorKind::Protocol)?;
+            .ok_or(ErrorKind::CounterExhausted)?;
 
         let expires_at = timestamp
             .checked_add(DEFAULT_MANIFEST_TTL_MS)
@@ -508,50 +513,76 @@ impl<H> Client<H> {
             SpkUpdate::Resign(SpkResignV3::from(&resign)),
             compromise_revoke,
             &notify_key,
-            new_operation_id()?,
+            generate_operation_id()?,
             self.state.owner_base(),
         )?;
+        Ok(BuiltCertPublish {
+            manifest_seq,
+            generation,
+            spk_id,
+            manifest_digest,
+            compromise_revoke,
+            evicted: None,
+            request,
+        })
+    }
+
+    /// Phase 2 of `{active, pending}` `DelegationCert` rotation (after off-thread `slh_signer`
+    /// signing or [`PreparedCertRotation::sign_with_root`]):
+    ///
+    /// - Re-signs the active SPK and every outstanding OPK batch Merkle root under the candidate
+    ///   `op_sk_pending` via [`x3dh::LocalPrekeys::resign_for_rotation`] (never incrementing SPK
+    ///   `generation` and never evicting retained decapsulation keys).
+    /// - Generates a fresh private 32-byte `notify_key` and builds a `PublishV3Request` with
+    ///   `compromise_revoke`.
+    /// - Journals the mode, candidate and exact publish effect in [`Client::state`]. Routine RPCs
+    ///   continue signing with the active operational key until the receipt promotes the candidate.
+    ///
+    /// Persist [`Client::state`] BEFORE transmitting [`PreparedCertPublishV3::request`].
+    pub fn stage_pending_cert(
+        &mut self,
+        audience: &str,
+        signed: SignedCertRotation,
+        compromise_revoke: bool,
+    ) -> Result<PreparedCertPublishV3> {
+        let built = self.build_pending_cert_resign(audience, &signed, compromise_revoke)?;
 
         let cert_seq = signed.cert.cert_seq();
         self.stage_mutation(OwnerMutation::Rotate {
-            mode: if compromise_revoke {
+            mode: if built.compromise_revoke {
                 RotationMode::CompromiseRevoke
             } else {
                 RotationMode::Graceful
             },
             candidate: Box::new(signed),
-            update: Box::new(request.clone()),
+            update: Box::new(built.request.clone()),
         })?;
         let evicted_manifest_digest =
             self.state
-                .stage_manifest_digest(manifest_digest, spk_id, &[]);
+                .stage_manifest_digest(built.manifest_digest, built.spk_id, &[]);
 
         Ok(PreparedCertPublishV3 {
-            request,
+            request: built.request,
             cert_seq,
-            manifest_seq,
-            generation,
-            compromise_revoke,
-            spk_id,
+            manifest_seq: built.manifest_seq,
+            generation: built.generation,
+            compromise_revoke: built.compromise_revoke,
+            spk_id: built.spk_id,
             evicted_manifest_digest,
             installed_spk_evicted: None,
             installed_new_generation: false,
         })
     }
 
-    /// Like [`stage_pending_cert`](Self::stage_pending_cert), but simultaneously installs a brand
-    /// new SPK generation (with `0..=64` initial OPKs) instead of re-signing the existing SPK.
-    /// Useful when rotating a certificate on an account that has not yet published prekeys or
-    /// when combining SPK rotation with certificate rotation.
-    pub fn stage_pending_cert_with_new_generation(
+    pub(crate) fn build_pending_cert_install(
         &mut self,
         audience: &str,
-        signed: SignedCertRotation,
+        signed: &SignedCertRotation,
         opk_count: usize,
         compromise_revoke: bool,
-    ) -> Result<PreparedCertPublishV3> {
+    ) -> Result<BuiltCertPublish> {
         let norm_audience = owner::audience(audience)?;
-        self.validate_candidate_cert(&signed)?;
+        self.validate_candidate_cert(signed)?;
         let compromise_revoke = compromise_revoke || self.pending_compromise();
         let recovering = self.state.relay_cert_seq != 0
             && (self.state.relay_cert_seq != self.active_cert_seq()
@@ -566,18 +597,20 @@ impl<H> Client<H> {
             .cert
             .check_freshness_live(timestamp, MAX_CLOCK_SKEW)?;
 
-        let prev_manifest_seq = self.state.manifest_seq;
-        let prev_prekey_generation = self.state.prekey_generation;
-        let manifest_seq = prev_manifest_seq
+        let manifest_seq = self
+            .state
+            .manifest_seq
             .checked_add(1)
             .filter(|&s| s <= MAX_SAFE_INTEGER)
-            .ok_or(ErrorKind::Protocol)?;
+            .ok_or(ErrorKind::CounterExhausted)?;
 
-        let next_gen = prev_prekey_generation
+        let next_gen = self
+            .state
+            .prekey_generation
             .max(self.state.prekeys.current_generation().unwrap_or(0))
             .checked_add(1)
             .filter(|&g| g <= MAX_SAFE_INTEGER)
-            .ok_or(ErrorKind::Protocol)?;
+            .ok_or(ErrorKind::CounterExhausted)?;
 
         let (published, evicted) = self.state.prekeys.generate_pending_with_generation(
             &self.account_id,
@@ -616,7 +649,10 @@ impl<H> Client<H> {
                 manifest,
                 SpkUpdate::Install(SpkInstallV3::from(&published)),
                 compromise_revoke,
-                &notify_key, new_operation_id()?, self.state.owner_base())?;
+                &notify_key,
+                generate_operation_id()?,
+                self.state.owner_base(),
+            )?;
             Ok((manifest_digest, notify_key, request))
         })();
 
@@ -627,30 +663,59 @@ impl<H> Client<H> {
                 return Err(err);
             }
         };
+        Ok(BuiltCertPublish {
+            manifest_seq,
+            generation,
+            spk_id,
+            manifest_digest,
+            compromise_revoke,
+            evicted,
+            request,
+        })
+    }
+
+    /// Like [`stage_pending_cert`](Self::stage_pending_cert), but simultaneously installs a brand
+    /// new SPK generation (with `0..=64` initial OPKs) instead of re-signing the existing SPK.
+    /// Useful when rotating a certificate on an account that has not yet published prekeys or
+    /// when combining SPK rotation with certificate rotation.
+    pub fn stage_pending_cert_with_new_generation(
+        &mut self,
+        audience: &str,
+        signed: SignedCertRotation,
+        opk_count: usize,
+        compromise_revoke: bool,
+    ) -> Result<PreparedCertPublishV3> {
+        let built =
+            self.build_pending_cert_install(audience, &signed, opk_count, compromise_revoke)?;
 
         let cert_seq = signed.cert.cert_seq();
-        self.stage_mutation(OwnerMutation::Rotate {
-            mode: if compromise_revoke {
+        if let Err(err) = self.stage_mutation(OwnerMutation::Rotate {
+            mode: if built.compromise_revoke {
                 RotationMode::CompromiseRevoke
             } else {
                 RotationMode::Graceful
             },
             candidate: Box::new(signed),
-            update: Box::new(request.clone()),
-        })?;
+            update: Box::new(built.request.clone()),
+        }) {
+            self.state
+                .prekeys
+                .rollback_generation(&built.spk_id, built.evicted);
+            return Err(err);
+        }
         let evicted_manifest_digest =
             self.state
-                .stage_manifest_digest(manifest_digest, spk_id, &[]);
+                .stage_manifest_digest(built.manifest_digest, built.spk_id, &[]);
 
         Ok(PreparedCertPublishV3 {
-            request,
+            request: built.request,
             cert_seq,
-            manifest_seq,
-            generation,
-            compromise_revoke,
-            spk_id,
+            manifest_seq: built.manifest_seq,
+            generation: built.generation,
+            compromise_revoke: built.compromise_revoke,
+            spk_id: built.spk_id,
             evicted_manifest_digest,
-            installed_spk_evicted: evicted,
+            installed_spk_evicted: built.evicted,
             installed_new_generation: true,
         })
     }
@@ -857,7 +922,7 @@ impl<H> Client<H> {
                 .manifest_seq
                 .checked_add(1)
                 .filter(|n| *n <= MAX_SAFE_INTEGER)
-                .ok_or(ErrorKind::LimitExceeded)?,
+                .ok_or(ErrorKind::CounterExhausted)?,
             generation: spk.generation,
             spk_id: Bytes::copy_from_slice(&spk.spk_id),
             issued_at: timestamp,
@@ -882,7 +947,7 @@ impl<H> Client<H> {
             SpkUpdate::Resign(update),
             false,
             &*generate_notify_key()?,
-            new_operation_id()?,
+            generate_operation_id()?,
             self.state.owner_base(),
         )?;
         self.stage_mutation(OwnerMutation::PublishSpk(Box::new(request)))?;
@@ -971,14 +1036,14 @@ impl<H> Client<H> {
         let manifest_seq = prev_manifest_seq
             .checked_add(1)
             .filter(|&s| s <= MAX_SAFE_INTEGER)
-            .ok_or(ErrorKind::Protocol)?;
+            .ok_or(ErrorKind::CounterExhausted)?;
 
         self.state.prekeys.prune_to_kept(preserve_spk_ids);
         let next_gen = prev_prekey_generation
             .max(self.state.prekeys.current_generation().unwrap_or(0))
             .checked_add(1)
             .filter(|&g| g <= MAX_SAFE_INTEGER)
-            .ok_or(ErrorKind::Protocol)?;
+            .ok_or(ErrorKind::CounterExhausted)?;
 
         let (published, evicted) = self.state.prekeys.generate_pending_with_generation(
             &self.account_id,
@@ -1013,7 +1078,10 @@ impl<H> Client<H> {
                 manifest,
                 SpkUpdate::Install(SpkInstallV3::from(&published)),
                 false,
-                &notify_key, new_operation_id()?, self.state.owner_base())?;
+                &notify_key,
+                generate_operation_id()?,
+                self.state.owner_base(),
+            )?;
             Ok((manifest_digest, notify_key, request))
         })();
 
@@ -1108,7 +1176,7 @@ impl<H> Client<H> {
         if self.state.prekey_generation == 0 || self.state.prekeys.generation_count() == 0 {
             return Err(ErrorKind::Protocol.into());
         }
-        let operation_id = new_operation_id()?;
+        let operation_id = generate_operation_id()?;
         let prev_last_timestamp = self.state.last_timestamp;
         let timestamp = self.next_timestamp()?;
         let batch = match self.state.prekeys.add_opk_batch(

@@ -15,6 +15,9 @@ use protocol::{
 };
 use zeroize::Zeroizing;
 
+/// Relay mutation receipt retention window (matches `storage::owner::MAX_MUTATION_RECEIPTS`).
+const RELAY_MUTATION_RECEIPT_WINDOW: u64 = 128;
+
 /// The revocation policy selected when the candidate certificate was prepared.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -306,13 +309,15 @@ impl<H> Client<H> {
             self.pending_mutation().map(|p| p.operation_id),
         )?)
     }
-    /// Apply a matching receipt once. Late ACKs for other operations have no effect.
-    pub fn apply_mutation_receipt(&mut self, r: &MutationReceipt) -> Result<bool> {
+    /// Validate a matching receipt against the staged pending mutation without mutating `self`.
+    /// Returns `Ok(None)` if no pending mutation matches `r.operation_id`, or
+    /// `Ok(Some(ValidatedReceipt))` when `r` is a valid receipt for the staged mutation.
+    fn validate_matching_receipt(&self, r: &MutationReceipt) -> Result<Option<ValidatedReceipt>> {
         let Some(p) = self.pending_mutation() else {
-            return Ok(false);
+            return Ok(None);
         };
         if r.operation_id.as_ref() != p.operation_id {
-            return Ok(false);
+            return Ok(None);
         }
         let invalid = ErrorKind::InvalidResponse;
         if r.effect_digest.as_ref() != p.effect_digest
@@ -320,6 +325,12 @@ impl<H> Client<H> {
             || r.manifest_digest.len() != 64
             || r.notify_key_gen == 0
             || r.notify_key_gen > MAX_SAFE_INTEGER
+            || r.notify_key_gen < self.state.notify_key_gen
+            || r.cert_seq == 0
+            || r.cert_seq > MAX_SAFE_INTEGER
+            || r.manifest_seq == 0
+            || r.manifest_seq > MAX_SAFE_INTEGER
+            || r.manifest_seq < self.state.manifest_seq
             || r.max_batch_id > MAX_SAFE_INTEGER
             || r.max_batch_id < p.base.max_batch_id.unwrap_or(0)
             || r.revoked_before_seq > r.cert_seq
@@ -328,6 +339,7 @@ impl<H> Client<H> {
         }
         let manifest_digest = protocol::fixed(&r.manifest_digest)?;
         let mut published = None;
+        let resulting_cert_seq;
         match &p.operation {
             OwnerMutation::PublishSpk(req) | OwnerMutation::Rotate { update: req, .. } => {
                 let m = req.manifest.as_ref().ok_or(invalid)?;
@@ -342,6 +354,38 @@ impl<H> Client<H> {
                 if r.cert_digest.as_ref() != cert.cert_digest() {
                     return Err(invalid.into());
                 }
+                match req.spk_update.as_ref() {
+                    Some(protocol::handshake_v3::SpkUpdate::Install(install)) => {
+                        if let Some(batch) = install.initial_opk_batch.as_ref() {
+                            let descriptor = r.batch.as_ref().ok_or(invalid)?;
+                            if r.max_batch_id != batch.batch_id
+                                || descriptor.batch_id != batch.batch_id
+                                || descriptor.generation != batch.generation
+                                || descriptor.leaf_count as usize != batch.leaves.len()
+                                || descriptor.merkle_root != batch.merkle_root
+                            {
+                                return Err(invalid.into());
+                            }
+                        } else if r.batch.is_some()
+                            || p.base
+                                .max_batch_id
+                                .is_some_and(|base_max| r.max_batch_id != base_max)
+                        {
+                            return Err(invalid.into());
+                        }
+                    }
+                    Some(protocol::handshake_v3::SpkUpdate::Resign(_)) => {
+                        if r.batch.is_some()
+                            || p.base
+                                .max_batch_id
+                                .is_some_and(|base_max| r.max_batch_id != base_max)
+                        {
+                            return Err(invalid.into());
+                        }
+                    }
+                    None => return Err(invalid.into()),
+                }
+                resulting_cert_seq = cert.cert_seq();
                 published = Some((
                     m.generation,
                     protocol::fixed(&m.spk_id)?,
@@ -362,8 +406,21 @@ impl<H> Client<H> {
                 {
                     return Err(invalid.into());
                 }
+                resulting_cert_seq = self.active_cert_seq();
             }
         }
+        Ok(Some(ValidatedReceipt {
+            resulting_cert_seq,
+            manifest_digest,
+            published,
+        }))
+    }
+
+    fn apply_validated_receipt(
+        &mut self,
+        r: &MutationReceipt,
+        validated: ValidatedReceipt,
+    ) -> Result<bool> {
         if let Some(OwnerMutation::Rotate { candidate, .. }) =
             self.state.pending_mutation.as_ref().map(|p| &p.operation)
         {
@@ -383,9 +440,9 @@ impl<H> Client<H> {
             self.state.active_op_key = key;
             self.state.active_cert = cert;
         }
-        if let Some((generation, spk, key)) = published {
+        if let Some((generation, spk, key)) = validated.published {
             self.state
-                .record_confirmed_manifest_digest(manifest_digest, spk);
+                .record_confirmed_manifest_digest(validated.manifest_digest, spk);
             self.state.prekey_generation = generation;
             self.state.notify_key = key;
         }
@@ -394,6 +451,14 @@ impl<H> Client<H> {
         self.state.relay_cert_seq = r.cert_seq;
         self.state.max_batch_id = Some(r.max_batch_id);
         Ok(true)
+    }
+
+    /// Apply a matching receipt once. Late ACKs for other operations have no effect.
+    pub fn apply_mutation_receipt(&mut self, r: &MutationReceipt) -> Result<bool> {
+        let Some(validated) = self.validate_matching_receipt(r)? else {
+            return Ok(false);
+        };
+        self.apply_validated_receipt(r, validated)
     }
     /// Consume a single authenticated owner snapshot. An inventory or credential mismatch stages
     /// an empty fresh-generation install for durable transmission before reconnecting.
@@ -436,8 +501,25 @@ impl<H> Client<H> {
             });
         }
         let old_seq = self.active_cert_seq();
-        if view.cert_seq < old_seq
+        if view.cert_seq == 0
+            || view.cert_seq > MAX_SAFE_INTEGER
+            || view.notify_key_commitment.len() != 64
+            || view.notify_key_gen == 0
+            || view.notify_key_gen > MAX_SAFE_INTEGER
+            || view.batches.len() > 16
+            || view.revoked_before_seq > view.cert_seq
+            || view.generation == 0
+            || view.generation > MAX_SAFE_INTEGER
+            || view.manifest_seq == 0
+            || view.manifest_seq > MAX_SAFE_INTEGER
+            || view.max_batch_id > MAX_SAFE_INTEGER
+        {
+            return Err(ErrorKind::InvalidResponse.into());
+        }
+        if view.cert_seq < old_seq.max(self.state.relay_cert_seq)
             || view.manifest_seq < self.state.manifest_seq
+            || view.generation < self.state.prekey_generation
+            || view.notify_key_gen < self.state.notify_key_gen
             || self
                 .state
                 .max_batch_id
@@ -454,36 +536,118 @@ impl<H> Client<H> {
         };
         if view.cert_body_digest.as_ref() != expected.cert_body_digest()
             || view.cert_digest.as_ref() != expected.cert_digest()
-            || view.notify_key_commitment.len() != 64
-            || view.notify_key_gen == 0
-            || view.notify_key_gen > MAX_SAFE_INTEGER
-            || view.batches.len() > 16
-            || view.revoked_before_seq > view.cert_seq
-            || view.generation == 0
-            || view.manifest_seq == 0
         {
             return Err(ErrorKind::InvalidResponse.into());
         }
+        // Validate every live batch descriptor and reject duplicate batch IDs or invalid masks
+        // before mutating any state.
+        let mut seen_batch_ids = [0u64; 16];
+        for (i, live) in view.batches.iter().enumerate() {
+            let desc = live.descriptor.as_ref().ok_or(ErrorKind::InvalidResponse)?;
+            if desc.generation != view.generation
+                || desc.batch_id == 0
+                || desc.batch_id > view.max_batch_id
+                || desc.leaf_count == 0
+                || desc.leaf_count > 64
+                || desc.merkle_root.len() != 64
+                || (desc.leaf_count < 64 && (live.remaining_leaves >> desc.leaf_count) != 0)
+                || seen_batch_ids[..i].contains(&desc.batch_id)
+            {
+                return Err(ErrorKind::InvalidResponse.into());
+            }
+            seen_batch_ids[i] = desc.batch_id;
+        }
         let digest = protocol::fixed(&view.manifest_digest)?;
         let spk = protocol::fixed(&view.spk_id)?;
-        let landed = if let Some(r) = &view.receipt {
-            self.apply_mutation_receipt(r)?
+        // Pre-validate any attached receipt AND full consistency against `view` strictly
+        // BEFORE mutating `self.state` or `self.state.prekeys`.
+        let validated_receipt = if let Some(r) = &view.receipt {
+            let validated = self.validate_matching_receipt(r)?;
+            let resulting_seq = validated.as_ref().map_or(old_seq, |v| v.resulting_cert_seq);
+            if resulting_seq != view.cert_seq {
+                return Err(ErrorKind::InvalidResponse.into());
+            }
+            if let Some(v) = &validated {
+                if r.manifest_seq > view.manifest_seq
+                    || r.max_batch_id > view.max_batch_id
+                    || r.notify_key_gen > view.notify_key_gen
+                    || (r.cert_seq == view.cert_seq && r.cert_digest != view.cert_digest)
+                    || (r.manifest_seq == view.manifest_seq && v.manifest_digest != digest)
+                {
+                    return Err(ErrorKind::InvalidResponse.into());
+                }
+                if let Some((r_gen, r_spk, _)) = &v.published
+                    && (*r_gen > view.generation
+                        || (r.manifest_seq == view.manifest_seq
+                            && (*r_gen != view.generation || *r_spk != spk)))
+                {
+                    return Err(ErrorKind::InvalidResponse.into());
+                }
+            }
+            validated
+        } else {
+            if old_seq != view.cert_seq {
+                return Err(ErrorKind::InvalidResponse.into());
+            }
+            None
+        };
+        let receipt_matches = validated_receipt.is_some();
+        // Check clock availability upfront if we may need to stage a repair or restage a displaced
+        // mutation, and detect an expired unlanded pending publish whose manifest is no longer
+        // publishable even at the same base so it cannot wedge renewals indefinitely.
+        let now_for_expiry = self.current_timestamp().ok();
+        let floor = view.base();
+        let will_displace = !receipt_matches
+            && self.pending_mutation().is_some_and(|p| {
+                p.base != floor
+                    || p.publish()
+                        .and_then(|r| r.manifest.as_ref())
+                        .is_some_and(|m| {
+                            now_for_expiry.is_some_and(|now| {
+                                m.expires_at <= now
+                                    || m.issued_at > now.saturating_add(protocol::MAX_CLOCK_SKEW)
+                            })
+                        })
+            });
+        // Check `advance_batch_id_floor` feasibility before mutating (cannot fail unless
+        // `view.max_batch_id == MAX_SAFE_INTEGER`, which `advance_batch_id_floor` rejects).
+        if view.max_batch_id == MAX_SAFE_INTEGER {
+            return Err(ErrorKind::MalformedState.into());
+        }
+
+        // Snapshot pre-mutation state when no receipt landed so any error during follow-up
+        // restaging/repair rolls back `self` completely (scalars, pending mutation, prekeys, and
+        // manifest bindings).
+        let prev_max_batch_id = self.state.max_batch_id;
+        let prev_relay_cert_seq = self.state.relay_cert_seq;
+        let prev_manifest_seq = self.state.manifest_seq;
+        let prev_prekey_generation = self.state.prekey_generation;
+        let prev_notify_key_gen = self.state.notify_key_gen;
+        let prev_live_batch_ids = self.live_batch_ids.clone();
+        let prev_manifest_bindings =
+            (!receipt_matches).then(|| self.state.manifest_bindings.clone());
+
+        let landed = if let Some(validated) = validated_receipt {
+            let applied = self.apply_validated_receipt(
+                view.receipt.as_ref().expect("checked above"),
+                validated,
+            )?;
+            // Safe to advance allocator floor immediately once the relay receipt landed, so a
+            // recovery refill below allocates above `view.max_batch_id`.
+            self.state
+                .prekeys
+                .advance_batch_id_floor(view.max_batch_id)?;
+            applied
         } else {
             false
         };
-        if self.active_cert_seq() != view.cert_seq {
-            return Err(ErrorKind::InvalidResponse.into());
-        }
-        self.state
-            .prekeys
-            .advance_batch_id_floor(view.max_batch_id)?;
-        let floor = view.base();
-        let displaced =
-            if view.receipt.is_none() && self.pending_mutation().is_some_and(|p| p.base != floor) {
-                self.state.pending_mutation.take()
-            } else {
-                None
-            };
+        let mut displaced = if will_displace {
+            self.state.pending_mutation.take()
+        } else {
+            None
+        };
+        let mut popped_latest = None;
+        let mut deferred_retract_batch: Option<(u64, u64)> = None;
         // Compare the relay inventory with keys that could have landed. A fenced
         // install can otherwise hide the live SPK behind its staged generation.
         if let Some(p) = &displaced {
@@ -497,13 +661,20 @@ impl<H> Client<H> {
                 && self
                     .current_spk_id()
                     .is_some_and(|id| id.as_slice() == m.spk_id.as_ref())
-                && self.state.prekeys.pop_unconfirmed_latest_if_not(&spk)
+                && let Some(popped) = self
+                    .state
+                    .prekeys
+                    .pop_unconfirmed_latest_if_not_with_rollback(&spk)
             {
-                self.state.rollback_manifest_digest(m.digest()?, &[]);
+                popped_latest = Some(popped);
+                if let Ok(d) = m.digest() {
+                    self.state.rollback_manifest_digest(d, &[]);
+                }
             }
             if let OwnerMutation::Refill(r) = &p.operation
                 && let Some(batch) = &r.batch
-                && !view
+            {
+                let batch_present_matching = view
                     .batches
                     .iter()
                     .filter_map(|b| b.descriptor.as_ref())
@@ -511,27 +682,51 @@ impl<H> Client<H> {
                         d.generation == batch.generation
                             && d.batch_id == batch.batch_id
                             && d.merkle_root == batch.merkle_root
-                    })
-            {
-                self.state
-                    .prekeys
-                    .retract_opk_batch(batch.generation, batch.batch_id);
+                    });
+                let batch_conflicted = view
+                    .batches
+                    .iter()
+                    .filter_map(|b| b.descriptor.as_ref())
+                    .any(|d| {
+                        d.generation == batch.generation
+                            && d.batch_id == batch.batch_id
+                            && d.merkle_root != batch.merkle_root
+                    });
+                let batch_never_reached = view.max_batch_id < batch.batch_id;
+                let mutations_since_base = view
+                    .manifest_seq
+                    .saturating_sub(p.base.manifest_seq)
+                    .saturating_add(
+                        view.max_batch_id
+                            .saturating_sub(p.base.max_batch_id.unwrap_or(0)),
+                    );
+                let receipt_window_intact = mutations_since_base < RELAY_MUTATION_RECEIPT_WINDOW;
+                // Only retract locally generated private OPK leaves when non-commitment is
+                // authoritatively proven (conflicting Merkle root at the same batch_id, relay
+                // never reached batch_id, or fewer than 128 mutations occurred so a committed
+                // receipt could not have been evicted). Retain ambiguous batches for delayed
+                // inbound handshakes. Deferred until follow-up staging succeeds so error rollback
+                // never drops private keys still referenced by a restored pending mutation.
+                if !batch_present_matching
+                    && (batch_conflicted || batch_never_reached || receipt_window_intact)
+                {
+                    deferred_retract_batch = Some((batch.generation, batch.batch_id));
+                }
             }
         }
+        // Collect local batch inventory once instead of recomputing per relay batch.
+        let local_batches: Vec<_> = self.state.prekeys.current_batch_inventory().collect();
         let covered = self.state.prekeys.current_generation() == Some(view.generation)
             && self.current_spk_id() == Some(spk)
             && view.batches.iter().all(|b| {
                 b.descriptor.as_ref().is_some_and(|d| {
-                    self.state
-                        .prekeys
-                        .current_batch_inventory()
-                        .any(|(local, mask)| {
-                            local.generation == d.generation
-                                && local.batch_id == d.batch_id
-                                && local.leaf_count == d.leaf_count
-                                && local.merkle_root.as_slice() == d.merkle_root.as_ref()
-                                && mask & b.remaining_leaves == b.remaining_leaves
-                        })
+                    local_batches.iter().any(|(local, mask)| {
+                        local.generation == d.generation
+                            && local.batch_id == d.batch_id
+                            && local.leaf_count == d.leaf_count
+                            && local.merkle_root.as_slice() == d.merkle_root.as_ref()
+                            && mask & b.remaining_leaves == b.remaining_leaves
+                    })
                 })
             });
         self.live_batch_ids = Some((
@@ -551,42 +746,142 @@ impl<H> Client<H> {
         }
         let matches_key = notify_key_commitment(self.state.notify_key.as_slice()).as_slice()
             == view.notify_key_commitment.as_ref();
-        if let Some(previous) = displaced
-            && let OwnerMutation::Rotate {
-                candidate, mode, ..
-            } = &previous.operation
-        {
-            let revoke = *mode == RotationMode::CompromiseRevoke;
-            let signed = SignedCertRotation {
-                cert: candidate.cert.clone(),
-                op_key: pq_identity::OpSecretKey::from_seed(&candidate.op_key.to_seed()),
-            };
-            let restaged = if covered {
-                self.stage_pending_cert(relay_audience, signed, revoke)
-            } else {
-                self.stage_pending_cert_with_new_generation(relay_audience, signed, 0, revoke)
-            };
-            if let Err(error) = restaged {
-                self.state.pending_mutation = Some(previous);
-                if error.kind() == ErrorKind::CertExpired {
-                    self.state.max_batch_id = None;
-                    return Ok(crate::ReconcileOutcome::RotationRequired {
-                        server_cert_seq: view.cert_seq,
-                        next_cert_seq: self.next_cert_seq_for_server(view.cert_seq)?,
-                        needs_new_spk_generation: true,
-                    });
+
+        macro_rules! rollback_unlanded {
+            () => {
+                if !landed {
+                    if let Some(prev) = displaced.take() {
+                        self.state.pending_mutation = Some(prev);
+                    }
+                    if let Some(popped) = popped_latest.take() {
+                        self.state.prekeys.restore_unconfirmed_latest(popped);
+                    }
+                    if let Some(bindings) = prev_manifest_bindings {
+                        self.state.manifest_bindings = bindings;
+                    }
+                    self.state.max_batch_id = prev_max_batch_id;
+                    self.state.relay_cert_seq = prev_relay_cert_seq;
+                    self.state.manifest_seq = prev_manifest_seq;
+                    self.state.prekey_generation = prev_prekey_generation;
+                    self.state.notify_key_gen = prev_notify_key_gen;
+                    self.live_batch_ids = prev_live_batch_ids;
                 }
-                return Err(error);
+            };
+        }
+
+        if displaced
+            .as_ref()
+            .is_some_and(|p| matches!(p.operation, OwnerMutation::Rotate { .. }))
+        {
+            // Restage while borrowing `candidate` (no 50 KiB cert clone or OpSecretKey rebuild)
+            // and transfer ownership only after the new publish request and digest succeed.
+            let built = match &displaced.as_ref().expect("checked above").operation {
+                OwnerMutation::Rotate {
+                    candidate, mode, ..
+                } => {
+                    let revoke = *mode == RotationMode::CompromiseRevoke;
+                    if covered {
+                        self.build_pending_cert_resign(relay_audience, candidate, revoke)
+                    } else {
+                        self.build_pending_cert_install(relay_audience, candidate, 0, revoke)
+                    }
+                }
+                _ => unreachable!(),
+            };
+            match built {
+                Ok(built) => {
+                    let prepared_meta = (|| -> Result<([u8; 16], OwnerBase, [u8; 64])> {
+                        Ok((
+                            protocol::fixed(&built.request.operation_id)?,
+                            built
+                                .request
+                                .expected_base
+                                .ok_or(ErrorKind::MalformedState)?,
+                            built.request.effect_digest()?,
+                        ))
+                    })();
+                    let (operation_id, base, effect_digest) = match prepared_meta {
+                        Ok(meta) => meta,
+                        Err(error) => {
+                            self.state
+                                .prekeys
+                                .rollback_generation(&built.spk_id, built.evicted);
+                            rollback_unlanded!();
+                            return Err(error);
+                        }
+                    };
+                    let OwnerMutation::Rotate {
+                        candidate, mode, ..
+                    } = displaced.take().expect("checked above").operation
+                    else {
+                        unreachable!()
+                    };
+                    self.state.pending_mutation = Some(PendingMutation {
+                        operation_id,
+                        base,
+                        effect_digest,
+                        operation: OwnerMutation::Rotate {
+                            mode,
+                            candidate,
+                            update: Box::new(built.request),
+                        },
+                    });
+                    self.state
+                        .stage_manifest_digest(built.manifest_digest, built.spk_id, &[]);
+                }
+                Err(error) => {
+                    if error.kind() == ErrorKind::CertExpired {
+                        // Restore the displaced candidate BEFORE computing `next_cert_seq_for_server`
+                        // so `highest_local_cert_seq()` accounts for the expired candidate's seq.
+                        self.state.pending_mutation = displaced.take();
+                        let next_cert_seq = match self.next_cert_seq_for_server(view.cert_seq) {
+                            Ok(seq) => seq,
+                            Err(seq_err) => {
+                                displaced = self.state.pending_mutation.take();
+                                rollback_unlanded!();
+                                return Err(seq_err);
+                            }
+                        };
+                        self.state
+                            .prekeys
+                            .advance_batch_id_floor(view.max_batch_id)?;
+                        self.state.max_batch_id = None;
+                        return Ok(crate::ReconcileOutcome::RotationRequired {
+                            server_cert_seq: view.cert_seq,
+                            next_cert_seq,
+                            needs_new_spk_generation: true,
+                        });
+                    }
+                    rollback_unlanded!();
+                    return Err(error);
+                }
             }
         }
         if self.state.pending_mutation.is_none() {
-            if !covered {
-                self.prepare_publish_v3(relay_audience, 0)?;
+            let followup = if !covered {
+                self.prepare_publish_v3(relay_audience, 0).map(|_| ())
             } else if !matches_key {
-                self.stage_notify_repair(relay_audience)?;
+                self.stage_notify_repair(relay_audience).map(|_| ())
             } else if recovery_install && landed && view.batches.is_empty() {
-                self.prepare_refill_v3(relay_audience, refill_size)?;
+                self.prepare_refill_v3(relay_audience, refill_size)
+                    .map(|_| ())
+            } else {
+                Ok(())
+            };
+            if let Err(error) = followup {
+                rollback_unlanded!();
+                return Err(error);
             }
+        }
+        // Commit deferred non-landed prekey cleanup and allocator floor advancement strictly AFTER
+        // all fallible follow-up staging has succeeded.
+        if !landed {
+            if let Some((generation, batch_id)) = deferred_retract_batch {
+                self.state.prekeys.retract_opk_batch(generation, batch_id);
+            }
+            self.state
+                .prekeys
+                .advance_batch_id_floor(view.max_batch_id)?;
         }
         if old_seq < self.active_cert_seq() {
             return Ok(crate::ReconcileOutcome::PendingCertPromoted {
@@ -604,6 +899,17 @@ impl<H> Client<H> {
         })
     }
 }
+
+struct ValidatedReceipt {
+    resulting_cert_seq: u64,
+    manifest_digest: [u8; 64],
+    published: Option<(u64, [u8; 64], Zeroizing<[u8; 32]>)>,
+}
+
+#[cfg(test)]
+const _: () = {
+    assert!(RELAY_MUTATION_RECEIPT_WINDOW as usize == storage::owner::MAX_MUTATION_RECEIPTS);
+};
 
 #[cfg(feature = "prost")]
 impl From<&PendingMutation> for crate::proto::PendingMutation {

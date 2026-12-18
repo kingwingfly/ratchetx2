@@ -348,3 +348,254 @@ async fn debug_redacts_all_secret_material_and_plaintexts() {
         assert!(!pb_s_dbg.contains("send_write_token"));
     }
 }
+
+#[cfg(all(feature = "prost", feature = "serde"))]
+#[tokio::test]
+async fn persistence_parity_duplicate_replacement_sequence_and_grant_lifecycle() {
+    use prost::Message as _;
+    use protocol::content::Hello;
+    use session::{PendingGrant, Sealed, proto};
+
+    let env = TestEnv::new();
+    let mut alice = env.published_client(alice_root(), 2).await;
+    let mut bob = env.published_client(bob_root(), 2).await;
+
+    // 1. Protobuf vs serde parity: missing prekeys rejected, legacy relay_cert_seq == 0
+    //    normalized identically, and max_batch_id >= prekeys.next_batch_id() rejected.
+    let mut no_prekeys = proto::ClientState::from(alice.state());
+    no_prekeys.prekeys = None;
+    assert_eq!(
+        session::ClientState::try_from(&no_prekeys)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MalformedState
+    );
+
+    let mut legacy_pb = proto::ClientState::from(alice.state());
+    legacy_pb.relay_cert_seq = 0;
+    let from_pb = session::ClientState::try_from(&legacy_pb).expect("legacy prost restore");
+
+    let mut legacy_json: serde_json::Value = serde_json::to_value(alice.state()).unwrap();
+    legacy_json["relay_cert_seq"] = serde_json::json!(0);
+    let from_json: session::ClientState =
+        serde_json::from_value(legacy_json.clone()).expect("legacy json restore");
+
+    let mut missing_field_json = legacy_json;
+    missing_field_json
+        .as_object_mut()
+        .unwrap()
+        .remove("relay_cert_seq");
+    let from_missing_json: session::ClientState =
+        serde_json::from_value(missing_field_json).expect("legacy json missing relay_cert_seq");
+
+    let expected_seq = alice.active_cert_seq();
+    assert!(expected_seq > 0);
+    assert_eq!(
+        proto::ClientState::from(&from_pb).relay_cert_seq,
+        expected_seq
+    );
+    assert_eq!(
+        proto::ClientState::from(&from_json).relay_cert_seq,
+        expected_seq
+    );
+    assert_eq!(
+        proto::ClientState::from(&from_missing_json).relay_cert_seq,
+        expected_seq
+    );
+
+    let mut bad_wm_pb = proto::ClientState::from(alice.state());
+    bad_wm_pb.max_batch_id = Some(999);
+    assert_eq!(
+        session::ClientState::try_from(&bad_wm_pb)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MalformedState
+    );
+    let mut bad_wm_json: serde_json::Value = serde_json::to_value(alice.state()).unwrap();
+    bad_wm_json["max_batch_id"] = serde_json::json!(999);
+    assert!(serde_json::from_value::<session::ClientState>(bad_wm_json).is_err());
+
+    // 2. Unconfirmed initiator with empty initial_message rejected in BOTH prost and serde,
+    //    and `Sealed::try_push_v3_request` / `Sealed::from_persisted_parts` reject corrupt carried initials.
+    let (mut alice_sess, mut bob_sess, _) =
+        env.establish_session(&mut alice, &mut bob, b"hi").await;
+    let mut empty_init_pb = proto::SessionState::from(alice_sess.state());
+    assert!(!empty_init_pb.known_by_peer);
+    empty_init_pb.initial_message.clear();
+    assert_eq!(
+        session::SessionState::try_from(&empty_init_pb)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MalformedState
+    );
+    let mut empty_init_json: serde_json::Value = serde_json::to_value(alice_sess.state()).unwrap();
+    empty_init_json["active"]["initial_message"] = serde_json::json!([]);
+    assert!(serde_json::from_value::<session::SessionState>(empty_init_json).is_err());
+
+    let sealed_ok = alice_sess.encrypt(b"hello-world").unwrap();
+    assert!(sealed_ok.try_push_v3_request(&bob.account_id()).is_ok());
+    let mut corrupt_sealed = sealed_ok.clone();
+    corrupt_sealed.initial_message = Some(bytes::Bytes::from_static(b"not-valid-initial"));
+    assert_eq!(
+        corrupt_sealed
+            .try_push_v3_request(&bob.account_id())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MalformedState
+    );
+    assert_eq!(
+        Sealed::from_persisted_parts(
+            corrupt_sealed.message.clone(),
+            corrupt_sealed.write_token.clone(),
+            corrupt_sealed.initial_message.clone(),
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::MalformedState
+    );
+
+    // 3. Duplicate active session replacement is a no-op that preserves ratchet progress,
+    //    and reactivating an archived session returns StaleSession.
+    let stale_copy = Session::restore(
+        env.mailbox.clone(),
+        session::SessionState::try_from(&proto::SessionState::from(alice_sess.state())).unwrap(),
+    );
+    // Advance Alice's ratchet by receiving a reply from Bob.
+    let dec_a = env
+        .send_and_receive(&mut bob_sess, &mut alice, &mut alice_sess, b"bob-reply")
+        .await;
+    assert_eq!(dec_a.content, b"bob-reply");
+    assert!(alice_sess.is_known_by_peer());
+
+    let stale_copy_for_keep = Session::restore(
+        env.mailbox.clone(),
+        session::SessionState::try_from(&proto::SessionState::from(stale_copy.state())).unwrap(),
+    );
+    // Re-merging `stale_copy` of the SAME active session MUST NOT rewind `known_by_peer` or archive a duplicate!
+    assert!(!alice_sess.accept_replacement(stale_copy).unwrap());
+    assert!(alice_sess.is_known_by_peer());
+    assert_eq!(alice_sess.earlier_inbound_token_hashes().count(), 0);
+    // And `newer.keep(older_copy)` of the SAME active session MUST fail with StaleSession without
+    // replacing `alice_sess`'s progressed ratchet!
+    assert_eq!(
+        alice_sess.keep(stale_copy_for_keep).unwrap_err().kind(),
+        ErrorKind::StaleSession
+    );
+    assert!(alice_sess.is_known_by_peer());
+    assert_eq!(alice_sess.earlier_inbound_token_hashes().count(), 0);
+
+    // After retiring `alice_sess` (archiving it), passing a copy of that archived session returns StaleSession.
+    let archived_copy = Session::restore(
+        env.mailbox.clone(),
+        session::SessionState::try_from(&proto::SessionState::from(alice_sess.state())).unwrap(),
+    );
+    let active_hash = alice_sess.active_inbound_token_hash().unwrap();
+    alice_sess
+        .queue_pending_grant(PendingGrant {
+            token_hash: active_hash,
+            grant_version: 1,
+            pin_active: true,
+        })
+        .unwrap();
+    alice_sess.retire();
+    // `retire()` demotes `pin_active = false` on the archived session's pending grant!
+    assert_eq!(alice_sess.pending_register_grants().len(), 1);
+    assert!(!alice_sess.pending_register_grants()[0].pin_active);
+    assert_eq!(
+        alice_sess
+            .accept_replacement(archived_copy)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StaleSession
+    );
+
+    // 4. `discard_active()` drops pending grants targeting the discarded unarchived session.
+    let mut fresh_sess = alice
+        .initiate_v3(AUDIENCE, &bob.root_pk(), b"fresh", env.mailbox.clone())
+        .await
+        .unwrap();
+    let fresh_hash = fresh_sess.active_inbound_token_hash().unwrap();
+    fresh_sess
+        .queue_pending_grant(PendingGrant {
+            token_hash: fresh_hash,
+            grant_version: 2,
+            pin_active: true,
+        })
+        .unwrap();
+    fresh_sess.discard_active();
+    assert!(fresh_sess.pending_register_grants().is_empty());
+    // Drain the unused `fresh` initial from Bob's inbox before section 5.
+    let drain = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+    let drain_ids: Vec<u64> = drain.messages.iter().map(|m| m.id).collect();
+    if !drain_ids.is_empty() {
+        bob.ack_initial_messages_v3(AUDIENCE, drain_ids)
+            .await
+            .unwrap();
+    }
+
+    // 5. `try_allocate_session_seq` fails with `CounterExhausted` at `MAX_SAFE_INTEGER`,
+    //    and responder `check_peer_hello` accepts its own initial Hello only once.
+    let mut seq_pb = proto::SessionState::from(bob_sess.state());
+    seq_pb.next_session_seq = protocol::MAX_SAFE_INTEGER;
+    let mut max_seq_sess = Session::restore(
+        env.mailbox.clone(),
+        session::SessionState::try_from(&seq_pb).unwrap(),
+    );
+    assert_eq!(
+        max_seq_sess.try_allocate_session_seq().unwrap_err().kind(),
+        ErrorKind::CounterExhausted
+    );
+    assert_eq!(
+        max_seq_sess.try_make_hello("Bob").unwrap_err().kind(),
+        ErrorKind::CounterExhausted
+    );
+
+    let hello_seq_1 = Hello {
+        name: "Alice".into(),
+        pq_capable: true,
+        max_version: protocol::PROTOCOL_VERSION,
+        session_seq: 1,
+        offered_suites: vec![protocol::PROTOCOL_VERSION],
+        pq_ratchet_capable: true,
+    };
+    let hello_bytes = protocol::content::Content {
+        kind: Some(protocol::content::Kind::Hello(hello_seq_1.clone())),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let (mut alice_h, mut bob_h, _) = env
+        .establish_session(&mut alice, &mut bob, &hello_bytes)
+        .await;
+    // First check accepts the responder's own initial Hello; second check with equal seq rejects!
+    assert!(bob_h.check_peer_hello(&hello_seq_1));
+    assert!(!bob_h.check_peer_hello(&hello_seq_1));
+    assert_eq!(bob_h.active_peer_session_seq(), 1);
+
+    // Checking a fresh replacement responder session's Hello BEFORE `accept_replacement()` must
+    // preserve `active_peer_session_seq()` so replacement still succeeds (not `StaleSession`),
+    // and must NOT allow the same Hello to be accepted a second time after the merge.
+    let hello_seq_2 = Hello {
+        name: "Alice".into(),
+        pq_capable: true,
+        max_version: protocol::PROTOCOL_VERSION,
+        session_seq: 2,
+        offered_suites: vec![protocol::PROTOCOL_VERSION],
+        pq_ratchet_capable: true,
+    };
+    let hello2_bytes = protocol::content::Content {
+        kind: Some(protocol::content::Kind::Hello(hello_seq_2.clone())),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let (_alice_h2, mut bob_h2, _) = env
+        .establish_session(&mut alice, &mut bob, &hello2_bytes)
+        .await;
+    assert!(bob_h2.check_peer_hello(&hello_seq_2));
+    assert!(!bob_h2.check_peer_hello(&hello_seq_2));
+    assert_eq!(bob_h2.active_peer_session_seq(), 2);
+    assert!(bob_h.accept_replacement(bob_h2).unwrap());
+    assert_eq!(bob_h.peer_session_seq(), 2);
+    assert_eq!(bob_h.active_peer_session_seq(), 2);
+    assert!(!bob_h.check_peer_hello(&hello_seq_2));
+    let _ = &mut alice_h;
+}

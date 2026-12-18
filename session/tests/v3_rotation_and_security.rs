@@ -1577,3 +1577,228 @@ async fn idle_refill_stale_version_repairs_and_refills_at_the_authoritative_wate
     assert_eq!(receipt.batch.unwrap().generation, 2);
     assert!(older.pending_mutation().is_none());
 }
+
+#[cfg(feature = "prost")]
+#[tokio::test]
+async fn expired_pending_publish_rebuilds_snapshot_validation_is_atomic_and_ambiguous_refill_retained()
+ {
+    let env = TestEnv::new();
+    let mut owner = env.published_client(alice_root(), 1).await;
+
+    // 1. Expired pending CompromiseRevoke rotation at the SAME base is automatically rebuilt
+    //    under a fresh manifest and operation ID while preserving CompromiseRevoke intent.
+    let candidate = owner
+        .prepare_cert_rotation(None)
+        .unwrap()
+        .sign_with_root(alice_root())
+        .unwrap();
+    let candidate_digest = candidate.cert().cert_digest();
+    let staged = owner.stage_pending_cert(AUDIENCE, candidate, true).unwrap();
+    let old_op_id = staged.request.operation_id.clone();
+
+    // Advance clock 31 days: manifest (30d TTL) is expired, while cert2 (90d TTL) is still live!
+    env.clock.advance(31 * 86_400_000);
+    let own_req = owner.owner_state_request(AUDIENCE).unwrap();
+    let snapshot = env
+        .handshake
+        .get_own_state_v3(own_req.clone())
+        .await
+        .unwrap();
+    assert!(snapshot.receipt.is_none());
+    owner.apply_owner_snapshot(&own_req, &snapshot).unwrap();
+    let session::OwnerRequest::Publish(rebuilt) = owner.pending_request().unwrap().unwrap() else {
+        panic!("expected rebuilt rotation publish");
+    };
+    assert_ne!(rebuilt.operation_id, old_op_id);
+    assert!(rebuilt.compromise_revoke);
+    assert_eq!(
+        owner.pending_cert().unwrap().cert_digest(),
+        candidate_digest
+    );
+    let receipt = owner.resume_mutation().await.unwrap().unwrap();
+    assert_eq!(receipt.cert_seq, 2);
+    assert_eq!(receipt.revoked_before_seq, 2);
+
+    // 2. Owner snapshot rejects regressed generation/notify_key_gen and invalid/duplicate batches
+    //    without mutating client state.
+    let mut bad_gen = env
+        .handshake
+        .get_own_state_v3(owner.owner_state_request(AUDIENCE).unwrap())
+        .await
+        .unwrap();
+    bad_gen.generation = 0;
+    assert_eq!(
+        owner
+            .apply_owner_snapshot(&owner.owner_state_request(AUDIENCE).unwrap(), &bad_gen)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidResponse
+    );
+    let mut regressed_notify = env
+        .handshake
+        .get_own_state_v3(owner.owner_state_request(AUDIENCE).unwrap())
+        .await
+        .unwrap();
+    regressed_notify.notify_key_gen = owner.notify_key_gen() - 1;
+    assert_eq!(
+        owner
+            .apply_owner_snapshot(
+                &owner.owner_state_request(AUDIENCE).unwrap(),
+                &regressed_notify
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StaleVersion
+    );
+    let mut dup_batch = env
+        .handshake
+        .get_own_state_v3(owner.owner_state_request(AUDIENCE).unwrap())
+        .await
+        .unwrap();
+    let b0 = dup_batch.batches[0].clone();
+    dup_batch.batches.push(b0);
+    assert_eq!(
+        owner
+            .apply_owner_snapshot(&owner.owner_state_request(AUDIENCE).unwrap(), &dup_batch)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidResponse
+    );
+
+    // 3. Ambiguous refill after >= 128 mutations (receipt window overflowed) retains locally
+    //    generated private OPK leaves instead of retracting them.
+    let mut owner2 = env.published_client(bob_root(), 0).await;
+    let _refill = owner2.prepare_refill_v3(AUDIENCE, 2).unwrap();
+    assert_eq!(owner2.current_opk_count(), 2);
+    let req2 = owner2.owner_state_request(AUDIENCE).unwrap();
+    let mut advanced_snapshot = env.handshake.get_own_state_v3(req2.clone()).await.unwrap();
+    assert!(advanced_snapshot.receipt.is_none());
+    // Simulate > 128 subsequent mutations having evicted the receipt table and exhausted the batch.
+    advanced_snapshot.max_batch_id = 135;
+    advanced_snapshot.batches.clear();
+    owner2
+        .apply_owner_snapshot(&req2, &advanced_snapshot)
+        .unwrap();
+    // Private OPK leaves from batch 1 MUST still be retained for delayed inbound handshakes!
+    assert_eq!(owner2.current_opk_count(), 2);
+
+    // 4. Snapshot rollback is atomic across prekeys, allocator floor, pending_mutation, and
+    //    manifest bindings when a follow-up step fails (e.g. untrusted clock on notify repair).
+    let mut owner3 = env.published_client(carol_root(), 1).await;
+    let _staged_refill = owner3.prepare_refill_v3(AUDIENCE, 2).unwrap();
+    let op_id_before = owner3.pending_mutation().unwrap().operation_id;
+    let opk_count_before = owner3.current_opk_count();
+    let spk_before = owner3.current_spk_id();
+    let req3 = owner3.owner_state_request(AUDIENCE).unwrap();
+    let mut mismatch_snap = env.handshake.get_own_state_v3(req3.clone()).await.unwrap();
+    mismatch_snap.max_batch_id += 1; // Displaces staged refill at older base
+    mismatch_snap.notify_key_commitment = bytes::Bytes::from(vec![0xAB; 64]); // Forces notify repair
+    // Give owner3 an untrusted clock (local vs server drift > 24h) so `stage_notify_repair` fails.
+    let skewed_clock = session::ServerClock::with_local_clock({
+        let now = env.clock.now();
+        move || now + 48 * 60 * 60 * 1000
+    });
+    skewed_clock.observe(env.clock.now());
+    let mut owner3_skewed = owner3.with_clock(skewed_clock);
+    assert_eq!(
+        owner3_skewed
+            .apply_owner_snapshot(&req3, &mismatch_snap)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::ClockSkew
+    );
+    // Displaced refill, its local private OPKs, and active SPK must ALL still be intact!
+    assert_eq!(
+        owner3_skewed.pending_mutation().unwrap().operation_id,
+        op_id_before
+    );
+    assert_eq!(owner3_skewed.current_opk_count(), opk_count_before);
+    assert_eq!(owner3_skewed.current_spk_id(), spk_before);
+
+    // 5. Contradictory snapshot receipt (same manifest_seq, different manifest_digest) is
+    //    rejected with InvalidResponse before mutating state.
+    let mut owner4 = env.published_client(dave_root(), 1).await;
+    let prepared_pub = owner4.prepare_publish_v3(AUDIENCE, 1).unwrap();
+    let receipt4 = owner4
+        .transmit_publish_v3(&prepared_pub.request)
+        .await
+        .unwrap();
+    let req4 = owner4.owner_state_request(AUDIENCE).unwrap();
+    let mut snap4 = env.handshake.get_own_state_v3(req4.clone()).await.unwrap();
+    assert!(snap4.receipt.is_some());
+    assert_eq!(snap4.manifest_seq, receipt4.manifest_seq);
+    snap4.manifest_digest = bytes::Bytes::from(vec![0xEE; 64]);
+    assert_eq!(
+        owner4
+            .apply_owner_snapshot(&req4, &snap4)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidResponse
+    );
+    assert!(owner4.pending_mutation().is_some());
+
+    // 6. Expired candidate rotation (seq 2) reports next_cert_seq = 3 (accounting for the
+    //    expired local candidate) rather than 2, avoiding CertEquivocation on recovery.
+    let env_exp = TestEnv::new();
+    let mut owner5 = env_exp.published_client(alice_root(), 1).await;
+    let cand2 = owner5
+        .prepare_cert_rotation(None)
+        .unwrap()
+        .sign_with_root(alice_root())
+        .unwrap();
+    assert_eq!(cand2.cert_seq(), 2);
+    let _staged2 = owner5.stage_pending_cert(AUDIENCE, cand2, false).unwrap();
+    // Advance clock 95 days so candidate cert 2 (90d TTL) is expired!
+    env_exp.clock.advance(95 * 86_400_000);
+    let req5 = owner5.owner_state_request(AUDIENCE).unwrap();
+    let snap5 = protocol::handshake_v3::OwnerSnapshot {
+        cert_seq: 1,
+        cert_body_digest: bytes::Bytes::copy_from_slice(&owner5.active_cert().cert_body_digest()),
+        cert_digest: bytes::Bytes::copy_from_slice(&owner5.active_cert().cert_digest()),
+        revoked_before_seq: 0,
+        manifest_seq: 1,
+        manifest_digest: bytes::Bytes::copy_from_slice(
+            &env_exp
+                .handshake
+                .get_manifest_v3(protocol::handshake_v3::GetManifestV3Request {
+                    account_id: bytes::Bytes::copy_from_slice(owner5.account_id().as_bytes()),
+                    known_cert_seq: 0,
+                    requested_cert_seq: 0,
+                })
+                .await
+                .unwrap()
+                .manifest
+                .unwrap()
+                .digest()
+                .unwrap(),
+        ),
+        generation: 1,
+        spk_id: bytes::Bytes::copy_from_slice(&owner5.current_spk_id().unwrap()),
+        max_batch_id: 1,
+        notify_key_gen: 1,
+        notify_key_commitment: bytes::Bytes::from(vec![0u8; 64]),
+        batches: Vec::new(),
+        receipt: None,
+    };
+    let outcome = owner5.apply_owner_snapshot(&req5, &snap5).unwrap();
+    assert_eq!(
+        outcome,
+        ReconcileOutcome::RotationRequired {
+            server_cert_seq: 1,
+            next_cert_seq: 3,
+            needs_new_spk_generation: true,
+        }
+    );
+    // Preparing & staging the recovery cert at `next_cert_seq = 3` succeeds without CertEquivocation!
+    let cand3 = owner5
+        .prepare_cert_rotation(Some(1))
+        .unwrap()
+        .sign_with_root(alice_root())
+        .unwrap();
+    assert_eq!(cand3.cert_seq(), 3);
+    assert!(
+        owner5
+            .stage_pending_cert_with_new_generation(AUDIENCE, cand3, 0, false)
+            .is_ok()
+    );
+}

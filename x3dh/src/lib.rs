@@ -824,15 +824,51 @@ impl LocalPrekeys {
     /// Pop an unconfirmed latest generation whose `spk_id` does not match the relay's live
     /// `keep_spk_id` (used when reconciling an interrupted publish that never reached the relay).
     pub fn pop_unconfirmed_latest_if_not(&mut self, keep_spk_id: &PrekeyId) -> bool {
+        self.pop_unconfirmed_latest_if_not_with_rollback(keep_spk_id)
+            .is_some()
+    }
+
+    /// Like [`Self::pop_unconfirmed_latest_if_not`], returning the removed unconfirmed generation
+    /// wrapped in [`EvictedGeneration`] so the caller can restore it via
+    /// [`Self::restore_unconfirmed_latest`] if a subsequent follow-up step fails.
+    pub fn pop_unconfirmed_latest_if_not_with_rollback(
+        &mut self,
+        keep_spk_id: &PrekeyId,
+    ) -> Option<EvictedGeneration> {
         if self
             .generations
             .back()
             .is_some_and(|g| g.signed_prekey.id != *keep_spk_id && !g.has_confirmed_activity())
         {
-            self.generations.pop_back();
-            true
+            self.generations.pop_back().map(|g| EvictedGeneration {
+                generations: vec![g],
+            })
         } else {
-            false
+            None
+        }
+    }
+
+    /// Restore an unconfirmed latest generation previously removed by
+    /// [`Self::pop_unconfirmed_latest_if_not_with_rollback`].
+    pub fn restore_unconfirmed_latest(&mut self, popped: EvictedGeneration) {
+        let mut retained_keys = self.fingerprints();
+        for generation in popped.generations {
+            if self.generations.len() < MAX_STORED_GENERATIONS
+                && !generation
+                    .fingerprints()
+                    .any(|fp| retained_keys.contains(&fp))
+                && !self.generations.iter().any(|g| {
+                    g.generation == generation.generation
+                        || g.signed_prekey.id == generation.signed_prekey.id
+                })
+                && self
+                    .generations
+                    .back()
+                    .is_none_or(|last| generation.generation > last.generation)
+            {
+                retained_keys.extend(generation.fingerprints());
+                self.generations.push_back(generation);
+            }
         }
     }
 

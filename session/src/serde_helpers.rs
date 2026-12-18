@@ -225,6 +225,37 @@ pub(crate) fn deserialize_bounded_bytes<'de, D: Deserializer<'de>, const MAX: us
     deserializer.deserialize_bytes(BoundedBytesVisitor::<MAX>)
 }
 
+/// Serde adapter storing bounded immutable `bytes::Bytes` with the exact wire representation of
+/// `Vec<u8>` (sequence of `u8` in JSON and postcard) and zeroizing backing allocation on drop.
+pub(crate) mod bounded_zeroizing_bytes {
+    use bytes::Bytes;
+    use serde::ser::SerializeSeq as _;
+
+    use super::*;
+
+    pub(crate) fn serialize<S: Serializer>(
+        bytes: &Bytes,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(bytes.len()))?;
+        for &b in bytes.as_ref() {
+            seq.serialize_element(&b)?;
+        }
+        seq.end()
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>, const MAX: usize>(
+        deserializer: D,
+    ) -> Result<Bytes, D::Error> {
+        let raw = deserialize_bounded_bytes::<D, MAX>(deserializer)?;
+        Ok(if raw.is_empty() {
+            Bytes::new()
+        } else {
+            protocol::zeroizing_bytes(raw)
+        })
+    }
+}
+
 pub(crate) fn deserialize_bounded_vec<'de, D, T, const MAX: usize>(
     deserializer: D,
 ) -> Result<Vec<T>, D::Error>

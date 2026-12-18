@@ -664,7 +664,8 @@ pub async fn delete_if_incomplete(
 /// A new random key, returning an error if the OS RNG fails.
 pub(crate) fn try_generate_key() -> Result<Key> {
     let mut key = Zeroizing::new([0; KEY_LENGTH]);
-    getrandom::fill(key.as_mut_slice()).map_err(|_| ErrorKind::Protocol)?;
+    getrandom::fill(key.as_mut_slice())
+        .map_err(|e| crate::Error::new(ErrorKind::RandomnessUnavailable, e))?;
     Ok(key)
 }
 
