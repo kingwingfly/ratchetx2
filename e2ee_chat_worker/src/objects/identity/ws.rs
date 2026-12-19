@@ -117,6 +117,8 @@ fn ws_accept_alarm_target(replay_expires_at: u64, session_expires: Option<u64>) 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct WsAttachment {
     opened_at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_ping_at: Option<f64>,
     #[serde(default)]
     session_expires: Option<u64>,
     notify_key_gen: u64,
@@ -137,6 +139,192 @@ impl WsAttachment {
 
     fn next_deadline(&self) -> Option<u64> {
         self.session_expires
+    }
+
+    fn record_manual_ping(&mut self, now_ms: f64) {
+        if !now_ms.is_finite() {
+            return;
+        }
+        let next = match self.last_ping_at {
+            Some(prev) if prev.is_finite() => prev.max(now_ms),
+            _ => now_ms,
+        };
+        self.last_ping_at = Some(next);
+    }
+
+    fn effective_last_seen(&self, auto_response_ts: Option<f64>) -> f64 {
+        let mut best = self.opened_at;
+        if let Some(manual) = self.last_ping_at
+            && manual.is_finite()
+        {
+            best = best.max(manual);
+        }
+        if let Some(auto_ts) = auto_response_ts
+            && auto_ts.is_finite()
+        {
+            best = best.max(auto_ts);
+        }
+        best
+    }
+}
+
+trait WsSocketOps {
+    fn attachment(&self) -> Option<WsAttachment>;
+    fn save_attachment(&self, att: &WsAttachment) -> bool;
+    fn has_gen_tag(&self, gen_val: u64) -> bool;
+    fn auto_response_timestamp(&self) -> Option<f64>;
+    fn send_text(&self, text: &str) -> bool;
+    fn send_bytes(&self, bytes: &[u8]) -> bool;
+    fn close(&self, close: WsClose);
+}
+
+struct LiveWsSocket<'a> {
+    state: &'a worker::State,
+    socket: &'a WebSocket,
+}
+
+impl WsSocketOps for LiveWsSocket<'_> {
+    fn attachment(&self) -> Option<WsAttachment> {
+        read_ws_attachment(self.socket)
+    }
+
+    fn save_attachment(&self, att: &WsAttachment) -> bool {
+        self.socket.serialize_attachment(att).is_ok()
+    }
+
+    fn has_gen_tag(&self, gen_val: u64) -> bool {
+        let expected_tag = format!("gen:{gen_val}");
+        self.state
+            .get_tags(self.socket)
+            .iter()
+            .any(|tag| tag == &expected_tag)
+    }
+
+    fn auto_response_timestamp(&self) -> Option<f64> {
+        let state: &AutoResponseState = self.state.as_raw().unchecked_ref();
+        match state.get_websocket_auto_response_timestamp(self.socket.as_ref()) {
+            Ok(Some(pinged)) => Some(pinged.get_time()),
+            Ok(None) | Err(_) => None,
+        }
+    }
+
+    fn send_text(&self, text: &str) -> bool {
+        self.socket.send_with_str(text).is_ok()
+    }
+
+    fn send_bytes(&self, bytes: &[u8]) -> bool {
+        self.socket.send_with_bytes(bytes).is_ok()
+    }
+
+    fn close(&self, close: WsClose) {
+        reject(self.socket, close);
+    }
+}
+
+fn validate_socket_ops<S: WsSocketOps>(
+    socket: &S,
+    now_ms: u64,
+    current_notify_gen: NotifyGenState,
+    cached_rotated: &mut Option<(u64, Vec<u8>)>,
+) -> Option<WsAttachment> {
+    let att = socket.attachment();
+    let has_matching_tag = att
+        .as_ref()
+        .is_some_and(|a| socket.has_gen_tag(a.notify_key_gen));
+    match evaluate_socket_auth(att.as_ref(), has_matching_tag, now_ms, current_notify_gen) {
+        SocketAuthDecision::Allow => att,
+        SocketAuthDecision::Close(close) => {
+            socket.close(close);
+            None
+        }
+        SocketAuthDecision::RotateAndClose { new_gen, close } => {
+            let needs_encode = cached_rotated
+                .as_ref()
+                .is_none_or(|(cached_gen, _)| *cached_gen != new_gen);
+            if needs_encode {
+                *cached_rotated = Some((
+                    new_gen,
+                    Notification::notify_key_rotated(new_gen).encode_to_vec(),
+                ));
+            }
+            if let Some((_, bytes)) = cached_rotated.as_ref() {
+                let _ = socket.send_bytes(bytes);
+            }
+            socket.close(close);
+            None
+        }
+        SocketAuthDecision::Skip => None,
+    }
+}
+
+/// Validates and handles an incoming WebSocket message (including fallback `"ping"` handling when
+/// DO auto-response setup failed).
+fn handle_incoming_ws_message_ops<S: WsSocketOps>(
+    socket: &S,
+    is_ping: bool,
+    now_ms: u64,
+    current_notify_gen: NotifyGenState,
+) {
+    let mut cached_rotated = None;
+    let Some(mut att) =
+        validate_socket_ops(socket, now_ms, current_notify_gen, &mut cached_rotated)
+    else {
+        return;
+    };
+    if !is_ping {
+        socket.close(WsClose::new(1008, "unexpected message"));
+        return;
+    }
+    if !socket.send_text(PONG) {
+        socket.close(WsClose::new(1011, "pong failed"));
+        return;
+    }
+    att.record_manual_ping(now_ms as f64);
+    let _ = socket.save_attachment(&att);
+}
+
+/// Delivers `encode_notification` to validated, non-stale open sockets while avoiding generation
+/// lookups and protobuf encoding when `open_sockets` is empty.
+fn deliver_notification_ops<S, FGen, FEncode>(
+    open_sockets: &[S],
+    now_ms: u64,
+    lookup_gen: FGen,
+    encode_notification: FEncode,
+) where
+    S: WsSocketOps,
+    FGen: FnOnce() -> NotifyGenState,
+    FEncode: FnOnce() -> Vec<u8>,
+{
+    if open_sockets.is_empty() {
+        return;
+    }
+    let current_notify_gen = lookup_gen();
+    if matches!(current_notify_gen, NotifyGenState::StorageError) {
+        // Fail closed: skip notification fan-out when generation state cannot be verified.
+        return;
+    }
+    let now_f64 = now_ms as f64;
+    let mut cached_rotated: Option<(u64, Vec<u8>)> = None;
+    let mut encoded_notification: Option<Vec<u8>> = None;
+    let mut encoder = Some(encode_notification);
+    for socket in open_sockets {
+        let Some(att) =
+            validate_socket_ops(socket, now_ms, current_notify_gen, &mut cached_rotated)
+        else {
+            continue;
+        };
+        if now_f64 - att.effective_last_seen(socket.auto_response_timestamp()) > STALE {
+            socket.close(WsClose::new(1001, "no pings"));
+            continue;
+        }
+        let payload = encoded_notification.get_or_insert_with(|| {
+            encoder
+                .take()
+                .expect("notification encoder invoked at most once")()
+        });
+        if !socket.send_bytes(payload) {
+            socket.close(WsClose::new(1011, "send failed"));
+        }
     }
 }
 
@@ -387,48 +575,18 @@ impl IdentityV3 {
     /// Validates a hibernated or live socket's attachment, `gen:<n>` hibernation tag consistency,
     /// sign-in cookie expiry, and exact durable `notify_key_gen` equality, closing any invalid,
     /// expired, or rotated socket immediately.
-    fn validate_socket_with_rotated(
+    fn validate_socket_with_cache(
         &self,
         socket: &WebSocket,
         now_ms: u64,
         current_notify_gen: NotifyGenState,
-        preencoded_rotated: Option<&[u8]>,
+        cached_rotated: &mut Option<(u64, Vec<u8>)>,
     ) -> Option<WsAttachment> {
-        let att = read_ws_attachment(socket);
-        let has_matching_tag = att.as_ref().is_some_and(|a| {
-            let expected_tag = format!("gen:{}", a.notify_key_gen);
-            self.state
-                .get_tags(socket)
-                .iter()
-                .any(|tag| tag == &expected_tag)
-        });
-        match evaluate_socket_auth(att.as_ref(), has_matching_tag, now_ms, current_notify_gen) {
-            SocketAuthDecision::Allow => att,
-            SocketAuthDecision::Close(close) => {
-                reject(socket, close);
-                None
-            }
-            SocketAuthDecision::RotateAndClose { new_gen, close } => {
-                if let Some(bytes) = preencoded_rotated {
-                    let _ = socket.send_with_bytes(bytes);
-                } else {
-                    let rotated = Notification::notify_key_rotated(new_gen).encode_to_vec();
-                    let _ = socket.send_with_bytes(&rotated);
-                }
-                reject(socket, close);
-                None
-            }
-            SocketAuthDecision::Skip => None,
-        }
-    }
-
-    fn validate_socket(
-        &self,
-        socket: &WebSocket,
-        now_ms: u64,
-        current_notify_gen: NotifyGenState,
-    ) -> Option<WsAttachment> {
-        self.validate_socket_with_rotated(socket, now_ms, current_notify_gen, None)
+        let live = LiveWsSocket {
+            state: &self.state,
+            socket,
+        };
+        validate_socket_ops(&live, now_ms, current_notify_gen, cached_rotated)
     }
 
     /// Iterates open, unexpired, tag-consistent sockets matching the active `notify_key_gen`
@@ -438,22 +596,17 @@ impl IdentityV3 {
         now_ms: u64,
         current_notify_gen: NotifyGenState,
     ) -> impl Iterator<Item = (WebSocket, WsAttachment)> {
-        let preencoded_rotated = match current_notify_gen {
-            NotifyGenState::Active(gen_val) => {
-                Some(Notification::notify_key_rotated(gen_val).encode_to_vec())
-            }
-            NotifyGenState::UnknownAccount | NotifyGenState::StorageError => None,
-        };
+        let mut cached_rotated: Option<(u64, Vec<u8>)> = None;
         self.state
             .get_websockets()
             .into_iter()
             .filter(is_open_websocket)
             .filter_map(move |socket| {
-                let att = self.validate_socket_with_rotated(
+                let att = self.validate_socket_with_cache(
                     &socket,
                     now_ms,
                     current_notify_gen,
-                    preencoded_rotated.as_deref(),
+                    &mut cached_rotated,
                 )?;
                 Some((socket, att))
             })
@@ -466,37 +619,37 @@ impl IdentityV3 {
         current_notify_gen: NotifyGenState,
         min_rotated_gen: u64,
     ) {
+        let open_sockets: Vec<WebSocket> = self
+            .state
+            .get_websockets()
+            .into_iter()
+            .filter(is_open_websocket)
+            .collect();
+        if open_sockets.is_empty() {
+            return;
+        }
         let now_ms = Date::now().as_millis();
         match current_notify_gen {
             NotifyGenState::Active(generation) => {
                 let active_gen = generation.max(min_rotated_gen);
-                let rotated = Notification::notify_key_rotated(active_gen).encode_to_vec();
-                for socket in self
-                    .state
-                    .get_websockets()
-                    .into_iter()
-                    .filter(is_open_websocket)
-                {
-                    let _ = self.validate_socket_with_rotated(
+                let mut cached_rotated = None;
+                for socket in open_sockets {
+                    let _ = self.validate_socket_with_cache(
                         &socket,
                         now_ms,
                         NotifyGenState::Active(active_gen),
-                        Some(&rotated),
+                        &mut cached_rotated,
                     );
                 }
             }
             NotifyGenState::UnknownAccount => {
-                for socket in self
-                    .state
-                    .get_websockets()
-                    .into_iter()
-                    .filter(is_open_websocket)
-                {
-                    let _ = self.validate_socket_with_rotated(
+                let mut cached_rotated = None;
+                for socket in open_sockets {
+                    let _ = self.validate_socket_with_cache(
                         &socket,
                         now_ms,
                         NotifyGenState::UnknownAccount,
-                        None,
+                        &mut cached_rotated,
                     );
                 }
             }
@@ -504,13 +657,8 @@ impl IdentityV3 {
                 // Storage lookup failed right after publish: close missing/tag-mismatched/expired
                 // sockets and rotate sockets strictly older than `min_rotated_gen`, without
                 // treating `> min_rotated_gen` as a mismatch.
-                let rotated = Notification::notify_key_rotated(min_rotated_gen).encode_to_vec();
-                for socket in self
-                    .state
-                    .get_websockets()
-                    .into_iter()
-                    .filter(is_open_websocket)
-                {
+                let mut rotated: Option<Vec<u8>> = None;
+                for socket in open_sockets {
                     let Some(att) = read_ws_attachment(&socket) else {
                         reject(&socket, WsClose::new(1008, "missing state"));
                         continue;
@@ -530,7 +678,10 @@ impl IdentityV3 {
                         continue;
                     }
                     if att.notify_key_gen < min_rotated_gen {
-                        let _ = socket.send_with_bytes(&rotated);
+                        let bytes = rotated.get_or_insert_with(|| {
+                            Notification::notify_key_rotated(min_rotated_gen).encode_to_vec()
+                        });
+                        let _ = socket.send_with_bytes(bytes);
                         reject(&socket, WsClose::new(1008, "notify key rotated"));
                     }
                 }
@@ -597,15 +748,12 @@ impl IdentityV3 {
             Some(generation) => NotifyGenState::Active(generation),
             None => NotifyGenState::UnknownAccount,
         };
-        if self
-            .validate_socket(&socket, now_ms, current_notify_gen)
-            .is_none()
-        {
-            return Ok(());
-        }
-        if !matches!(&message, WebSocketIncomingMessage::String(text) if text == PING) {
-            reject(&socket, WsClose::new(1008, "unexpected message"));
-        }
+        let is_ping = matches!(&message, WebSocketIncomingMessage::String(text) if text == PING);
+        let live = LiveWsSocket {
+            state: &self.state,
+            socket: &socket,
+        };
+        handle_incoming_ws_message_ops(&live, is_ping, now_ms, current_notify_gen);
         Ok(())
     }
 
@@ -793,6 +941,7 @@ impl IdentityV3 {
 
         let attachment = WsAttachment {
             opened_at: commit_now_ms as f64,
+            last_ping_at: None,
             session_expires,
             notify_key_gen,
         };
@@ -855,29 +1004,37 @@ impl IdentityV3 {
     /// Tell every authenticated subscriber of `notification`, failing closed on missing or
     /// mismatched state and pruning rotated, stale, or session-expired sockets.
     pub(super) fn notify(&self, notification: &Notification) {
-        let current_notify_gen = self.current_notify_key_gen_state();
-        if matches!(current_notify_gen, NotifyGenState::StorageError) {
-            // Fail closed: skip notification fan-out when generation state cannot be verified.
+        let open_sockets: Vec<WebSocket> = self
+            .state
+            .get_websockets()
+            .into_iter()
+            .filter(is_open_websocket)
+            .collect();
+        if open_sockets.is_empty() {
             return;
         }
-        let notification = notification.encode_to_vec();
+        let live_sockets: Vec<LiveWsSocket<'_>> = open_sockets
+            .iter()
+            .map(|socket| LiveWsSocket {
+                state: &self.state,
+                socket,
+            })
+            .collect();
         let now_ms = Date::now().as_millis();
-        let now_f64 = now_ms as f64;
-        for (socket, att) in self.sockets(now_ms, current_notify_gen) {
-            if now_f64 - self.last_seen(&socket, &att) > STALE {
-                reject(&socket, WsClose::new(1001, "no pings"));
-                continue;
-            }
-            let _ = socket.send_with_bytes(&notification);
-        }
+        deliver_notification_ops(
+            &live_sockets,
+            now_ms,
+            || self.current_notify_key_gen_state(),
+            || notification.encode_to_vec(),
+        );
     }
 
     fn last_seen(&self, socket: &WebSocket, att: &WsAttachment) -> f64 {
-        let state: &AutoResponseState = self.state.as_raw().unchecked_ref();
-        match state.get_websocket_auto_response_timestamp(socket.as_ref()) {
-            Ok(Some(pinged)) => pinged.get_time(),
-            Ok(None) | Err(_) => att.opened_at,
-        }
+        let live = LiveWsSocket {
+            state: &self.state,
+            socket,
+        };
+        att.effective_last_seen(live.auto_response_timestamp())
     }
 }
 
@@ -897,6 +1054,7 @@ mod tests {
     fn ws_attachment_tracks_session_expiry_and_notify_key_gen() {
         let authed = WsAttachment {
             opened_at: 10_000.0,
+            last_ping_at: None,
             session_expires: Some(50_000),
             notify_key_gen: 3,
         };
@@ -955,6 +1113,227 @@ mod tests {
         assert_eq!(ws_accept_alarm_target(50_000, Some(60_000)), 50_001);
         assert_eq!(ws_accept_alarm_target(50_000, Some(50_000)), 50_000);
         assert_eq!(ws_accept_alarm_target(50_000, Some(40_000)), 40_000);
+    }
+
+    #[test]
+    fn fallback_ping_sends_pong_advances_liveness_and_closes_on_failure() {
+        use std::cell::{Cell, RefCell};
+
+        struct MockSocket {
+            att: RefCell<Option<WsAttachment>>,
+            matching_tag: bool,
+            auto_ts: Option<f64>,
+            fail_send_text: Cell<bool>,
+            sent_texts: RefCell<Vec<String>>,
+            sent_bytes: RefCell<Vec<Vec<u8>>>,
+            closed: RefCell<Vec<WsClose>>,
+        }
+
+        impl MockSocket {
+            fn new(opened_at: f64, notify_key_gen: u64) -> Self {
+                Self {
+                    att: RefCell::new(Some(WsAttachment {
+                        opened_at,
+                        last_ping_at: None,
+                        session_expires: None,
+                        notify_key_gen,
+                    })),
+                    matching_tag: true,
+                    auto_ts: None,
+                    fail_send_text: Cell::new(false),
+                    sent_texts: RefCell::new(Vec::new()),
+                    sent_bytes: RefCell::new(Vec::new()),
+                    closed: RefCell::new(Vec::new()),
+                }
+            }
+        }
+
+        impl WsSocketOps for MockSocket {
+            fn attachment(&self) -> Option<WsAttachment> {
+                self.att.borrow().clone()
+            }
+
+            fn save_attachment(&self, att: &WsAttachment) -> bool {
+                *self.att.borrow_mut() = Some(att.clone());
+                true
+            }
+
+            fn has_gen_tag(&self, _gen_val: u64) -> bool {
+                self.matching_tag
+            }
+
+            fn auto_response_timestamp(&self) -> Option<f64> {
+                self.auto_ts
+            }
+
+            fn send_text(&self, text: &str) -> bool {
+                if self.fail_send_text.get() {
+                    return false;
+                }
+                self.sent_texts.borrow_mut().push(text.to_owned());
+                true
+            }
+
+            fn send_bytes(&self, bytes: &[u8]) -> bool {
+                self.sent_bytes.borrow_mut().push(bytes.to_vec());
+                true
+            }
+
+            fn close(&self, close: WsClose) {
+                self.closed.borrow_mut().push(close);
+            }
+        }
+
+        // Repeated fallback pings (with auto-response disabled) must reply with PONG and keep
+        // the connection alive well past `opened_at + STALE`.
+        let sock = MockSocket::new(1_000.0, 2);
+        for step in 1..=5u64 {
+            let now_ms = 1_000 + step * 60_000;
+            handle_incoming_ws_message_ops(&sock, true, now_ms, NotifyGenState::Active(2));
+        }
+        assert_eq!(sock.sent_texts.borrow().as_slice(), &[PONG; 5]);
+        assert!(sock.closed.borrow().is_empty());
+
+        // At `opened_at + 5 min + 30 s` (well beyond `opened_at + 3 min`), notification succeeds.
+        let deliver_slice = [sock];
+        deliver_notification_ops(
+            &deliver_slice[..0],
+            331_000,
+            || panic!("empty slice must not query gen"),
+            || panic!("empty slice must not encode"),
+        );
+        deliver_notification_ops(
+            &deliver_slice,
+            331_000,
+            || NotifyGenState::Active(2),
+            || Notification::message().encode_to_vec(),
+        );
+        assert!(deliver_slice[0].closed.borrow().is_empty());
+        assert_eq!(deliver_slice[0].sent_bytes.borrow().len(), 1);
+
+        // Failed PONG send closes the socket with 1011.
+        let failing = MockSocket::new(1_000.0, 2);
+        failing.fail_send_text.set(true);
+        handle_incoming_ws_message_ops(&failing, true, 61_000, NotifyGenState::Active(2));
+        assert_eq!(
+            failing.closed.borrow().as_slice(),
+            &[WsClose::new(1011, "pong failed")]
+        );
+    }
+
+    #[test]
+    fn deliver_notification_skips_work_when_empty_and_closes_failed_sender_only() {
+        use std::cell::{Cell, RefCell};
+
+        struct SubSocket {
+            att: WsAttachment,
+            fail_send_bytes: bool,
+            received: RefCell<Vec<Vec<u8>>>,
+            closed: RefCell<Vec<WsClose>>,
+        }
+
+        impl WsSocketOps for SubSocket {
+            fn attachment(&self) -> Option<WsAttachment> {
+                Some(self.att.clone())
+            }
+
+            fn save_attachment(&self, _att: &WsAttachment) -> bool {
+                true
+            }
+
+            fn has_gen_tag(&self, gen_val: u64) -> bool {
+                self.att.notify_key_gen == gen_val
+            }
+
+            fn auto_response_timestamp(&self) -> Option<f64> {
+                None
+            }
+
+            fn send_text(&self, _text: &str) -> bool {
+                true
+            }
+
+            fn send_bytes(&self, bytes: &[u8]) -> bool {
+                if self.fail_send_bytes {
+                    return false;
+                }
+                self.received.borrow_mut().push(bytes.to_vec());
+                true
+            }
+
+            fn close(&self, close: WsClose) {
+                self.closed.borrow_mut().push(close);
+            }
+        }
+
+        // Zero subscribers: zero generation queries and zero encodings.
+        let gen_queries = Cell::new(0usize);
+        let encodings = Cell::new(0usize);
+        let empty: [SubSocket; 0] = [];
+        deliver_notification_ops(
+            &empty,
+            10_000,
+            || {
+                gen_queries.set(gen_queries.get() + 1);
+                NotifyGenState::Active(1)
+            },
+            || {
+                encodings.set(encodings.get() + 1);
+                Notification::message().encode_to_vec()
+            },
+        );
+        assert_eq!(gen_queries.get(), 0);
+        assert_eq!(encodings.get(), 0);
+
+        // One failing subscriber + one healthy subscriber: failing one is closed; healthy one
+        // receives the encoded notification; generation and encoding each happen once.
+        let subs = [
+            SubSocket {
+                att: WsAttachment {
+                    opened_at: 9_000.0,
+                    last_ping_at: None,
+                    session_expires: None,
+                    notify_key_gen: 1,
+                },
+                fail_send_bytes: true,
+                received: RefCell::new(Vec::new()),
+                closed: RefCell::new(Vec::new()),
+            },
+            SubSocket {
+                att: WsAttachment {
+                    opened_at: 9_000.0,
+                    last_ping_at: None,
+                    session_expires: None,
+                    notify_key_gen: 1,
+                },
+                fail_send_bytes: false,
+                received: RefCell::new(Vec::new()),
+                closed: RefCell::new(Vec::new()),
+            },
+        ];
+        deliver_notification_ops(
+            &subs,
+            10_000,
+            || {
+                gen_queries.set(gen_queries.get() + 1);
+                NotifyGenState::Active(1)
+            },
+            || {
+                encodings.set(encodings.get() + 1);
+                Notification::message().encode_to_vec()
+            },
+        );
+        assert_eq!(gen_queries.get(), 1);
+        assert_eq!(encodings.get(), 1);
+        assert_eq!(
+            subs[0].closed.borrow().as_slice(),
+            &[WsClose::new(1011, "send failed")]
+        );
+        assert!(subs[1].closed.borrow().is_empty());
+        assert_eq!(
+            subs[1].received.borrow().as_slice(),
+            &[Notification::message().encode_to_vec()]
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]

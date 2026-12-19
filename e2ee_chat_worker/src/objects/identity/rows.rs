@@ -431,15 +431,15 @@ pub(super) struct DedupRow {
 #[derive(Deserialize)]
 pub(super) struct DeletedPeerBytesRow {
     pub(super) peer_slot_id: Blob,
-    pub(super) bytes: u64,
-    pub(super) actual_bytes: u64,
+    pub(super) bytes: i64,
+    pub(super) actual_bytes: i64,
 }
 
 #[derive(Deserialize)]
 pub(super) struct MessageMetaRow {
     pub(super) sequence: u64,
-    pub(super) bytes: u64,
-    pub(super) actual_bytes: u64,
+    pub(super) bytes: i64,
+    pub(super) actual_bytes: i64,
 }
 
 #[derive(Deserialize)]
@@ -456,21 +456,26 @@ pub(super) struct MailboxRow {
     pub(super) header: Blob,
     pub(super) content: Blob,
     pub(super) carried_initial: Option<Blob>,
-    pub(super) bytes: u64,
+    pub(super) bytes: i64,
 }
 
 impl TryFrom<MailboxRow> for StoredMessageV3 {
     type Error = Error;
 
     fn try_from(row: MailboxRow) -> Result<Self> {
+        let recorded_bytes = u64::try_from(row.bytes).map_err(|_| {
+            Error::RustError(format!(
+                "corrupt stored mailbox negative bytes: {}",
+                row.bytes
+            ))
+        })?;
         let actual_bytes = (row.header.len() as u64)
             .checked_add(row.content.len() as u64)
             .and_then(|n| n.checked_add(row.carried_initial.as_ref().map_or(0, |b| b.len() as u64)))
             .ok_or_else(|| Error::RustError("corrupt stored mailbox bytes overflow".into()))?;
-        if row.bytes != actual_bytes {
+        if recorded_bytes != actual_bytes {
             return Err(Error::RustError(format!(
-                "corrupt stored mailbox bytes mismatch: recorded {}, actual {actual_bytes}",
-                row.bytes
+                "corrupt stored mailbox bytes mismatch: recorded {recorded_bytes}, actual {actual_bytes}"
             )));
         }
         Ok(Self {

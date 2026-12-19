@@ -474,11 +474,14 @@ impl LocalAttachmentStore for Store {
     /// - Validates live attachment existence and `index < chunks` BEFORE writing R2 so invalid or
     ///   deleted attachments never allocate R2 objects.
     /// - If `NoteChunk` returns `NotFound` or `InvalidIndex`, the R2 object is cleaned up.
-    /// - If `NoteChunk` fails with a transient transport error (ambiguous outcome), the R2 object
-    ///   is left intact: if `NoteChunk` committed on the DO, state is consistent; if it did not,
-    ///   [`Store::chunk`] treats DO metadata as authoritative for tracked chunks (`< 53`) so the
-    ///   uncommitted object stays invisible until either a retry idempotently commits it (preserving
-    ///   the first R2 copy) or attachment deletion/expiry sweeps `0..chunks`.
+    /// - If `NoteChunk` fails with a transient transport error (ambiguous outcome), performs one
+    ///   bounded `GetAttachment` metadata recheck:
+    ///   - If the attachment is definitively absent (`Ok(None)`) or `index >= meta.chunks`,
+    ///     deletes the newly uploaded R2 orphan and returns `NotFound`/`InvalidArgument`.
+    ///   - If the chunk is already marked uploaded (`index < UPLOADED_NOTED && meta.was_uploaded`),
+    ///     preserves the R2 object and succeeds idempotently.
+    ///   - If the commit outcome remains ambiguous (still unrecorded, `index >= UPLOADED_NOTED`, or
+    ///     metadata recheck itself fails), preserves the R2 object and returns the original error.
     async fn put_chunk(&self, id: &AttachmentId, index: u32, data: Bytes) -> Result<()> {
         if data.len() > protocol::attachment::MAX_CHUNK_SIZE {
             return Err(Error::new(
@@ -539,23 +542,14 @@ impl LocalAttachmentStore for Store {
                 ));
             }
         }
-        match self.attachment_call(id, rpc::NoteChunk { index }).await? {
-            NoteChunkReply::Recorded => Ok(()),
-            NoteChunkReply::InvalidIndex => {
-                let _ = bucket.delete(&object).await;
-                Err(Error::new(
-                    ErrorKind::InvalidArgument,
-                    "chunk index out of range",
-                ))
-            }
-            NoteChunkReply::NotFound => {
-                bucket.delete(&object).await.map_err(unavailable)?;
-                Err(Error::new(
-                    ErrorKind::NotFound,
-                    "the attachment was deleted",
-                ))
-            }
-        }
+        let note_result = self.attachment_call(id, rpc::NoteChunk { index }).await;
+        finish_put_chunk_note(
+            index,
+            note_result,
+            || self.attachment(id),
+            || async { bucket.delete(&object).await.map_err(unavailable) },
+        )
+        .await
     }
 
     async fn chunk(&self, id: &AttachmentId, index: u32) -> Result<Option<Bytes>> {
@@ -577,6 +571,60 @@ impl LocalAttachmentStore for Store {
     async fn delete_attachment_if_incomplete(&self, id: &AttachmentId) -> Result<bool> {
         self.attachment_call(id, rpc::DeleteAttachmentIfIncomplete)
             .await
+    }
+}
+
+/// Resolves the post-PUT `NoteChunk` outcome with bounded orphan cleanup:
+/// - `NotFound` / `InvalidIndex` delete the R2 object (propagating any cleanup failure).
+/// - Ambiguous `NoteChunk` errors trigger a single bounded `GetAttachment` recheck and delete the
+///   object ONLY when definitive absence or out-of-range index is confirmed; committed or
+///   unresolved states preserve the object.
+async fn finish_put_chunk_note<FRecheck, FutRecheck, FDelete, FutDelete>(
+    index: u32,
+    note_result: Result<NoteChunkReply>,
+    recheck_meta: FRecheck,
+    delete_object: FDelete,
+) -> Result<()>
+where
+    FRecheck: FnOnce() -> FutRecheck,
+    FutRecheck: std::future::Future<Output = Result<Option<StoredAttachment>>>,
+    FDelete: FnOnce() -> FutDelete,
+    FutDelete: std::future::Future<Output = Result<()>>,
+{
+    match note_result {
+        Ok(NoteChunkReply::Recorded) => Ok(()),
+        Ok(NoteChunkReply::InvalidIndex) => {
+            delete_object().await?;
+            Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "chunk index out of range",
+            ))
+        }
+        Ok(NoteChunkReply::NotFound) => {
+            delete_object().await?;
+            Err(Error::new(
+                ErrorKind::NotFound,
+                "the attachment was deleted",
+            ))
+        }
+        Err(note_err) => match recheck_meta().await {
+            Ok(None) => {
+                delete_object().await?;
+                Err(Error::new(
+                    ErrorKind::NotFound,
+                    "the attachment was deleted",
+                ))
+            }
+            Ok(Some(meta)) if index >= meta.chunks => {
+                delete_object().await?;
+                Err(Error::new(
+                    ErrorKind::InvalidArgument,
+                    "chunk index out of range",
+                ))
+            }
+            Ok(Some(meta)) if index < UPLOADED_NOTED && meta.was_uploaded(index) => Ok(()),
+            Ok(Some(_)) | Err(_) => Err(note_err),
+        },
     }
 }
 
@@ -629,7 +677,131 @@ fn unavailable(error: worker::Error) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{chunk_object, decode_hex_fixed, hex};
+    use std::cell::Cell;
+
+    use futures_util::FutureExt;
+    use storage::{Error, ErrorKind, StoredAttachment};
+
+    use super::{
+        NoteChunkReply, UPLOADED_NOTED, chunk_object, decode_hex_fixed, finish_put_chunk_note, hex,
+    };
+
+    #[test]
+    fn finish_put_chunk_note_distinguishes_committed_deleted_and_unresolved_states() {
+        let transport_err = || Error::new(ErrorKind::Unavailable, "transient rpc failure");
+
+        // 1. Ambiguous NoteChunk failure where metadata recheck confirms attachment was deleted:
+        //    must delete the orphaned R2 object and return NotFound.
+        let deleted = Cell::new(false);
+        let err = finish_put_chunk_note(
+            0,
+            Err(transport_err()),
+            || async { Ok(None) },
+            || async {
+                deleted.set(true);
+                Ok(())
+            },
+        )
+        .now_or_never()
+        .unwrap()
+        .unwrap_err();
+        assert!(deleted.get());
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+
+        // 2. Same definitively deleted race, but R2 cleanup fails: must report Unavailable.
+        let err = finish_put_chunk_note(
+            0,
+            Err(transport_err()),
+            || async { Ok(None) },
+            || async { Err(Error::new(ErrorKind::Unavailable, "r2 delete failed")) },
+        )
+        .now_or_never()
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unavailable);
+
+        // 3. Ambiguous NoteChunk failure where metadata recheck confirms chunk was committed:
+        //    must preserve the R2 object and return Ok(()).
+        let deleted = Cell::new(false);
+        let res = finish_put_chunk_note(
+            2,
+            Err(transport_err()),
+            || async {
+                Ok(Some(StoredAttachment {
+                    id: [0x11; 16],
+                    chunks: 4,
+                    token_hash: [0x22; 32],
+                    delete_hash: [0x33; 32],
+                    uploaded: 1u64 << 2,
+                }))
+            },
+            || async {
+                deleted.set(true);
+                Ok(())
+            },
+        )
+        .now_or_never()
+        .unwrap();
+        assert!(res.is_ok());
+        assert!(!deleted.get());
+
+        // 4. Ambiguous NoteChunk failure where attachment exists but chunk is not yet marked
+        //    (or index >= UPLOADED_NOTED): must preserve the R2 object and return original error.
+        for index in [1u32, UPLOADED_NOTED] {
+            let deleted = Cell::new(false);
+            let err = finish_put_chunk_note(
+                index,
+                Err(transport_err()),
+                || async {
+                    Ok(Some(StoredAttachment {
+                        id: [0x11; 16],
+                        chunks: UPLOADED_NOTED + 4,
+                        token_hash: [0x22; 32],
+                        delete_hash: [0x33; 32],
+                        uploaded: 0,
+                    }))
+                },
+                || async {
+                    deleted.set(true);
+                    Ok(())
+                },
+            )
+            .now_or_never()
+            .unwrap()
+            .unwrap_err();
+            assert!(!deleted.get());
+            assert_eq!(err.kind(), ErrorKind::Unavailable);
+        }
+
+        // 5. Metadata recheck itself fails (still unresolved): preserve R2 object & return original error.
+        let deleted = Cell::new(false);
+        let err = finish_put_chunk_note(
+            0,
+            Err(transport_err()),
+            || async { Err(Error::new(ErrorKind::Unavailable, "recheck failed")) },
+            || async {
+                deleted.set(true);
+                Ok(())
+            },
+        )
+        .now_or_never()
+        .unwrap()
+        .unwrap_err();
+        assert!(!deleted.get());
+        assert_eq!(err.kind(), ErrorKind::Unavailable);
+
+        // 6. InvalidIndex cleanup failure is reported consistently instead of swallowed.
+        let err = finish_put_chunk_note(
+            9,
+            Ok(NoteChunkReply::InvalidIndex),
+            || async { panic!("recheck should not run on explicit reply") },
+            || async { Err(Error::new(ErrorKind::Unavailable, "r2 delete failed")) },
+        )
+        .now_or_never()
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unavailable);
+    }
 
     #[test]
     fn chunk_object_uses_opaque_v2_attachments_prefix() {

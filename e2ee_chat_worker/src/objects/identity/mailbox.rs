@@ -2,7 +2,7 @@
 //! 64-byte `SHA-512` write-token grants, O(1) quotas charging full `carried_initial` bytes,
 //! monotonic prefix ACK, and `token_hash`-keyed deduplication (zero R2 dependency).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use storage::{
     Error as StorageError, ErrorKind as StorageErrorKind, MAILBOX_DEDUP_TTL_MS,
@@ -15,16 +15,18 @@ use subtle::ConstantTimeEq;
 use worker::Result as WorkerResult;
 
 use super::{IdentityStore, rows::*, sql_err};
-use crate::objects::sql::{SqlExec, checked_integer, params};
+use crate::objects::sql::{Blob, SqlExec, checked_integer, params};
 
 pub(super) const DEDUP_TTL_MS: u64 = MAILBOX_DEDUP_TTL_MS;
 pub(super) const MAX_DEDUP_TOMBSTONES_PER_TOKEN: u64 = 4096;
 /// Maximum expired `dedup` rows deleted in a single DO alarm invocation.
 pub(super) const DEDUP_EXPIRE_BATCH_LIMIT: u64 = 512;
-/// Maximum expired `dedup` rows swept across tokens during a single `PushV3` when overdue rows
-/// exist (keeping cross-token clock-regression behavior aligned with `MemoryStore::sweep_dedup`
-/// while bounding write-path work).
-const DEDUP_PUSH_SWEEP_LIMIT: u64 = 64;
+/// Maximum distinct expired token buckets pruned across tokens during a single `PushV3`, matching
+/// `MemoryStore::sweep_dedup`'s per-push bucket budget while bounding each bucket by
+/// `MAX_DEDUP_TOMBSTONES_PER_TOKEN`.
+const DEDUP_PUSH_SWEEP_TOKEN_LIMIT: usize = 8;
+/// Maximum distinct peers updated per batched `apply_deleted_usage` SQL round trip.
+const PEER_DELETE_BATCH_SIZE: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MailboxQuotaSnapshot {
@@ -55,14 +57,32 @@ pub(super) fn check_positive_safe_int(value: u64) -> StorageResult<()> {
     Ok(())
 }
 
+fn encode_hex_blob_list(blobs: &[&[u8]]) -> WorkerResult<String> {
+    let encoded: Vec<String> = blobs.iter().map(|b| crate::hex(b)).collect();
+    serde_json::to_string(&encoded).map_err(|e| worker::Error::RustError(e.to_string()))
+}
+
+fn encode_peer_delta_batch(batch: &[(Vec<u8>, u64, u64)]) -> WorkerResult<String> {
+    let encoded: Vec<(String, u64, u64)> = batch
+        .iter()
+        .map(|(peer_slot_id, count, bytes)| (crate::hex(peer_slot_id), *count, *bytes))
+        .collect();
+    serde_json::to_string(&encoded).map_err(|e| worker::Error::RustError(e.to_string()))
+}
+
 /// Decrements `peer_grants.{message_count, total_bytes}` and `recipient_stats.{message_count,
 /// total_bytes}` after rows are deleted from `mailbox_v3` (by prefix ACK or retention expiry),
 /// preserving `recipient_stats.last_sequence` monotonically.
 ///
 /// Fails closed with `StorageErrorKind::Corrupt` (triggering transaction rollback) if any deleted
-/// row's persisted `bytes` disagrees with its actual payload length, if any matching `peer_grants`
-/// or `recipient_stats` row is missing or has understated counters, or if a zeroed counter leaves
-/// non-zero bytes or remaining queued rows behind.
+/// row's persisted `bytes` is negative or disagrees with its actual payload length, if any matching
+/// `peer_grants` or `recipient_stats` row is missing or has understated counters, if a zeroed
+/// counter leaves non-zero bytes or remaining queued rows behind, or if a suspicious residual
+/// counter state (such as `message_count > 0` with `total_bytes == 0` or `total_bytes` exceeding
+/// quota) disagrees with retained `mailbox_v3` rows.
+///
+/// Peer updates and residual checks execute in bounded set-based SQL batches (`PEER_DELETE_BATCH_SIZE`)
+/// so large multi-peer ACKs scale with batch count rather than peer count.
 ///
 /// When `now_ms` is supplied, any emptied revoked `peer_grants` tombstone whose
 /// `REVOCATION_TOMBSTONE_TTL_MS` has already elapsed is deleted immediately inside the same
@@ -74,15 +94,36 @@ pub(super) fn apply_deleted_usage<S: SqlExec>(
 ) -> WorkerResult<StorageResult<(u64, Option<u64>)>> {
     #[derive(serde::Deserialize)]
     struct PeerAfterDeleteRow {
-        message_count: u64,
-        total_bytes: u64,
-        revoked_at: u64,
+        peer_slot_id: Blob,
+        message_count: i64,
+        total_bytes: i64,
+        revoked_at: i64,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct PeerSlotRow {
+        peer_slot_id: Blob,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct PeerResidualRow {
+        peer_slot_id: Blob,
+        message_count: i64,
+        sum_bytes: i64,
+        sum_actual_bytes: i64,
     }
 
     #[derive(serde::Deserialize)]
     struct StatsAfterDeleteRow {
-        message_count: u64,
-        total_bytes: u64,
+        message_count: i64,
+        total_bytes: i64,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct RecipientResidualRow {
+        message_count: i64,
+        sum_bytes: i64,
+        sum_actual_bytes: i64,
     }
 
     if deleted.is_empty() {
@@ -92,16 +133,26 @@ pub(super) fn apply_deleted_usage<S: SqlExec>(
     let mut total_bytes = 0u64;
     let mut by_peer: HashMap<Vec<u8>, (u64, u64)> = HashMap::new();
     for row in deleted {
-        if row.bytes != row.actual_bytes {
+        let (Ok(bytes), Ok(actual_bytes)) =
+            (u64::try_from(row.bytes), u64::try_from(row.actual_bytes))
+        else {
             return Ok(Err(StorageError::new(
                 StorageErrorKind::Corrupt,
                 format!(
-                    "corrupt stored mailbox bytes mismatch: recorded {}, actual {}",
+                    "corrupt stored mailbox negative bytes: recorded {}, actual {}",
                     row.bytes, row.actual_bytes
                 ),
             )));
+        };
+        if bytes != actual_bytes {
+            return Ok(Err(StorageError::new(
+                StorageErrorKind::Corrupt,
+                format!(
+                    "corrupt stored mailbox bytes mismatch: recorded {bytes}, actual {actual_bytes}"
+                ),
+            )));
         }
-        let Some(next_total) = total_bytes.checked_add(row.bytes) else {
+        let Some(next_total) = total_bytes.checked_add(bytes) else {
             return Ok(Err(StorageError::new(
                 StorageErrorKind::Corrupt,
                 "deleted mailbox byte total overflow",
@@ -109,7 +160,7 @@ pub(super) fn apply_deleted_usage<S: SqlExec>(
         };
         total_bytes = next_total;
         let entry = by_peer.entry(row.peer_slot_id.into_vec()).or_insert((0, 0));
-        let Some(next_peer_bytes) = entry.1.checked_add(row.bytes) else {
+        let Some(next_peer_bytes) = entry.1.checked_add(bytes) else {
             return Ok(Err(StorageError::new(
                 StorageErrorKind::Corrupt,
                 "deleted peer mailbox byte total overflow",
@@ -118,64 +169,192 @@ pub(super) fn apply_deleted_usage<S: SqlExec>(
         entry.0 = entry.0.saturating_add(1);
         entry.1 = next_peer_bytes;
     }
+    let peer_deltas: Vec<(Vec<u8>, u64, u64)> = by_peer
+        .into_iter()
+        .map(|(peer_slot_id, (count, bytes))| (peer_slot_id, count, bytes))
+        .collect();
+
     let mut earliest_revoked_prune: Option<u64> = None;
-    for (peer_slot_id, (count, bytes)) in by_peer {
-        let Some(peer) = sql.query_opt::<PeerAfterDeleteRow>(
-            "UPDATE peer_grants \
-             SET message_count = message_count - ?, \
-                 total_bytes = total_bytes - ? \
-             WHERE peer_slot_id = ? \
-               AND message_count >= ? \
-               AND total_bytes >= ? \
-             RETURNING message_count, total_bytes, revoked_at",
-            params![count, bytes, peer_slot_id.as_slice(), count, bytes]?,
-        )?
-        else {
+    for batch in peer_deltas.chunks(PEER_DELETE_BATCH_SIZE) {
+        let batch_json = encode_peer_delta_batch(batch)?;
+        let updated_peers: Vec<PeerAfterDeleteRow> = sql.query(
+            "WITH deltas(peer_slot_id, delta_count, delta_bytes) AS ( \
+                 SELECT \
+                     unhex(json_extract(value, '$[0]')), \
+                     CAST(json_extract(value, '$[1]') AS INTEGER), \
+                     CAST(json_extract(value, '$[2]') AS INTEGER) \
+                 FROM json_each(?) \
+             ) \
+             UPDATE peer_grants \
+             SET message_count = peer_grants.message_count - deltas.delta_count, \
+                 total_bytes = peer_grants.total_bytes - deltas.delta_bytes \
+             FROM deltas \
+             WHERE peer_grants.peer_slot_id = deltas.peer_slot_id \
+               AND peer_grants.message_count >= deltas.delta_count \
+               AND peer_grants.total_bytes >= deltas.delta_bytes \
+             RETURNING peer_grants.peer_slot_id, \
+                       peer_grants.message_count, \
+                       peer_grants.total_bytes, \
+                       peer_grants.revoked_at",
+            params![batch_json.as_str()]?,
+        )?;
+        if updated_peers.len() != batch.len() {
             return Ok(Err(StorageError::new(
                 StorageErrorKind::Corrupt,
                 "inconsistent peer_grants mailbox counters",
             )));
-        };
-        if peer.message_count == 0 {
+        }
+
+        let mut zero_count_peers: Vec<Vec<u8>> = Vec::new();
+        let mut suspicious_peers: HashMap<Vec<u8>, (u64, u64)> = HashMap::new();
+        let mut emptied_revoked_peers: Vec<(Vec<u8>, u64)> = Vec::new();
+
+        for peer in updated_peers {
+            let (Ok(message_count), Ok(peer_total_bytes), Ok(revoked_at)) = (
+                u64::try_from(peer.message_count),
+                u64::try_from(peer.total_bytes),
+                u64::try_from(peer.revoked_at),
+            ) else {
+                return Ok(Err(StorageError::new(
+                    StorageErrorKind::Corrupt,
+                    "negative peer_grants mailbox counters after deletion",
+                )));
+            };
+            let peer_slot_id = peer.peer_slot_id.into_vec();
+            if message_count == 0 {
+                if peer_total_bytes != 0 {
+                    return Ok(Err(StorageError::new(
+                        StorageErrorKind::Corrupt,
+                        "inconsistent peer_grants mailbox counters after deletion",
+                    )));
+                }
+                if revoked_at > 0 {
+                    emptied_revoked_peers.push((peer_slot_id.clone(), revoked_at));
+                }
+                zero_count_peers.push(peer_slot_id);
+            } else if peer_total_bytes == 0 || peer_total_bytes > MAX_QUEUE_BYTES {
+                suspicious_peers.insert(peer_slot_id, (message_count, peer_total_bytes));
+            }
+        }
+
+        if !zero_count_peers.is_empty() {
+            let refs: Vec<&[u8]> = zero_count_peers.iter().map(Vec::as_slice).collect();
+            let peers_json = encode_hex_blob_list(&refs)?;
             let has_remaining = sql
                 .query_opt::<CountRow>(
-                    "SELECT 1 AS count FROM mailbox_v3 WHERE peer_slot_id = ? LIMIT 1",
-                    params![peer_slot_id.as_slice()]?,
+                    "SELECT 1 AS count FROM mailbox_v3 \
+                     WHERE peer_slot_id IN (SELECT unhex(value) FROM json_each(?)) \
+                     LIMIT 1",
+                    params![peers_json.as_str()]?,
                 )?
                 .is_some();
-            if peer.total_bytes != 0 || has_remaining {
+            if has_remaining {
                 return Ok(Err(StorageError::new(
                     StorageErrorKind::Corrupt,
                     "inconsistent peer_grants mailbox counters after deletion",
                 )));
             }
-            if peer.revoked_at > 0 {
-                let live_tokens: CountRow = sql.query_one(
-                    "SELECT count(*) AS count FROM write_tokens WHERE peer_slot_id = ?",
-                    params![peer_slot_id.as_slice()]?,
-                )?;
-                if live_tokens.count == 0 {
-                    if now_ms.is_some_and(|now| {
-                        now > REVOCATION_TOMBSTONE_TTL_MS
-                            && peer.revoked_at < now - REVOCATION_TOMBSTONE_TTL_MS
-                    }) {
-                        sql.exec(
-                            "DELETE FROM peer_grants WHERE peer_slot_id = ?",
-                            params![peer_slot_id.as_slice()]?,
-                        )?;
-                    } else {
-                        let prune_at = peer
-                            .revoked_at
-                            .saturating_add(REVOCATION_TOMBSTONE_TTL_MS)
-                            .saturating_add(1)
-                            .min(MAX_SAFE_INTEGER);
-                        earliest_revoked_prune =
-                            Some(earliest_revoked_prune.map_or(prune_at, |cur| cur.min(prune_at)));
-                    }
+        }
+
+        if !suspicious_peers.is_empty() {
+            let refs: Vec<&[u8]> = suspicious_peers.keys().map(Vec::as_slice).collect();
+            let peers_json = encode_hex_blob_list(&refs)?;
+            let residuals: Vec<PeerResidualRow> = sql.query(
+                "SELECT \
+                     peer_slot_id, \
+                     count(*) AS message_count, \
+                     coalesce(sum(bytes), 0) AS sum_bytes, \
+                     coalesce(sum(length(header) + length(content) + coalesce(length(carried_initial), 0)), 0) AS sum_actual_bytes \
+                 FROM mailbox_v3 \
+                 WHERE peer_slot_id IN (SELECT unhex(value) FROM json_each(?)) \
+                 GROUP BY peer_slot_id",
+                params![peers_json.as_str()]?,
+            )?;
+            if residuals.len() != suspicious_peers.len() {
+                return Ok(Err(StorageError::new(
+                    StorageErrorKind::Corrupt,
+                    "inconsistent peer_grants residual mailbox counters after deletion",
+                )));
+            }
+            for residual in residuals {
+                let Some(&(expected_count, expected_bytes)) =
+                    suspicious_peers.get(residual.peer_slot_id.as_ref())
+                else {
+                    return Ok(Err(StorageError::new(
+                        StorageErrorKind::Corrupt,
+                        "unexpected peer_grants residual row after deletion",
+                    )));
+                };
+                let (Ok(actual_count), Ok(sum_bytes), Ok(sum_actual_bytes)) = (
+                    u64::try_from(residual.message_count),
+                    u64::try_from(residual.sum_bytes),
+                    u64::try_from(residual.sum_actual_bytes),
+                ) else {
+                    return Ok(Err(StorageError::new(
+                        StorageErrorKind::Corrupt,
+                        "negative residual mailbox counters after deletion",
+                    )));
+                };
+                if actual_count != expected_count
+                    || sum_bytes != expected_bytes
+                    || sum_actual_bytes != expected_bytes
+                {
+                    return Ok(Err(StorageError::new(
+                        StorageErrorKind::Corrupt,
+                        "inconsistent peer_grants byte aggregate after partial deletion",
+                    )));
                 }
             }
         }
+
+        if !emptied_revoked_peers.is_empty() {
+            let refs: Vec<&[u8]> = emptied_revoked_peers
+                .iter()
+                .map(|(peer_slot_id, _)| peer_slot_id.as_slice())
+                .collect();
+            let peers_json = encode_hex_blob_list(&refs)?;
+            let live_token_peers: HashSet<Vec<u8>> = sql
+                .query::<PeerSlotRow>(
+                    "SELECT DISTINCT peer_slot_id FROM write_tokens \
+                     WHERE peer_slot_id IN (SELECT unhex(value) FROM json_each(?))",
+                    params![peers_json.as_str()]?,
+                )?
+                .into_iter()
+                .map(|row| row.peer_slot_id.into_vec())
+                .collect();
+
+            let mut due_revoked_to_delete: Vec<Vec<u8>> = Vec::new();
+            for (peer_slot_id, revoked_at) in emptied_revoked_peers {
+                if live_token_peers.contains(&peer_slot_id) {
+                    continue;
+                }
+                if now_ms.is_some_and(|now| {
+                    now > REVOCATION_TOMBSTONE_TTL_MS
+                        && revoked_at < now - REVOCATION_TOMBSTONE_TTL_MS
+                }) {
+                    due_revoked_to_delete.push(peer_slot_id);
+                } else {
+                    let prune_at = revoked_at
+                        .saturating_add(REVOCATION_TOMBSTONE_TTL_MS)
+                        .saturating_add(1)
+                        .min(MAX_SAFE_INTEGER);
+                    earliest_revoked_prune =
+                        Some(earliest_revoked_prune.map_or(prune_at, |cur| cur.min(prune_at)));
+                }
+            }
+            if !due_revoked_to_delete.is_empty() {
+                let delete_refs: Vec<&[u8]> =
+                    due_revoked_to_delete.iter().map(Vec::as_slice).collect();
+                let delete_json = encode_hex_blob_list(&delete_refs)?;
+                sql.exec(
+                    "DELETE FROM peer_grants \
+                     WHERE peer_slot_id IN (SELECT unhex(value) FROM json_each(?))",
+                    params![delete_json.as_str()]?,
+                )?;
+            }
+        }
     }
+
     let Some(updated_stats) = sql.query_opt::<StatsAfterDeleteRow>(
         "UPDATE recipient_stats \
          SET message_count = message_count - ?, \
@@ -192,14 +371,51 @@ pub(super) fn apply_deleted_usage<S: SqlExec>(
             "inconsistent recipient_stats mailbox counters",
         )));
     };
-    if updated_stats.message_count == 0 {
+    let (Ok(stats_count), Ok(stats_bytes)) = (
+        u64::try_from(updated_stats.message_count),
+        u64::try_from(updated_stats.total_bytes),
+    ) else {
+        return Ok(Err(StorageError::new(
+            StorageErrorKind::Corrupt,
+            "negative recipient_stats mailbox counters after deletion",
+        )));
+    };
+    if stats_count == 0 {
         let has_remaining = sql
             .query_opt::<CountRow>("SELECT 1 AS count FROM mailbox_v3 LIMIT 1", vec![])?
             .is_some();
-        if updated_stats.total_bytes != 0 || has_remaining {
+        if stats_bytes != 0 || has_remaining {
             return Ok(Err(StorageError::new(
                 StorageErrorKind::Corrupt,
                 "inconsistent recipient_stats mailbox counters after deletion",
+            )));
+        }
+    } else if stats_bytes == 0 || stats_bytes > MAX_RECIPIENT_BYTES {
+        let residual: RecipientResidualRow = sql.query_one(
+            "SELECT \
+                 count(*) AS message_count, \
+                 coalesce(sum(bytes), 0) AS sum_bytes, \
+                 coalesce(sum(length(header) + length(content) + coalesce(length(carried_initial), 0)), 0) AS sum_actual_bytes \
+             FROM mailbox_v3",
+            vec![],
+        )?;
+        let (Ok(actual_count), Ok(sum_bytes), Ok(sum_actual_bytes)) = (
+            u64::try_from(residual.message_count),
+            u64::try_from(residual.sum_bytes),
+            u64::try_from(residual.sum_actual_bytes),
+        ) else {
+            return Ok(Err(StorageError::new(
+                StorageErrorKind::Corrupt,
+                "negative recipient_stats residual mailbox counters after deletion",
+            )));
+        };
+        if actual_count != stats_count
+            || sum_bytes != stats_bytes
+            || sum_actual_bytes != stats_bytes
+        {
+            return Ok(Err(StorageError::new(
+                StorageErrorKind::Corrupt,
+                "inconsistent recipient_stats byte aggregate after partial deletion",
             )));
         }
     }
@@ -401,10 +617,10 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 }
 
                 // 2. Expired dedup pruning gated by a single O(1) `dedup_by_expiry` probe: when
-                //    any expired row exists, prune this token's expired rows plus a bounded
-                //    cross-token sweep (matching `MemoryStore::sweep_dedup` + `prune_dedup` under
-                //    both single-token and cross-token clock regression), then look up
-                //    `(token_hash, client_message_id)`.
+                //    any expired row exists, prune this token's expired rows plus up to
+                //    `DEDUP_PUSH_SWEEP_TOKEN_LIMIT` complete expired token buckets (matching
+                //    `MemoryStore::sweep_dedup` + `prune_dedup` under both single-token and
+                //    cross-token clock regression), then look up `(token_hash, client_message_id)`.
                 if sql
                     .query_opt::<CountRow>(
                         "SELECT 1 AS count FROM dedup WHERE expires_at <= ? LIMIT 1",
@@ -412,36 +628,8 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     )?
                     .is_some()
                 {
-                    let existing_dedup_count = sql
-                        .query_opt::<CountRow>(
-                            "SELECT count FROM dedup_counts WHERE token_hash = ?",
-                            params![token_hash.as_slice()]?,
-                        )?
-                        .map_or(0, |row| row.count);
-                    if existing_dedup_count > 0 {
-                        sql.exec(
-                            "DELETE FROM dedup WHERE token_hash = ? AND expires_at <= ?",
-                            params![token_hash.as_slice(), now_ms]?,
-                        )?;
-                        let pruned = sql
-                            .query_opt::<CountRow>("SELECT changes() AS count", vec![])?
-                            .map_or(0, |row| row.count);
-                        if pruned > 0 {
-                            let remaining = existing_dedup_count.saturating_sub(pruned);
-                            if remaining == 0 {
-                                sql.exec(
-                                    "DELETE FROM dedup_counts WHERE token_hash = ?",
-                                    params![token_hash.as_slice()]?,
-                                )?;
-                            } else {
-                                sql.exec(
-                                    "UPDATE dedup_counts SET count = ? WHERE token_hash = ?",
-                                    params![remaining, token_hash.as_slice()]?,
-                                )?;
-                            }
-                        }
-                    }
-                    let _ = expire_dedup_batch_sql(sql, now_ms, DEDUP_PUSH_SWEEP_LIMIT)?;
+                    prune_token_expired_dedup_sql(sql, token_hash.as_slice(), now_ms)?;
+                    sweep_expired_dedup_tokens_sql(sql, now_ms, DEDUP_PUSH_SWEEP_TOKEN_LIMIT)?;
                 }
 
                 let mut replacing_expired_dedup = false;
@@ -465,18 +653,17 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 let incoming_bytes = (header.len() as u64)
                     .saturating_add(content.len() as u64)
                     .saturating_add(carried_initial.map_or(0, |m| m.len() as u64));
-                let mut stats = sql
-                    .query_opt::<RecipientStatsRow>(
-                        "SELECT last_sequence, message_count, total_bytes, authorized_peer_count \
-                         FROM recipient_stats WHERE only = 0",
-                        vec![],
-                    )?
-                    .unwrap_or(RecipientStatsRow {
-                        last_sequence: 0,
-                        message_count: 0,
-                        total_bytes: 0,
-                        authorized_peer_count: 0,
-                    });
+                let Some(mut stats) = sql.query_opt::<RecipientStatsRow>(
+                    "SELECT last_sequence, message_count, total_bytes, authorized_peer_count \
+                     FROM recipient_stats WHERE only = 0",
+                    vec![],
+                )?
+                else {
+                    return Ok(Err(StorageError::new(
+                        StorageErrorKind::Corrupt,
+                        "missing recipient_stats row for authorized mailbox push",
+                    )));
+                };
 
                 let mut revoked_tombstone_at: Option<u64> = None;
                 let quota = MailboxQuotaSnapshot {
@@ -512,18 +699,18 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                         return Ok(Err(StorageErrorKind::WriteTokenRejected.into()));
                     };
                     peer = refreshed_peer;
-                    stats = sql
-                        .query_opt::<RecipientStatsRow>(
-                            "SELECT last_sequence, message_count, total_bytes, authorized_peer_count \
-                             FROM recipient_stats WHERE only = 0",
-                            vec![],
-                        )?
-                        .unwrap_or(RecipientStatsRow {
-                            last_sequence: 0,
-                            message_count: 0,
-                            total_bytes: 0,
-                            authorized_peer_count: 0,
-                        });
+                    let Some(refreshed_stats) = sql.query_opt::<RecipientStatsRow>(
+                        "SELECT last_sequence, message_count, total_bytes, authorized_peer_count \
+                         FROM recipient_stats WHERE only = 0",
+                        vec![],
+                    )?
+                    else {
+                        return Ok(Err(StorageError::new(
+                            StorageErrorKind::Corrupt,
+                            "missing recipient_stats row after mailbox quota reclamation",
+                        )));
+                    };
+                    stats = refreshed_stats;
                     let refreshed_quota = MailboxQuotaSnapshot {
                         peer_message_count: peer.message_count,
                         peer_bytes: peer.total_bytes,
@@ -565,21 +752,23 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                      WHERE peer_slot_id = ?",
                     params![incoming_bytes, peer_slot_id.as_ref()]?,
                 )?;
-                sql.exec(
-                    "INSERT INTO recipient_stats \
-                     (only, last_sequence, message_count, total_bytes, authorized_peer_count) \
-                     VALUES (0, ?, 1, ?, ?) \
-                     ON CONFLICT (only) DO UPDATE SET \
-                     last_sequence = excluded.last_sequence, \
-                     message_count = recipient_stats.message_count + 1, \
-                     total_bytes = recipient_stats.total_bytes + ?",
-                    params![
-                        next_sequence,
-                        incoming_bytes,
-                        stats.authorized_peer_count,
-                        incoming_bytes
-                    ]?,
-                )?;
+                if sql
+                    .query_opt::<LastSequenceRow>(
+                        "UPDATE recipient_stats \
+                         SET last_sequence = ?, \
+                             message_count = message_count + 1, \
+                             total_bytes = total_bytes + ? \
+                         WHERE only = 0 \
+                         RETURNING last_sequence",
+                        params![next_sequence, incoming_bytes]?,
+                    )?
+                    .is_none()
+                {
+                    return Ok(Err(StorageError::new(
+                        StorageErrorKind::Corrupt,
+                        "missing recipient_stats row during mailbox push update",
+                    )));
+                }
 
                 if let Some(cid) = client_message_id {
                     record_tombstone(
@@ -691,16 +880,26 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                             has_more = true;
                             break;
                         }
-                        if meta.bytes != meta.actual_bytes {
+                        let (Ok(recorded_bytes), Ok(actual_bytes)) =
+                            (u64::try_from(meta.bytes), u64::try_from(meta.actual_bytes))
+                        else {
                             return Ok(Err(StorageError::new(
                                 StorageErrorKind::Corrupt,
                                 format!(
-                                    "corrupt stored mailbox bytes mismatch: recorded {}, actual {}",
+                                    "corrupt stored mailbox negative bytes: recorded {}, actual {}",
                                     meta.bytes, meta.actual_bytes
                                 ),
                             )));
+                        };
+                        if recorded_bytes != actual_bytes {
+                            return Ok(Err(StorageError::new(
+                                StorageErrorKind::Corrupt,
+                                format!(
+                                    "corrupt stored mailbox bytes mismatch: recorded {recorded_bytes}, actual {actual_bytes}"
+                                ),
+                            )));
                         }
-                        let next_bytes = total_bytes.saturating_add(meta.bytes);
+                        let next_bytes = total_bytes.saturating_add(recorded_bytes);
                         if next_bytes > max_size {
                             has_more = true;
                             break;
@@ -1162,6 +1361,62 @@ impl<S: SqlExec> IdentityStore<'_, S> {
     pub(super) fn prune_expired_peer_grants(&self, now_ms: u64) -> WorkerResult<()> {
         prune_expired_peer_grants_sql(self.sql, now_ms)
     }
+}
+
+fn prune_token_expired_dedup_sql<S: SqlExec>(
+    sql: &S,
+    token_hash: &[u8],
+    now_ms: u64,
+) -> WorkerResult<()> {
+    let existing_dedup_count = sql
+        .query_opt::<CountRow>(
+            "SELECT count FROM dedup_counts WHERE token_hash = ?",
+            params![token_hash]?,
+        )?
+        .map_or(0, |row| row.count);
+    sql.exec(
+        "DELETE FROM dedup WHERE token_hash = ? AND expires_at <= ?",
+        params![token_hash, now_ms]?,
+    )?;
+    let pruned = sql
+        .query_opt::<CountRow>("SELECT changes() AS count", vec![])?
+        .map_or(0, |row| row.count);
+    if pruned > 0 && existing_dedup_count > 0 {
+        let remaining = existing_dedup_count.saturating_sub(pruned);
+        if remaining == 0 {
+            sql.exec(
+                "DELETE FROM dedup_counts WHERE token_hash = ?",
+                params![token_hash]?,
+            )?;
+        } else {
+            sql.exec(
+                "UPDATE dedup_counts SET count = ? WHERE token_hash = ?",
+                params![remaining, token_hash]?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Sweeps up to `max_tokens` distinct token buckets containing expired `dedup` rows, pruning every
+/// expired entry of each visited bucket transactionally (bounded per bucket by
+/// `MAX_DEDUP_TOMBSTONES_PER_TOKEN`) and maintaining `dedup_counts`.
+fn sweep_expired_dedup_tokens_sql<S: SqlExec>(
+    sql: &S,
+    now_ms: u64,
+    max_tokens: usize,
+) -> WorkerResult<()> {
+    for _ in 0..max_tokens {
+        let Some(oldest) = sql.query_opt::<TokenHashRow>(
+            "SELECT token_hash FROM dedup WHERE expires_at <= ? ORDER BY expires_at ASC LIMIT 1",
+            params![now_ms]?,
+        )?
+        else {
+            break;
+        };
+        prune_token_expired_dedup_sql(sql, oldest.token_hash.as_ref(), now_ms)?;
+    }
+    Ok(())
 }
 
 fn expire_dedup_batch_sql<S: SqlExec>(sql: &S, now_ms: u64, limit: u64) -> WorkerResult<bool> {
@@ -1819,8 +2074,12 @@ mod tests {
             assert_eq!((seq1, inserted), (1, true));
             env.sql
                 .exec(
-                    "UPDATE recipient_stats SET message_count = ? WHERE only = 0",
-                    params![MAX_RECIPIENT_MESSAGES as u64].unwrap(),
+                    "UPDATE recipient_stats SET message_count = ?, total_bytes = ? WHERE only = 0",
+                    params![
+                        MAX_RECIPIENT_MESSAGES as u64,
+                        (MAX_RECIPIENT_MESSAGES as u64) * 2
+                    ]
+                    .unwrap(),
                 )
                 .unwrap();
             // New message rejected as MailboxFull without advancing sequence.
@@ -2730,6 +2989,431 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!((sql_6, mem_6), (6, 6));
+
+            // 65-entry cross-token clock regression: 64 distinct IDs on token A at `t3`, 65th ID
+            // at `t3 + 1`, token B push at `t3 + 1 + DEDUP_TTL_MS`, then retry token A's 65th ID
+            // 1 ms earlier (`t3 + DEDUP_TTL_MS`). Both SQLite and `MemoryStore` must prune token
+            // A's entire expired bucket during token B's sweep and allocate a fresh sequence.
+            let t3 = exp_t2 + 10_000;
+            let mut last_cid = [0u8; 16];
+            for i in 0..65u64 {
+                let mut cid = [0u8; 16];
+                cid[0] = 0xE5;
+                cid[8..16].copy_from_slice(&i.to_be_bytes());
+                let ts = if i == 64 { t3 + 1 } else { t3 };
+                let s = sqlite
+                    .push_v3(&tok(1), b"h", b"m", None, Some(&cid), ts)
+                    .unwrap()
+                    .0;
+                let m = memory
+                    .push_v3(
+                        &bob,
+                        &tok(1),
+                        Bytes::from_static(b"h"),
+                        Bytes::from_static(b"m"),
+                        None,
+                        Some(cid),
+                        ts,
+                    )
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(s, m);
+                last_cid = cid;
+            }
+            let sweep_ts = t3 + 1 + DEDUP_TTL_MS;
+            let cid_b_sweep = [0xF0; 16];
+            let s_b = sqlite
+                .push_v3(&tok(2), b"h", b"b", None, Some(&cid_b_sweep), sweep_ts)
+                .unwrap()
+                .0;
+            let m_b = memory
+                .push_v3(
+                    &bob,
+                    &tok(2),
+                    Bytes::from_static(b"h"),
+                    Bytes::from_static(b"b"),
+                    None,
+                    Some(cid_b_sweep),
+                    sweep_ts,
+                )
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            assert_eq!(s_b, m_b);
+
+            let s_retry = sqlite
+                .push_v3(&tok(1), b"h", b"m", None, Some(&last_cid), sweep_ts - 1)
+                .unwrap()
+                .0;
+            let m_retry = memory
+                .push_v3(
+                    &bob,
+                    &tok(1),
+                    Bytes::from_static(b"h"),
+                    Bytes::from_static(b"m"),
+                    None,
+                    Some(last_cid),
+                    sweep_ts - 1,
+                )
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            assert_eq!(s_retry, m_retry);
+            assert_eq!(s_retry, s_b + 1);
+        }
+
+        #[test]
+        fn push_v3_fails_closed_when_recipient_stats_missing() {
+            let env = TestIdentity::new(100_000);
+            let now = 2_100_000;
+            let bob = publish_bob(&env, now);
+            let store = env.store();
+
+            store
+                .register_write_token_v3(
+                    &RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: tok(1),
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .unwrap();
+            let (seq1, inserted) = store
+                .push_v3(&tok(1), b"hdr", b"one", None, None, now)
+                .unwrap();
+            assert_eq!((seq1, inserted), (1, true));
+            assert_eq!(store.ack_messages_v3(1).unwrap(), 1);
+
+            // Simulate inconsistent storage where `recipient_stats` vanished after ACK.
+            env.sql
+                .exec("DELETE FROM recipient_stats WHERE only = 0", vec![])
+                .unwrap();
+
+            let err = store
+                .push_v3(&tok(1), b"hdr", b"two", None, None, now + 1)
+                .unwrap_err();
+            assert_eq!(err.kind(), StorageErrorKind::Corrupt);
+
+            // Transaction must have rolled back without allocating seq 1 or recreating stats.
+            let msg_rows: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM mailbox_v3", vec![])
+                .unwrap();
+            let stats_rows: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM recipient_stats", vec![])
+                .unwrap();
+            assert_eq!(msg_rows.count, 0);
+            assert_eq!(stats_rows.count, 0);
+        }
+
+        #[test]
+        fn partial_ack_validates_understated_overstated_and_zero_byte_residuals() {
+            let env = TestIdentity::new(100_000);
+            let now = 2_200_000;
+            let bob = publish_bob(&env, now);
+            let store = env.store();
+
+            for idx in [1u32, 2u32] {
+                store
+                    .register_write_token_v3(
+                        &RegisterWriteTokenV3Record {
+                            recipient: bob,
+                            peer_slot_id: slot(idx),
+                            token_hash: tok(idx),
+                            grant_version: 1,
+                            pin_active: true,
+                            timestamp: now,
+                        },
+                        now,
+                    )
+                    .unwrap();
+            }
+
+            // Two 10-byte messages on peer 1.
+            store
+                .push_v3(&tok(1), b"hdr1", b"body1!", None, None, now)
+                .unwrap();
+            store
+                .push_v3(&tok(1), b"hdr2", b"body2!", None, None, now + 1)
+                .unwrap();
+
+            // 1. Understated peer `total_bytes = 10`: partial ACK leaves `(1, 0)` while a 10-byte
+            //    row remains -> must fail as `Corrupt` and roll back.
+            env.sql
+                .exec(
+                    "UPDATE peer_grants SET total_bytes = 10 WHERE peer_slot_id = ?",
+                    params![slot(1).as_slice()].unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                store.ack_messages_v3(1).unwrap_err().kind(),
+                StorageErrorKind::Corrupt
+            );
+            let count: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM mailbox_v3", vec![])
+                .unwrap();
+            assert_eq!(count.count, 2);
+
+            // 2. Overstated peer `total_bytes > MAX_QUEUE_BYTES`: partial ACK -> `Corrupt` + rollback.
+            env.sql
+                .exec(
+                    "UPDATE peer_grants SET total_bytes = ? WHERE peer_slot_id = ?",
+                    params![MAX_QUEUE_BYTES + 20, slot(1).as_slice()].unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                store.ack_messages_v3(1).unwrap_err().kind(),
+                StorageErrorKind::Corrupt
+            );
+            let count: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM mailbox_v3", vec![])
+                .unwrap();
+            assert_eq!(count.count, 2);
+
+            // Restore peer 1 to exact 20 bytes; now test recipient_stats understated & overstated.
+            env.sql
+                .exec(
+                    "UPDATE peer_grants SET total_bytes = 20 WHERE peer_slot_id = ?",
+                    params![slot(1).as_slice()].unwrap(),
+                )
+                .unwrap();
+            env.sql
+                .exec(
+                    "UPDATE recipient_stats SET total_bytes = 10 WHERE only = 0",
+                    vec![],
+                )
+                .unwrap();
+            assert_eq!(
+                store.ack_messages_v3(1).unwrap_err().kind(),
+                StorageErrorKind::Corrupt
+            );
+            let count: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM mailbox_v3", vec![])
+                .unwrap();
+            assert_eq!(count.count, 2);
+
+            env.sql
+                .exec(
+                    "UPDATE recipient_stats SET total_bytes = ? WHERE only = 0",
+                    params![MAX_RECIPIENT_BYTES + 20].unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                store.ack_messages_v3(1).unwrap_err().kind(),
+                StorageErrorKind::Corrupt
+            );
+            let count: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM mailbox_v3", vec![])
+                .unwrap();
+            assert_eq!(count.count, 2);
+
+            // Restore exact recipient_stats and ACK both messages cleanly.
+            env.sql
+                .exec(
+                    "UPDATE recipient_stats SET total_bytes = 20 WHERE only = 0",
+                    vec![],
+                )
+                .unwrap();
+            assert_eq!(store.ack_messages_v3(2).unwrap(), 2);
+
+            // 3. Legitimate storage-level zero-byte messages MUST still succeed on partial ACK.
+            let (z1, _) = store
+                .push_v3(&tok(2), b"", b"", None, None, now + 2)
+                .unwrap();
+            let (z2, _) = store
+                .push_v3(&tok(2), b"", b"", None, None, now + 3)
+                .unwrap();
+            assert_eq!(store.ack_messages_v3(z1).unwrap(), 1);
+            let page = store.fetch_signed_v3(0, 10, 1024, 0, now + 4).unwrap();
+            assert_eq!(page.messages.len(), 1);
+            assert_eq!(page.messages[0].sequence, z2);
+        }
+
+        #[test]
+        fn negative_mailbox_bytes_return_corrupt_and_roll_back() {
+            let env = TestIdentity::new(100_000);
+            let now = 2_300_000;
+            let bob = publish_bob(&env, now);
+            let store = env.store();
+
+            store
+                .register_write_token_v3(
+                    &RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: tok(1),
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .unwrap();
+            store
+                .push_v3(&tok(1), b"h1", b"body1", None, None, now)
+                .unwrap();
+            store
+                .push_v3(&tok(1), b"h2", b"body2", None, None, now + 1)
+                .unwrap();
+
+            env.sql
+                .exec(
+                    "UPDATE mailbox_v3 SET bytes = -1 WHERE sequence = 2",
+                    vec![],
+                )
+                .unwrap();
+
+            let fetch_err = store.fetch_signed_v3(0, 10, 1024, 1, now + 2).unwrap_err();
+            assert_eq!(fetch_err.kind(), StorageErrorKind::Corrupt);
+            let ack_err = store.ack_messages_v3(2).unwrap_err();
+            assert_eq!(ack_err.kind(), StorageErrorKind::Corrupt);
+
+            // Both operations must have rolled back completely.
+            let remaining: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM mailbox_v3", vec![])
+                .unwrap();
+            assert_eq!(remaining.count, 2);
+        }
+
+        #[test]
+        fn batched_ack_statement_count_scales_with_batch_count() {
+            use std::cell::Cell;
+
+            use serde::de::DeserializeOwned;
+            use worker::SqlStorageValue;
+
+            struct CountingSql<'a> {
+                inner: &'a crate::objects::sql::TestSql,
+                statements: Cell<usize>,
+            }
+
+            impl SqlExec for CountingSql<'_> {
+                fn exec(
+                    &self,
+                    statement: &str,
+                    bindings: Vec<SqlStorageValue>,
+                ) -> WorkerResult<()> {
+                    self.statements.set(self.statements.get() + 1);
+                    self.inner.exec(statement, bindings)
+                }
+
+                fn exec_batch(&self, statements: &str) -> WorkerResult<()> {
+                    self.statements.set(self.statements.get() + 1);
+                    self.inner.exec_batch(statements)
+                }
+
+                fn query<T: DeserializeOwned>(
+                    &self,
+                    statement: &str,
+                    bindings: Vec<SqlStorageValue>,
+                ) -> WorkerResult<Vec<T>> {
+                    self.statements.set(self.statements.get() + 1);
+                    self.inner.query(statement, bindings)
+                }
+
+                fn transaction_sync_result<T, E>(
+                    &self,
+                    f: impl FnOnce(&Self) -> WorkerResult<std::result::Result<T, E>>,
+                ) -> WorkerResult<std::result::Result<T, E>> {
+                    self.inner.transaction_sync_result(|_| f(self))
+                }
+            }
+
+            fn run_for_peers(peer_count: usize) -> usize {
+                let env = TestIdentity::new(100_000);
+                let now = 2_400_000;
+                publish_bob(&env, now);
+
+                env.sql
+                    .transaction_sync(|sql| {
+                        sql.exec(
+                            "INSERT INTO recipient_stats \
+                             (only, last_sequence, message_count, total_bytes, authorized_peer_count) \
+                             VALUES (0, ?, ?, ?, ?) \
+                             ON CONFLICT (only) DO UPDATE SET \
+                             last_sequence = excluded.last_sequence, \
+                             message_count = excluded.message_count, \
+                             total_bytes = excluded.total_bytes, \
+                             authorized_peer_count = excluded.authorized_peer_count",
+                            params![
+                                peer_count as u64,
+                                peer_count as u64,
+                                (peer_count as u64) * 4,
+                                peer_count as u64
+                            ]?,
+                        )?;
+                        for i in 0..peer_count {
+                            let mut peer_slot = [0u8; 32];
+                            peer_slot[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                            let mut token_hash = [0u8; 64];
+                            token_hash[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+                            sql.exec(
+                                "INSERT INTO peer_grants \
+                                 (peer_slot_id, max_version, revoked_below_version, revoked_at, \
+                                  active_token_hash, message_count, total_bytes) \
+                                 VALUES (?, 1, 0, 0, ?, 1, 4)",
+                                params![peer_slot.as_slice(), token_hash.as_slice()]?,
+                            )?;
+                            sql.exec(
+                                "INSERT INTO mailbox_v3 \
+                                 (sequence, peer_slot_id, token_hash, header, content, carried_initial, bytes, created_at) \
+                                 VALUES (?, ?, ?, ?, ?, NULL, 4, ?)",
+                                params![
+                                    i as u64 + 1,
+                                    peer_slot.as_slice(),
+                                    token_hash.as_slice(),
+                                    b"hh".as_slice(),
+                                    b"bb".as_slice(),
+                                    now
+                                ]?,
+                            )?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+
+                let counting = CountingSql {
+                    inner: &env.sql,
+                    statements: Cell::new(0),
+                };
+                let store = IdentityStore::new(&counting, &env.cache, 100_000);
+                // Warm `has_tables` cache so we measure only the ACK transaction statements.
+                assert!(store.has_tables().unwrap());
+                counting.statements.set(0);
+
+                let (deleted, _) = store
+                    .ack_messages_v3_with_alarm(peer_count as u64, Some(now + 10))
+                    .unwrap();
+                assert_eq!(deleted, peer_count as u64);
+                let final_stats = stats(&env);
+                assert_eq!(final_stats.message_count, 0);
+                assert_eq!(final_stats.total_bytes, 0);
+                counting.statements.get()
+            }
+
+            let stmts_1 = run_for_peers(1);
+            let stmts_64 = run_for_peers(64);
+            let stmts_4096 = run_for_peers(4096);
+
+            // 1 and 64 peers fit in a single batch and must execute the exact same statement count.
+            assert_eq!(stmts_1, stmts_64);
+            // 4,096 peers = 64 batches: 2 statements/batch + 4 fixed statements (132 total vs 8,196 unbatched).
+            let expected_batches = 4096 / PEER_DELETE_BATCH_SIZE;
+            assert!(
+                stmts_4096 <= expected_batches * 3 + 10,
+                "expected batched SQL scaling, got {stmts_4096} statements for 4096 peers"
+            );
         }
     }
 }
