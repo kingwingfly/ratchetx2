@@ -1046,6 +1046,41 @@ fn serde_roundtrips_and_malformed_rejection() {
     assert_eq!(restored.spk_only_replay_count(1), Some(1));
     assert_eq!(restored.next_batch_id(), prekeys.next_batch_id());
 
+    // Exact maximum-length `InitialInnerPayload` (8,192-byte user payload -> 12,895-byte encoded
+    // inner payload) round-trips cleanly while 8,193 bytes is rejected.
+    let max_user_payload = vec![0x5Au8; x3dh::MAX_USER_PAYLOAD_LEN];
+    let max_init = verify_claim(&bob, "relay.example", bundle.clone())
+        .unwrap()
+        .initiate(
+            &alice.cert,
+            &alice.op_sk,
+            &bob_root_pk,
+            "relay.example",
+            &max_user_payload,
+        )
+        .unwrap();
+    let encoded_max = max_init.inner_payload.encode().unwrap();
+    assert_eq!(encoded_max.len(), x3dh::MAX_INITIAL_INNER_ENCODED_LEN);
+    assert_eq!(
+        x3dh::InitialInnerPayload::decode(&encoded_max).unwrap(),
+        max_init.inner_payload
+    );
+    let oversized_user_payload = vec![0x5Au8; x3dh::MAX_USER_PAYLOAD_LEN + 1];
+    assert_eq!(
+        verify_claim(&bob, "relay.example", bundle.clone())
+            .unwrap()
+            .initiate(
+                &alice.cert,
+                &alice.op_sk,
+                &bob_root_pk,
+                "relay.example",
+                &oversized_user_payload,
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidPayload
+    );
+
     assert_eq!(
         postcard::from_bytes::<RawPrekeyBundle>(&postcard::to_allocvec(&bundle).unwrap()).unwrap(),
         bundle

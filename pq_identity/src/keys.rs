@@ -292,17 +292,16 @@ impl RootSignature {
         Self(Arc::from(bytes))
     }
 
-    /// Construct a [`RootSignature`] from a byte slice without placing 49,856 bytes on the stack.
+    /// Construct a [`RootSignature`] from a byte slice without placing 49,856 bytes on the stack
+    /// or allocating intermediate `Vec`/`Box` copies.
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != ROOT_SIGNATURE_LENGTH {
             return Err(Error::InvalidSignature);
         }
-        let boxed: Box<[u8; ROOT_SIGNATURE_LENGTH]> = bytes
-            .to_vec()
-            .into_boxed_slice()
+        let arc: Arc<[u8; ROOT_SIGNATURE_LENGTH]> = Arc::<[u8]>::from(bytes)
             .try_into()
             .map_err(|_| Error::InvalidSignature)?;
-        Ok(Self(Arc::from(boxed)))
+        Ok(Self(arc))
     }
 
     /// Construct a [`RootSignature`] from a heap `Vec<u8>`, requiring exact length

@@ -432,7 +432,7 @@ mod server {
 
     /// Exact worst-case encoded size of a single-envelope `FetchSignedV3Response` (with
     /// `has_more = true`, `MAX_SAFE_INTEGER` sequence/enqueued_at, and 64-byte `token_hash`).
-    fn max_framed_envelope_bytes(
+    pub(super) fn max_framed_envelope_bytes(
         header_len: usize,
         content_len: usize,
         carried_initial_len: usize,
@@ -458,12 +458,45 @@ mod server {
     impl MailboxV3Limits {
         /// Smallest `max_fetch_bytes` guaranteed to fit the largest envelope permitted by
         /// `max_header_size`, `max_message_size`, and `max_initial_message_size` (with
-        /// `has_more = true` framing overhead).
+        /// `has_more = true` framing overhead), maximized across protobuf varint length-prefix
+        /// transition boundaries.
         #[must_use]
         pub fn min_fetch_bytes_for_limits(&self) -> usize {
-            let header_len = self.max_header_size.min(self.max_message_size);
-            let content_len = self.max_message_size.saturating_sub(header_len);
-            max_framed_envelope_bytes(header_len, content_len, self.max_initial_message_size)
+            let total = self.max_message_size;
+            let max_h = self.max_header_size.min(total);
+            let mut worst = max_framed_envelope_bytes(
+                max_h,
+                total.saturating_sub(max_h),
+                self.max_initial_message_size,
+            );
+            let mut consider = |h: usize| {
+                if h <= max_h {
+                    let c = total.saturating_sub(h);
+                    worst = worst.max(max_framed_envelope_bytes(
+                        h,
+                        c,
+                        self.max_initial_message_size,
+                    ));
+                }
+            };
+            consider(0);
+            consider(1);
+            if total >= 1 {
+                consider(total - 1);
+            }
+            // Protobuf varint length prefixes step up at powers of 128 (`1 << (7 * k)`).
+            let mut boundary = 128usize;
+            while boundary <= total {
+                consider(boundary);
+                consider(boundary - 1);
+                consider(total - boundary);
+                consider(total - (boundary - 1));
+                let Some(next) = boundary.checked_mul(128) else {
+                    break;
+                };
+                boundary = next;
+            }
+            worst
         }
     }
 
@@ -1032,5 +1065,48 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidSignature
         );
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn min_fetch_bytes_for_limits_maximizes_across_varint_boundaries() {
+        let custom = MailboxV3Limits {
+            max_message_size: 256,
+            max_header_size: 200,
+            max_initial_message_size: 0,
+            ..MailboxV3Limits::default()
+        };
+        assert_eq!(custom.min_fetch_bytes_for_limits(), 354);
+
+        // Compare against exhaustive legal `(header_len, content_len)` splits across varint
+        // transition boundaries (`127/128` and `16_383/16_384`).
+        for (max_message_size, max_header_size, max_initial_message_size) in [
+            (0, 0, 0),
+            (1, 1, 0),
+            (256, 200, 0),
+            (255, 200, 128),
+            (257, 200, 127),
+            (16_512, 16_450, 0),
+            (32_768, 20_000, 16_384),
+        ] {
+            let limits = MailboxV3Limits {
+                max_message_size,
+                max_header_size,
+                max_initial_message_size,
+                ..MailboxV3Limits::default()
+            };
+            let max_h = max_header_size.min(max_message_size);
+            let mut exhaustive = 0usize;
+            for h in 0..=max_h {
+                let c = max_message_size - h;
+                exhaustive =
+                    exhaustive.max(super::server::max_framed_envelope_bytes(h, c, max_initial_message_size));
+            }
+            assert_eq!(
+                limits.min_fetch_bytes_for_limits(),
+                exhaustive,
+                "limits ({max_message_size}, {max_header_size}, {max_initial_message_size})"
+            );
+        }
     }
 }

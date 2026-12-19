@@ -152,6 +152,7 @@ impl MailboxStoreV3 for MemoryStore {
                     by_expiry: BTreeMap::new(),
                     by_sequence: BTreeMap::new(),
                     index: HashMap::new(),
+                    indexed_earliest_expiry: None,
                     sweep_index,
                 }
             });
@@ -174,6 +175,7 @@ impl MailboxStoreV3 for MemoryStore {
             bucket.index.insert(cid, (seq, expires_at_ms));
             bucket.by_sequence.insert(seq, (cid, expires_at_ms));
             bucket.by_expiry.insert((expires_at_ms, seq), cid);
+            inner.refresh_dedup_expiry_index(&dedup_key);
         }
 
         Ok(seq)
@@ -310,11 +312,9 @@ impl MailboxStoreV3 for MemoryStore {
                         t.peer_slot_id == record.peer_slot_id
                             && (pin_new || Some(t.token_hash) != peer.active_token_hash)
                     })
-                    .min_by_key(|t| (t.grant_version, t.created_at_ms, t.insert_order))
+                    .min_by_key(|t| (t.grant_version, t.insert_order))
                     .expect("a full slot has an unpinned grant");
-                if !pin_new
-                    && (record.grant_version, now_ms) < (victim.grant_version, victim.created_at_ms)
-                {
+                if !pin_new && record.grant_version < victim.grant_version {
                     return Err(ErrorKind::StaleVersion.into());
                 }
                 evict = Some(victim.token_hash);
@@ -349,7 +349,6 @@ impl MailboxStoreV3 for MemoryStore {
                 token_hash: record.token_hash,
                 peer_slot_id: record.peer_slot_id,
                 grant_version: record.grant_version,
-                created_at_ms: now_ms,
                 insert_order,
             },
         );

@@ -101,6 +101,8 @@ struct DedupBucket {
     by_sequence: BTreeMap<u64, ([u8; 16], u64)>,
     /// O(1) lookup index from `client_message_id` to `(sequence, expires_at_ms)`.
     index: HashMap<[u8; 16], (u64, u64)>,
+    /// Earliest `expires_at_ms` currently indexed in `Inner::dedup_expiry_by_recipient`.
+    indexed_earliest_expiry: Option<u64>,
     sweep_index: usize,
 }
 
@@ -305,7 +307,6 @@ struct WriteTokenEntry {
     token_hash: WriteTokenHash,
     peer_slot_id: PeerSlotId,
     grant_version: u64,
-    created_at_ms: u64,
     insert_order: u64,
 }
 
@@ -363,6 +364,10 @@ struct Inner {
     inboxes: HashMap<AccountId, Inbox>,
     mailboxes: HashMap<AccountId, RecipientMailbox>,
     mailbox_dedup: HashMap<(AccountId, WriteTokenHash), DedupBucket>,
+    /// Recipient-scoped expiry index ordered by `(earliest_expires_at_ms, token_hash)` so
+    /// `sweep_dedup_for_recipient` retrieves at most `DEDUP_SWEEP_BUDGET` expired buckets in
+    /// O(log B) without scanning the global table.
+    dedup_expiry_by_recipient: HashMap<AccountId, BTreeSet<(u64, WriteTokenHash)>>,
     dedup_keys: Vec<(AccountId, WriteTokenHash)>,
     dedup_sweep_cursor: usize,
     ws_replays: HashMap<AccountId, HashMap<WsReplayKey, u64>>,
@@ -431,10 +436,57 @@ fn message_bytes(header: &Bytes, content: &Bytes, carried_initial: Option<&Bytes
 }
 
 impl Inner {
+    fn remove_expiry_index_entry(
+        dedup_expiry_by_recipient: &mut HashMap<AccountId, BTreeSet<(u64, WriteTokenHash)>>,
+        recipient: &AccountId,
+        earliest_exp: u64,
+        token_hash: WriteTokenHash,
+    ) {
+        if let Some(by_exp) = dedup_expiry_by_recipient.get_mut(recipient) {
+            by_exp.remove(&(earliest_exp, token_hash));
+            if by_exp.is_empty() {
+                dedup_expiry_by_recipient.remove(recipient);
+            }
+        }
+    }
+
+    fn refresh_dedup_expiry_index(&mut self, key: &(AccountId, WriteTokenHash)) {
+        let Some(bucket) = self.mailbox_dedup.get_mut(key) else {
+            return;
+        };
+        let new_earliest = bucket.by_expiry.first_key_value().map(|(&(exp, _), _)| exp);
+        if bucket.indexed_earliest_expiry == new_earliest {
+            return;
+        }
+        if let Some(old_exp) = bucket.indexed_earliest_expiry {
+            Self::remove_expiry_index_entry(
+                &mut self.dedup_expiry_by_recipient,
+                &key.0,
+                old_exp,
+                key.1,
+            );
+        }
+        if let Some(new_exp) = new_earliest {
+            self.dedup_expiry_by_recipient
+                .entry(key.0)
+                .or_default()
+                .insert((new_exp, key.1));
+        }
+        bucket.indexed_earliest_expiry = new_earliest;
+    }
+
     fn remove_dedup_bucket(&mut self, key: &(AccountId, WriteTokenHash)) {
         let Some(bucket) = self.mailbox_dedup.remove(key) else {
             return;
         };
+        if let Some(old_exp) = bucket.indexed_earliest_expiry {
+            Self::remove_expiry_index_entry(
+                &mut self.dedup_expiry_by_recipient,
+                &key.0,
+                old_exp,
+                key.1,
+            );
+        }
         let index = bucket.sweep_index;
         self.dedup_keys.swap_remove(index);
         if let Some(moved) = self.dedup_keys.get(index) {
@@ -458,6 +510,7 @@ impl Inner {
             }
         }
         if !bucket.by_expiry.is_empty() {
+            self.refresh_dedup_expiry_index(key);
             return false;
         }
         self.remove_dedup_bucket(key);
@@ -465,26 +518,19 @@ impl Inner {
     }
 
     fn sweep_dedup_for_recipient(&mut self, recipient: &AccountId, now_ms: u64) {
-        let mut expired_buckets: Vec<(u64, WriteTokenHash)> = self
-            .mailbox_dedup
-            .iter()
-            .filter_map(|((acct, token_hash), bucket)| {
-                if acct != recipient {
-                    return None;
-                }
-                let (&(earliest_exp, _), _) = bucket.by_expiry.first_key_value()?;
-                if earliest_exp <= now_ms {
-                    Some((earliest_exp, *token_hash))
-                } else {
-                    None
-                }
+        let to_prune: Vec<WriteTokenHash> = self
+            .dedup_expiry_by_recipient
+            .get(recipient)
+            .map(|by_exp| {
+                by_exp
+                    .iter()
+                    .take_while(|&&(exp, _)| exp <= now_ms)
+                    .take(DEDUP_SWEEP_BUDGET)
+                    .map(|&(_, token_hash)| token_hash)
+                    .collect()
             })
-            .collect();
-        if expired_buckets.is_empty() {
-            return;
-        }
-        expired_buckets.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for (_, token_hash) in expired_buckets.into_iter().take(DEDUP_SWEEP_BUDGET) {
+            .unwrap_or_default();
+        for token_hash in to_prune {
             self.prune_dedup(&(*recipient, token_hash), now_ms);
         }
     }

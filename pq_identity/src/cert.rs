@@ -474,16 +474,14 @@ impl DelegationCert {
         if op_pk.len() != OP_PUBLIC_KEY_LENGTH {
             return Err(Error::InvalidOpPublicKey);
         }
-        let op_pk_bytes: Box<[u8; OP_PUBLIC_KEY_LENGTH]> = op_pk
-            .to_vec()
-            .into_boxed_slice()
+        let op_pk_bytes: Arc<[u8; OP_PUBLIC_KEY_LENGTH]> = Arc::<[u8]>::from(op_pk)
             .try_into()
             .map_err(|_| Error::InvalidOpPublicKey)?;
         let signature = RootSignature::from_slice(signature)?;
         Ok(Self {
             version,
             root_pk,
-            op_pk_bytes: Arc::from(op_pk_bytes),
+            op_pk_bytes,
             cert_seq,
             issued_at,
             expires_at,

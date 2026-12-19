@@ -127,9 +127,8 @@ impl RatchetHeader {
         if self.message_number == u32::MAX {
             return Err(RatchetError::CounterOverflow);
         }
-        let parsed_ek = KemEncapsulationKey::from_bytes(&self.kem_ek)
+        let sender_ek_id = KemEncapsulationKey::validate_and_id(&self.kem_ek)
             .map_err(|_| RatchetError::InvalidHeader)?;
-        let sender_ek_id = parsed_ek.id();
         match (self.target_ek_id, self.kem_ct.as_deref()) {
             (None, None) => {
                 if self.previous_chain_length != 0 {
@@ -900,6 +899,42 @@ impl PartialEq for Ratchet {
 impl Eq for Ratchet {}
 
 impl Ratchet {
+    // Construct an outbound KEM-step candidate without cloning the old `sending_chain`
+    // (`kem_ct`, `cached_kem_ek`) or `phase.peer_ek` that are immediately replaced.
+    fn snapshot_for_outbound_transition(
+        &self,
+        root_key: RootKey,
+        new_seed: RetainedDkSeed,
+        sending_chain: SendingChain,
+        next_header_key_recv: HeaderKey,
+    ) -> Self {
+        let mut retained_dk_seeds = self.retained_dk_seeds.clone();
+        while retained_dk_seeds.len() >= MAX_RETAINED_DK_SEEDS {
+            retained_dk_seeds.pop_front();
+        }
+        retained_dk_seeds.push_back(new_seed);
+        Self {
+            root_key,
+            sending_chain: Some(sending_chain),
+            receiving_chain: self.receiving_chain.as_ref().map(|rc| ReceivingChain {
+                chain_key: (*rc.chain_key.as_bytes()).into(),
+                header_key: (*rc.header_key.as_bytes()).into(),
+                message_number: rc.message_number,
+                previous_chain_length: rc.previous_chain_length,
+                epoch_id: rc.epoch_id,
+                target_ek_id: rc.target_ek_id,
+                sender_ek_id: rc.sender_ek_id,
+                sender_ek_digest: rc.sender_ek_digest.clone(),
+                ct_digest: rc.ct_digest.clone(),
+            }),
+            phase: TurnPhase::AwaitPeerTurn {
+                next_header_key_recv,
+            },
+            retained_dk_seeds,
+            recent_peer_ek_ids: self.recent_peer_ek_ids.clone(),
+        }
+    }
+
     // A staged transition owns its candidate, which is never exposed as a live ratchet.
     fn snapshot(&self) -> Self {
         Self {
@@ -1214,30 +1249,25 @@ impl Ratchet {
                     message_number: 0,
                 };
 
-                let mut next_state = Box::new(self.snapshot());
-                next_state.root_key.zeroize();
-                next_state.root_key = rk_next;
-                while next_state.retained_dk_seeds.len() >= MAX_RETAINED_DK_SEEDS {
-                    next_state.retained_dk_seeds.pop_front();
-                }
-                next_state.retained_dk_seeds.push_back(RetainedDkSeed {
-                    id: sender_ek_id,
-                    seed: new_seed,
-                });
-                next_state.sending_chain = Some(SendingChain {
-                    chain_key: ck_after_first,
-                    header_key: (*turn_hk.as_bytes()).into(),
-                    message_number: 1,
-                    previous_chain_length: prev_chain_len,
-                    epoch_id: new_epoch_id,
-                    target_ek_id: Some(target_ek_id),
-                    kem_ct: Some(kem_ct),
-                    kem_ek_id: sender_ek_id,
-                    cached_kem_ek: Some(ek_vec),
-                });
-                next_state.phase = TurnPhase::AwaitPeerTurn {
-                    next_header_key_recv: nhk_next,
-                };
+                let next_state = Box::new(self.snapshot_for_outbound_transition(
+                    rk_next,
+                    RetainedDkSeed {
+                        id: sender_ek_id,
+                        seed: new_seed,
+                    },
+                    SendingChain {
+                        chain_key: ck_after_first,
+                        header_key: (*turn_hk.as_bytes()).into(),
+                        message_number: 1,
+                        previous_chain_length: prev_chain_len,
+                        epoch_id: new_epoch_id,
+                        target_ek_id: Some(target_ek_id),
+                        kem_ct: Some(kem_ct),
+                        kem_ek_id: sender_ek_id,
+                        cached_kem_ek: Some(ek_vec),
+                    },
+                    nhk_next,
+                ));
 
                 Ok(PendingSend {
                     step: SendStep {

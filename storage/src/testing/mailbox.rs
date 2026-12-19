@@ -212,6 +212,103 @@ pub async fn mailbox_store_v3_at<S: LocalHandshakeStoreV3 + LocalMailboxStoreV3>
         ErrorKind::WriteTokenRejected
     );
 
+    // 2b. Equal-version eviction strictly uses `(grant_version, insert_order)` regardless of
+    //     non-monotonic timestamps: A inserted first at `now_ms + 1`, B inserted second at
+    //     `now_ms`, then a 5th higher-version grant MUST evict A (not B) and an equal-version
+    //     incoming grant with an earlier timestamp MUST evict B rather than failing `StaleVersion`.
+    let peer_ord = [0xC1; 32];
+    let ord_pin = [0xD0; 64];
+    let ord_a = [0xD1; 64];
+    let ord_b = [0xD2; 64];
+    let ord_hi = [0xD3; 64];
+    let ord_5 = [0xD4; 64];
+    let ord_eq = [0xD5; 64];
+    for (token_hash, grant_version, pin_active, ts) in [
+        (ord_pin, 1, true, now_ms),
+        (ord_a, 2, false, now_ms + 1),
+        (ord_b, 2, false, now_ms),
+        (ord_hi, 4, false, now_ms + 2),
+        (ord_5, 5, false, now_ms + 3),
+    ] {
+        store
+            .register_write_token_v3(
+                RegisterWriteTokenV3Record {
+                    recipient: bob,
+                    peer_slot_id: peer_ord,
+                    token_hash,
+                    grant_version,
+                    pin_active,
+                    timestamp: ts,
+                },
+                ts,
+            )
+            .await
+            .unwrap();
+    }
+    // `ord_a` (inserted before `ord_b`) was evicted; `ord_b` remains live.
+    assert_eq!(
+        store
+            .push_v3(
+                &bob,
+                &ord_a,
+                Bytes::new(),
+                Bytes::new(),
+                None,
+                None,
+                now_ms + 3
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::WriteTokenRejected
+    );
+    // An incoming equal-version grant (`v=2`) at an earlier timestamp (`now_ms - 1`) has strictly
+    // higher `insert_order` than `ord_b`, so it MUST evict `ord_b` instead of failing StaleVersion.
+    store
+        .register_write_token_v3(
+            RegisterWriteTokenV3Record {
+                recipient: bob,
+                peer_slot_id: peer_ord,
+                token_hash: ord_eq,
+                grant_version: 2,
+                pin_active: false,
+                timestamp: now_ms - 1,
+            },
+            now_ms - 1,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .push_v3(
+                &bob,
+                &ord_b,
+                Bytes::new(),
+                Bytes::new(),
+                None,
+                None,
+                now_ms + 3
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::WriteTokenRejected
+    );
+    // Clean up `peer_ord` so subsequent peer-count/message assertions remain unaffected.
+    store
+        .revoke_write_token_v3(
+            RevokeWriteTokenV3Record {
+                recipient: bob,
+                peer_slot_id: peer_ord,
+                token_hash: None,
+                min_grant_version: 10,
+                target_through_version: None,
+            },
+            now_ms + 3,
+        )
+        .await
+        .unwrap();
+
     // Oversized carried_initial (> 24 KiB) rejected with InvalidArgument.
     assert_eq!(
         store

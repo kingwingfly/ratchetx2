@@ -1197,10 +1197,11 @@ impl<P: LocalPost> LocalHandshakeV3 for ConnectClient<P> {
         } else {
             (request.max_bytes as usize).min(limits::MAX_LIST_INITIAL_BYTES)
         };
-        self.call_validated(
+        self.call_validated_with_max_body(
             ProcedureV3::ListInitialMessagesV3,
             request,
             false,
+            Some(effective_max_bytes),
             |resp: &ListInitialMessagesV3Response| {
                 if resp.encoded_len() > effective_max_bytes {
                     return Err(invalid_ok_response(
@@ -2937,5 +2938,56 @@ mod test {
         assert!(debug_str.contains("body_len: 25"));
         assert!(!debug_str.contains("SECRET_UPLOAD_TOKEN_12345"));
         assert!(!debug_str.contains("83, 69, 67"));
+
+        // 9. `ListInitialMessagesV3` enforces raw wire-body budget BEFORE protobuf decoding
+        //    (catching repeated default fields and unknown fields that shrink on re-encode).
+        for oversized_raw in [
+            // Four explicit `has_more = false` (8 bytes > 6-byte budget; decoded `encoded_len() == 0`).
+            vec![0x10, 0x00, 0x10, 0x00, 0x10, 0x00, 0x10, 0x00],
+            // Unknown field 99 carrying 5 bytes (7 bytes > 6-byte budget).
+            vec![0x9a, 0x06, 0x05, 0xaa, 0xbb, 0xcc, 0xdd, 0xee],
+        ] {
+            let transport = MetaTransport {
+                response: PostResponse {
+                    status: 200,
+                    body: oversized_raw,
+                    content_type: ObservedHeader::Observed(Some("application/proto".into())),
+                    retry_after_ms: None,
+                    transport_tag: 1,
+                },
+                hook_calls: Arc::new(AtomicUsize::new(0)),
+                last_tag: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            };
+            let err = ConnectClient::new(transport)
+                .list_initial_messages_v3(ListInitialMessagesV3Request {
+                    max_bytes: 6,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidResponse);
+        }
+
+        // Exact 6-byte wire response at the 6-byte budget succeeds.
+        let ok_transport = MetaTransport {
+            response: PostResponse {
+                status: 200,
+                body: vec![0x10, 0x00, 0x10, 0x00, 0x10, 0x00],
+                content_type: ObservedHeader::Observed(Some("application/proto".into())),
+                retry_after_ms: None,
+                transport_tag: 1,
+            },
+            hook_calls: Arc::new(AtomicUsize::new(0)),
+            last_tag: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let resp = ConnectClient::new(ok_transport)
+            .list_initial_messages_v3(ListInitialMessagesV3Request {
+                max_bytes: 6,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(resp.messages.is_empty());
+        assert!(!resp.has_more);
     }
 }

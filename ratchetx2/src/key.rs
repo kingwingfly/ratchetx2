@@ -353,12 +353,25 @@ impl fmt::Debug for KemSeed {
 pub struct KemEncapsulationKey(Box<[u8; KEM_EK_LENGTH]>);
 
 impl KemEncapsulationKey {
-    /// Parse and validate an encoded `ML-KEM-1024` encapsulation key (exact 1,568 bytes plus
-    /// FIPS 203 coefficient modulus check `< 3329`).
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+    /// Validate an encoded `ML-KEM-1024` encapsulation key slice in place without heap allocation.
+    pub(crate) fn validate_slice(bytes: &[u8]) -> Result<&[u8; KEM_EK_LENGTH], CryptoError> {
         let arr: &[u8; KEM_EK_LENGTH] = bytes.try_into().map_err(|_| CryptoError)?;
         let _: EncapsulationKey<MlKem1024> =
             EncapsulationKey::<MlKem1024>::new_from_slice(arr).map_err(|_| CryptoError)?;
+        Ok(arr)
+    }
+
+    /// Validate an encoded `ML-KEM-1024` encapsulation key and return its deterministic 16-byte
+    /// [`EkId`] without allocating an owning [`KemEncapsulationKey`].
+    pub(crate) fn validate_and_id(bytes: &[u8]) -> Result<EkId, CryptoError> {
+        let arr = Self::validate_slice(bytes)?;
+        Ok(ek_id(arr))
+    }
+
+    /// Parse and validate an encoded `ML-KEM-1024` encapsulation key (exact 1,568 bytes plus
+    /// FIPS 203 coefficient modulus check `< 3329`).
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, CryptoError> {
+        let arr = Self::validate_slice(bytes)?;
         let boxed: Box<[u8; KEM_EK_LENGTH]> = arr
             .to_vec()
             .into_boxed_slice()

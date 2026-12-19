@@ -591,6 +591,15 @@ fn dedup_disabled_sweep_expiry_and_acked_first_eviction() {
             );
         }
         assert_eq!(sweep_store.inner.lock().mailbox_dedup.len(), 1);
+        assert_eq!(
+            sweep_store
+                .inner
+                .lock()
+                .dedup_expiry_by_recipient
+                .get(&bob)
+                .map_or(0, |s| s.len()),
+            1
+        );
     });
 }
 

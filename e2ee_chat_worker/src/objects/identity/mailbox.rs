@@ -1203,8 +1203,8 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     ]?,
                 )?;
 
-                // Enforce `MAX_GRANTS_PER_PEER`, evicting lowest `(grant_version, created_at, rowid)`
-                // rows strictly excluding the pinned `active_token_hash`.
+                // Enforce `MAX_GRANTS_PER_PEER`, evicting lowest `(grant_version, rowid)` rows
+                // strictly excluding the pinned `active_token_hash` (matching `MailboxStoreV3`).
                 let total_for_peer = live_tokens.count.saturating_add(1);
                 if total_for_peer > MAX_GRANTS_PER_PEER as u64 {
                     let to_evict = total_for_peer - MAX_GRANTS_PER_PEER as u64;
@@ -1213,7 +1213,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                              SELECT token_hash FROM write_tokens \
                              WHERE peer_slot_id = ? \
                                AND (? IS NULL OR token_hash != ?) \
-                             ORDER BY grant_version ASC, created_at ASC, rowid ASC \
+                             ORDER BY grant_version ASC, rowid ASC \
                              LIMIT ? \
                          )",
                         params![
