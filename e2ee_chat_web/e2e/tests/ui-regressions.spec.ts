@@ -3,6 +3,7 @@ import {
   establishChat,
   fixturePath,
   sendFiles,
+  sendFilesAndWaitUploaded,
   sendTextMessage,
 } from './helpers.ts';
 
@@ -215,21 +216,21 @@ test.describe('UI lifecycle regressions (PdfView, InlineMedia, FileBrowser)', ()
     try {
       await establishChat(alicePage, bobPage, 'AliceFiles', 'BobFiles');
 
-      // Send small files across Media, Code, and Archives shelves.
-      await sendFiles(alicePage, [
+      // Send small files across Media, Code, and Archives shelves with positive upload completion.
+      await sendFilesAndWaitUploaded(alicePage, [
         fixturePath('pixel.png'),
         fixturePath('sample.rs'),
         fixturePath('sample.zip'),
       ]);
 
-      // Send a deterministic > 1 MiB (> INLINE_FILE_MAX) Markdown document so it uploads as a
-      // remote server attachment (`Body::Remote`, `deletable = true`) via real R2 + Attachment DO.
-      const largeDocHeader = '# Large Remote Attachment\n\n';
-      const largeDocBody = '0123456789abcdef\n'.repeat(65_000); // ~1.105 MiB
+      // Send a deterministic > 2 MiB (> 1 attachment chunk) Markdown document so it exercises
+      // multi-chunk encrypted R2 + Attachment DO upload and server deletion (`Round 8g L2`).
+      const largeDocHeader = '# Large Multichunk Remote Attachment\n\n';
+      const largeDocBody = '0123456789abcdef\n'.repeat(130_000); // ~2.11 MiB (2 chunks)
       const largeDocBuffer = Buffer.from(largeDocHeader + largeDocBody, 'utf8');
-      expect(largeDocBuffer.byteLength).toBeGreaterThan(1 << 20);
+      expect(largeDocBuffer.byteLength).toBeGreaterThan(2 << 20);
 
-      await sendFiles(alicePage, [
+      await sendFilesAndWaitUploaded(alicePage, [
         {
           name: 'large-report.md',
           mimeType: 'text/markdown',
@@ -237,8 +238,7 @@ test.describe('UI lifecycle regressions (PdfView, InlineMedia, FileBrowser)', ()
         },
       ]);
 
-      // Wait until Alice's upload completes and Bob receives all four files.
-      await expect(alicePage.locator('.uploads .upload')).toHaveCount(0);
+      // Wait until Bob receives all four files.
       await expect(bobPage.locator('.messages .file-card', { hasText: 'large-report.md' })).toBeVisible();
       await expect(bobPage.locator('.messages .file-card', { hasText: 'sample.rs' })).toBeVisible();
       await expect(bobPage.locator('.messages .file-card', { hasText: 'sample.zip' })).toBeVisible();
@@ -300,6 +300,24 @@ test.describe('UI lifecycle regressions (PdfView, InlineMedia, FileBrowser)', ()
       await modal.locator('.shelves button', { hasText: /^Documents / }).click();
       await expect(remoteEntry).toContainText('no longer on the server');
       await expect(remoteEntry.locator('button.delete-remote')).toHaveCount(0);
+
+      // M5: Verify Files dialog constrains height with sticky scroll-padding and zero horizontal
+      // overflow on a 320px narrow viewport.
+      await bobPage.setViewportSize({ width: 320, height: 568 });
+      const filesMetrics = await bobPage.evaluate(() => {
+        const dlg = document.querySelector('dialog.modal.wide') as HTMLElement | null;
+        const months = dlg?.querySelector('.file-months') as HTMLElement | null;
+        if (!dlg || !months) return null;
+        const monthsStyle = getComputedStyle(months);
+        return {
+          dlgScrollW: dlg.scrollWidth,
+          dlgClientW: dlg.clientWidth,
+          scrollPadTop: Number.parseFloat(monthsStyle.scrollPaddingTop || '0'),
+        };
+      });
+      expect(filesMetrics).not.toBeNull();
+      expect(filesMetrics!.dlgScrollW).toBeLessThanOrEqual(filesMetrics!.dlgClientW + 1);
+      expect(filesMetrics!.scrollPadTop).toBeGreaterThanOrEqual(30);
     } finally {
       await aliceCtx.close();
       await bobCtx.close();

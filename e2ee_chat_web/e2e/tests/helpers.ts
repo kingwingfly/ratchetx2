@@ -275,3 +275,33 @@ export async function sendFiles(
   ]);
   await chooser.setFiles(files);
 }
+
+/**
+ * Attach and send files, waiting for a positive `PushV3` completion response for each file
+ * BEFORE checking that `.uploads .upload` has drained so the assertion can never pass
+ * prematurely before asynchronous upload enqueue begins (`Round 8g L2`).
+ */
+export async function sendFilesAndWaitUploaded(
+  page: Page,
+  files: string | string[] | { name: string; mimeType: string; buffer: Buffer }[],
+): Promise<void> {
+  const count = Array.isArray(files) ? files.length : 1;
+  let completedPushes = 0;
+  const onResponse = (res: import('@playwright/test').Response) => {
+    if (res.ok() && res.url().includes('/mailbox.v3.MailboxV3/PushV3')) {
+      completedPushes += 1;
+    }
+  };
+  page.on('response', onResponse);
+  try {
+    await sendFiles(page, files);
+    await expect
+      .poll(() => completedPushes, {
+        message: `expected ${count} attachment PushV3 completion(s) before upload drain`,
+      })
+      .toBeGreaterThanOrEqual(count);
+    await expect(page.locator('.uploads .upload')).toHaveCount(0);
+  } finally {
+    page.off('response', onResponse);
+  }
+}

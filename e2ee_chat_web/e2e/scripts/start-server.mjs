@@ -35,10 +35,10 @@ if (!fs.existsSync(cfBin)) {
 }
 
 const port = process.env.E2E_PORT || '8788';
-// SCHEMA_V7 is installed by the real IdentityV3 DO on first use. Each run gets fresh storage.
+// SCHEMA_V8 is installed by the real IdentityV3 DO on first use. Each run gets fresh storage.
 const tempRoot = process.env.TMPDIR || path.join(os.homedir(), '.cache', 'ratchetx2', 'e2e');
 fs.mkdirSync(tempRoot, { recursive: true });
-const persistDir = fs.mkdtempSync(path.join(tempRoot, 'e2ee-chat-schema-v7-'));
+const persistDir = fs.mkdtempSync(path.join(tempRoot, 'e2ee-chat-schema-v8-'));
 // Isolate the E2E server from any local developer `e2ee_chat_worker/.dev.vars` file so
 // test bindings from `cloudflare.config.ts` (`mode === "test"`) are always deterministic.
 const emptyEnvFile = path.join(persistDir, 'empty.env');

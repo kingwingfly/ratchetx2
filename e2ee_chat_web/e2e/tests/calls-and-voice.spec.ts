@@ -28,11 +28,13 @@ async function createMediaPeer(
   label: string,
   pageErrors: string[],
   cspErrors: string[],
+  contextOverrides: Partial<Parameters<Browser['newContext']>[0]> = {},
 ): Promise<{ ctx: BrowserContext; page: Page }> {
   const ctx = await browser.newContext({
     viewport: MEDIA_VIEWPORT,
     colorScheme: 'dark',
     permissions: ['microphone', 'camera'],
+    ...contextOverrides,
   });
   await ctx.addInitScript(() => {
     const violations: string[] = [];
@@ -221,7 +223,44 @@ async function installSyntheticDisplayMedia(
           videoTrack.addEventListener('ended', cleanup, { once: true });
         }
 
+        // Optional controllable acquisition gate for E2E pending-cancellation tests (`Round 8g M8`).
+        const ctrl = (
+          window as unknown as {
+            __e2eDisplayMediaControl?: {
+              holdNext?: boolean;
+              pendingCalls: number;
+              lastIssuedTracks: MediaStreamTrack[];
+              release?: () => void;
+            };
+          }
+        ).__e2eDisplayMediaControl;
+        if (ctrl) {
+          ctrl.lastIssuedTracks = stream.getTracks();
+          if (ctrl.holdNext) {
+            ctrl.holdNext = false;
+            ctrl.pendingCalls += 1;
+            await new Promise<void>((resolve) => {
+              ctrl.release = resolve;
+            });
+          }
+        }
+
         return stream;
+      };
+
+      (
+        window as unknown as {
+          __e2eDisplayMediaControl?: {
+            holdNext: boolean;
+            pendingCalls: number;
+            lastIssuedTracks: MediaStreamTrack[];
+            release?: () => void;
+          };
+        }
+      ).__e2eDisplayMediaControl = {
+        holdNext: false,
+        pendingCalls: 0,
+        lastIssuedTracks: [],
       };
 
       if (navigator.mediaDevices) {
@@ -1933,18 +1972,37 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
         .poll(async () => parseTimerSecs((await recTimer.textContent()) ?? ''))
         .toBeGreaterThan(pausedTimerSecs);
 
-      // Stop & enter Preview -> verify preview bar, play button, and 40-bar waveform, then Escape discards.
+      // Stop & enter Preview -> verify preview bar, play/pause, waveform seeking, and Escape discard (`Round 8g M7`).
       await alice.page.getByTestId('voice-preview-btn').click();
       await expect(recorderBar).toHaveCount(0);
       const previewBar = alice.page.getByTestId('voice-preview-bar');
       await expect(previewBar).toBeVisible();
-      await expect(previewBar.getByTestId('voice-preview-play-btn')).toBeVisible();
-      await expect(previewBar.getByTestId('voice-preview-play-btn')).toBeEnabled();
-      await expect(previewBar.getByTestId('voice-preview-waveform')).toBeVisible();
+      const previewPlayBtn = previewBar.getByTestId('voice-preview-play-btn');
+      const previewWave = previewBar.getByTestId('voice-preview-waveform');
+      await expect(previewPlayBtn).toBeVisible();
+      await expect(previewPlayBtn).toBeEnabled();
+      await expect(previewWave).toBeVisible();
       await expect(
         previewBar.locator('[data-testid="voice-preview-waveform"] rect'),
       ).toHaveCount(40);
       await expect(previewBar.getByTestId('voice-preview-duration')).toContainText(/\d+:\d{2}/);
+
+      // Play preview, pause, seek waveform to ~50%, and confirm aria-valuenow updates before Escape discards.
+      await previewPlayBtn.click();
+      await expect(previewPlayBtn).toHaveAttribute('aria-label', 'Pause voice preview');
+      await previewPlayBtn.click();
+      await expect(previewPlayBtn).toHaveAttribute('aria-label', 'Play voice preview');
+      const previewBox = await previewWave.boundingBox();
+      expect(previewBox).not.toBeNull();
+      await alice.page.mouse.click(
+        previewBox!.x + previewBox!.width * 0.5,
+        previewBox!.y + previewBox!.height / 2,
+      );
+      await expect
+        .poll(async () =>
+          Number.parseFloat((await previewWave.getAttribute('aria-valuenow')) ?? '0'),
+        )
+        .toBeGreaterThan(0.2);
 
       await alice.page.keyboard.press('Escape');
       await expect(previewBar).toHaveCount(0);
@@ -1990,19 +2048,20 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
           const bubble = bubbles[idx] as HTMLElement | undefined;
           const a = bubble?.querySelector('audio') as HTMLAudioElement | null;
           if (!a || !bubble) return null;
-          const fallbackDur = Number.parseFloat(
-            bubble
-              .querySelector('[data-testid="voice-waveform"]')
-              ?.getAttribute('aria-valuemax') ?? '0',
-          );
-          const duration =
-            Number.isFinite(a.duration) && a.duration > 0 ? a.duration : fallbackDur;
+          const wave = bubble.querySelector('[data-testid="voice-waveform"]');
+          const ariaDuration = Number.parseFloat(wave?.getAttribute('aria-valuemax') ?? '0');
+          const ariaNow = Number.parseFloat(wave?.getAttribute('aria-valuenow') ?? '0');
+          const nativeDuration = Number.isFinite(a.duration) && a.duration > 0 ? a.duration : null;
+          const duration = nativeDuration ?? ariaDuration;
           return {
             paused: a.paused,
             ended: a.ended,
             readyState: a.readyState,
             currentTime: a.currentTime,
             duration,
+            nativeDuration,
+            ariaDuration,
+            ariaNow,
             playbackRate: a.playbackRate,
           };
         }, bubbleIndex);
@@ -2023,6 +2082,65 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       expect(pausedState!.paused, 'audio is paused immediately after clicking Pause').toBe(true);
       expect(pausedState!.ended, 'audio did not simply reach natural end').toBe(false);
       expect(pausedState!.duration, 'recorded voice clip has finite duration').toBeGreaterThan(1);
+
+      // M7: Verify paused waveform seeking (click 25% & 75% + keyboard Arrow/Home/End) genuinely
+      // moves both native `audio.currentTime` and `aria-valuenow` within tolerance while paused!
+      const bobWave = bobVoiceBubble.getByTestId('voice-waveform');
+      const bobWaveBox = await bobWave.boundingBox();
+      expect(bobWaveBox).not.toBeNull();
+      const seekDur = pausedState!.duration;
+      await bob.page.mouse.click(
+        bobWaveBox!.x + bobWaveBox!.width * 0.75,
+        bobWaveBox!.y + bobWaveBox!.height / 2,
+      );
+      await expect
+        .poll(async () => {
+          const st = await readVoiceAudioState();
+          return Boolean(
+            st &&
+              st.paused &&
+              Math.abs(st.currentTime - seekDur * 0.75) <= Math.max(0.6, seekDur * 0.15) &&
+              Math.abs(st.ariaNow - seekDur * 0.75) <= Math.max(0.6, seekDur * 0.15),
+          );
+        })
+        .toBe(true);
+      await bob.page.mouse.click(
+        bobWaveBox!.x + bobWaveBox!.width * 0.25,
+        bobWaveBox!.y + bobWaveBox!.height / 2,
+      );
+      await expect
+        .poll(async () => {
+          const st = await readVoiceAudioState();
+          return Boolean(
+            st &&
+              st.paused &&
+              Math.abs(st.currentTime - seekDur * 0.25) <= Math.max(0.6, seekDur * 0.15) &&
+              Math.abs(st.ariaNow - seekDur * 0.25) <= Math.max(0.6, seekDur * 0.15),
+          );
+        })
+        .toBe(true);
+      await bobWave.focus();
+      await bob.page.keyboard.press('End');
+      await expect
+        .poll(async () => {
+          const st = await readVoiceAudioState();
+          return Boolean(st && st.ariaNow >= seekDur - 0.5);
+        })
+        .toBe(true);
+      await bob.page.keyboard.press('Home');
+      await expect
+        .poll(async () => {
+          const st = await readVoiceAudioState();
+          return Boolean(st && st.currentTime <= 0.4 && st.ariaNow <= 0.4);
+        })
+        .toBe(true);
+      await bob.page.keyboard.press('ArrowRight');
+      await expect
+        .poll(async () => {
+          const st = await readVoiceAudioState();
+          return Boolean(st && st.currentTime > 0.2 && st.ariaNow > 0.2);
+        })
+        .toBe(true);
       expect(pausedState!.currentTime, 'paused mid-clip rather than reset to 0').toBeGreaterThan(
         0.05,
       );
@@ -2712,6 +2830,273 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       const domCsp = [
         ...(await collectDomCspViolations(alice.page, 'alice')),
         ...(await collectDomCspViolations(bob.page, 'bob')),
+      ];
+      expect(pageErrors, 'zero pageerror events').toEqual([]);
+      expect([...cspErrors, ...domCsp], 'zero CSP violation errors').toEqual([]);
+    } finally {
+      await alice.ctx.close();
+      await bob.ctx.close();
+    }
+  });
+
+  test('minimized call controls, pending screen-share cancel, safe mini-PiP bounds, compact preview chrome, and device picker keyboard flow (M2, M3, M4, M8)', async ({
+    browser,
+  }) => {
+    const pageErrors: string[] = [];
+    const cspErrors: string[] = [];
+    const alice = await createMediaPeer(browser, 'alice-mini', pageErrors, cspErrors, {
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+    });
+    const bob = await createMediaPeer(browser, 'bob-mini', pageErrors, cspErrors);
+
+    try {
+      await installSyntheticDisplayMedia(alice.ctx, 'ALICE_HOLD', 40);
+      // Seed a multi-device inventory with long labels so the device picker listbox scrolls (`M4`).
+      await alice.ctx.addInitScript(() => {
+        if (!navigator.mediaDevices) return;
+        const fakeDevices = [
+          {
+            deviceId: 'mic-1',
+            kind: 'audioinput',
+            label: 'Built-in Studio Condenser Microphone Array With Very Long Descriptive Name 01',
+            groupId: 'g1',
+          },
+          {
+            deviceId: 'mic-2',
+            kind: 'audioinput',
+            label: 'USB-C External Broadcast Interface Audio Input Channel 02',
+            groupId: 'g2',
+          },
+          {
+            deviceId: 'mic-3',
+            kind: 'audioinput',
+            label: 'Bluetooth Hands-Free Headset Microphone Wideband 03',
+            groupId: 'g3',
+          },
+          {
+            deviceId: 'mic-4',
+            kind: 'audioinput',
+            label: 'Virtual Loopback Microphone Capture Device 04',
+            groupId: 'g4',
+          },
+          {
+            deviceId: 'mic-5',
+            kind: 'audioinput',
+            label: 'Conference Room Echo-Cancelling Tabletop Microphone 05',
+            groupId: 'g5',
+          },
+          {
+            deviceId: 'mic-6',
+            kind: 'audioinput',
+            label: 'Backup Portable USB Microphone 06',
+            groupId: 'g6',
+          },
+          {
+            deviceId: 'cam-1',
+            kind: 'videoinput',
+            label: 'Integrated Front Wide Camera (FaceTime HD)',
+            groupId: 'g1',
+          },
+          {
+            deviceId: 'spk-1',
+            kind: 'audiooutput',
+            label: 'Built-in Stereo Speakers (System Default)',
+            groupId: 'g1',
+          },
+          {
+            deviceId: 'spk-2',
+            kind: 'audiooutput',
+            label: 'Studio Reference Headphones Output',
+            groupId: 'g2',
+          },
+        ].map((d) => ({ ...d, toJSON: () => d }));
+        Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+          configurable: true,
+          writable: true,
+          value: async () => fakeDevices,
+        });
+      });
+
+      await establishChat(alice.page, bob.page, 'AliceMini', 'BobMini');
+      await alice.page.getByRole('button', { name: 'Start video call', exact: true }).click();
+      await expect(bob.page.getByTestId('incoming-call-popover')).toBeVisible();
+      await bob.page.getByTestId('incoming-call-accept-video').click();
+      await expect(alice.page.getByTestId('call-overlay')).toBeVisible();
+      await expect(alice.page.getByTestId('call-timer')).toHaveText(/\d{2}:\d{2}/);
+
+      // M3: Shrink stage preview to minimum width step and verify compact chrome hides text label
+      // while preserving a valid swap hit area.
+      const stagePip0 = alice.page.getByTestId('call-stage-pip-0');
+      const swapHit0 = alice.page.getByTestId('call-preview-swap-hit-0');
+      await expect(stagePip0).toBeVisible();
+      await swapHit0.focus();
+      for (let i = 0; i < 6; i += 1) {
+        await alice.page.keyboard.press('Shift+ArrowLeft');
+      }
+      await expect(stagePip0).toHaveAttribute('data-pip-w', '0');
+      const compactPipMetrics = await alice.page.evaluate(() => {
+        const pip = document.querySelector('[data-testid="call-stage-pip-0"]') as HTMLElement | null;
+        const labelSpan = pip?.querySelector('.call-local-pip-tag span') as HTMLElement | null;
+        if (!pip) return null;
+        const r = pip.getBoundingClientRect();
+        return {
+          width: r.width,
+          labelHidden: !labelSpan || getComputedStyle(labelSpan).display === 'none',
+        };
+      });
+      expect(compactPipMetrics).not.toBeNull();
+      expect(compactPipMetrics!.labelHidden, 'M3: compact preview hides overlapping source text').toBe(
+        true,
+      );
+
+      // M4: Open Devices panel, navigate long scrollable microphone menu via keyboard, verify
+      // highlighted option stays visible inside menu without squishing rows, and Escape restores focus.
+      const devicesBtn = alice.page.getByTestId('call-devices-btn');
+      await devicesBtn.click();
+      const micTrigger = alice.page.getByTestId('call-device-audio-in');
+      await expect(micTrigger).toBeVisible();
+      await micTrigger.focus();
+      await alice.page.keyboard.press('ArrowDown');
+      const micMenu = alice.page.getByTestId('call-device-audio-in-menu');
+      await expect(micMenu).toBeVisible();
+      await alice.page.keyboard.press('End');
+      const activeOptMetrics = await alice.page.evaluate(() => {
+        const trigger = document.querySelector('[data-testid="call-device-audio-in"]');
+        const menu = document.querySelector('[data-testid="call-device-audio-in-menu"]');
+        const activeId = trigger?.getAttribute('aria-activedescendant');
+        const activeOpt = activeId ? document.getElementById(activeId) : null;
+        if (!menu || !activeOpt) return null;
+        const mr = menu.getBoundingClientRect();
+        const or = activeOpt.getBoundingClientRect();
+        return {
+          optHeight: or.height,
+          visibleInMenu: or.top >= mr.top - 2 && or.bottom <= mr.bottom + 2,
+        };
+      });
+      expect(activeOptMetrics).not.toBeNull();
+      expect(activeOptMetrics!.optHeight, 'M4: flex: none prevents option row compression').toBeGreaterThanOrEqual(36);
+      expect(activeOptMetrics!.visibleInMenu, 'M4: End key scrolls last option into listbox viewport').toBe(true);
+      await alice.page.keyboard.press('Escape');
+      await expect(micMenu).toHaveCount(0);
+      await expect(micTrigger).toBeFocused();
+      await alice.page.keyboard.press('Escape');
+      await expect(devicesBtn).toBeFocused();
+
+      // M8: Hold getDisplayMedia, start screen share, minimize while starting, Stop sharing from
+      // minimized bar, release delayed stream, verify tracks are stopped and sharing stays inactive!
+      await alice.page.evaluate(() => {
+        const c = (
+          window as unknown as {
+            __e2eDisplayMediaControl?: { holdNext: boolean };
+          }
+        ).__e2eDisplayMediaControl;
+        if (c) c.holdNext = true;
+      });
+      await alice.page.getByTestId('call-screen-share-btn').click();
+      await expect
+        .poll(async () =>
+          alice.page.evaluate(
+            () =>
+              (
+                window as unknown as {
+                  __e2eDisplayMediaControl?: { pendingCalls: number };
+                }
+              ).__e2eDisplayMediaControl?.pendingCalls ?? 0,
+          ),
+        )
+        .toBeGreaterThanOrEqual(1);
+
+      await alice.page.getByTestId('call-minimize-btn').click();
+      const miniBar = alice.page.getByTestId('call-minimized-bar');
+      await expect(miniBar).toBeVisible();
+      const miniStopShare = alice.page.getByTestId('call-mini-stop-share-btn');
+      await expect(miniStopShare).toBeVisible();
+      await miniStopShare.click();
+
+      // Release the delayed getDisplayMedia stream and verify every track is immediately stopped!
+      await alice.page.evaluate(() => {
+        const c = (
+          window as unknown as {
+            __e2eDisplayMediaControl?: { release?: () => void };
+          }
+        ).__e2eDisplayMediaControl;
+        c?.release?.();
+      });
+      await expect
+        .poll(async () =>
+          alice.page.evaluate(() => {
+            const c = (
+              window as unknown as {
+                __e2eDisplayMediaControl?: { lastIssuedTracks: MediaStreamTrack[] };
+              }
+            ).__e2eDisplayMediaControl;
+            return Boolean(
+              c &&
+                c.lastIssuedTracks.length > 0 &&
+                c.lastIssuedTracks.every((t) => t.readyState === 'ended'),
+            );
+          }),
+        )
+        .toBe(true);
+      await expect(miniStopShare).toHaveCount(0);
+
+      // M8: Toggle mute from minimized bar and verify state persists on overlay & peer.
+      const miniMuteBtn = alice.page.getByTestId('call-mini-mute-btn');
+      await miniMuteBtn.click();
+      await expect(miniMuteBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect(bob.page.getByTestId('call-remote-muted-badge')).toBeVisible();
+
+      // M2: Fill a multiline draft in composer, push minimized PiP to upper-left and lower-right
+      // extremes, and verify Expand, Mute, Hang up, and Send remain reachable via elementFromPoint()!
+      const composer = alice.page.locator('.composer textarea');
+      await composer.fill('Line 1\nLine 2\nLine 3\nLine 4\nLine 5');
+      const miniPip = alice.page.getByTestId('call-mini-pip');
+      await expect(miniPip).toBeVisible();
+      const miniExpandPipBtn = miniPip.locator('.call-mini-pip-expand');
+      await miniExpandPipBtn.focus();
+      for (let i = 0; i < 30; i += 1) {
+        await alice.page.keyboard.press('ArrowUp');
+        await alice.page.keyboard.press('ArrowLeft');
+      }
+      const topControlsReachable = await alice.page.evaluate(() => {
+        const ids = ['call-mini-mute-btn', 'call-expand-btn', 'call-mini-hangup-btn'];
+        return ids.every((id) => {
+          const btn = document.querySelector(`[data-testid="${id}"]`) as HTMLElement | null;
+          if (!btn) return false;
+          const r = btn.getBoundingClientRect();
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+          return Boolean(hit && (hit === btn || btn.contains(hit)));
+        });
+      });
+      expect(topControlsReachable, 'M2: top minimized call controls must stay unobstructed by mini-PiP').toBe(
+        true,
+      );
+
+      for (let i = 0; i < 30; i += 1) {
+        await alice.page.keyboard.press('ArrowDown');
+        await alice.page.keyboard.press('ArrowRight');
+      }
+      const sendBtnReachable = await alice.page.evaluate(() => {
+        const btn = document.querySelector('.composer button[aria-label="Send"]') as HTMLElement | null;
+        if (!btn) return false;
+        const r = btn.getBoundingClientRect();
+        const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+        return Boolean(hit && (hit === btn || btn.contains(hit)));
+      });
+      expect(sendBtnReachable, 'M2: expanded multiline composer Send button must stay unobstructed').toBe(
+        true,
+      );
+
+      // Hang up directly from the minimized call bar (`M8`).
+      await alice.page.getByTestId('call-mini-hangup-btn').click();
+      await expect(miniBar).toHaveCount(0);
+      await expect(bob.page.getByTestId('call-overlay')).toHaveCount(0);
+
+      const domCsp = [
+        ...(await collectDomCspViolations(alice.page, 'alice-mini')),
+        ...(await collectDomCspViolations(bob.page, 'bob-mini')),
       ];
       expect(pageErrors, 'zero pageerror events').toEqual([]);
       expect([...cspErrors, ...domCsp], 'zero CSP violation errors').toEqual([]);

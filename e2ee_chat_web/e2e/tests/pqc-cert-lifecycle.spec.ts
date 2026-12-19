@@ -419,10 +419,13 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
       await alicePage.clock.setFixedTime(renewalAt - 50 * DAY_MS);
       let advancedClockOnKdf = false;
       const advanceClockOnKdf = async (route: import('@playwright/test').Route) => {
-        // Ignore the Service Worker's `install` app-shell precache fetch on page load and advance
-        // the mocked clock only once vault creation is in progress and spawns `vault_kdf`.
+        // Distinguish the dedicated `vault_kdf` Worker script request from any Service Worker
+        // `fetch()` precache request (`Round 8g M9`), advancing the mocked clock strictly once
+        // the real KDF worker launches during vault creation.
+        const isWorkerScript = route.request().resourceType() === 'script';
         if (
           !advancedClockOnKdf &&
+          isWorkerScript &&
           (await alicePage.locator('dialog.modal .error.working').isVisible().catch(() => false))
         ) {
           advancedClockOnKdf = true;
@@ -439,6 +442,10 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
       };
       await alicePage.route(rpcPath, alignRelayDate);
       await createVault(alicePage, 'AliceClock');
+      expect(
+        advancedClockOnKdf,
+        'M9: mocked clock must advance deterministically on the dedicated vault_kdf worker load',
+      ).toBe(true);
       const aliceIdentity = await readIdentityInfo(alicePage);
       expect(await fetchRelayManifestMeta(alicePage, aliceIdentity.accountId))
         .toEqual({ certSeq: 1, revokedBeforeSeq: 0 });
