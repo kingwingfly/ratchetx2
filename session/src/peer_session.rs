@@ -13,7 +13,7 @@ use protocol::{
     content::Hello,
     handshake_v3::{InitialBodyV3, SendInitialV3Request},
     limits::{MAX_HEADER_SIZE, MAX_INITIAL_MESSAGE_SIZE, MAX_INLINE_MESSAGE_SIZE},
-    mailbox_v3::{WRITE_TOKEN_HASH_LENGTH, decode_carried_initial},
+    mailbox_v3::{WRITE_TOKEN_HASH_LENGTH, decode_carried_initial_bytes},
 };
 use subtle::ConstantTimeEq;
 use x3dh::HANDSHAKE_ID_LENGTH;
@@ -292,7 +292,13 @@ impl SessionState {
                 return Err(ErrorKind::MalformedState.into());
             }
         }
-        for earlier in &self.others {
+        for (idx, earlier) in self.others.iter().enumerate() {
+            if self.others[..idx]
+                .iter()
+                .any(|prev| prev.inbound_token_hash == earlier.inbound_token_hash)
+            {
+                return Err(ErrorKind::MalformedState.into());
+            }
             check_v3_party_ad(
                 earlier.party.associated_data(),
                 &me_id,
@@ -301,6 +307,13 @@ impl SessionState {
             )?;
         }
         if let Some(active) = &self.active {
+            if self
+                .others
+                .iter()
+                .any(|earlier| earlier.inbound_token_hash == active.inbound_token_hash)
+            {
+                return Err(ErrorKind::MalformedState.into());
+            }
             if active.id == [0u8; HANDSHAKE_ID_LENGTH]
                 || active.peer_session_seq > MAX_SAFE_INTEGER
                 || active.initial_message.len() > MAX_INITIAL_MESSAGE_SIZE
@@ -767,7 +780,7 @@ impl<M> Session<M> {
         if raw.is_empty() {
             return None;
         }
-        let wire = decode_carried_initial(raw)?;
+        let wire = decode_carried_initial_bytes(raw.clone())?;
         Some(SendInitialV3Request {
             recipient_account_id: Bytes::copy_from_slice(self.peer_account_id().as_bytes()),
             message: Some(wire),
@@ -1183,7 +1196,15 @@ impl<M> Session<M> {
                 Err(e) if e.kind() == party::error::ErrorKind::EvictedMessage => {
                     evicted = Some(e);
                 }
-                Err(_) => {}
+                Err(e) => {
+                    if e.kind() != party::error::ErrorKind::Undecryptable
+                        && error.as_ref().is_none_or(|prev| {
+                            prev.kind() == party::error::ErrorKind::Undecryptable
+                        })
+                    {
+                        error = Some(e);
+                    }
+                }
             }
         }
         match duplicate.or(evicted).or(error) {

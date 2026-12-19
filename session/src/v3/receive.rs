@@ -138,6 +138,10 @@ pub struct VerifiedInboundInitial {
 }
 
 impl VerifiedInboundInitial {
+    pub(crate) fn accepted(&self) -> &x3dh::AuthenticatedAccept {
+        &self.accepted
+    }
+
     /// Monotone pin computed after sender authentication.
     pub fn updated_pin(&self) -> &PeerCertPin {
         &self.updated_pin
@@ -767,6 +771,23 @@ impl<H> Client<H> {
 
         if self.state.is_initial_processed(&verified.initial_digest) {
             return Err(ErrorKind::DuplicateMessage.into());
+        }
+
+        // Refuse to exhaust a local OPK batch still referenced by an unrecovered pending owner
+        // mutation (`Refill`, `PublishSpk`/`Rotate` `Install`, or `Resign`): returning transient
+        // `StaleVersion` lets owner reconciliation commit/clear the journal first so `ClientState`
+        // never becomes unrestorable (`Round 8c #1`).
+        if let Some((gen_num, batch_id)) = self
+            .state
+            .prekeys
+            .would_exhaust_opk_batch(&verified.accepted)
+            && self
+                .state
+                .pending_mutation
+                .as_ref()
+                .is_some_and(|p| p.references_opk_batch(gen_num, batch_id))
+        {
+            return Err(ErrorKind::StaleVersion.into());
         }
 
         // Validate pin merge & map capacity ONCE before consuming the OPK so a pin conflict or

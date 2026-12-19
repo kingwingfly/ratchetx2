@@ -300,8 +300,9 @@ pub enum ErrorKind {
     /// A received message was received already.
     #[error("duplicate message")]
     DuplicateMessage,
-    /// A received message's skipped decryption key was evicted before it arrived; the message is
-    /// permanently lost.
+    /// A received message's skipped decryption key was evicted before it arrived (or conservatively
+    /// falls below the compacted eviction watermark after more than 128 disjoint skipped-key
+    /// eviction ranges).
     #[error("message skipped key was evicted")]
     EvictedMessage,
     /// A received message is malformed.

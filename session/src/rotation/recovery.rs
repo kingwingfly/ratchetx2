@@ -246,41 +246,47 @@ impl<H: LocalHandshakeV3> Client<H> {
         // If the committed credential has since been superseded or expired, clear the stale
         // marker and proceed with normal rotation recovery.
         if let Some((saved_receipt, saved_revoke)) = self.pending_post_rotation_refill.clone() {
-            let still_current = saved_receipt.cert_seq == self.active_cert_seq()
-                && self.state.relay_cert_seq <= saved_receipt.cert_seq
-                && self.trusted_timestamp().ok().is_some_and(|now| {
-                    self.active_cert()
-                        .check_freshness_live(now, MAX_CLOCK_SKEW)
-                        .is_ok()
-                });
-            if !still_current {
+            let still_same_cert = saved_receipt.cert_seq == self.active_cert_seq()
+                && self.state.relay_cert_seq <= saved_receipt.cert_seq;
+            if !still_same_cert {
                 self.pending_post_rotation_refill = None;
-            } else if !compromise_revoke || saved_revoke {
-                let refill = self.refill_prekeys_v3(audience, MAX_OPK_BATCH_SIZE).await;
-                match &refill {
-                    Ok(_) => {
-                        self.pending_post_rotation_refill = None;
-                        return Ok(CompletedCertRotation {
-                            receipt: saved_receipt,
-                            refill: Some(refill),
-                        });
-                    }
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            ErrorKind::CertExpired
-                                | ErrorKind::CertRenewalRequired
-                                | ErrorKind::StaleCertSeq
-                                | ErrorKind::CertRevoked
-                        ) =>
-                    {
-                        self.pending_post_rotation_refill = None;
-                    }
-                    Err(_) => {
-                        return Ok(CompletedCertRotation {
-                            receipt: saved_receipt,
-                            refill: Some(refill),
-                        });
+            } else {
+                // Propagate temporary clock errors while retaining the retry marker; clear it only
+                // once a valid clock confirms the active certificate has expired (`Round 8c #4`).
+                let now = self.trusted_timestamp()?;
+                if self
+                    .active_cert()
+                    .check_freshness_live(now, MAX_CLOCK_SKEW)
+                    .is_err()
+                {
+                    self.pending_post_rotation_refill = None;
+                } else if !compromise_revoke || saved_revoke {
+                    let refill = self.refill_prekeys_v3(audience, MAX_OPK_BATCH_SIZE).await;
+                    match &refill {
+                        Ok(_) => {
+                            self.pending_post_rotation_refill = None;
+                            return Ok(CompletedCertRotation {
+                                receipt: saved_receipt,
+                                refill: Some(refill),
+                            });
+                        }
+                        Err(err)
+                            if matches!(
+                                err.kind(),
+                                ErrorKind::CertExpired
+                                    | ErrorKind::CertRenewalRequired
+                                    | ErrorKind::StaleCertSeq
+                                    | ErrorKind::CertRevoked
+                            ) =>
+                        {
+                            self.pending_post_rotation_refill = None;
+                        }
+                        Err(_) => {
+                            return Ok(CompletedCertRotation {
+                                receipt: saved_receipt,
+                                refill: Some(refill),
+                            });
+                        }
                     }
                 }
             }

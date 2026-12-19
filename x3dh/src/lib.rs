@@ -1144,6 +1144,43 @@ impl LocalPrekeys {
         })
     }
 
+    /// If confirming `accepted` uses an OPK in a retained batch, returns
+    /// `Some((generation, batch_id, opk_id, remaining_count))`.
+    #[must_use]
+    pub fn opk_batch_usage(
+        &self,
+        accepted: &AuthenticatedAccept,
+    ) -> Option<(u64, u64, PrekeyId, usize)> {
+        let provisional = &accepted.provisional;
+        let opk_id = provisional.opk_id.as_ref()?;
+        let generation = self.generations.iter().find(|g| {
+            g.signed_prekey.id == provisional.spk_id
+                && g.generation == provisional.generation
+                && g.account_id == provisional.recipient
+        })?;
+        generation
+            .opk_batches
+            .iter()
+            .find(|b| b.remaining_opks.contains_key(opk_id))
+            .map(|b| {
+                (
+                    generation.generation,
+                    b.descriptor.batch_id,
+                    *opk_id,
+                    b.remaining_opks.len(),
+                )
+            })
+    }
+
+    /// If confirming `accepted` would consume the final remaining OPK of an outstanding batch
+    /// (causing that batch to be pruned), returns `Some((generation, batch_id))`.
+    #[must_use]
+    pub fn would_exhaust_opk_batch(&self, accepted: &AuthenticatedAccept) -> Option<(u64, u64)> {
+        self.opk_batch_usage(accepted)
+            .filter(|&(_, _, _, remaining)| remaining == 1)
+            .map(|(generation, batch_id, _, _)| (generation, batch_id))
+    }
+
     /// Commit a previously accepted [`ProvisionalAccept`] strictly AFTER `first_message` decrypted
     /// and Alice's `DelegationCert` + Stage-2 `ML-DSA-87` signature verified:
     ///

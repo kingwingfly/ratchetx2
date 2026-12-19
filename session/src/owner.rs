@@ -115,6 +115,34 @@ impl PendingMutation {
             _ => None,
         }
     }
+    /// Whether this pending mutation references local OPK batch `(generation, batch_id)` (as a
+    /// `Refill`, `PublishSpk`/`Rotate` `Install`, or `Resign` batch re-signature).
+    pub(crate) fn references_opk_batch(&self, generation: u64, batch_id: u64) -> bool {
+        match &self.operation {
+            OwnerMutation::Refill(r) => r
+                .batch
+                .as_ref()
+                .is_some_and(|b| b.generation == generation && b.batch_id == batch_id),
+            OwnerMutation::PublishSpk(r) | OwnerMutation::Rotate { update: r, .. } => {
+                let manifest_gen = r.manifest.as_ref().map(|m| m.generation);
+                match r.spk_update.as_ref() {
+                    Some(protocol::handshake_v3::SpkUpdate::Install(install)) => install
+                        .initial_opk_batch
+                        .as_ref()
+                        .is_some_and(|b| b.generation == generation && b.batch_id == batch_id),
+                    Some(protocol::handshake_v3::SpkUpdate::Resign(resign)) => {
+                        manifest_gen == Some(generation)
+                            && resign
+                                .batch_resignatures
+                                .iter()
+                                .any(|b| b.batch_id == batch_id)
+                    }
+                    None => false,
+                }
+            }
+        }
+    }
+
     pub(crate) fn validate_for_state(
         &self,
         state: &ClientState,
@@ -689,30 +717,38 @@ impl<H> Client<H> {
         let spk = protocol::fixed(&view.spk_id)?;
         // Pre-validate any attached receipt AND full consistency against `view` strictly
         // BEFORE mutating `self.state` or `self.state.prekeys`.
+        // Because `queried_id == self.pending_mutation().map(|p| p.operation_id)` was already
+        // verified above, ANY attached receipt whose `operation_id` differs from `queried_id` (or
+        // an unsolicited receipt attached when `queried_id` is `None`) is malformed (`Round 8c #3`).
         let validated_receipt = if let Some(r) = &view.receipt {
-            let validated = self.validate_matching_receipt(r)?;
-            let resulting_seq = validated.as_ref().map_or(old_seq, |v| v.resulting_cert_seq);
-            if resulting_seq != view.cert_seq {
+            let Some(expected_op_id) = queried_id else {
+                return Err(ErrorKind::InvalidResponse.into());
+            };
+            if r.operation_id.as_ref() != expected_op_id.as_slice() {
                 return Err(ErrorKind::InvalidResponse.into());
             }
-            if let Some(v) = &validated {
-                if r.manifest_seq > view.manifest_seq
-                    || r.max_batch_id > view.max_batch_id
-                    || r.notify_key_gen > view.notify_key_gen
-                    || (r.cert_seq == view.cert_seq && r.cert_digest != view.cert_digest)
-                    || (r.manifest_seq == view.manifest_seq && v.manifest_digest != digest)
-                {
-                    return Err(ErrorKind::InvalidResponse.into());
-                }
-                if let Some((r_gen, r_spk, _)) = &v.published
-                    && (*r_gen > view.generation
-                        || (r.manifest_seq == view.manifest_seq
-                            && (*r_gen != view.generation || *r_spk != spk)))
-                {
-                    return Err(ErrorKind::InvalidResponse.into());
-                }
+            let validated = self
+                .validate_matching_receipt(r)?
+                .ok_or(ErrorKind::InvalidResponse)?;
+            if validated.resulting_cert_seq != view.cert_seq {
+                return Err(ErrorKind::InvalidResponse.into());
             }
-            validated
+            if r.manifest_seq > view.manifest_seq
+                || r.max_batch_id > view.max_batch_id
+                || r.notify_key_gen > view.notify_key_gen
+                || (r.cert_seq == view.cert_seq && r.cert_digest != view.cert_digest)
+                || (r.manifest_seq == view.manifest_seq && validated.manifest_digest != digest)
+            {
+                return Err(ErrorKind::InvalidResponse.into());
+            }
+            if let Some((r_gen, r_spk, _)) = &validated.published
+                && (*r_gen > view.generation
+                    || (r.manifest_seq == view.manifest_seq
+                        && (*r_gen != view.generation || *r_spk != spk)))
+            {
+                return Err(ErrorKind::InvalidResponse.into());
+            }
+            Some(validated)
         } else {
             if old_seq != view.cert_seq {
                 return Err(ErrorKind::InvalidResponse.into());

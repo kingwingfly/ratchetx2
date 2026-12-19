@@ -12,7 +12,7 @@ use protocol::{
     content::{Content, Hello, Kind as ContentKind},
     limits::{MAX_HEADER_SIZE, MAX_INITIAL_MESSAGE_SIZE, MAX_INLINE_MESSAGE_SIZE},
     mailbox_v3::{
-        CLIENT_MESSAGE_ID_LENGTH, PushV3Request, WRITE_TOKEN_LENGTH, decode_carried_initial,
+        CLIENT_MESSAGE_ID_LENGTH, PushV3Request, WRITE_TOKEN_LENGTH, decode_carried_initial_bytes,
     },
 };
 use sha2::{Digest, Sha512};
@@ -177,7 +177,7 @@ impl Sealed {
             return Err(ErrorKind::MalformedState.into());
         }
         if let Some(carried) = &sealed.initial_message
-            && decode_carried_initial(carried).is_none()
+            && decode_carried_initial_bytes(carried.clone()).is_none()
         {
             return Err(ErrorKind::MalformedState.into());
         }
@@ -210,8 +210,8 @@ impl Sealed {
         client_message_id: Option<[u8; CLIENT_MESSAGE_ID_LENGTH]>,
     ) -> Result<PushV3Request> {
         self.validate_push_v3_limits()?;
-        let initial_message = match self.initial_message.as_deref() {
-            Some(raw) => Some(decode_carried_initial(raw).ok_or(ErrorKind::MalformedState)?),
+        let initial_message = match self.initial_message.clone() {
+            Some(raw) => Some(decode_carried_initial_bytes(raw).ok_or(ErrorKind::MalformedState)?),
             None => None,
         };
         Ok(PushV3Request {
@@ -234,8 +234,8 @@ impl Sealed {
     ) -> PushV3Request {
         let initial_message = self
             .initial_message
-            .as_deref()
-            .and_then(decode_carried_initial);
+            .clone()
+            .and_then(decode_carried_initial_bytes);
         PushV3Request {
             recipient_account_id: Bytes::copy_from_slice(recipient_account_id.as_bytes()),
             message: Some(self.message.clone()),

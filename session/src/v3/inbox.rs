@@ -1,6 +1,6 @@
 //! Standalone handshake inbox listing, batch provisional acceptance, and explicit acknowledgement.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use pq_identity::AccountId;
 use protocol::{
@@ -13,11 +13,14 @@ use protocol::{
 };
 
 use crate::{
-    Client,
-    error::{Error, Result},
+    Client, MAX_PEER_PINS, PeerCertPin,
+    error::{Error, ErrorKind, Result},
 };
 
-use super::receive::{AcceptInitialOutcome, AcceptedInitial};
+use super::receive::{
+    AcceptedInitial, ProvisionalInitialOutcome, VerifiedInboundInitial,
+    fetch_and_verify_sender_cert_v3,
+};
 
 /// Validated page returned by [`Client::list_initial_messages_v3`] or
 /// [`parse_listed_initial_messages_v3`].
@@ -196,10 +199,24 @@ impl<H> Client<H> {
     }
 }
 
+fn validate_listed_initial_ids(
+    after_id: u64,
+    response: &ListInitialMessagesV3Response,
+) -> Result<()> {
+    let mut prev_id = after_id;
+    for msg in &response.messages {
+        if msg.id == 0 || msg.id > MAX_SAFE_INTEGER || msg.id <= prev_id {
+            return Err(ErrorKind::InvalidResponse.into());
+        }
+        prev_id = msg.id;
+    }
+    Ok(())
+}
+
 impl<H: LocalHandshakeV3> Client<H> {
     /// Non-destructively list pending initial messages strictly after `after_id` within
     /// `max_bytes` (`0` for the 1 MiB server cap), recovering once on
-    /// [`ErrorKind::StaleCertSeq`](crate::ErrorKind::StaleCertSeq).
+    /// [`ErrorKind::StaleCertSeq`].
     pub async fn list_initial_messages_v3(
         &mut self,
         audience: &str,
@@ -214,6 +231,7 @@ impl<H: LocalHandshakeV3> Client<H> {
             resign_list_initial_messages_v3,
             |req| self.handshake.list_initial_messages_v3(req)
         )?;
+        validate_listed_initial_ids(after_id, &response)?;
         Ok(parse_listed_initial_messages_v3(&response))
     }
 
@@ -233,12 +251,13 @@ impl<H: LocalHandshakeV3> Client<H> {
             resign_list_initial_messages_v3,
             |req| self.handshake.list_initial_messages_v3(req)
         )?;
+        validate_listed_initial_ids(after_id, &response)?;
         Ok(parse_listed_initial_page_v3(&response))
     }
 
     /// Explicitly acknowledge and delete pending inbox initial messages by their stable server
     /// IDs (call ONLY after durably persisting accepted sessions). Recovers once on
-    /// [`ErrorKind::StaleCertSeq`](crate::ErrorKind::StaleCertSeq) preserving the exact `ids`.
+    /// [`ErrorKind::StaleCertSeq`] preserving the exact `ids`.
     pub async fn ack_initial_messages_v3(&mut self, audience: &str, ids: Vec<u64>) -> Result<u32> {
         let requests = self.sign_ack_initial_messages_v3(audience, &ids)?;
         let mut total = 0u32;
@@ -258,6 +277,11 @@ impl<H: LocalHandshakeV3> Client<H> {
     /// Process one page returned by [`Client::list_initial_messages_v3`] through the unified
     /// provisional receive path.
     ///
+    /// Cancellation-safe: performs all asynchronous `GetManifestV3` lookups in Phase 1 without
+    /// mutating `self`, then commits prekey consumption, peer pins, and processed digests in a
+    /// synchronous Phase 2 immediately before returning [`AcceptedInboxBatch`]. Dropping the
+    /// future mid-page leaves `self` completely untouched so a retry can obtain every session.
+    ///
     /// - Deduplicates identical `carried_digest`s within the page strictly AFTER acceptance or
     ///   confirmed replay (never before transient failures) and against persisted
     ///   `processed_initial_digests`.
@@ -270,7 +294,160 @@ impl<H: LocalHandshakeV3> Client<H> {
         listed: &ListedInitialMessages,
         mailbox: M,
     ) -> AcceptedInboxBatch<M> {
+        enum StagedItem {
+            Malformed(u64),
+            Replayed(u64),
+            Transient(u64, AccountId, Error),
+            Rejected(u64, AccountId, Error),
+            Verified {
+                id: u64,
+                sender: AccountId,
+                digest: [u8; 64],
+                verified: Box<VerifiedInboundInitial>,
+            },
+        }
+
         let can_ack = |id: u64| id != 0 && id <= MAX_SAFE_INTEGER;
+        let mut staged = Vec::with_capacity(listed.messages.len());
+        let mut staged_digests = BTreeSet::<[u8; 64]>::new();
+        let mut staged_pins = HashMap::<AccountId, PeerCertPin>::new();
+        let mut staged_batch_opks = HashMap::<(u64, u64), BTreeSet<x3dh::PrekeyId>>::new();
+        let mut staged_new_peers = 0usize;
+
+        // Phase 1 (async, strictly read-only on `self`): run provisional checks and sender cert
+        // lookups while tracking staged pins and digests locally for within-page consistency.
+        for msg in &listed.messages {
+            if !can_ack(msg.id) {
+                continue;
+            }
+            let Ok(body) = msg.checked_body() else {
+                staged.push(StagedItem::Malformed(msg.id));
+                continue;
+            };
+            let digest = body.carried_digest();
+            if staged_digests.contains(&digest) {
+                staged.push(StagedItem::Replayed(msg.id));
+                continue;
+            }
+            let claimed_sender = protocol::account_id(&body.sender_account_id)
+                .unwrap_or_else(|_| AccountId::from_bytes([0u8; 32]));
+            let provisional =
+                match self.begin_accept_initial_v3_validated(audience, msg, body, digest) {
+                    Ok(ProvisionalInitialOutcome::Duplicate { .. }) => {
+                        staged_digests.insert(digest);
+                        staged.push(StagedItem::Replayed(msg.id));
+                        continue;
+                    }
+                    Ok(ProvisionalInitialOutcome::Provisional(p)) => *p,
+                    Err(err) if err.is_replayed() => {
+                        staged_digests.insert(digest);
+                        staged.push(StagedItem::Replayed(msg.id));
+                        continue;
+                    }
+                    Err(err) if err.is_transient_inbox_error() => {
+                        staged.push(StagedItem::Transient(msg.id, claimed_sender, err));
+                        continue;
+                    }
+                    Err(err) => {
+                        staged.push(StagedItem::Rejected(msg.id, claimed_sender, err));
+                        continue;
+                    }
+                };
+            let sender_id = provisional.sender_account_id();
+            let existing_pin = staged_pins
+                .get(&sender_id)
+                .or_else(|| self.state.peer_pins.get(&sender_id));
+            match fetch_and_verify_sender_cert_v3(
+                &self.handshake,
+                provisional,
+                existing_pin,
+                &self.clock,
+            )
+            .await
+            {
+                Ok(verified) => {
+                    // Check locally predictable transient refusals before staging pins/digests so
+                    // a deferred item does not suppress or alter subsequent items in the page.
+                    let batch_usage = self.state.prekeys.opk_batch_usage(verified.accepted());
+                    let mut duplicate_staged_opk = false;
+                    if let Some((gen_num, batch_id, opk_id, remaining)) = batch_usage {
+                        let already_staged = staged_batch_opks.get(&(gen_num, batch_id));
+                        if already_staged.is_some_and(|set| set.contains(&opk_id)) {
+                            duplicate_staged_opk = true;
+                        } else {
+                            let used_in_page = already_staged.map_or(0, BTreeSet::len);
+                            if remaining.saturating_sub(used_in_page) <= 1
+                                && self
+                                    .state
+                                    .pending_mutation
+                                    .as_ref()
+                                    .is_some_and(|p| p.references_opk_batch(gen_num, batch_id))
+                            {
+                                staged.push(StagedItem::Transient(
+                                    msg.id,
+                                    claimed_sender,
+                                    ErrorKind::StaleVersion.into(),
+                                ));
+                                continue;
+                            }
+                        }
+                    }
+                    if duplicate_staged_opk {
+                        // Phase 2 will observe `OneTimePrekeyNotFound` after the earlier item
+                        // consumes `opk_id`; avoid mutating staged pins/digests for this item.
+                        staged.push(StagedItem::Verified {
+                            id: msg.id,
+                            sender: claimed_sender,
+                            digest,
+                            verified: Box::new(verified),
+                        });
+                        continue;
+                    }
+                    let is_known_peer = self.state.peer_pins.contains_key(&sender_id)
+                        || staged_pins.contains_key(&sender_id);
+                    if !is_known_peer
+                        && self.state.peer_pins.len() + staged_new_peers >= MAX_PEER_PINS
+                    {
+                        staged.push(StagedItem::Transient(
+                            msg.id,
+                            claimed_sender,
+                            ErrorKind::LimitExceeded.into(),
+                        ));
+                        continue;
+                    }
+                    if !is_known_peer {
+                        staged_new_peers += 1;
+                    }
+                    if let Some((gen_num, batch_id, opk_id, _)) = batch_usage {
+                        staged_batch_opks
+                            .entry((gen_num, batch_id))
+                            .or_default()
+                            .insert(opk_id);
+                    }
+                    staged_digests.insert(digest);
+                    staged_pins.insert(sender_id, verified.updated_pin().clone());
+                    staged.push(StagedItem::Verified {
+                        id: msg.id,
+                        sender: claimed_sender,
+                        digest,
+                        verified: Box::new(verified),
+                    });
+                }
+                Err(err) if err.is_replayed() => {
+                    staged_digests.insert(digest);
+                    staged.push(StagedItem::Replayed(msg.id));
+                }
+                Err(err) if err.is_transient_inbox_error() => {
+                    staged.push(StagedItem::Transient(msg.id, claimed_sender, err));
+                }
+                Err(err) => {
+                    staged.push(StagedItem::Rejected(msg.id, claimed_sender, err));
+                }
+            }
+        }
+
+        // Phase 2 (strictly synchronous, zero `.await` points): commit all staged outcomes onto
+        // `self` and build the final batch atomically before returning.
         let mut ack_ids: Vec<u64> = listed
             .malformed_ids
             .iter()
@@ -283,50 +460,64 @@ impl<H: LocalHandshakeV3> Client<H> {
         let mut transient_errors = Vec::new();
         let mut committed_or_replayed_digests = BTreeSet::<[u8; 64]>::new();
 
-        for msg in &listed.messages {
-            if !can_ack(msg.id) {
-                continue;
-            }
-            let Ok(body) = msg.checked_body() else {
-                ack_ids.push(msg.id);
-                continue;
-            };
-            let digest = body.carried_digest();
-            if committed_or_replayed_digests.contains(&digest) {
-                replayed_ids.push(msg.id);
-                ack_ids.push(msg.id);
-                continue;
-            }
-            let claimed_sender = protocol::account_id(&body.sender_account_id)
-                .unwrap_or_else(|_| AccountId::from_bytes([0u8; 32]));
-            match self
-                .accept_initial_v3_validated(audience, msg, body, digest, mailbox.clone())
-                .await
-            {
-                Ok(AcceptInitialOutcome::Accepted(item)) => {
-                    committed_or_replayed_digests.insert(digest);
-                    ack_ids.push(msg.id);
-                    accepted.push(*item);
+        for item in staged {
+            match item {
+                StagedItem::Malformed(id) => ack_ids.push(id),
+                StagedItem::Replayed(id) => {
+                    replayed_ids.push(id);
+                    ack_ids.push(id);
                 }
-                Ok(AcceptInitialOutcome::Duplicate { .. }) => {
-                    committed_or_replayed_digests.insert(digest);
-                    replayed_ids.push(msg.id);
-                    ack_ids.push(msg.id);
+                StagedItem::Transient(id, sender, err) => {
+                    transient_errors.push((id, sender, err));
                 }
-                Err(err) if err.is_replayed() => {
-                    committed_or_replayed_digests.insert(digest);
-                    replayed_ids.push(msg.id);
-                    ack_ids.push(msg.id);
+                StagedItem::Rejected(id, sender, err) => {
+                    ack_ids.push(id);
+                    rejected.push((id, sender, err));
                 }
-                Err(err) if err.is_transient_inbox_error() => {
-                    transient_errors.push((msg.id, claimed_sender, err));
-                }
-                Err(err) => {
-                    ack_ids.push(msg.id);
-                    rejected.push((msg.id, claimed_sender, err));
+                StagedItem::Verified {
+                    id,
+                    sender,
+                    digest,
+                    verified,
+                } => {
+                    if committed_or_replayed_digests.contains(&digest) {
+                        replayed_ids.push(id);
+                        ack_ids.push(id);
+                        continue;
+                    }
+                    match self.commit_accept_initial_v3(*verified, mailbox.clone()) {
+                        Ok(item) => {
+                            committed_or_replayed_digests.insert(digest);
+                            ack_ids.push(id);
+                            accepted.push(item);
+                        }
+                        Err(err) if err.is_replayed() => {
+                            committed_or_replayed_digests.insert(digest);
+                            replayed_ids.push(id);
+                            ack_ids.push(id);
+                        }
+                        Err(err) if err.is_transient_inbox_error() => {
+                            transient_errors.push((id, sender, err));
+                        }
+                        Err(err) => {
+                            ack_ids.push(id);
+                            rejected.push((id, sender, err));
+                        }
+                    }
                 }
             }
         }
+
+        // Defensive consistency invariant (`Round 8c #11`): never acknowledge an ID that also
+        // recorded a transient error (e.g. if a caller manually constructed `ListedInitialMessages`
+        // with duplicate malformed/valid IDs), and deduplicate `ack_ids`.
+        if !transient_errors.is_empty() {
+            let transient_id_set: BTreeSet<u64> =
+                transient_errors.iter().map(|(id, _, _)| *id).collect();
+            ack_ids.retain(|id| !transient_id_set.contains(id));
+        }
+        let mut seen_ack = BTreeSet::new();
+        ack_ids.retain(|id| seen_ack.insert(*id));
 
         AcceptedInboxBatch {
             accepted,

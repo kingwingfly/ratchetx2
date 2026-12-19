@@ -3104,3 +3104,818 @@ async fn round7c2_transport_errors_push_v3_resume_mailbox_pagination_and_zero_co
         original_op_id
     );
 }
+
+#[tokio::test]
+async fn round8c2_session_invariants_and_cancellation_safety() {
+    use bytes::Bytes;
+    use std::error::Error as _;
+    use std::future::Future as _;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrd},
+    };
+    use std::task::{Context, Poll, Waker};
+
+    // -----------------------------------------------------------------------------------------
+    // 1. Round 8c #1: Pending OPK batch referenced by an unrecovered owner mutation MUST NOT be
+    //    exhausted by inbound initial messages before owner reconciliation; 1-leaf defers the
+    //    only item, while 2-leaf accepts the 1st and defers the 2nd, keeping ClientState valid
+    //    and restorable via both prost and serde.
+    {
+        let env = TestEnv::new();
+        let mut alice = env.published_client(alice_root(), 2).await;
+        let mut carol = env.published_client(carol_root(), 2).await;
+        let mut bob = env.published_client(bob_root(), 0).await;
+        assert_eq!(bob.current_opk_count(), 0);
+
+        // Stage a 1-leaf refill, deliver directly to relay (simulating lost HTTP receipt).
+        let prepared1 = bob.prepare_refill_v3(AUDIENCE, 1).unwrap();
+        let _lost_receipt1 = env
+            .handshake
+            .refill_prekeys_v3(prepared1.request.clone())
+            .await
+            .unwrap();
+        assert!(bob.pending_mutation().is_some());
+
+        // Alice claims Bob's single OPK leaf from the pending batch and sends an initial.
+        let _alice_sess = alice
+            .initiate_v3(
+                AUDIENCE,
+                &bob.root_pk(),
+                b"pending-1leaf",
+                env.mailbox.clone(),
+            )
+            .await
+            .unwrap();
+        let listed1 = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+        assert_eq!(listed1.messages.len(), 1);
+
+        let batch1 = bob
+            .accept_listed_v3(AUDIENCE, &listed1, env.mailbox.clone())
+            .await;
+        assert!(batch1.accepted.is_empty());
+        assert!(batch1.ack_ids.is_empty());
+        assert_eq!(batch1.transient_errors.len(), 1);
+        assert_eq!(batch1.transient_errors[0].2.kind(), ErrorKind::StaleVersion);
+
+        // ClientState remains restorable via prost AND serde, with pending_mutation intact.
+        let proto_state = session::proto::ClientState::from(bob.state());
+        let _ = session::ClientState::try_from(&proto_state).unwrap();
+        let json_state = serde_json::to_vec(bob.state()).unwrap();
+        let _ = serde_json::from_slice::<session::ClientState>(&json_state).unwrap();
+        assert!(bob.pending_mutation().is_some());
+
+        // Reconcile/resume pending refill -> clears journal -> retry accepts Alice's initial once!
+        let _ = bob.resume_mutation().await.unwrap();
+        assert!(bob.pending_mutation().is_none());
+        let retry1 = bob
+            .accept_listed_v3(AUDIENCE, &listed1, env.mailbox.clone())
+            .await;
+        assert_eq!(retry1.accepted.len(), 1);
+        assert_eq!(retry1.accepted[0].first_message, b"pending-1leaf");
+        assert_eq!(retry1.ack_ids, vec![listed1.messages[0].id]);
+        assert!(retry1.transient_errors.is_empty());
+        bob.ack_initial_messages_v3(AUDIENCE, retry1.ack_ids)
+            .await
+            .unwrap();
+
+        // 2-leaf pending refill: 2 initials in the SAME page -> 1st accepted, 2nd deferred!
+        let prepared2 = bob.prepare_refill_v3(AUDIENCE, 2).unwrap();
+        let _lost_receipt2 = env
+            .handshake
+            .refill_prekeys_v3(prepared2.request.clone())
+            .await
+            .unwrap();
+        let _alice_sess2 = alice
+            .initiate_v3(
+                AUDIENCE,
+                &bob.root_pk(),
+                b"two-leaf-first",
+                env.mailbox.clone(),
+            )
+            .await
+            .unwrap();
+        let _carol_sess2 = carol
+            .initiate_v3(
+                AUDIENCE,
+                &bob.root_pk(),
+                b"two-leaf-second",
+                env.mailbox.clone(),
+            )
+            .await
+            .unwrap();
+        let listed2 = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+        assert_eq!(listed2.messages.len(), 2);
+
+        let batch2 = bob
+            .accept_listed_v3(AUDIENCE, &listed2, env.mailbox.clone())
+            .await;
+        assert_eq!(batch2.accepted.len(), 1);
+        assert_eq!(batch2.accepted[0].first_message, b"two-leaf-first");
+        assert_eq!(batch2.ack_ids, vec![listed2.messages[0].id]);
+        assert_eq!(batch2.transient_errors.len(), 1);
+        assert_eq!(batch2.transient_errors[0].0, listed2.messages[1].id);
+        assert_eq!(batch2.transient_errors[0].2.kind(), ErrorKind::StaleVersion);
+
+        // ClientState still valid across prost and serde with 1 leaf remaining in pending batch!
+        let proto2 = session::proto::ClientState::from(bob.state());
+        let _ = session::ClientState::try_from(&proto2).unwrap();
+        let json2 = serde_json::to_vec(bob.state()).unwrap();
+        let _ = serde_json::from_slice::<session::ClientState>(&json2).unwrap();
+
+        let _ = bob.resume_mutation().await.unwrap();
+        assert!(bob.pending_mutation().is_none());
+        let retry2 = bob
+            .accept_listed_v3(AUDIENCE, &listed2, env.mailbox.clone())
+            .await;
+        assert_eq!(retry2.accepted.len(), 1);
+        assert_eq!(retry2.accepted[0].first_message, b"two-leaf-second");
+        assert_eq!(retry2.replayed_ids, vec![listed2.messages[0].id]);
+        assert!(retry2.transient_errors.is_empty());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 2. Round 8c #2: `accept_listed_v3` is cancellation-safe when dropped mid-page while
+    //    awaiting a later sender's `GetManifestV3`.
+    {
+        #[derive(Clone)]
+        struct PauseSecondManifestHandshake {
+            inner: common::TestHandshake,
+            manifest_calls: Arc<AtomicUsize>,
+            pause_second: Arc<AtomicBool>,
+        }
+        impl LocalHandshakeV3 for PauseSecondManifestHandshake {
+            async fn get_server_info_v3(
+                &self,
+                request: GetServerInfoV3Request,
+            ) -> protocol::Result<GetServerInfoV3Response> {
+                self.inner.get_server_info_v3(request).await
+            }
+            async fn publish_v3(
+                &self,
+                request: PublishV3Request,
+            ) -> protocol::Result<PublishV3Response> {
+                self.inner.publish_v3(request).await
+            }
+            async fn refill_prekeys_v3(
+                &self,
+                request: RefillPrekeysV3Request,
+            ) -> protocol::Result<RefillPrekeysV3Response> {
+                self.inner.refill_prekeys_v3(request).await
+            }
+            async fn claim_bundle_v3(
+                &self,
+                request: ClaimBundleV3Request,
+            ) -> protocol::Result<ClaimBundleV3Response> {
+                self.inner.claim_bundle_v3(request).await
+            }
+            async fn get_own_state_v3(
+                &self,
+                request: protocol::handshake_v3::GetOwnStateV3Request,
+            ) -> protocol::Result<protocol::handshake_v3::OwnerSnapshot> {
+                self.inner.get_own_state_v3(request).await
+            }
+            async fn get_manifest_v3(
+                &self,
+                request: GetManifestV3Request,
+            ) -> protocol::Result<GetManifestV3Response> {
+                let n = self.manifest_calls.fetch_add(1, AtomicOrd::SeqCst);
+                if n == 1 && self.pause_second.load(AtomicOrd::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
+                self.inner.get_manifest_v3(request).await
+            }
+            async fn send_initial_v3(
+                &self,
+                request: SendInitialV3Request,
+            ) -> protocol::Result<SendInitialV3Response> {
+                self.inner.send_initial_v3(request).await
+            }
+            async fn list_initial_messages_v3(
+                &self,
+                request: ListInitialMessagesV3Request,
+            ) -> protocol::Result<ListInitialMessagesV3Response> {
+                self.inner.list_initial_messages_v3(request).await
+            }
+            async fn ack_initial_messages_v3(
+                &self,
+                request: AckInitialMessagesV3Request,
+            ) -> protocol::Result<AckInitialMessagesV3Response> {
+                self.inner.ack_initial_messages_v3(request).await
+            }
+        }
+
+        let env = TestEnv::new();
+        let mut alice = env.published_client(alice_root(), 2).await;
+        let mut carol = env.published_client(carol_root(), 2).await;
+        let pause_second = Arc::new(AtomicBool::new(true));
+        let hs = PauseSecondManifestHandshake {
+            inner: env.handshake.clone(),
+            manifest_calls: Arc::new(AtomicUsize::new(0)),
+            pause_second: Arc::clone(&pause_second),
+        };
+        let mut bob =
+            Client::from_root_key(hs.clone(), bob_root(), env.clock.server_clock()).unwrap();
+        bob.clock().observe(env.clock.now());
+        bob.publish_v3(AUDIENCE, 4).await.unwrap();
+
+        let _a = alice
+            .initiate_v3(
+                AUDIENCE,
+                &bob.root_pk(),
+                b"cancel-alice",
+                env.mailbox.clone(),
+            )
+            .await
+            .unwrap();
+        let _c = carol
+            .initiate_v3(
+                AUDIENCE,
+                &bob.root_pk(),
+                b"cancel-carol",
+                env.mailbox.clone(),
+            )
+            .await
+            .unwrap();
+        let listed = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+        assert_eq!(listed.messages.len(), 2);
+
+        let before_opks = bob.current_opk_count();
+        let before_state = serde_json::to_vec(bob.state()).unwrap();
+
+        // Start `accept_listed_v3`, let 1st sender's `GetManifestV3` finish and 2nd suspend, then cancel!
+        {
+            let fut = bob.accept_listed_v3(AUDIENCE, &listed, env.mailbox.clone());
+            tokio::pin!(fut);
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        }
+        assert_eq!(hs.manifest_calls.load(AtomicOrd::SeqCst), 2);
+        assert_eq!(bob.current_opk_count(), before_opks);
+        assert!(bob.peer_pin(&alice.account_id()).is_none());
+        assert!(bob.peer_pin(&carol.account_id()).is_none());
+        assert_eq!(serde_json::to_vec(bob.state()).unwrap(), before_state);
+
+        // Retry with pausing disabled: BOTH sessions and BOTH initial messages are returned!
+        pause_second.store(false, AtomicOrd::SeqCst);
+        let batch = bob
+            .accept_listed_v3(AUDIENCE, &listed, env.mailbox.clone())
+            .await;
+        assert_eq!(batch.accepted.len(), 2);
+        assert_eq!(batch.accepted[0].first_message, b"cancel-alice");
+        assert_eq!(batch.accepted[1].first_message, b"cancel-carol");
+        assert_eq!(batch.ack_ids.len(), 2);
+        assert!(batch.transient_errors.is_empty());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 3. Round 8c #3: `apply_owner_snapshot` rejects mismatched and unsolicited `view.receipt`
+    //    with `InvalidResponse` before mutating client state.
+    {
+        #[derive(Clone)]
+        struct TamperedReceiptHandshake {
+            inner: common::TestHandshake,
+            forced_receipt: Arc<Mutex<Option<protocol::handshake_v3::MutationReceipt>>>,
+        }
+        impl LocalHandshakeV3 for TamperedReceiptHandshake {
+            async fn get_server_info_v3(
+                &self,
+                request: GetServerInfoV3Request,
+            ) -> protocol::Result<GetServerInfoV3Response> {
+                self.inner.get_server_info_v3(request).await
+            }
+            async fn publish_v3(
+                &self,
+                request: PublishV3Request,
+            ) -> protocol::Result<PublishV3Response> {
+                self.inner.publish_v3(request).await
+            }
+            async fn refill_prekeys_v3(
+                &self,
+                request: RefillPrekeysV3Request,
+            ) -> protocol::Result<RefillPrekeysV3Response> {
+                self.inner.refill_prekeys_v3(request).await
+            }
+            async fn claim_bundle_v3(
+                &self,
+                request: ClaimBundleV3Request,
+            ) -> protocol::Result<ClaimBundleV3Response> {
+                self.inner.claim_bundle_v3(request).await
+            }
+            async fn get_own_state_v3(
+                &self,
+                request: protocol::handshake_v3::GetOwnStateV3Request,
+            ) -> protocol::Result<protocol::handshake_v3::OwnerSnapshot> {
+                let mut snap = self.inner.get_own_state_v3(request).await?;
+                if let Some(receipt) = self.forced_receipt.lock().unwrap().clone() {
+                    snap.receipt = Some(receipt);
+                }
+                Ok(snap)
+            }
+            async fn get_manifest_v3(
+                &self,
+                request: GetManifestV3Request,
+            ) -> protocol::Result<GetManifestV3Response> {
+                self.inner.get_manifest_v3(request).await
+            }
+            async fn send_initial_v3(
+                &self,
+                request: SendInitialV3Request,
+            ) -> protocol::Result<SendInitialV3Response> {
+                self.inner.send_initial_v3(request).await
+            }
+            async fn list_initial_messages_v3(
+                &self,
+                request: ListInitialMessagesV3Request,
+            ) -> protocol::Result<ListInitialMessagesV3Response> {
+                self.inner.list_initial_messages_v3(request).await
+            }
+            async fn ack_initial_messages_v3(
+                &self,
+                request: AckInitialMessagesV3Request,
+            ) -> protocol::Result<AckInitialMessagesV3Response> {
+                self.inner.ack_initial_messages_v3(request).await
+            }
+        }
+
+        let env = TestEnv::new();
+        let forced = Arc::new(Mutex::new(None));
+        let hs = TamperedReceiptHandshake {
+            inner: env.handshake.clone(),
+            forced_receipt: Arc::clone(&forced),
+        };
+        let mut bob = Client::from_root_key(hs, bob_root(), env.clock.server_clock()).unwrap();
+        bob.clock().observe(env.clock.now());
+        bob.publish_v3(AUDIENCE, 2).await.unwrap();
+
+        // 3a: Unsolicited receipt when no pending mutation exists.
+        let bogus_receipt = protocol::handshake_v3::MutationReceipt {
+            operation_id: Bytes::from_static(&[0xAB; 16]),
+            effect_digest: Bytes::from_static(&[0xCD; 64]),
+            cert_seq: 1,
+            manifest_seq: 1,
+            max_batch_id: 2,
+            notify_key_gen: 1,
+            revoked_before_seq: 0,
+            cert_digest: Bytes::from_static(&[0x11; 64]),
+            manifest_digest: Bytes::from_static(&[0x22; 64]),
+            ..Default::default()
+        };
+        *forced.lock().unwrap() = Some(bogus_receipt.clone());
+        let snap_before_unsolicited = serde_json::to_vec(bob.state()).unwrap();
+        assert_eq!(
+            bob.reconcile_with_server(AUDIENCE)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+        assert_eq!(
+            serde_json::to_vec(bob.state()).unwrap(),
+            snap_before_unsolicited
+        );
+
+        // 3b: Mismatched receipt operation_id when a pending refill exists.
+        let _prepared = bob.prepare_refill_v3(AUDIENCE, 2).unwrap();
+        let snap_before_mismatch = serde_json::to_vec(bob.state()).unwrap();
+        assert_eq!(
+            bob.reconcile_with_server(AUDIENCE)
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+        assert!(bob.pending_mutation().is_some());
+        assert_eq!(
+            serde_json::to_vec(bob.state()).unwrap(),
+            snap_before_mismatch
+        );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 4. Round 8c #4: Clock failure during `pending_post_rotation_refill` recovery returns the
+    //    clock error WITHOUT clearing `pending_post_rotation_refill`, and retry after restoring
+    //    the clock completes the refill and returns the original rotation `cert_seq`.
+    {
+        let env = TestEnv::new();
+        let mut writer = env.published_client(dave_root(), 2).await;
+        let saved = session::proto::ClientState::from(writer.state());
+        writer
+            .rotate_cert_with_root(AUDIENCE, dave_root(), false)
+            .await
+            .unwrap();
+
+        let local_now = Arc::new(AtomicU64::new(env.clock.now()));
+        let local_now_ref = Arc::clone(&local_now);
+        let switchable_clock =
+            session::ServerClock::with_local_clock(move || local_now_ref.load(AtomicOrd::SeqCst));
+        switchable_clock.observe(env.clock.now());
+
+        let fault_hs = FaultHandshake::new(env.handshake.clone());
+        fault_hs.fail_refill_once.store(true, AtomicOrd::SeqCst);
+        let mut lagged = Client::restore(fault_hs, session::ClientState::try_from(&saved).unwrap())
+            .with_clock(switchable_clock);
+
+        let err = lagged
+            .rotate_cert_with_root(AUDIENCE, dave_root(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Server);
+        assert_eq!(lagged.active_cert_seq(), 3);
+        assert!(lagged.has_pending_post_rotation_refill());
+
+        // Break the local clock (`0` -> `ClockSkew`) and retry: marker MUST be preserved!
+        local_now.store(0, AtomicOrd::SeqCst);
+        let clock_err = lagged
+            .rotate_cert_with_root(AUDIENCE, dave_root(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(clock_err.kind(), ErrorKind::ClockSkew);
+        assert!(lagged.has_pending_post_rotation_refill());
+        assert_eq!(lagged.active_cert_seq(), 3);
+
+        // Restore valid clock and retry: completes post-rotation refill with original cert_seq 3!
+        local_now.store(env.clock.now(), AtomicOrd::SeqCst);
+        let receipt = lagged
+            .rotate_cert_with_root(AUDIENCE, dave_root(), false)
+            .await
+            .unwrap();
+        assert_eq!(receipt.cert_seq, 3);
+        assert_eq!(lagged.active_cert_seq(), 3);
+        assert!(!lagged.has_pending_post_rotation_refill());
+        assert_eq!(lagged.current_opk_count(), pq_identity::MAX_OPK_BATCH_SIZE);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 5. Round 8c #6: `claim_ticket` enforces `MAX_PEER_PINS` BEFORE calling `ClaimBundleV3`
+    //    for unpinned peers while still allowing already-pinned peers.
+    {
+        #[derive(Clone)]
+        struct CountingClaimHandshake {
+            inner: common::TestHandshake,
+            claim_calls: Arc<AtomicUsize>,
+        }
+        impl LocalHandshakeV3 for CountingClaimHandshake {
+            async fn get_server_info_v3(
+                &self,
+                request: GetServerInfoV3Request,
+            ) -> protocol::Result<GetServerInfoV3Response> {
+                self.inner.get_server_info_v3(request).await
+            }
+            async fn publish_v3(
+                &self,
+                request: PublishV3Request,
+            ) -> protocol::Result<PublishV3Response> {
+                self.inner.publish_v3(request).await
+            }
+            async fn refill_prekeys_v3(
+                &self,
+                request: RefillPrekeysV3Request,
+            ) -> protocol::Result<RefillPrekeysV3Response> {
+                self.inner.refill_prekeys_v3(request).await
+            }
+            async fn claim_bundle_v3(
+                &self,
+                request: ClaimBundleV3Request,
+            ) -> protocol::Result<ClaimBundleV3Response> {
+                self.claim_calls.fetch_add(1, AtomicOrd::SeqCst);
+                self.inner.claim_bundle_v3(request).await
+            }
+            async fn get_own_state_v3(
+                &self,
+                request: protocol::handshake_v3::GetOwnStateV3Request,
+            ) -> protocol::Result<protocol::handshake_v3::OwnerSnapshot> {
+                self.inner.get_own_state_v3(request).await
+            }
+            async fn get_manifest_v3(
+                &self,
+                request: GetManifestV3Request,
+            ) -> protocol::Result<GetManifestV3Response> {
+                self.inner.get_manifest_v3(request).await
+            }
+            async fn send_initial_v3(
+                &self,
+                request: SendInitialV3Request,
+            ) -> protocol::Result<SendInitialV3Response> {
+                self.inner.send_initial_v3(request).await
+            }
+            async fn list_initial_messages_v3(
+                &self,
+                request: ListInitialMessagesV3Request,
+            ) -> protocol::Result<ListInitialMessagesV3Response> {
+                self.inner.list_initial_messages_v3(request).await
+            }
+            async fn ack_initial_messages_v3(
+                &self,
+                request: AckInitialMessagesV3Request,
+            ) -> protocol::Result<AckInitialMessagesV3Response> {
+                self.inner.ack_initial_messages_v3(request).await
+            }
+        }
+
+        let env = TestEnv::new();
+        let claim_calls = Arc::new(AtomicUsize::new(0));
+        let counting = CountingClaimHandshake {
+            inner: env.handshake.clone(),
+            claim_calls: Arc::clone(&claim_calls),
+        };
+        let bob = env.published_client(bob_root(), 2).await;
+        let carol = env.published_client(carol_root(), 2).await;
+        let mut alice =
+            Client::from_root_key(counting, alice_root(), env.clock.server_clock()).unwrap();
+        alice.clock().observe(env.clock.now());
+        alice.publish_v3(AUDIENCE, 2).await.unwrap();
+
+        // Pin Carol, then pad peer_pins to MAX_PEER_PINS with synthetic peer root keys.
+        alice
+            .upsert_peer_pin(PeerCertPin::from_root_pk(carol.root_pk()))
+            .unwrap();
+        for idx in 1..session::MAX_PEER_PINS {
+            let mut raw = [0u8; pq_identity::ROOT_PUBLIC_KEY_LENGTH];
+            raw[..8].copy_from_slice(&(idx as u64).to_le_bytes());
+            raw[8] = 0x5A;
+            let pk = pq_identity::RootPublicKey::from_bytes(raw);
+            alice
+                .upsert_peer_pin(PeerCertPin::from_root_pk(pk))
+                .unwrap();
+        }
+        assert_eq!(alice.state().peer_pins().len(), session::MAX_PEER_PINS);
+
+        // Unpinned Bob MUST fail locally with LimitExceeded and ZERO ClaimBundleV3 RPCs!
+        let err = alice
+            .prepare_initiate_v3(AUDIENCE, &bob.root_pk(), b"blocked", env.mailbox.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+        assert_eq!(claim_calls.load(AtomicOrd::SeqCst), 0);
+
+        // Already-pinned Carol MUST succeed with 1 ClaimBundleV3 RPC!
+        let prepared = alice
+            .prepare_initiate_v3(AUDIENCE, &carol.root_pk(), b"allowed", env.mailbox.clone())
+            .await
+            .unwrap();
+        assert_eq!(claim_calls.load(AtomicOrd::SeqCst), 1);
+        assert!(prepared.session.active_inbound_token_hash().is_some());
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 6. Round 8c #10 & #12:
+    //    - `SessionState::validate` rejects duplicate `inbound_token_hash` across `active` and
+    //      `others` in both prost and serde deserialization.
+    //    - `Session::decrypt_envelope` preserves specific non-`Undecryptable` errors (such as
+    //      `TooManySkipped` with `source()`) from archived sessions.
+    {
+        let env = TestEnv::new();
+        let mut alice = env.published_client(alice_root(), 4).await;
+        let mut bob = env.published_client(bob_root(), 4).await;
+
+        let mut alice_s1 = alice
+            .initiate_v3(AUDIENCE, &bob.root_pk(), b"sess-1", env.mailbox.clone())
+            .await
+            .unwrap();
+        let listed1 = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+        let mut batch1 = bob
+            .accept_listed_v3(AUDIENCE, &listed1, env.mailbox.clone())
+            .await;
+        bob.ack_initial_messages_v3(AUDIENCE, batch1.ack_ids)
+            .await
+            .unwrap();
+        let mut bob_sess = batch1.accepted.remove(0).session;
+
+        // Replace twice so `bob_sess` has 1 active session + 2 archived earlier sessions.
+        let mut alice_s2 = alice
+            .initiate_v3(AUDIENCE, &bob.root_pk(), b"sess-2", env.mailbox.clone())
+            .await
+            .unwrap();
+        let listed2 = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+        let mut batch2 = bob
+            .accept_listed_v3(AUDIENCE, &listed2, env.mailbox.clone())
+            .await;
+        bob.ack_initial_messages_v3(AUDIENCE, batch2.ack_ids)
+            .await
+            .unwrap();
+        bob_sess
+            .accept_replacement(batch2.accepted.remove(0).session)
+            .unwrap();
+
+        let _alice_s3 = alice
+            .initiate_v3(AUDIENCE, &bob.root_pk(), b"sess-3", env.mailbox.clone())
+            .await
+            .unwrap();
+        let listed3 = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+        let mut batch3 = bob
+            .accept_listed_v3(AUDIENCE, &listed3, env.mailbox.clone())
+            .await;
+        bob.ack_initial_messages_v3(AUDIENCE, batch3.ack_ids)
+            .await
+            .unwrap();
+        bob_sess
+            .accept_replacement(batch3.accepted.remove(0).session)
+            .unwrap();
+
+        // Round 8c #10: prost duplicate active/other and other/other inbound_token_hash rejected.
+        let valid_proto = session::proto::SessionState::from(bob_sess.state());
+        assert_eq!(valid_proto.others.len(), 2);
+        let mut dup_active_proto = valid_proto.clone();
+        dup_active_proto.others[0].inbound_token_hash = dup_active_proto.inbound_token_hash.clone();
+        assert_eq!(
+            session::SessionState::try_from(&dup_active_proto)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::MalformedState
+        );
+        let mut dup_others_proto = valid_proto.clone();
+        dup_others_proto.others[1].inbound_token_hash =
+            dup_others_proto.others[0].inbound_token_hash.clone();
+        assert_eq!(
+            session::SessionState::try_from(&dup_others_proto)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::MalformedState
+        );
+
+        // Round 8c #10: serde duplicate active/other and other/other inbound_token_hash rejected.
+        let valid_json = serde_json::to_value(bob_sess.state()).unwrap();
+        let mut dup_active_json = valid_json.clone();
+        dup_active_json["others"][0]["inbound_token_hash"] =
+            dup_active_json["active"]["inbound_token_hash"].clone();
+        assert!(serde_json::from_value::<session::SessionState>(dup_active_json).is_err());
+        let mut dup_others_json = valid_json;
+        dup_others_json["others"][1]["inbound_token_hash"] =
+            dup_others_json["others"][0]["inbound_token_hash"].clone();
+        assert!(serde_json::from_value::<session::SessionState>(dup_others_json).is_err());
+
+        // Round 8c #12: Archived-only session skipping > MAX_SKIP returns `InvalidMessage` with
+        // `party::error::ErrorKind::TooManySkipped` in its `source()` chain (not `Undecryptable`).
+        let mut last_sealed = alice_s1.encrypt(b"msg-0").unwrap();
+        for _ in 0..=party::MAX_SKIP {
+            last_sealed = alice_s1.encrypt(b"skip").unwrap();
+        }
+        let err = bob_sess.decrypt_envelope(&last_sealed.message).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidMessage);
+        let party_err = err
+            .source()
+            .and_then(|s| s.downcast_ref::<party::error::Error>())
+            .expect("expected party::error::Error source");
+        assert_eq!(party_err.kind(), party::error::ErrorKind::TooManySkipped);
+
+        // Sanity check: archived session s2 still decrypts normally.
+        let s2_msg = alice_s2.encrypt(b"still-valid-earlier").unwrap();
+        let dec = bob_sess.decrypt_envelope(&s2_msg.message).unwrap();
+        assert!(dec.earlier);
+        assert_eq!(dec.content, b"still-valid-earlier");
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 7. Round 8c #11: `list_initial_messages_v3` / `list_initial_messages_page_v3` reject
+    //    non-monotonic/duplicate/below-cursor IDs, and `accept_listed_v3` never acknowledges
+    //    an ID with a transient error and deduplicates `ack_ids`.
+    {
+        #[derive(Clone)]
+        struct BadListHandshake {
+            inner: common::TestHandshake,
+            scripted_list: Arc<Mutex<Option<ListInitialMessagesV3Response>>>,
+            fail_manifest: Arc<AtomicBool>,
+        }
+        impl LocalHandshakeV3 for BadListHandshake {
+            async fn get_server_info_v3(
+                &self,
+                request: GetServerInfoV3Request,
+            ) -> protocol::Result<GetServerInfoV3Response> {
+                self.inner.get_server_info_v3(request).await
+            }
+            async fn publish_v3(
+                &self,
+                request: PublishV3Request,
+            ) -> protocol::Result<PublishV3Response> {
+                self.inner.publish_v3(request).await
+            }
+            async fn refill_prekeys_v3(
+                &self,
+                request: RefillPrekeysV3Request,
+            ) -> protocol::Result<RefillPrekeysV3Response> {
+                self.inner.refill_prekeys_v3(request).await
+            }
+            async fn claim_bundle_v3(
+                &self,
+                request: ClaimBundleV3Request,
+            ) -> protocol::Result<ClaimBundleV3Response> {
+                self.inner.claim_bundle_v3(request).await
+            }
+            async fn get_own_state_v3(
+                &self,
+                request: protocol::handshake_v3::GetOwnStateV3Request,
+            ) -> protocol::Result<protocol::handshake_v3::OwnerSnapshot> {
+                self.inner.get_own_state_v3(request).await
+            }
+            async fn get_manifest_v3(
+                &self,
+                request: GetManifestV3Request,
+            ) -> protocol::Result<GetManifestV3Response> {
+                if self.fail_manifest.load(AtomicOrd::SeqCst) {
+                    return Err(protocol::Error::from(protocol::ErrorKind::Server));
+                }
+                self.inner.get_manifest_v3(request).await
+            }
+            async fn send_initial_v3(
+                &self,
+                request: SendInitialV3Request,
+            ) -> protocol::Result<SendInitialV3Response> {
+                self.inner.send_initial_v3(request).await
+            }
+            async fn list_initial_messages_v3(
+                &self,
+                request: ListInitialMessagesV3Request,
+            ) -> protocol::Result<ListInitialMessagesV3Response> {
+                if let Some(resp) = self.scripted_list.lock().unwrap().clone() {
+                    return Ok(resp);
+                }
+                self.inner.list_initial_messages_v3(request).await
+            }
+            async fn ack_initial_messages_v3(
+                &self,
+                request: AckInitialMessagesV3Request,
+            ) -> protocol::Result<AckInitialMessagesV3Response> {
+                self.inner.ack_initial_messages_v3(request).await
+            }
+        }
+
+        let env = TestEnv::new();
+        let scripted_list = Arc::new(Mutex::new(None));
+        let fail_manifest = Arc::new(AtomicBool::new(false));
+        let hs = BadListHandshake {
+            inner: env.handshake.clone(),
+            scripted_list: Arc::clone(&scripted_list),
+            fail_manifest: Arc::clone(&fail_manifest),
+        };
+        let mut alice = env.published_client(alice_root(), 2).await;
+        let mut bob = Client::from_root_key(hs, bob_root(), env.clock.server_clock()).unwrap();
+        bob.clock().observe(env.clock.now());
+        bob.publish_v3(AUDIENCE, 2).await.unwrap();
+
+        let _a = alice
+            .initiate_v3(AUDIENCE, &bob.root_pk(), b"valid-msg", env.mailbox.clone())
+            .await
+            .unwrap();
+        let real_listed = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+        assert_eq!(real_listed.messages.len(), 1);
+        let template = real_listed.messages[0].clone();
+
+        // Duplicate, descending, and below-cursor IDs are rejected by BOTH list methods.
+        for (after_id, ids) in [
+            (0u64, vec![5, 5]),
+            (0, vec![5, 4]),
+            (3, vec![3]),
+            (0, vec![0]),
+        ] {
+            let msgs = ids
+                .into_iter()
+                .map(|id| {
+                    let mut m = template.clone();
+                    m.id = id;
+                    m
+                })
+                .collect();
+            *scripted_list.lock().unwrap() = Some(ListInitialMessagesV3Response {
+                messages: msgs,
+                has_more: false,
+                required_bytes: 0,
+            });
+            assert_eq!(
+                bob.list_initial_messages_v3(AUDIENCE, after_id, 0)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidResponse
+            );
+            assert_eq!(
+                bob.list_initial_messages_page_v3(AUDIENCE, after_id, 0)
+                    .await
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::InvalidResponse
+            );
+        }
+        *scripted_list.lock().unwrap() = None;
+
+        // Manually constructed ListedInitialMessages with duplicate malformed/valid ID (42)
+        // where valid fails transiently: ID 42 MUST NOT appear in `ack_ids`, and duplicate
+        // malformed IDs (7, 7) MUST be deduplicated to a single 7.
+        let mut dup_valid = template;
+        dup_valid.id = 42;
+        let manual = session::ListedInitialMessages {
+            messages: vec![dup_valid],
+            malformed_ids: vec![7, 42, 7],
+            next_after_id: Some(42),
+            has_more: false,
+        };
+        fail_manifest.store(true, AtomicOrd::SeqCst);
+        let batch = bob
+            .accept_listed_v3(AUDIENCE, &manual, env.mailbox.clone())
+            .await;
+        assert_eq!(batch.transient_errors.len(), 1);
+        assert_eq!(batch.transient_errors[0].0, 42);
+        assert_eq!(batch.ack_ids, vec![7]);
+    }
+}

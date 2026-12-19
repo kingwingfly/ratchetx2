@@ -16,7 +16,7 @@
 //! service, at any time, for the uploader or any recipient alike, with [`delete`]: holding it
 //! shows only that one knew the key, as every peer of the chat does.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 
 use aes_gcm::{
@@ -133,9 +133,31 @@ pub(crate) struct SealedChunks {
     sealed_through: u32,
     /// Number of leading chunks whose upload has been acknowledged by the relay (`<= sealed_through`).
     acknowledged_through: u32,
+    /// Out-of-order acknowledged chunk indices strictly above `acknowledged_through` and below
+    /// `sealed_through`, drained into `acknowledged_through` as soon as contiguous gaps close.
+    acknowledged_out_of_order: BTreeSet<u32>,
     /// SHA-256 digest of the plaintext sealed for each chunk index encrypted on this handle (or
     /// restored via [`Upload::resume_with_digests`] / [`Upload::try_resume_checkpoint`]).
     digests: HashMap<u32, [u8; 32]>,
+}
+
+impl SealedChunks {
+    fn record_acknowledged(&mut self, index: u32) {
+        if index < self.acknowledged_through || index >= self.sealed_through {
+            return;
+        }
+        if index == self.acknowledged_through {
+            self.acknowledged_through = self.acknowledged_through.saturating_add(1);
+            while self
+                .acknowledged_out_of_order
+                .remove(&self.acknowledged_through)
+            {
+                self.acknowledged_through = self.acknowledged_through.saturating_add(1);
+            }
+        } else {
+            self.acknowledged_out_of_order.insert(index);
+        }
+    }
 }
 
 /// Persisted checkpoint of an in-progress [`Upload`], separating sealed progress from
@@ -254,6 +276,7 @@ impl Upload {
                 resumed_before: clamped_sealed,
                 sealed_through,
                 acknowledged_through: 0,
+                acknowledged_out_of_order: BTreeSet::new(),
                 digests: filtered_digests,
             }),
         }
@@ -320,6 +343,7 @@ impl Upload {
                 resumed_before: checkpoint.sealed_chunks,
                 sealed_through,
                 acknowledged_through: checkpoint.acknowledged_chunks,
+                acknowledged_out_of_order: BTreeSet::new(),
                 digests: checkpoint.digests,
             }),
         })
@@ -362,8 +386,8 @@ impl Upload {
     }
 
     /// Record that chunk `index` was acknowledged by the relay, advancing `acknowledged_chunks`
-    /// when `index == acknowledged_chunks`. Fails with [`ErrorKind::InvalidArgument`] if
-    /// `index >= sealed_chunks()`.
+    /// across any contiguous acknowledged prefix (including previously acknowledged higher chunks).
+    /// Fails with [`ErrorKind::InvalidArgument`] if `index >= sealed_chunks()`.
     pub fn mark_uploaded(&self, index: u32) -> Result<()> {
         let mut sealed = self
             .sealed
@@ -372,9 +396,7 @@ impl Upload {
         if index >= sealed.sealed_through || index >= self.chunks {
             return Err(ErrorKind::InvalidArgument.into());
         }
-        if index == sealed.acknowledged_through {
-            sealed.acknowledged_through = sealed.acknowledged_through.saturating_add(1);
-        }
+        sealed.record_acknowledged(index);
         Ok(())
     }
 
@@ -500,9 +522,7 @@ impl Upload {
             .sealed
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if index < sealed.sealed_through && index == sealed.acknowledged_through {
-            sealed.acknowledged_through = sealed.acknowledged_through.saturating_add(1);
-        }
+        sealed.record_acknowledged(index);
         Ok(())
     }
 
@@ -1061,5 +1081,99 @@ mod test {
                 .kind(),
             ErrorKind::InvalidArgument
         );
+    }
+
+    #[tokio::test]
+    async fn upload_out_of_order_acknowledgements_advance_checkpoint_when_gaps_close() {
+        struct AcceptAllPut;
+        impl LocalAttachments for AcceptAllPut {
+            async fn start_upload(
+                &self,
+                _: protocol::attachment::StartUploadRequest,
+            ) -> protocol::Result<protocol::attachment::StartUploadResponse> {
+                unreachable!()
+            }
+            async fn put_chunk(
+                &self,
+                _: PutChunkRequest,
+            ) -> protocol::Result<protocol::attachment::PutChunkResponse> {
+                Ok(protocol::attachment::PutChunkResponse {})
+            }
+            async fn get_chunk(
+                &self,
+                _: GetChunkRequest,
+            ) -> protocol::Result<protocol::attachment::GetChunkResponse> {
+                unreachable!()
+            }
+            async fn delete_attachment(
+                &self,
+                _: DeleteAttachmentRequest,
+            ) -> protocol::Result<protocol::attachment::DeleteAttachmentResponse> {
+                unreachable!()
+            }
+        }
+
+        // Order [1, 0] via `mark_uploaded`.
+        let full = vec![0xAA; CHUNK_SIZE];
+        let u2 = Upload::new(
+            [0x51; ID_LENGTH],
+            Zeroizing::new([0x52; TOKEN_LENGTH]),
+            generate_key(),
+            2,
+            None,
+        );
+        let _c0 = u2.try_encrypt(0, &full).unwrap();
+        let _c1 = u2.try_encrypt(1, b"tail").unwrap();
+        u2.mark_uploaded(1).unwrap();
+        assert_eq!(u2.acknowledged_chunks(), 0);
+        // Repeated out-of-order mark is a no-op; out-of-range index returns InvalidArgument.
+        u2.mark_uploaded(1).unwrap();
+        assert_eq!(
+            u2.mark_uploaded(2).unwrap_err().kind(),
+            ErrorKind::InvalidArgument
+        );
+        assert_eq!(u2.acknowledged_chunks(), 0);
+        u2.mark_uploaded(0).unwrap();
+        assert_eq!(u2.acknowledged_chunks(), 2);
+
+        // Order [2, 0, 1] via `put_bytes`, with mid-gap and final checkpoint restore.
+        let u3 = Upload::new(
+            [0x61; ID_LENGTH],
+            Zeroizing::new([0x62; TOKEN_LENGTH]),
+            generate_key(),
+            3,
+            None,
+        );
+        let b0 = Bytes::from(u3.try_encrypt(0, &full).unwrap());
+        let b1 = Bytes::from(u3.try_encrypt(1, &full).unwrap());
+        let b2 = Bytes::from(u3.try_encrypt(2, b"last").unwrap());
+
+        u3.put_bytes(&AcceptAllPut, 2, b2.clone()).await.unwrap();
+        assert_eq!(u3.acknowledged_chunks(), 0);
+        u3.put_bytes(&AcceptAllPut, 0, b0.clone()).await.unwrap();
+        assert_eq!(u3.acknowledged_chunks(), 1);
+        // Repeated acknowledgements do not regress or double-advance.
+        u3.put_bytes(&AcceptAllPut, 0, b0).await.unwrap();
+        u3.mark_uploaded(2).unwrap();
+        assert_eq!(u3.acknowledged_chunks(), 1);
+
+        // Mid-gap checkpoint preserves `acknowledged_chunks == 1` and digests for unacked chunks.
+        let mid_cp = u3.checkpoint();
+        assert_eq!(mid_cp.sealed_chunks, 3);
+        assert_eq!(mid_cp.acknowledged_chunks, 1);
+        assert!(mid_cp.digests.contains_key(&1));
+        assert!(mid_cp.digests.contains_key(&2));
+        let resumed_mid =
+            Upload::try_resume_checkpoint(*u3.id(), *u3.token(), Key::new(*u3.key()), 3, mid_cp)
+                .unwrap();
+        assert_eq!(resumed_mid.acknowledged_chunks(), 1);
+        assert_eq!(resumed_mid.sealed_chunks(), 3);
+
+        // Closing the gap with chunk 1 drains buffered chunk 2 cleanly to 3.
+        u3.put_bytes(&AcceptAllPut, 1, b1).await.unwrap();
+        assert_eq!(u3.acknowledged_chunks(), 3);
+        let final_cp = u3.checkpoint();
+        assert_eq!(final_cp.acknowledged_chunks, 3);
+        assert_eq!(final_cp.sealed_chunks, 3);
     }
 }

@@ -59,6 +59,17 @@ pub fn decode_carried_initial(bytes: &[u8]) -> Option<InitialBodyV3> {
     Some(body)
 }
 
+/// Zero-copy counterpart to [`decode_carried_initial`] accepting an owned [`Bytes`] buffer so
+/// `prost` splits shared backing storage for byte fields instead of copying up to 24 KiB.
+pub fn decode_carried_initial_bytes(bytes: Bytes) -> Option<InitialBodyV3> {
+    if bytes.len() > crate::limits::MAX_INITIAL_MESSAGE_SIZE {
+        return None;
+    }
+    let body = InitialBodyV3::decode(bytes).ok()?;
+    body.validate().ok()?;
+    Some(body)
+}
+
 #[cfg(feature = "server")]
 fn decode_carried_initial_strict(bytes: Bytes) -> Result<InitialBodyV3> {
     if bytes.len() > crate::limits::MAX_INITIAL_MESSAGE_SIZE {
@@ -1099,8 +1110,11 @@ mod tests {
             let mut exhaustive = 0usize;
             for h in 0..=max_h {
                 let c = max_message_size - h;
-                exhaustive =
-                    exhaustive.max(super::server::max_framed_envelope_bytes(h, c, max_initial_message_size));
+                exhaustive = exhaustive.max(super::server::max_framed_envelope_bytes(
+                    h,
+                    c,
+                    max_initial_message_size,
+                ));
             }
             assert_eq!(
                 limits.min_fetch_bytes_for_limits(),
@@ -1108,5 +1122,51 @@ mod tests {
                 "limits ({max_message_size}, {max_header_size}, {max_initial_message_size})"
             );
         }
+    }
+
+    #[test]
+    fn decode_carried_initial_bytes_matches_and_shares_backing_buffer() {
+        use crate::PROTOCOL_VERSION;
+        use crate::handshake_v3::{InitialBodyV3, ML_KEM_1024_CT_LENGTH};
+        use pq_identity::ML_KEM_1024_EK_LENGTH;
+
+        let initial = InitialBodyV3 {
+            version: PROTOCOL_VERSION,
+            sender_account_id: Bytes::from(vec![0x11; 32]),
+            manifest_digest: Bytes::from(vec![0x22; 64]),
+            spk_id: Bytes::from(vec![0x33; 64]),
+            ct_spk: Bytes::from(vec![0x44; ML_KEM_1024_CT_LENGTH]),
+            opk_id: Bytes::new(),
+            ct_opk: Bytes::new(),
+            ek_a1: Bytes::from(vec![0x55; ML_KEM_1024_EK_LENGTH]),
+            first_message: Some(party::EncryptedMessage {
+                header: Bytes::from(vec![0x66; 32]),
+                content: Bytes::from(vec![0x77; 48]),
+            }),
+        };
+        let raw = Bytes::from(initial.encode_to_vec());
+        let start = raw.as_ptr() as usize;
+        let end = start + raw.len();
+
+        let from_slice = decode_carried_initial(&raw).expect("slice decode");
+        let from_bytes = decode_carried_initial_bytes(raw.clone()).expect("bytes decode");
+        assert_eq!(from_bytes, from_slice);
+
+        // Zero-copy: decoded `Bytes` fields point strictly inside the original `raw` buffer.
+        let ct_ptr = from_bytes.ct_spk.as_ptr() as usize;
+        let ek_ptr = from_bytes.ek_a1.as_ptr() as usize;
+        assert!(ct_ptr >= start && ct_ptr + from_bytes.ct_spk.len() <= end);
+        assert!(ek_ptr >= start && ek_ptr + from_bytes.ek_a1.len() <= end);
+
+        assert!(decode_carried_initial_bytes(Bytes::new()).is_none());
+        assert!(decode_carried_initial_bytes(Bytes::from_static(b"\xff\xff\xff")).is_none());
+        assert!(
+            decode_carried_initial_bytes(Bytes::from(vec![
+                0u8;
+                crate::limits::MAX_INITIAL_MESSAGE_SIZE
+                    + 1
+            ]))
+            .is_none()
+        );
     }
 }

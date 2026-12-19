@@ -18,7 +18,7 @@ use x3dh::{HANDSHAKE_ID_LENGTH, MAX_USER_PAYLOAD_LEN, VerifiedBundle};
 use zeroize::Zeroizing;
 
 use crate::{
-    Active, Client, PeerCertPin, ServerClock, Session, WriteToken,
+    Active, Client, MAX_PEER_PINS, PeerCertPin, ServerClock, Session, WriteToken,
     error::{Error, ErrorKind, Result},
     extract_hello,
 };
@@ -207,12 +207,16 @@ impl<H> Client<H> {
             .check_freshness_live(relay, MAX_CLOCK_SKEW)
             .map_err(|_| ErrorKind::CertRenewalRequired)?;
         let audience = crate::owner::audience(audience)?;
+        let pin = self.peer_pin(&peer.account_id()).cloned();
+        if pin.is_none() && self.state.peer_pins.len() >= MAX_PEER_PINS {
+            return Err(ErrorKind::LimitExceeded.into());
+        }
         Ok(ClaimTicket {
             cert_expires_at: self.active_cert().expires_at(),
             owner: self.account_id,
             audience,
             peer: *peer,
-            pin: self.peer_pin(&peer.account_id()).cloned(),
+            pin,
         })
     }
 

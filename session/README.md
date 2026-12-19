@@ -55,14 +55,17 @@ let server = ConnectClient::new(Http);
 let (mut alice, _alice_root) = Client::generate(server.clone())?;
 let (mut bob, _bob_root) = Client::generate(server.clone())?;
 
-// Both publish v3 prekeys (SPK + RFC 9162 OPK batch) and signed CapabilityManifestV3;
-// Alice initiates and pre-registers Bob's reply write token on her relay.
+// Both publish v3 prekeys (SPK + RFC 9162 OPK batch) and signed CapabilityManifestV3.
+// Alice prepares the initial session, persists her state + session, pre-registers Bob's reply
+// write token on her relay, and then transmits `SendInitialV3`.
 alice.publish_v3(audience, 16).await?;
 bob.publish_v3(audience, 16).await?;
-let mut alice_session = alice
-    .initiate_v3(audience, &bob.root_pk(), b"Hi Bob", server.clone())
+let prepared = alice
+    .prepare_initiate_v3(audience, &bob.root_pk(), b"Hi Bob", server.clone())
     .await?;
+let mut alice_session = prepared.session;
 let alice_ver = alice.allocate_grant_version()?;
+// Persist `alice.state()` and `alice_session.state()` durably before sending.
 alice
     .register_write_token_v3(
         &server,
@@ -73,15 +76,21 @@ alice
         true,
     )
     .await?;
+alice.send_prepared_initiate_v3(&prepared.request).await?;
 
 // Bob lists and accepts pending initial messages via the unified provisional receive path,
-// persists, acks the inbox, and approves Alice by registering her write token on his relay.
+// persists EVERY accepted session (and `bob.state()`) BEFORE acknowledging the inbox, and
+// approves each sender by registering their inbound write token on his relay.
 let listed = bob.list_initial_messages_v3(audience, 0, 0).await?;
 let batch = bob.accept_listed_v3(audience, &listed, server.clone()).await;
+let mut bob_sessions = Vec::with_capacity(batch.accepted.len());
+for accepted in batch.accepted {
+    println!("{}", String::from_utf8_lossy(&accepted.first_message));
+    // Persist `accepted.session.state()` and `bob.state()` durably before acknowledging `batch.ack_ids`.
+    bob_sessions.push(accepted.session);
+}
 bob.ack_initial_messages_v3(audience, batch.ack_ids).await?;
-let accepted = batch.accepted.into_iter().next().expect("initial message");
-let mut bob_session = accepted.session;
-println!("{}", String::from_utf8_lossy(&accepted.first_message));
+let mut bob_session = bob_sessions.remove(0);
 let bob_ver = bob.allocate_grant_version()?;
 bob.register_write_token_v3(
     &server,
