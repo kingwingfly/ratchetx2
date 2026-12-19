@@ -126,10 +126,9 @@ impl<V: VaultStore> Engine<V> {
             return Err("locked".into());
         }
         if !collides {
-            let server_now = inner.client.clock().now();
             let prune_now = inner.trusted_server_now_for_prune();
             let staged_exp = staged.expires().unwrap_or_default();
-            if !(staged_exp > 0 && staged_exp <= server_now) {
+            if inner.trusted_expiry(staged_exp) != crate::engine::TrustedExpiry::Expired {
                 if !enqueue_pending_delete(
                     &mut inner.state.pending_attachment_deletes,
                     PendingAttachmentDelete {

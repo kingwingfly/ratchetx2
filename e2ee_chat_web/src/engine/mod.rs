@@ -179,6 +179,18 @@ const CHUNKS_DECRYPTED_KEPT: usize = 4;
 /// writes whole.
 const EVENTS_KEPT: usize = 1_000;
 
+/// Tri-state destructive expiry classification driven strictly by trustworthy server time
+/// (`Round 8e H3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::engine) enum TrustedExpiry {
+    /// Trustworthy server time confirms the TTL has elapsed (`expires > 0 && expires <= server_now`).
+    Expired,
+    /// Non-expiring (`expires == 0`) or trustworthy server time confirms the TTL is still live.
+    Live,
+    /// No recent trustworthy server clock sample exists; destructive expiry cleanup must wait.
+    Unknown,
+}
+
 pub struct Engine<V = Vault> {
     /// Lets callbacks and background uploads hold the engine only while they run.
     handle: std::rc::Weak<Self>,
@@ -859,12 +871,16 @@ impl<V: VaultStore> Engine<V> {
         self.shutting_down.get()
     }
 
+    /// Whether the engine is still accepting new UI/caller work (neither shutting down nor
+    /// revoked after exclusive Web Lock release) (`Round 8e M7`).
+    pub(super) fn is_accepting_work(&self) -> bool {
+        !self.shutting_down.get() && !crate::glue::lock_released()
+    }
+
     /// Whether `vgen` still matches the active vault lifecycle generation and `pagehide` has not
     /// revoked this page.
     pub(super) fn is_live(&self, vgen: u64) -> bool {
-        !self.shutting_down.get()
-            && self.vault_generation.get() == vgen
-            && !crate::glue::lock_released()
+        self.is_accepting_work() && self.vault_generation.get() == vgen
     }
 
     /// Acquire `self.inner` through [`InnerGuard`], clearing `Inner` immediately if teardown has
@@ -1070,6 +1086,9 @@ impl<V: VaultStore> Engine<V> {
     /// saturated so callers can preserve drafts, recordings, or partial multi-file selections
     /// (`DR-14`).
     pub fn queue(self: &Rc<Self>, what: Sending) -> Result<(), (Box<Sending>, &'static str)> {
+        if !self.is_accepting_work() {
+            return Err((Box::new(what), "Vault is locked or shutting down."));
+        }
         match self.queue.enqueue(what) {
             Ok(true) => {
                 let engine = self.clone();
@@ -1293,6 +1312,13 @@ impl<V: VaultStore> Engine<V> {
                 waveform,
             });
         };
+        if !engine.is_accepting_work() {
+            return Err(VoiceSendError {
+                message: "Vault is locked or shutting down.".to_string(),
+                file,
+                waveform,
+            });
+        }
         let (submission_id, rx) = engine.queue.register_voice_commit_waiter();
         match engine.queue(Sending::VoiceNote {
             peer,
@@ -4163,6 +4189,24 @@ impl<V: VaultStore> Inner<V> {
             .clock()
             .trusted_clock_pair()
             .map_or(0, |(_, server_now)| server_now)
+    }
+
+    /// Tri-state destructive expiry classification backed strictly by a recent trustworthy server
+    /// clock sample (`Round 8e H3`). Returns [`TrustedExpiry::Unknown`] when no trustworthy server
+    /// time is available so callers preserve resumable uploads and relay-delete credentials rather
+    /// than permanently retiring them on a fast/unsynchronized device clock.
+    pub(in crate::engine) fn trusted_expiry(&self, expires: u64) -> TrustedExpiry {
+        if expires == 0 {
+            return TrustedExpiry::Live;
+        }
+        let trusted_now = self.trusted_server_now_for_prune();
+        if trusted_now == 0 {
+            TrustedExpiry::Unknown
+        } else if expires <= trusted_now {
+            TrustedExpiry::Expired
+        } else {
+            TrustedExpiry::Live
+        }
     }
 
     fn needs_save(&self) -> bool {

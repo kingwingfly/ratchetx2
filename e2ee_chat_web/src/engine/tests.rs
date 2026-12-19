@@ -17122,6 +17122,21 @@ mod round5c1_tests {
                 DeferredRecord::default(),
             );
             let engine = Engine::with_inner(Ui::new(), inner, &alice_sk);
+            // Round 8e H3: without a trustworthy server clock sample, restore MUST preserve
+            // the upload checkpoint rather than retiring it on untrusted device time.
+            crate::transport::clear_test_clock_sample(TEST_SERVER);
+            futures::executor::block_on(engine.restore_uploads_from_vault());
+            assert!(
+                vault
+                    .uploads
+                    .borrow()
+                    .contains_key(&(bob_peer, attempt_id.to_vec())),
+                "Round 8e H3: untrusted device clock must not retire live upload checkpoint on restore"
+            );
+
+            // Once a trustworthy server clock sample confirms expiry, resume fails and settles
+            // locally without issuing any RPC.
+            crate::transport::record_test_clock_sample(TEST_SERVER);
             let _mock = mock_fetch(|_server, path, _body| {
                 panic!("P2-2: expired upload must never issue RPC ({path})")
             });
@@ -17144,6 +17159,7 @@ mod round5c1_tests {
                     .contains_key(&(bob_peer, attempt_id.to_vec())),
                 "P2-2: expired upload must be retired cleanly on resume"
             );
+            crate::transport::clear_test_clock_sample(TEST_SERVER);
         });
     }
 
@@ -19945,6 +19961,491 @@ mod round5c2_tests {
             assert!(
                 engine.media.is_download_receipt_notified(&bob_peer, 5, 22, 1),
                 "Round 8a diff #3: merged from_server=true must preserve fallback receipt queuing when history row is missing"
+            );
+        });
+    }
+
+    #[test]
+    fn round8e1_h1_confirmed_peer_deferred_overflow_recovers_all_64_valid_messages() {
+        use bytes::Bytes;
+        use prost::Message as _;
+        use session::protocol::connect::ProcedureV3;
+        use session::protocol::handshake_v3::ListInitialMessagesV3Response;
+        use session::protocol::mailbox_v3::{
+            AckMessagesV3Response, EnvelopeV3, FetchSignedV3Response,
+        };
+
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let alice_sk = fixture_alice_root();
+            let (alice, bob, mut alice_session, mut bob_session, _) = v3_handshake_pair(now_ms);
+            // Confirm the session in both directions so Alice is an ordinary confirmed peer!
+            let warmup = bob_session
+                .encrypt(
+                    &Content {
+                        clock: 1,
+                        kind: Some(Kind::Text("confirm".into())),
+                        ..Default::default()
+                    }
+                    .encode_to_vec(),
+                )
+                .unwrap();
+            let _ = alice_session.decrypt_envelope(&warmup.message).unwrap();
+            assert!(alice_session.is_known_by_peer());
+
+            let bob_peer = bob.account_id();
+            let alice_inbound_hash = alice_session.active_inbound_token_hash().unwrap();
+
+            // Seed 1 undecryptable/deferred envelope at seq=1, followed by 64 valid messages
+            // (seq=2..=65) in one 100-message page. Total 65 > MAX_DEFERRED_ENVELOPES_PER_PEER (64).
+            let mut server_queue: std::collections::VecDeque<EnvelopeV3> =
+                std::collections::VecDeque::new();
+            let mut bogus_msg = warmup.message.clone();
+            let mut bogus_bytes = bogus_msg.content.to_vec();
+            if let Some(first) = bogus_bytes.first_mut() {
+                *first ^= 0xFF;
+            }
+            bogus_msg.content = Bytes::from(bogus_bytes);
+            server_queue.push_back(EnvelopeV3 {
+                sequence: 1,
+                enqueued_at: now_ms,
+                token_hash: Bytes::from(alice_inbound_hash.to_vec()),
+                message: Some(bogus_msg),
+                ..Default::default()
+            });
+            for seq in 2..=65u64 {
+                let enc = bob_session
+                    .encrypt(
+                        &Content {
+                            clock: seq + 1,
+                            kind: Some(Kind::Text(format!("confirmed-msg-{seq}"))),
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                    )
+                    .unwrap();
+                server_queue.push_back(EnvelopeV3 {
+                    sequence: seq,
+                    enqueued_at: now_ms,
+                    token_hash: Bytes::from(alice_inbound_hash.to_vec()),
+                    message: Some(enc.message.clone()),
+                    ..Default::default()
+                });
+            }
+
+            let vault = Rc::new(MemoryVault::default());
+            let alice_engine = Engine::with_inner(
+                Ui::new(),
+                Inner::new(
+                    Rc::clone(&vault),
+                    TEST_SERVER.into(),
+                    TEST_AUDIENCE.into(),
+                    AppState {
+                        name: "Alice".into(),
+                        server: TEST_SERVER.into(),
+                        published_at: now_ms,
+                        ..Default::default()
+                    },
+                    alice,
+                    vec![Contact {
+                        peer: bob_peer,
+                        root_pk: bob.root_pk(),
+                        session: alice_session,
+                        state: ContactState {
+                            peer: bob_peer.as_bytes().to_vec(),
+                            root_pk: bob.root_pk().as_bytes().to_vec(),
+                            name: "Bob".into(),
+                            conversation_gen: 1,
+                            ..Default::default()
+                        },
+                        deferred_carried: 0,
+                    }],
+                    DeferredRecord::default(),
+                ),
+                &alice_sk,
+            );
+
+            let queue_rc = Rc::new(RefCell::new(server_queue));
+            let queue_cb = Rc::clone(&queue_rc);
+            let _mock = mock_fetch(move |_server, path, body| {
+                match ProcedureV3::from_path(path).expect("known v3 path") {
+                    ProcedureV3::FetchSignedV3 => {
+                        let req = session::protocol::mailbox_v3::FetchSignedV3Request::decode(
+                            body.as_slice(),
+                        )
+                        .unwrap();
+                        let after = req.after_sequence;
+                        let msgs: Vec<EnvelopeV3> = queue_cb
+                            .borrow()
+                            .iter()
+                            .filter(|e| e.sequence > after)
+                            .take(req.limit as usize)
+                            .cloned()
+                            .collect();
+                        Ok((
+                            200,
+                            FetchSignedV3Response {
+                                messages: msgs,
+                                has_more: false,
+                            }
+                            .encode_to_vec(),
+                        ))
+                    }
+                    ProcedureV3::ListInitialMessagesV3 => Ok((
+                        200,
+                        ListInitialMessagesV3Response {
+                            messages: Vec::new(),
+                            has_more: false,
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                    )),
+                    ProcedureV3::AckMessagesV3 => Ok((
+                        200,
+                        AckMessagesV3Response {
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                    )),
+                    other => panic!("unexpected RPC {other:?}"),
+                }
+            });
+
+            // Receive: seq=1 fails decrypt & buffers, seq=2..=64 buffer (64 total), seq=65 hits
+            // per-peer cap -> stops cleanly at seq=64 without evicting seq=65! Replay drains the
+            // inbox cleanly (dropping corrupt seq=1, decrypting seq=2..=64), then the outer loop
+            // resumes and fetches + decrypts seq=65!
+            futures::executor::block_on(alice_engine.receive_mailbox())
+                .expect("receive_mailbox must recover all 64 valid messages");
+
+            let entries: Vec<HistoryEntry> = (0..64u64)
+                .filter_map(|idx| vault.entries.borrow().get(&(bob_peer, idx)).cloned())
+                .collect();
+            assert_eq!(entries.len(), 64, "all 64 valid messages must be saved");
+            let mut texts: Vec<String> = entries
+                .iter()
+                .filter_map(|e| match e.content.as_ref().and_then(|c| c.kind.as_ref()) {
+                    Some(Kind::Text(t)) => Some(t.clone()),
+                    _ => None,
+                })
+                .collect();
+            texts.sort();
+            let mut expected: Vec<String> =
+                (2..=65u64).map(|s| format!("confirmed-msg-{s}")).collect();
+            expected.sort();
+            assert_eq!(
+                texts, expected,
+                "every valid message 2..=65 must survive without eviction"
+            );
+            assert!(
+                !entries.iter().any(|e| e.evicted),
+                "deferred cap overflow must never fabricate eviction placeholders"
+            );
+        });
+    }
+
+    #[test]
+    fn round8e1_m7_teardown_rejects_new_submissions_without_stranding_waiters() {
+        use crate::engine::{Sending, TrackedContent};
+
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let alice_sk = fixture_alice_root();
+            let (alice, bob, alice_session, _, _) = v3_handshake_pair(now_ms);
+            let bob_peer = bob.account_id();
+            let vault = Rc::new(MemoryVault::default());
+            let inner = Inner::new(
+                Rc::clone(&vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    published_at: now_ms,
+                    ..Default::default()
+                },
+                alice,
+                vec![Contact {
+                    peer: bob_peer,
+                    root_pk: bob.root_pk(),
+                    session: alice_session,
+                    state: ContactState {
+                        peer: bob_peer.as_bytes().to_vec(),
+                        root_pk: bob.root_pk().as_bytes().to_vec(),
+                        name: "Bob".into(),
+                        conversation_gen: 1,
+                        ..Default::default()
+                    },
+                    deferred_carried: 0,
+                }],
+                DeferredRecord::default(),
+            );
+            let engine = Engine::with_inner(Ui::new(), inner, &alice_sk);
+            engine.teardown_on_pagehide();
+
+            // Tracked text submission after teardown is rejected synchronously and leaves queue empty.
+            let res = engine.queue(Sending::ContentTracked(Box::new(TrackedContent {
+                peer: bob_peer,
+                conversation_gen: 1,
+                content: Kind::Text("after-lock".into()),
+                draft: None,
+                share: None,
+            })));
+            assert!(res.is_err(), "queue() must reject new work after teardown");
+            assert!(
+                engine.queue.sending_peers().is_empty(),
+                "rejected submission must not be retained in SendQueue"
+            );
+        });
+    }
+
+    #[test]
+    fn round8e1_m4_m8_superseded_owner_snapshot_and_typed_recovery_errors() {
+        use prost::Message as _;
+        use session::protocol::connect::ProcedureV3;
+        use session::protocol::handshake_v3::GetManifestV3Response;
+
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let alice_sk = fixture_alice_root();
+            let (mut alice, _) = make_v3_client(&alice_sk, now_ms);
+            let pub_alice = alice.prepare_publish_v3(TEST_AUDIENCE, 4).unwrap();
+            let initial_view = publish_view(&pub_alice.request);
+            let public_resp = GetManifestV3Response {
+                manifest: pub_alice.request.manifest.clone(),
+                cert_seq: 1,
+                revoked_before_seq: 0,
+                cert: pub_alice.request.cert.clone(),
+                requested_cert: None,
+            };
+            let init_receipt = initial_view.receipt.clone().unwrap();
+            alice.commit_publish_v3(pub_alice, &init_receipt).unwrap();
+
+            // Stage a fresh pending refill so `reconcile_own_manifest_only` queries it.
+            let prepared_refill = alice.prepare_refill_v3(TEST_AUDIENCE, 4).unwrap();
+            let refill_req = prepared_refill.request.clone();
+            let refill_batch = refill_req.batch.as_ref().unwrap();
+            let refill_receipt = session::protocol::handshake_v3::MutationReceipt {
+                operation_id: refill_req.operation_id.clone(),
+                effect_digest: refill_req.effect_digest().unwrap().to_vec().into(),
+                notify_key_gen: initial_view.notify_key_gen,
+                cert_seq: initial_view.cert_seq,
+                cert_digest: initial_view.cert_digest.clone(),
+                manifest_seq: initial_view.manifest_seq,
+                manifest_digest: initial_view.manifest_digest.clone(),
+                max_batch_id: refill_batch.batch_id,
+                revoked_before_seq: 0,
+                remaining_opks: 24,
+                live_batches: 2,
+                batch: Some(session::protocol::handshake_v3::BatchDescriptor {
+                    generation: refill_batch.generation,
+                    batch_id: refill_batch.batch_id,
+                    leaf_count: refill_batch.leaves.len() as u32,
+                    merkle_root: refill_batch.merkle_root.clone(),
+                }),
+            };
+
+            let vault = Rc::new(MemoryVault::default());
+            let ui = Ui::new();
+            let inner = Inner::new(
+                Rc::clone(&vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    published_at: now_ms,
+                    used_one_time_prekeys: 3,
+                    ..Default::default()
+                },
+                alice,
+                vec![],
+                DeferredRecord::default(),
+            );
+            let engine = Engine::with_inner(ui, inner, &alice_sk);
+            // 1. M8: Unimplemented during owner recovery triggers persistent update banner!
+            let _mock_unimpl = mock_fetch(|_server, path, _body| {
+                match ProcedureV3::from_path(path).expect("v3 path") {
+                    ProcedureV3::GetManifestV3 => Ok((
+                        501,
+                        br#"{"code":"unimplemented","message":"upgrade required"}"#.to_vec(),
+                    )),
+                    other => panic!("unexpected RPC {other:?}"),
+                }
+            });
+            let err =
+                futures::executor::block_on(engine.reconcile_own_manifest_only(engine.vault_gen()))
+                    .expect_err("unimplemented must fail");
+            assert!(!err.is_empty());
+            assert!(
+                ui.update_required.get_untracked().is_some(),
+                "Round 8e M8: Unimplemented in owner recovery must trigger update_required banner"
+            );
+            drop(_mock_unimpl);
+
+            // 2. M4: If the pending refill completes while `GetOwnStateV3` is in flight, the
+            //    obsolete snapshot must NOT overwrite newer `used_one_time_prekeys` / `last_server_opks`.
+            let eng_for_cb = Rc::clone(&engine);
+            let public_bytes = public_resp.encode_to_vec();
+            let mut stale_snapshot = initial_view.clone();
+            stale_snapshot.receipt = None;
+            stale_snapshot.batches.clear();
+            let stale_bytes = stale_snapshot.encode_to_vec();
+            let prepared_slot = Rc::new(RefCell::new(Some(prepared_refill)));
+            let _mock_race = mock_fetch(move |_server, path, _body| {
+                match ProcedureV3::from_path(path).expect("v3 path") {
+                    ProcedureV3::GetManifestV3 => Ok((200, public_bytes.clone())),
+                    ProcedureV3::GetOwnStateV3 => {
+                        // Simulate concurrent completion of the pending refill BEFORE this older
+                        // snapshot response returns!
+                        if let Some(prep) = prepared_slot.borrow_mut().take() {
+                            let mut guard =
+                                eng_for_cb.inner.try_lock().expect("unlocked during RPC");
+                            let inner = guard.as_mut().unwrap();
+                            inner
+                                .client
+                                .commit_refill_v3(prep, &refill_receipt)
+                                .unwrap();
+                            inner.last_server_opks = Some(24);
+                            inner.state.used_one_time_prekeys = 0;
+                        }
+                        Ok((200, stale_bytes.clone()))
+                    }
+                    other => panic!("unexpected RPC {other:?}"),
+                }
+            });
+            let _ =
+                futures::executor::block_on(engine.reconcile_own_manifest_only(engine.vault_gen()))
+                    .expect("superseded snapshot returns cleanly");
+            let guard = engine.inner.try_lock().unwrap();
+            let inner = guard.as_ref().unwrap();
+            assert_eq!(
+                inner.last_server_opks,
+                Some(24),
+                "Round 8e M4: obsolete snapshot must not overwrite newer last_server_opks"
+            );
+            assert_eq!(
+                inner.state.used_one_time_prekeys, 0,
+                "Round 8e M4: obsolete snapshot must not clobber newer used_one_time_prekeys"
+            );
+        });
+    }
+
+    #[test]
+    fn round8e1_m3_deleted_peer_during_deferred_greeting_verification_never_resurrects() {
+        use prost::Message as _;
+        use session::protocol::connect::{ConnectClient, ProcedureV3};
+        use session::protocol::handshake_v3::{
+            ClaimBundleV3Response, GetManifestV3Response, SpkUpdate,
+        };
+
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let alice_sk = fixture_alice_root();
+            let bob_sk = fixture_bob_root();
+            let (mut alice, _) = make_v3_client(&alice_sk, now_ms);
+            let (mut bob, _) = make_v3_client(&bob_sk, now_ms);
+
+            // Bob publishes SPK + OPKs; Alice initiates a fresh greeting to Bob without Bob accepting yet.
+            let pub_bob = bob.prepare_publish_v3(TEST_AUDIENCE, 2).unwrap();
+            let install = match pub_bob.request.spk_update.as_ref().unwrap() {
+                SpkUpdate::Install(i) => i.clone(),
+                _ => panic!("expected SpkInstallV3"),
+            };
+            let manifest_bob = pub_bob.request.manifest.clone().unwrap();
+            let cert_bob = pub_bob.request.cert.clone().unwrap();
+            let bob_receipt = publish_view(&pub_bob.request).receipt.unwrap();
+            bob.commit_publish_v3(pub_bob, &bob_receipt).unwrap();
+
+            let pub_alice = alice.prepare_publish_v3(TEST_AUDIENCE, 1).unwrap();
+            let alice_public = GetManifestV3Response {
+                manifest: pub_alice.request.manifest.clone(),
+                cert_seq: 1,
+                revoked_before_seq: 0,
+                cert: pub_alice.request.cert.clone(),
+                requested_cert: None,
+            };
+            let alice_receipt = publish_view(&pub_alice.request).receipt.unwrap();
+            alice.commit_publish_v3(pub_alice, &alice_receipt).unwrap();
+
+            let claim_resp = ClaimBundleV3Response {
+                manifest: Some(manifest_bob),
+                cert_seq: 1,
+                revoked_before_seq: 0,
+                cert: Some(cert_bob),
+                spk: install.spk,
+                opk: None,
+            };
+            let claimed = futures::executor::block_on(session::claim_peer_bundle_v3(
+                &ConnectClient::new(MockPost(claim_resp)),
+                alice.claim_ticket(TEST_AUDIENCE, &bob.root_pk()).unwrap(),
+                alice.clock(),
+            ))
+            .unwrap();
+            let hello = Kind::Hello(make_v3_hello("Alice".into(), 1)).to_bytes();
+            let prepared = alice
+                .finish_prepare_initiate_v3(claimed, &hello, Fetch::client(TEST_SERVER))
+                .unwrap();
+            let deferred_wire = prepared
+                .request
+                .message
+                .clone()
+                .unwrap()
+                .delivered(0, now_ms);
+
+            let alice_peer = alice.account_id();
+            let vault = Rc::new(MemoryVault::default());
+            let inner = Inner::new(
+                Rc::clone(&vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Bob".into(),
+                    server: TEST_SERVER.into(),
+                    published_at: now_ms,
+                    ..Default::default()
+                },
+                bob,
+                vec![],
+                DeferredRecord {
+                    entries: vec![DeferredInitial {
+                        initial: Some(deferred_wire),
+                        deferred_at: now_ms,
+                    }],
+                    ..Default::default()
+                },
+            );
+            let bob_engine = Engine::with_inner(Ui::new(), inner, &bob_sk);
+
+            let eng_cb = Rc::clone(&bob_engine);
+            let alice_public_bytes = alice_public.encode_to_vec();
+            let _mock = mock_fetch(move |_server, path, _body| {
+                match ProcedureV3::from_path(path).expect("v3 path") {
+                    ProcedureV3::GetManifestV3 => {
+                        // Simulate user deleting the conversation while sender-cert verification
+                        // is in flight (clearing `deferred_initials` durably).
+                        let mut guard = eng_cb.inner.try_lock().expect("unlocked during RPC");
+                        guard.as_mut().unwrap().deferred_initials.clear();
+                        Ok((200, alice_public_bytes.clone()))
+                    }
+                    other => panic!("unexpected RPC {other:?}"),
+                }
+            });
+
+            let grants = futures::executor::block_on(
+                bob_engine.replay_deferred_initials(bob_engine.vault_gen()),
+            )
+            .expect("replay_deferred_initials succeeds cleanly");
+            assert!(grants.is_empty());
+            let guard = bob_engine.inner.try_lock().unwrap();
+            let inner = guard.as_ref().unwrap();
+            assert!(
+                inner.contacts.iter().all(|c| c.peer != alice_peer),
+                "Round 8e M3: deleted conversation must never be resurrected by stale deferred greeting"
             );
         });
     }

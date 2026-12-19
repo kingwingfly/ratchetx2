@@ -1737,7 +1737,6 @@ impl<V: VaultStore> Engine<V> {
         deleted_attachments: &[crate::vault::DeletedAttachment],
         staged_deletes: &mut Vec<PendingAttachmentDelete>,
     ) -> Result<(), String> {
-        let server_now = inner.client.clock().now();
         let prune_now = inner.trusted_server_now_for_prune();
         // 1. Detach any existing peer-scoped rows in `staged_deletes`.
         detach_peer_pending_deletes(staged_deletes, peer);
@@ -1766,7 +1765,7 @@ impl<V: VaultStore> Engine<V> {
         }
         let active_deleted_ids: HashSet<&[u8]> = deleted_attachments
             .iter()
-            .filter(|d| d.expires == 0 || d.expires > server_now)
+            .filter(|d| inner.trusted_expiry(d.expires) != crate::engine::TrustedExpiry::Expired)
             .map(|d| d.id.as_slice())
             .collect();
         // P2-22 & P3-14: Cache `HistoryEntry` reads per index guarded by `ZeroizingHistoryEntry`.
@@ -1861,7 +1860,7 @@ impl<V: VaultStore> Engine<V> {
                 };
             if relay_id.len() == 16
                 && (key.len() == 32 || upload_token.len() == 16)
-                && !(expires > 0 && expires <= server_now)
+                && inner.trusted_expiry(expires) != crate::engine::TrustedExpiry::Expired
                 && !enqueue_pending_delete(
                     staged_deletes,
                     PendingAttachmentDelete {
@@ -1961,7 +1960,7 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
             if key.len() == 32
-                && !(expires > 0 && expires <= server_now)
+                && inner.trusted_expiry(expires) != crate::engine::TrustedExpiry::Expired
                 && !enqueue_pending_delete(
                     staged_deletes,
                     PendingAttachmentDelete {
@@ -1987,7 +1986,7 @@ impl<V: VaultStore> Engine<V> {
         // 4. Also stage peerless deletes for any in-memory `staged_allocations` held for this peer
         //    from a transient post-`StartUpload` collision check (`R7-9`), unless colliding/expired.
         for mut staged in self.uploads.staged_allocations_for_peer(peer) {
-            if staged.expires > 0 && staged.expires <= server_now {
+            if inner.trusted_expiry(staged.expires) == crate::engine::TrustedExpiry::Expired {
                 continue;
             }
             let collides = self.uploads.is_delete_in_flight(&staged.relay_id)

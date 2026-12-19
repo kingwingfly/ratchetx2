@@ -385,6 +385,31 @@ pub(super) fn prune_invalid_inbox_acks(pending: &mut Vec<u64>) -> usize {
     before - pending.len()
 }
 
+/// Delivery origin for [`Engine::accept_one_initial_v3`] so deferred inbox replay and carried
+/// replay revalidate their queued membership and original conversation generation across every
+/// network suspension (`Round 8e M3`).
+#[derive(Clone, Copy)]
+enum InitialDeliverySource<'a> {
+    LiveInbox,
+    DeferredInbox {
+        expected_conv_gen: Option<u64>,
+    },
+    Carried {
+        expected_peer: &'a AccountId,
+        expected_conv_gen: u64,
+    },
+}
+
+fn deferred_initials_contains_digest(entries: &[DeferredInitial], digest: &[u8; 64]) -> bool {
+    entries.iter().any(|entry| {
+        entry
+            .initial
+            .as_ref()
+            .and_then(|w| w.checked_body().ok())
+            .is_some_and(|b| b.carried_digest() == *digest)
+    })
+}
+
 /// Outcome of the lock-free 3-phase `accept_one_initial_v3` pipeline for one `InitialBodyV3`.
 enum AcceptOneOutcome {
     /// Accepted, committed into `inner`, and ready to be saved + ACKed.
@@ -967,7 +992,7 @@ impl<V: VaultStore> Engine<V> {
         &self,
         vgen: u64,
         wire: &Incoming,
-        expected_peer: Option<&AccountId>,
+        source: InitialDeliverySource<'_>,
     ) -> Result<AcceptOneOutcome, String> {
         let mut delivery = wire.clone();
         loop {
@@ -994,15 +1019,46 @@ impl<V: VaultStore> Engine<V> {
                                 .log("ignored incoming initial message from own account");
                             return Ok(AcceptOneOutcome::PermanentDrop);
                         }
-                        if let Some(expected) = expected_peer
-                            && sender_id != *expected
-                        {
-                            self.ui.log(format!(
-                                "ignored carried initial from {} inside {}'s mailbox slot",
-                                short(&sender_id),
-                                short(expected)
-                            ));
-                            return Ok(AcceptOneOutcome::PermanentDrop);
+                        match source {
+                            InitialDeliverySource::LiveInbox => {}
+                            InitialDeliverySource::DeferredInbox { expected_conv_gen } => {
+                                if !deferred_initials_contains_digest(
+                                    &inner.deferred_initials,
+                                    prov.initial_digest(),
+                                ) {
+                                    return Ok(AcceptOneOutcome::Duplicate);
+                                }
+                                if let Some(expected_gen) = expected_conv_gen
+                                    && inner
+                                        .contacts
+                                        .iter()
+                                        .find(|c| c.peer == sender_id)
+                                        .is_none_or(|c| c.state.conversation_gen != expected_gen)
+                                {
+                                    return Ok(AcceptOneOutcome::Duplicate);
+                                }
+                            }
+                            InitialDeliverySource::Carried {
+                                expected_peer,
+                                expected_conv_gen,
+                            } => {
+                                if sender_id != *expected_peer {
+                                    self.ui.log(format!(
+                                        "ignored carried initial from {} inside {}'s mailbox slot",
+                                        short(&sender_id),
+                                        short(expected_peer)
+                                    ));
+                                    return Ok(AcceptOneOutcome::PermanentDrop);
+                                }
+                                if inner
+                                    .contacts
+                                    .iter()
+                                    .find(|c| c.peer == sender_id)
+                                    .is_none_or(|c| c.state.conversation_gen != expected_conv_gen)
+                                {
+                                    return Ok(AcceptOneOutcome::Duplicate);
+                                }
+                            }
                         }
                         let existing_pin = inner.client.peer_pin(&sender_id).cloned();
                         let server = inner.server.clone();
@@ -1048,12 +1104,36 @@ impl<V: VaultStore> Engine<V> {
                         .iter()
                         .filter_map(|raw| queued_carried(raw))
                         .find(|(d, _)| *d == digest)
-                        .map(|(_, w)| w.enqueued_at)
+                        .map(|(_, w)| (c.state.conversation_gen, w.enqueued_at))
                 });
-            if expected_peer.is_some() && queued.is_none() {
-                return Ok(AcceptOneOutcome::Duplicate);
+            match source {
+                InitialDeliverySource::LiveInbox => {}
+                InitialDeliverySource::DeferredInbox { expected_conv_gen } => {
+                    // Revalidate deferred queue membership and original conversation generation
+                    // after network verification so deleting a conversation mid-verification can
+                    // never be resurrected by a stale snapshot (`Round 8e M3`).
+                    if !deferred_initials_contains_digest(&inner.deferred_initials, &digest) {
+                        return Ok(AcceptOneOutcome::Duplicate);
+                    }
+                    if let Some(expected_gen) = expected_conv_gen
+                        && inner
+                            .contacts
+                            .iter()
+                            .find(|c| c.peer == sender_id)
+                            .is_none_or(|c| c.state.conversation_gen != expected_gen)
+                    {
+                        return Ok(AcceptOneOutcome::Duplicate);
+                    }
+                }
+                InitialDeliverySource::Carried {
+                    expected_conv_gen, ..
+                } => {
+                    if !queued.is_some_and(|(conv_gen, _)| conv_gen == expected_conv_gen) {
+                        return Ok(AcceptOneOutcome::Duplicate);
+                    }
+                }
             }
-            if let Some(earliest) = queued
+            if let Some((_, earliest)) = queued
                 && earliest < wire.enqueued_at
             {
                 delivery.enqueued_at = earliest;
@@ -1562,7 +1642,10 @@ impl<V: VaultStore> Engine<V> {
             }
             let mut dirty = false;
             for wire in &inbox.messages {
-                match self.accept_one_initial_v3(vgen, wire, None).await? {
+                match self
+                    .accept_one_initial_v3(vgen, wire, InitialDeliverySource::LiveInbox)
+                    .await?
+                {
                     AcceptOneOutcome::Accepted { peer, grant } => {
                         dirty = true;
                         inbox_peers.insert(peer);
@@ -1695,11 +1778,39 @@ impl<V: VaultStore> Engine<V> {
             if modified {
                 inner.save_state().await.map_err(|e| describe(&e))?;
             }
-            inner.deferred_initials.clone()
+            let snapshot: Vec<(Incoming, Option<u64>)> = inner
+                .deferred_initials
+                .iter()
+                .filter_map(|entry| {
+                    let wire = entry.initial.as_ref()?.clone();
+                    let expected_conv_gen = wire
+                        .checked_body()
+                        .ok()
+                        .and_then(|b| AccountId::from_slice(&b.sender_account_id).ok())
+                        .and_then(|p| {
+                            inner
+                                .contacts
+                                .iter()
+                                .find(|c| c.peer == p)
+                                .map(|c| c.state.conversation_gen)
+                        });
+                    Some((wire, expected_conv_gen))
+                })
+                .collect();
+            snapshot
         };
         let mut grants = BTreeSet::new();
-        for wire in entries.iter().filter_map(|entry| entry.initial.as_ref()) {
-            match self.accept_one_initial_v3(vgen, wire, None).await? {
+        for (wire, expected_conv_gen) in &entries {
+            match self
+                .accept_one_initial_v3(
+                    vgen,
+                    wire,
+                    InitialDeliverySource::DeferredInbox {
+                        expected_conv_gen: *expected_conv_gen,
+                    },
+                )
+                .await?
+            {
                 AcceptOneOutcome::Accepted { peer, grant } => {
                     if grant {
                         grants.insert(peer);
@@ -1721,7 +1832,7 @@ impl<V: VaultStore> Engine<V> {
         vgen: u64,
         peer: &AccountId,
     ) -> Result<JoinCarriedOutcome, String> {
-        let queue = {
+        let (queue, expected_conv_gen) = {
             let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Ok(JoinCarriedOutcome::default());
@@ -1732,7 +1843,10 @@ impl<V: VaultStore> Engine<V> {
             else {
                 return Ok(JoinCarriedOutcome::default());
             };
-            contact.state.pending_carried_initials.clone()
+            (
+                contact.state.pending_carried_initials.clone(),
+                contact.state.conversation_gen,
+            )
         };
         let mut result = JoinCarriedOutcome::default();
         let mut deferred = HashSet::new();
@@ -1740,7 +1854,17 @@ impl<V: VaultStore> Engine<V> {
             let Some((digest, wire)) = queued_carried(&raw) else {
                 continue;
             };
-            match self.accept_one_initial_v3(vgen, &wire, Some(peer)).await? {
+            match self
+                .accept_one_initial_v3(
+                    vgen,
+                    &wire,
+                    InitialDeliverySource::Carried {
+                        expected_peer: peer,
+                        expected_conv_gen,
+                    },
+                )
+                .await?
+            {
                 AcceptOneOutcome::Accepted { peer, grant } => {
                     if grant {
                         result.grant_peers.insert(peer);
@@ -1785,6 +1909,7 @@ impl<V: VaultStore> Engine<V> {
     async fn reconcile_pending_publish_locked(
         &self,
         vgen: u64,
+        background: bool,
     ) -> Result<ReconcilePendingPublish, String> {
         {
             let guard = self.lock_inner().await;
@@ -1796,7 +1921,10 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(ReconcilePendingPublish::NoOp);
             }
         }
-        match self.reconcile_own_manifest_only(vgen).await? {
+        match self
+            .reconcile_own_manifest_only_with_mode(vgen, background)
+            .await?
+        {
             ReconcileOutcome::RotationRequired {
                 server_cert_seq,
                 needs_new_spk_generation,
@@ -1823,7 +1951,10 @@ impl<V: VaultStore> Engine<V> {
         vgen: u64,
         now_anyway: bool,
     ) -> Result<PublishLockedOutcome, String> {
-        match self.reconcile_pending_publish_locked(vgen).await? {
+        match self
+            .reconcile_pending_publish_locked(vgen, !now_anyway)
+            .await?
+        {
             ReconcilePendingPublish::Landed if !now_anyway => {
                 return Ok(PublishLockedOutcome::Published);
             }

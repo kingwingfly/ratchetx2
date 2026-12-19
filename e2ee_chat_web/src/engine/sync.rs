@@ -2716,7 +2716,7 @@ impl<V: VaultStore> Engine<V> {
             let mut peers_needing_replay: BTreeSet<AccountId> = BTreeSet::new();
             let mut peers_with_committed_carried: BTreeSet<AccountId> = BTreeSet::new();
             let mut round_exhausted_with_more = false;
-            let mut stopped_for_unconfirmed_cap = false;
+            let mut stopped_for_deferred_cap = false;
 
             let mut mailbox_guard = Some(self.mailbox_lock.lock().await);
             if !self.is_live(vgen) {
@@ -2963,7 +2963,7 @@ impl<V: VaultStore> Engine<V> {
                     let now_ms = now();
 
                     let mut processed_up_to_seq = expected_cursor;
-                    let mut stopped_early_for_unconfirmed = false;
+                    let mut stopped_early_for_deferred_cap = false;
                     let mut process_err: Option<String> = None;
 
                     for env in page.messages {
@@ -2999,51 +2999,21 @@ impl<V: VaultStore> Engine<V> {
                                 now_ms,
                             );
                             if !buffered {
-                                let unconfirmed_deferred_peers: Vec<AccountId> =
-                                    if inner.deferred_envelopes.len()
-                                        >= MAX_TOTAL_DEFERRED_ENVELOPES
-                                    {
-                                        inner
-                                            .deferred_envelopes
-                                            .iter()
-                                            .filter_map(|e| {
-                                                AccountId::from_slice(e.peer.as_slice()).ok()
-                                            })
-                                            .filter(|p| {
-                                                inner.contacts.iter().any(|c| {
-                                                    c.peer == *p
-                                                        && !c.session.needs_new_session()
-                                                        && !c.session.is_known_by_peer()
-                                                })
-                                            })
-                                            .collect()
-                                    } else {
-                                        Vec::new()
-                                    };
-                                if is_unconfirmed_initiator
-                                    || !unconfirmed_deferred_peers.is_empty()
-                                {
-                                    // Stop cleanly at `processed_up_to_seq` without evicting valid
-                                    // replies; the outer loop will drain the inbox, replay
-                                    // buffered envelopes, and resume fetching (`DR-1`).
-                                    stopped_early_for_unconfirmed = true;
-                                    peers_needing_replay.insert(peer);
-                                    peers_needing_replay.extend(unconfirmed_deferred_peers);
-                                    break;
-                                }
-                                contact_snapshots
-                                    .entry(peer)
-                                    .or_insert_with(|| inner.contacts[contact_idx].snapshot());
-                                match inner.contacts[contact_idx].add_evicted() {
-                                    Ok(entry) => {
-                                        per_peer_entries.entry(peer).or_default().push(entry);
-                                        *peer_evicted_counts.entry(peer).or_insert(0) += 1;
-                                    }
-                                    Err(reason) => {
-                                        process_err = Some(reason.to_string());
-                                        break;
+                                // Stop cleanly at `processed_up_to_seq` for ANY deferred-buffer
+                                // overflow (confirmed peer, unconfirmed initiator, or global cap)
+                                // without evicting valid envelopes or advancing the cursor past an
+                                // unprocessed message; the outer loop drains the inbox, replays
+                                // buffered envelopes, and resumes fetching (`DR-1`, `Round 8e H1`).
+                                if inner.deferred_envelopes.len() >= MAX_TOTAL_DEFERRED_ENVELOPES {
+                                    for e in &inner.deferred_envelopes {
+                                        if let Ok(p) = AccountId::from_slice(e.peer.as_slice()) {
+                                            peers_needing_replay.insert(p);
+                                        }
                                     }
                                 }
+                                stopped_early_for_deferred_cap = true;
+                                peers_needing_replay.insert(peer);
+                                break;
                             }
                             peers_needing_replay.insert(peer);
                             processed_up_to_seq = processed_up_to_seq.max(env.sequence);
@@ -3130,42 +3100,22 @@ impl<V: VaultStore> Engine<V> {
                                     now_ms,
                                 );
                                 if !buffered {
-                                    let unconfirmed_deferred_peers: Vec<AccountId> =
-                                        if inner.deferred_envelopes.len()
-                                            >= MAX_TOTAL_DEFERRED_ENVELOPES
-                                        {
-                                            inner
-                                                .deferred_envelopes
-                                                .iter()
-                                                .filter_map(|e| {
-                                                    AccountId::from_slice(e.peer.as_slice()).ok()
-                                                })
-                                                .filter(|p| {
-                                                    inner.contacts.iter().any(|c| {
-                                                        c.peer == *p
-                                                            && !c.session.needs_new_session()
-                                                            && !c.session.is_known_by_peer()
-                                                    })
-                                                })
-                                                .collect()
-                                        } else {
-                                            Vec::new()
-                                        };
-                                    if !unconfirmed_deferred_peers.is_empty() {
-                                        stopped_early_for_unconfirmed = true;
-                                        peers_needing_replay.extend(unconfirmed_deferred_peers);
-                                        break;
-                                    }
-                                    match inner.contacts[contact_idx].add_evicted() {
-                                        Ok(entry) => {
-                                            per_peer_entries.entry(peer).or_default().push(entry);
-                                            *peer_evicted_counts.entry(peer).or_insert(0) += 1;
-                                        }
-                                        Err(reason) => {
-                                            process_err = Some(reason.to_string());
-                                            break;
+                                    // Stop cleanly without evicting or advancing cursor past this
+                                    // envelope; drain/replay existing deferred peers and resume
+                                    // fetching (`Round 8e H1`).
+                                    if inner.deferred_envelopes.len()
+                                        >= MAX_TOTAL_DEFERRED_ENVELOPES
+                                    {
+                                        for e in &inner.deferred_envelopes {
+                                            if let Ok(p) = AccountId::from_slice(e.peer.as_slice())
+                                            {
+                                                peers_needing_replay.insert(p);
+                                            }
                                         }
                                     }
+                                    stopped_early_for_deferred_cap = true;
+                                    peers_needing_replay.insert(peer);
+                                    break;
                                 }
                                 peers_needing_replay.insert(peer);
                             }
@@ -3186,13 +3136,13 @@ impl<V: VaultStore> Engine<V> {
                     }
 
                     if processed_up_to_seq == expected_cursor {
-                        // Envelope 0 stopped immediately on an already-full unconfirmed buffer:
+                        // Envelope 0 stopped immediately on an already-full deferred buffer:
                         // do not advance the mailbox cursor or write a no-op commit.
                         if piggybacked_ack > 0 {
                             inner.client.clear_pending_mailbox_ack(piggybacked_ack);
                             let _ = inner.save_state().await;
                         }
-                        stopped_for_unconfirmed_cap = true;
+                        stopped_for_deferred_cap = true;
                         should_break = true;
                         round_exhausted_with_more = true;
                     } else {
@@ -3441,8 +3391,8 @@ impl<V: VaultStore> Engine<V> {
                         self.refresh_contacts(inner);
 
                         made_progress_total = true;
-                        if stopped_early_for_unconfirmed {
-                            stopped_for_unconfirmed_cap = true;
+                        if stopped_early_for_deferred_cap {
+                            stopped_for_deferred_cap = true;
                             should_break = true;
                             round_exhausted_with_more = true;
                         } else if !has_more {
@@ -3643,7 +3593,7 @@ impl<V: VaultStore> Engine<V> {
                     affected_peers.extend(replayed);
                     grant_peers.extend(replay_grants);
                 }
-                if stopped_for_unconfirmed_cap && self.is_live(vgen) {
+                if stopped_for_deferred_cap && self.is_live(vgen) {
                     let guard = self.lock_inner().await;
                     if self.is_live(vgen)
                         && let Some(inner) = guard.as_ref()
@@ -3655,7 +3605,7 @@ impl<V: VaultStore> Engine<V> {
             }
 
             exhausted_with_more = round_exhausted_with_more;
-            if stopped_for_unconfirmed_cap {
+            if stopped_for_deferred_cap {
                 if freed_deferred_space && pages_fetched < MAX_MAILBOX_PAGES {
                     continue;
                 }

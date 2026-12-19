@@ -1,8 +1,7 @@
 use super::*;
+use crate::engine::TrustedExpiry;
 use crate::engine::attachments::machine::AttemptEvent;
-use crate::engine::attachments::{
-    ChunkSource, expires_elapsed, upload_of_with_digests, verify_resume_source,
-};
+use crate::engine::attachments::{ChunkSource, upload_of_with_digests, verify_resume_source};
 use crate::engine::{Engine, VaultStore, attachment_key_hash};
 use crate::state::{UploadPauseReason, UploadState};
 use crate::util::{describe, monotonic_now_ms, sanitize_filename};
@@ -157,7 +156,7 @@ impl<V: VaultStore> Engine<V> {
                 self.remove_upload_view(&attempt_id);
                 ResumeLookup::Completed(peer, has_undispatched)
             } else if !pending.is_waiting()
-                && expires_elapsed(pending.expires, inner.client.clock().now())
+                && inner.trusted_expiry(pending.expires) == TrustedExpiry::Expired
             {
                 // P2-2: Reject and settle already-expired uploads BEFORE reading/verifying file.
                 ResumeLookup::Expired(peer, pending)

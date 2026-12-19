@@ -618,58 +618,56 @@ impl<V: VaultStore> Engine<V> {
                 && allow_relay_cleanup
                 && relay_id_bytes.len() == 16
                 && creds.has_valid_credential()
+                && inner.trusted_expiry(creds.expires) != crate::engine::TrustedExpiry::Expired
             {
-                let server_now = inner.client.clock().now();
-                if !(creds.expires > 0 && creds.expires <= server_now) {
-                    let row = PendingAttachmentDelete {
-                        id: relay_id_bytes.clone(),
-                        key: creds.key.clone(),
-                        peer: if peerless || !live_same_gen {
-                            Vec::new()
-                        } else {
-                            peer.as_bytes().to_vec()
-                        },
-                        conversation_gen: if peerless || !live_same_gen {
-                            0
-                        } else {
-                            cp.conversation_gen
-                        },
-                        history_index: (!peerless && live_same_gen && history_entry_matched)
-                            .then_some(effective_outbox_index),
-                        upload_token: creds.token.clone(),
-                        only_if_incomplete,
-                        expires: creds.expires,
-                    };
-                    let prune_now = inner.trusted_server_now_for_prune();
-                    if !enqueue_pending_delete(
-                        &mut inner.state.pending_attachment_deletes,
-                        row,
-                        prune_now,
-                        HARD_MAX_PENDING_ATTACHMENT_DELETES,
-                    ) {
-                        if let Some(saved) = saved_outbox
-                            && let Some(c) = inner.contact(&peer)
-                        {
-                            c.state.outbox = saved;
-                        }
-                        if let Some(saved) = saved_deleted
-                            && let Some(c) = inner.contact(&peer)
-                        {
-                            c.state.deleted_attachments = saved;
-                        }
-                        if let Some(saved) = saved_history_len
-                            && let Some(c) = inner.contact(&peer)
-                        {
-                            c.state.history_len = saved;
-                        }
-                        inner.state.pending_attachment_deletes = saved_pending_deletes;
-                        return Err(
-                            "too many pending attachment deletions; reconnect to sync and retry."
-                                .into(),
-                        );
+                let row = PendingAttachmentDelete {
+                    id: relay_id_bytes.clone(),
+                    key: creds.key.clone(),
+                    peer: if peerless || !live_same_gen {
+                        Vec::new()
+                    } else {
+                        peer.as_bytes().to_vec()
+                    },
+                    conversation_gen: if peerless || !live_same_gen {
+                        0
+                    } else {
+                        cp.conversation_gen
+                    },
+                    history_index: (!peerless && live_same_gen && history_entry_matched)
+                        .then_some(effective_outbox_index),
+                    upload_token: creds.token.clone(),
+                    only_if_incomplete,
+                    expires: creds.expires,
+                };
+                let prune_now = inner.trusted_server_now_for_prune();
+                if !enqueue_pending_delete(
+                    &mut inner.state.pending_attachment_deletes,
+                    row,
+                    prune_now,
+                    HARD_MAX_PENDING_ATTACHMENT_DELETES,
+                ) {
+                    if let Some(saved) = saved_outbox
+                        && let Some(c) = inner.contact(&peer)
+                    {
+                        c.state.outbox = saved;
                     }
-                    enqueued_delete = true;
+                    if let Some(saved) = saved_deleted
+                        && let Some(c) = inner.contact(&peer)
+                    {
+                        c.state.deleted_attachments = saved;
+                    }
+                    if let Some(saved) = saved_history_len
+                        && let Some(c) = inner.contact(&peer)
+                    {
+                        c.state.history_len = saved;
+                    }
+                    inner.state.pending_attachment_deletes = saved_pending_deletes;
+                    return Err(
+                        "too many pending attachment deletions; reconnect to sync and retry."
+                            .into(),
+                    );
                 }
+                enqueued_delete = true;
             }
         }
 

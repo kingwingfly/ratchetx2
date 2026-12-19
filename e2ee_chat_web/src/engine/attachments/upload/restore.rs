@@ -1,9 +1,10 @@
 use super::*;
 use crate::content::Kind;
+use crate::engine::TrustedExpiry;
+use crate::engine::attachments::expected_chunk_len;
 use crate::engine::attachments::machine::{
     HARD_MAX_PENDING_ATTACHMENT_DELETES, enqueue_pending_delete,
 };
-use crate::engine::attachments::{expected_chunk_len, expires_elapsed};
 use crate::engine::{Engine, VaultStore, WAITS_SIGN_IN};
 use crate::state::{Delivery, UploadPauseReason, UploadState};
 use crate::vault::{
@@ -89,7 +90,6 @@ impl<V: VaultStore> Engine<V> {
                     Vec::new()
                 }
             };
-            let server_now = inner.client.clock().now();
             let mut retired_any = false;
 
             for (peer, cp, outcome) in loaded_uploads {
@@ -141,7 +141,7 @@ impl<V: VaultStore> Engine<V> {
                         && pending.is_uploading()
                         && pending.relay_id.len() == 16
                         && (pending.key.len() == 32 || pending.token.len() == 16)
-                        && !(pending.expires > 0 && pending.expires <= server_now)
+                        && inner.trusted_expiry(pending.expires) != TrustedExpiry::Expired
                     {
                         let prune_now = inner.trusted_server_now_for_prune();
                         if !enqueue_pending_delete(
@@ -317,8 +317,8 @@ impl<V: VaultStore> Engine<V> {
                         }
                     }
                     let cp_relay_arr = <[u8; 16]>::try_from(cp.relay_id.as_slice()).ok();
-                    let ptr_is_expired =
-                        cp.is_uploading() && expires_elapsed(creds.expires, server_now);
+                    let ptr_is_expired = cp.is_uploading()
+                        && inner.trusted_expiry(creds.expires) == TrustedExpiry::Expired;
 
                     // Inspect owned outbox row BEFORE removing so we know whether a competing
                     // owner exists (`#2`)!
@@ -771,8 +771,9 @@ impl<V: VaultStore> Engine<V> {
                     continue;
                 }
 
-                // Uploading phase: check if expired or already marked deleted/failed.
-                let is_expired = expires_elapsed(pending.expires, server_now);
+                // Uploading phase: check if expired (strictly via trustworthy server time) or
+                // already marked deleted/failed (`Round 8e H3`).
+                let is_expired = inner.trusted_expiry(pending.expires) == TrustedExpiry::Expired;
                 let is_deleted = inner
                     .contacts
                     .iter()
