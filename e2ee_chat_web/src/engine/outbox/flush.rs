@@ -751,7 +751,6 @@ impl<V: VaultStore> Engine<V> {
                     if !outgoing.dispatched && !outgoing.non_attachment {
                         let relay_id_opt = head_relay_id_opt;
                         let already_deleted = head_already_deleted;
-                        let server_now = inner.client.clock().now();
                         let attempt_id_opt =
                             <[u8; 16]>::try_from(outgoing.upload_attempt_id.as_slice())
                                 .ok()
@@ -789,9 +788,9 @@ impl<V: VaultStore> Engine<V> {
                         first_dispatch_relay_id = relay_id_opt;
                         first_dispatch_attempt_id = attempt_id_opt;
 
-                        let expired = outgoing
-                            .attachment_expires
-                            .is_some_and(|exp| exp > 0 && exp <= server_now);
+                        let expired = outgoing.attachment_expires.is_some_and(|exp| {
+                            inner.trusted_expiry(exp) == crate::engine::TrustedExpiry::Expired
+                        });
                         let has_blocking_delete = relay_id_opt.is_some_and(|rid| {
                             inner.state.pending_attachment_deletes.iter().any(|d| {
                                 d.id.as_slice() == rid.as_slice()
@@ -1600,9 +1599,9 @@ impl<V: VaultStore> Engine<V> {
                     let first_dispatch_expired = |inner: &Inner<V>| -> bool {
                         first_dispatch
                             && !outgoing.non_attachment
-                            && outgoing
-                                .attachment_expires
-                                .is_some_and(|exp| exp > 0 && exp <= inner.client.clock().now())
+                            && outgoing.attachment_expires.is_some_and(|exp| {
+                                inner.trusted_expiry(exp) == crate::engine::TrustedExpiry::Expired
+                            })
                     };
                     let first_dispatch_blocked = |inner: &Inner<V>| {
                         first_dispatch

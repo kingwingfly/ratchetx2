@@ -3519,6 +3519,14 @@ pub(crate) trait VaultStore: 'static {
         peer: &AccountId,
         id: &[u8],
     ) -> crate::vault::Result<Option<PendingUpload>>;
+    async fn has_upload_source(
+        &self,
+        peer: &AccountId,
+        attempt_id: &[u8],
+    ) -> crate::vault::Result<bool> {
+        let _ = (peer, attempt_id);
+        Ok(false)
+    }
     async fn upload_source(
         &self,
         peer: &AccountId,
@@ -3688,6 +3696,13 @@ impl VaultStore for Vault {
         id: &[u8],
     ) -> crate::vault::Result<Option<PendingUpload>> {
         Vault::upload(self, peer, id).await
+    }
+    async fn has_upload_source(
+        &self,
+        peer: &AccountId,
+        attempt_id: &[u8],
+    ) -> crate::vault::Result<bool> {
+        Vault::has_upload_source(self, peer, attempt_id).await
     }
     async fn upload_source(
         &self,
@@ -4222,62 +4237,61 @@ impl<V: VaultStore> Inner<V> {
         }
     }
 
-    /// Return the preserved `conversation_gen` of a skipped/quarantined contact for `peer`
-    /// (excluding peers that already have an active contact), so unlock and upload restoration
-    /// preserve recoverable quarantined data without activating or deleting it (`Round 8e M1`).
-    pub(in crate::engine) fn quarantined_contact_gen(&self, peer: &AccountId) -> Option<u64> {
+    /// Whether `peer` has ANY skipped/quarantined contact record with exact `conversation_gen`
+    /// (excluding peers that already have an active contact), avoiding order-dependent loss when
+    /// multiple rejected records share a peer (`Round 8e M1`, `DR #8`).
+    pub(in crate::engine) fn quarantined_contact_matches(
+        &self,
+        peer: &AccountId,
+        conversation_gen: u64,
+    ) -> bool {
+        if self.contacts.iter().any(|c| c.peer == *peer) {
+            return false;
+        }
+        self.preserved_invalid_contacts
+            .iter()
+            .any(|c| c.peer.as_slice() == peer.as_bytes() && c.conversation_gen == conversation_gen)
+    }
+
+    /// Maximum `conversation_gen` across all skipped/quarantined contact records for `peer`
+    /// (`None` if `peer` already has an active contact or has no quarantined records) (`DR #8`).
+    pub(in crate::engine) fn max_quarantined_contact_gen(&self, peer: &AccountId) -> Option<u64> {
         if self.contacts.iter().any(|c| c.peer == *peer) {
             return None;
         }
         self.preserved_invalid_contacts
             .iter()
-            .find(|c| c.peer.as_slice() == peer.as_bytes())
+            .filter(|c| c.peer.as_slice() == peer.as_bytes())
             .map(|c| c.conversation_gen)
+            .max()
     }
 
-    /// Atomically retire any skipped/quarantined contact for `peer` using Vault v4 `forget`
-    /// BEFORE creating a replacement conversation at a fresh generation, ensuring the new
-    /// conversation gets a clean `PeerStorageIndex` instead of reusing/colliding with the prior
-    /// storage generation (`Round 8e M2`).
-    pub(in crate::engine) async fn retire_quarantined_peer(
+    /// Atomically forget any quarantined storage for `peer` AND persist the replacement
+    /// conversation snapshot, deferred sidecar, and initial history/outbox entries in ONE single
+    /// Vault v4 transaction (`Round 8e M2`, `DR #1, #4, #5`).
+    pub(super) async fn save_snapshot_replacing_quarantined_peer(
         &mut self,
+        mut state: GuardedAppState,
+        deferred: &DeferredRecord,
         peer: &AccountId,
-    ) -> crate::vault::Result<bool> {
-        let Some(quarantined_gen) = self.quarantined_contact_gen(peer) else {
-            return Ok(false);
-        };
-        let next_gen = self
-            .state
-            .next_conversation_gen
-            .max(quarantined_gen.saturating_add(1))
-            .max(1);
-        let mut state = self.app_state();
-        state
-            .contacts
-            .retain(|c| c.peer.as_slice() != peer.as_bytes());
-        state.next_conversation_gen = state.next_conversation_gen.max(next_gen);
-        let deferred = self.deferred_record_without_peer(peer);
-        let unsaved = self
-            .unsaved
-            .iter()
-            .filter(|(unsaved, _, _)| unsaved != peer);
-        let unsaved_outbox = self
-            .unsaved_outbox
-            .iter()
-            .filter(|(unsaved, _, _)| unsaved != peer);
+        max_quarantined_gen: u64,
+        entries: &[(AccountId, u64, HistoryEntry)],
+        outgoing: &[(AccountId, u64, Option<OutgoingRecord>)],
+    ) -> crate::vault::Result<()> {
+        for &id in &self.deferred_acks_after_save {
+            handshake::stage_inbox_ack(&mut state.pending_inbox_acks, id);
+        }
+        let unsaved = self.unsaved.iter().filter(|(p, _, _)| p != peer);
+        let unsaved_outbox = self.unsaved_outbox.iter().filter(|(p, _, _)| p != peer);
         self.vault
-            .forget(&state, &deferred, peer, unsaved, unsaved_outbox)
+            .forget(
+                &state,
+                deferred,
+                peer,
+                unsaved.chain(entries),
+                unsaved_outbox.chain(outgoing),
+            )
             .await?;
-        self.state.next_conversation_gen = self
-            .state
-            .next_conversation_gen
-            .max(state.next_conversation_gen)
-            .max(next_gen);
-        self.preserved_invalid_contacts
-            .retain(|c| c.peer.as_slice() != peer.as_bytes());
-        self.deferred_initials = deferred.entries;
-        self.carried_deferred_timestamps = deferred.carried_timestamps;
-        self.deferred_envelopes = deferred.envelopes;
         if let Some(index) = self.history_attachment_ids.as_mut() {
             index.remove_peer(peer);
         }
@@ -4287,9 +4301,16 @@ impl<V: VaultStore> Inner<V> {
             builder.committed_slots.retain(|(p, _, _)| p != peer);
             builder
                 .invalidated_peers
-                .insert((*peer, quarantined_gen, true));
+                .insert((*peer, max_quarantined_gen, true));
         }
-        Ok(true)
+        self.unsaved.retain(|(p, _, _)| p != peer);
+        self.unsaved_outbox.retain(|(p, _, _)| p != peer);
+        self.record_persisted_attachment_ids(entries, outgoing, None);
+        self.finish_state_save(std::mem::take(&mut state.pending_inbox_acks));
+        self.saved_late
+            .extend(self.unsaved.drain(..).map(|(p, _, _)| p));
+        self.unsaved_outbox.clear();
+        Ok(())
     }
 
     fn finish_state_save(&mut self, committed_acks: Vec<u64>) {
@@ -4312,21 +4333,11 @@ impl<V: VaultStore> Inner<V> {
     }
 
     /// Tri-state destructive expiry classification backed strictly by a recent trustworthy server
-    /// clock sample (`Round 8e H3`). Returns [`TrustedExpiry::Unknown`] when no trustworthy server
-    /// time is available so callers preserve resumable uploads and relay-delete credentials rather
-    /// than permanently retiring them on a fast/unsynchronized device clock.
+    /// clock sample (`Round 8e H3`, `DR #2`). Returns [`TrustedExpiry::Unknown`] when no
+    /// trustworthy server time is available so callers preserve resumable uploads and relay-delete
+    /// credentials rather than permanently retiring them on a fast/unsynchronized device clock.
     pub(in crate::engine) fn trusted_expiry(&self, expires: u64) -> TrustedExpiry {
-        if expires == 0 {
-            return TrustedExpiry::Live;
-        }
-        let trusted_now = self.trusted_server_now_for_prune();
-        if trusted_now == 0 {
-            TrustedExpiry::Unknown
-        } else if expires <= trusted_now {
-            TrustedExpiry::Expired
-        } else {
-            TrustedExpiry::Live
-        }
+        trusted_expiry_for_server(&self.server, self.client.clock(), expires)
     }
 
     fn needs_save(&self) -> bool {
@@ -5217,6 +5228,29 @@ pub(super) fn normalize_update_reason(raw: &str) -> String {
         format!(
             "This app version is out of date ({trimmed}). Refresh the page to load the latest version."
         )
+    }
+}
+
+/// Tri-state destructive expiry classification for `server` backed strictly by a recent trustworthy
+/// server clock sample (`Round 8e H3`, `DR #2`).
+pub(in crate::engine) fn trusted_expiry_for_server(
+    server: &str,
+    clock: &session::ServerClock,
+    expires: u64,
+) -> TrustedExpiry {
+    if expires == 0 {
+        return TrustedExpiry::Live;
+    }
+    if !crate::transport::has_recent_server_clock_sample(server) {
+        return TrustedExpiry::Unknown;
+    }
+    let Ok((_, trusted_now)) = clock.trusted_clock_pair() else {
+        return TrustedExpiry::Unknown;
+    };
+    if expires <= trusted_now {
+        TrustedExpiry::Expired
+    } else {
+        TrustedExpiry::Live
     }
 }
 

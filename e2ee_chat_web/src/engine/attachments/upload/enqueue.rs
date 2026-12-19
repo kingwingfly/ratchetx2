@@ -2,10 +2,10 @@ use super::*;
 use crate::content::{AttachmentPointer, Content, Kind};
 use crate::engine::attachments::ChunkSource;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::engine::attachments::{VerifiedResume, expires_elapsed};
+use crate::engine::attachments::VerifiedResume;
 use crate::engine::{Engine, VaultStore, WAITS_SIGN_IN};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::engine::{NOT_SIGNED_IN_HERE, attachment_key_hash, origin, same_server};
+use crate::engine::{NOT_SIGNED_IN_HERE, TrustedExpiry, attachment_key_hash, origin, same_server};
 use crate::state::{Delivery, UploadPauseReason, UploadState};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::transport::Fetch;
@@ -306,10 +306,9 @@ impl<V: VaultStore> Engine<V> {
                                 });
                                 if !valid_contact || active_guard.is_cancelled() {
                                     Err(CommitNewUploadErr::ContactGone)
-                                } else if expires_elapsed(
-                                    upload.expires().unwrap_or_default(),
-                                    inner.client.clock().now(),
-                                ) {
+                                } else if inner.trusted_expiry(upload.expires().unwrap_or_default())
+                                    == TrustedExpiry::Expired
+                                {
                                     Err(CommitNewUploadErr::Expired(
                                         "the server returned an already-expired upload".into(),
                                     ))
@@ -749,7 +748,16 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        self.uploads.insert_upload_file(attempt_id, peer, file);
+        if voice_note {
+            self.uploads.mark_persisted_voice_source(attempt_id, peer);
+            // Round 8e DR #10: When parked waiting for sign-in, rely on the encrypted Vault v4
+            // upload-source record instead of pinning decrypted audio plaintext in RAM.
+            if !hold_for_sign_in {
+                self.uploads.insert_upload_file(attempt_id, peer, file);
+            }
+        } else {
+            self.uploads.insert_upload_file(attempt_id, peer, file);
+        }
         if hold_for_sign_in {
             self.uploads.set_waiting_uploads_wait_sign_in(true);
             self.uploads.mark_start_waiting_needed();

@@ -1724,6 +1724,35 @@ impl<V: VaultStore> Engine<V> {
         Ok(())
     }
 
+    /// Collect durable peerless relay-delete credentials when retiring one or more quarantined
+    /// (skipped) contact records for `peer` during atomic replacement (`Round 8e DR #5`).
+    pub(in crate::engine) async fn stage_peerless_deletes_for_quarantined_peer(
+        &self,
+        inner: &mut Inner<V>,
+        peer: &AccountId,
+        staged_deletes: &mut Vec<PendingAttachmentDelete>,
+    ) -> Result<(), String> {
+        let mut quarantined_gens: HashSet<u64> = HashSet::new();
+        let mut outbox: Vec<crate::vault::Outgoing> = Vec::new();
+        let mut deleted_attachments: Vec<crate::vault::DeletedAttachment> = Vec::new();
+        for c in &inner.preserved_invalid_contacts {
+            if c.peer.as_slice() == peer.as_bytes() {
+                quarantined_gens.insert(c.conversation_gen);
+                outbox.extend(c.outbox.iter().cloned());
+                deleted_attachments.extend(c.deleted_attachments.iter().cloned());
+            }
+        }
+        self.stage_peerless_deletes_for_gens(
+            inner,
+            peer,
+            &quarantined_gens,
+            &outbox,
+            &deleted_attachments,
+            staged_deletes,
+        )
+        .await
+    }
+
     /// Collect peerless [`PendingAttachmentDelete`] rows for all `Uploading` records AND all
     /// already-completed undispatched attachment outbox entries belonging to `peer` during chat
     /// deletion (`delete_inner`), and detach any existing peer-scoped pending delete rows so ZERO
@@ -1733,6 +1762,30 @@ impl<V: VaultStore> Engine<V> {
         inner: &mut Inner<V>,
         peer: &AccountId,
         live_conv_gen: Option<u64>,
+        outbox: &[crate::vault::Outgoing],
+        deleted_attachments: &[crate::vault::DeletedAttachment],
+        staged_deletes: &mut Vec<PendingAttachmentDelete>,
+    ) -> Result<(), String> {
+        let mut live_gens = HashSet::new();
+        if let Some(g) = live_conv_gen {
+            live_gens.insert(g);
+        }
+        self.stage_peerless_deletes_for_gens(
+            inner,
+            peer,
+            &live_gens,
+            outbox,
+            deleted_attachments,
+            staged_deletes,
+        )
+        .await
+    }
+
+    async fn stage_peerless_deletes_for_gens(
+        &self,
+        inner: &mut Inner<V>,
+        peer: &AccountId,
+        live_conv_gens: &HashSet<u64>,
         outbox: &[crate::vault::Outgoing],
         deleted_attachments: &[crate::vault::DeletedAttachment],
         staged_deletes: &mut Vec<PendingAttachmentDelete>,
@@ -1800,7 +1853,7 @@ impl<V: VaultStore> Engine<V> {
                         Delivery::Sent | Delivery::Read | Delivery::Downloaded
                     )
             });
-            let outbox_link = if live_conv_gen == Some(cp.conversation_gen)
+            let outbox_link = if live_conv_gens.contains(&cp.conversation_gen)
                 && !any_dispatched_or_relayed
                 && !already_sent_in_history
                 && undispatched_index_and_id.contains(&(cp.history_index, cp.relay_id.as_slice()))

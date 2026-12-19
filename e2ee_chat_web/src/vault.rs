@@ -1887,6 +1887,26 @@ pub struct ContactState {
     /// Permanent 64-byte `SLH-DSA-SHA2-256f` root public key of this peer.
     #[prost(bytes = "vec", tag = "39")]
     pub root_pk: Vec<u8>,
+    /// Durable overflow download receipt intents waiting for space in `events.downloaded`
+    /// (`Round 8e DR #9`), preserving verified receipts across page reloads and teardowns.
+    #[prost(message, repeated, tag = "40")]
+    pub pending_download_receipts: Vec<PendingDownloadReceipt>,
+}
+
+/// Durable overflow download receipt intent persisted on [`ContactState`] when `events.downloaded`
+/// is at [`EVENTS_KEPT`] (`Round 8e DR #9`).
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
+pub struct PendingDownloadReceipt {
+    #[prost(uint64, tag = "1")]
+    pub history_index: u64,
+    #[prost(uint64, tag = "2")]
+    pub clock: u64,
+    /// Optional 16-byte expected attachment ID bound at download completion.
+    #[prost(bytes = "vec", tag = "3")]
+    pub attachment_id: Vec<u8>,
+    /// Optional 32-byte SHA-256 expected attachment key hash bound at download completion.
+    #[prost(bytes = "vec", tag = "4")]
+    pub key_hash: Vec<u8>,
 }
 
 /// Tombstone for an attachment confirmed deleted or missing on the server (`R22-P3-4`).
@@ -4696,6 +4716,45 @@ impl Vault {
                 chunk.len()
             )));
         }
+        // Round 8e DR #12: Validate upload attempt, relay ID, conversation generation, and chunk
+        // bounds BEFORE constructing any IndexedDB writes so inconsistent identities fail closed.
+        let attempt_arr: [u8; 16] = attempt_id
+            .try_into()
+            .map_err(|_| Error::Corrupt("upload attempt_id must be 16 bytes".into()))?;
+        if let Some(pending) = upload {
+            if pending.attempt_id.as_slice() != attempt_id {
+                return Err(Error::Corrupt(
+                    "upload attempt_id does not match PendingUpload.attempt_id".into(),
+                ));
+            }
+            if let Some((id, index, _)) = chunk_opt {
+                if !pending.is_uploading() {
+                    return Err(Error::Corrupt(
+                        "combined chunk cache requires an uploading PendingUpload".into(),
+                    ));
+                }
+                if pending.relay_id.as_slice() != id {
+                    return Err(Error::Corrupt(
+                        "chunk relay_id does not match PendingUpload.relay_id".into(),
+                    ));
+                }
+                let total_chunks = pending
+                    .validate()
+                    .map_err(|e| Error::Corrupt(format!("invalid PendingUpload: {e}")))?;
+                if index >= total_chunks {
+                    return Err(Error::Corrupt(format!(
+                        "chunk index {index} out of bounds for upload ({total_chunks} chunks)"
+                    )));
+                }
+            }
+        } else if let Some((id, _, _)) = chunk_opt
+            && let Some(existing) = self.upload_checkpoints.borrow().get(&(*peer, attempt_arr))
+            && existing.relay_id.as_slice() != id
+        {
+            return Err(Error::Corrupt(
+                "chunk relay_id does not match tracked upload checkpoint".into(),
+            ));
+        }
         let key = opaque_upload_key(&self.keys.idb_mac_key, peer, attempt_id);
         let src_key = opaque_upload_source_key(&self.keys.idb_mac_key, peer, attempt_id);
         let chunk_key = chunk_opt
@@ -4706,6 +4765,13 @@ impl Vault {
                 let mut aux_ops = Vec::with_capacity(3);
                 match upload {
                     Some(pending) => {
+                        if let Some(existing) = next_checkpoints.get(&(*peer, attempt_arr))
+                            && existing.conversation_gen != pending.conversation_gen
+                        {
+                            return Err(Error::Corrupt(
+                                "upload conversation_gen changed across checkpoint update".into(),
+                            ));
+                        }
                         upsert_upload_checkpoint(
                             &mut next_checkpoints,
                             peer,
@@ -4771,6 +4837,20 @@ impl Vault {
         }
         self.commit_header_and_anchor(next);
         Ok(())
+    }
+
+    /// Lightweight metadata-only existence check for a persisted encrypted voice upload source
+    /// record using IndexedDB `get_key` (zero ciphertext read, zero AEAD decrypt, zero WASM heap
+    /// growth) (`Round 8e DR #10`).
+    pub async fn has_upload_source(&self, peer: &AccountId, attempt_id: &[u8]) -> Result<bool> {
+        self.ensure_lock_owned()?;
+        let key = opaque_upload_source_key(&self.keys.idb_mac_key, peer, attempt_id);
+        let transaction = self.database.ro_transaction()?;
+        let store = transaction.object_store(STORE)?;
+        let req = PendingIdbRequest::new(store.get_key(JsValue::from_str(&key))?.into());
+        let exists = req.finish_optional().await?.is_some();
+        self.ensure_lock_owned()?;
+        Ok(exists)
     }
 
     /// Load and authenticate the persisted encrypted upload source bytes for a browser-generated
@@ -6772,6 +6852,11 @@ mod tests {
         let mut recs = ZeroizingHistoryRecords::new();
         recs.push((peer, 0, make_entry("secret-a")));
         assert_eq!(recs.len(), 1);
+        recs[0].2.zeroize_secrets();
+        match recs[0].2.content.as_ref().and_then(|c| c.kind.as_ref()) {
+            Some(Kind::Text(t)) => assert!(t.is_empty(), "zeroize_secrets must clear Kind::Text"),
+            other => panic!("unexpected kind {other:?}"),
+        }
         let mut map = ZeroizingHistoryMap::new();
         map.entry(peer)
             .or_default()
@@ -7307,6 +7392,183 @@ mod wasm_tests {
             Err(Error::Corrupt(_))
         ));
 
+        clean_browser_vault().await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn round8e_dr14_idb_v4_voice_source_and_coalesced_chunk_checkpoint_atomicity() {
+        let _kdf = crate::kdf_worker::install_test_kdf_worker();
+        let sk = pq_identity::RootSecretKey::from_seeds(&[7; 32], &[8; 32], &[9; 32]);
+        let root = std::rc::Rc::new(crate::signer::RootCell::default()).handle(0);
+        root.install_test_key(&sk);
+        let open_root = std::rc::Rc::new(crate::signer::RootCell::default()).handle(0);
+        let cancel = KdfCancelToken::new();
+        clean_browser_vault().await;
+
+        let peer = AccountId::from_bytes([0x61u8; 32]);
+        let mut identity = session::proto::ClientState::default();
+        identity
+            .root_pk
+            .extend_from_slice(sk.public_key().as_bytes());
+        let mut state = AppState {
+            client: Some(identity),
+            name: "Alice".to_string(),
+            server: "https://chat.example.com".to_string(),
+            contacts: vec![ContactState {
+                peer: peer.as_bytes().to_vec(),
+                root_pk: vec![0x62u8; 64],
+                name: "Bob".to_string(),
+                conversation_gen: 1,
+                ..Default::default()
+            }],
+            next_conversation_gen: 2,
+            ..Default::default()
+        };
+        let vault = Vault::create(b"round8e-dr14-pass", &mut state, &root, &cancel)
+            .await
+            .expect("Vault::create");
+        let attempt_id = [0xA1u8; 16];
+        let relay_id = [0xB2u8; 16];
+        let two_chunks_len = (session::attachment::CHUNK_SIZE + 64) as u64;
+        let voice_src = vec![0x4Fu8; 128];
+
+        // 1. Atomic `UpsertWithSource` stores both PendingUpload and encrypted voice source.
+        let mut pending = PendingUpload::default();
+        pending.attempt_id = attempt_id.to_vec();
+        pending.relay_id = relay_id.to_vec();
+        pending.token = vec![0x11u8; 16];
+        pending.key = vec![0x22u8; 32];
+        pending.name = "voice.ogg".into();
+        pending.mime = "audio/ogg".into();
+        pending.size = two_chunks_len;
+        pending.phase = UPLOAD_PHASE_UPLOADING;
+        pending.conversation_gen = 1;
+        pending.voice_note = true;
+        pending.encrypted = 1;
+        pending.prefix_hash = vec![0x33u8; 32];
+        pending.sealed_chunk_hash = vec![0x44u8; 32];
+        vault
+            .commit_upload_tx(
+                &state,
+                &DeferredRecord::default(),
+                UploadMutation::UpsertWithSource {
+                    peer,
+                    upload: &pending,
+                    source_bytes: &voice_src,
+                },
+                std::iter::empty(),
+                std::iter::empty(),
+            )
+            .await
+            .expect("UpsertWithSource");
+        assert!(
+            vault
+                .has_upload_source(&peer, &attempt_id)
+                .await
+                .expect("has_upload_source")
+        );
+        assert_eq!(
+            vault
+                .upload_source(&peer, &attempt_id, 1)
+                .await
+                .expect("upload_source")
+                .expect("present")
+                .as_slice(),
+            voice_src.as_slice()
+        );
+
+        // 2. Intermediate `put_chunk_and_write_upload` advances revision by EXACTLY 1 while
+        //    persisting chunk 0, its bitmap bit, and updated checkpoint atomically.
+        let rev_before = vault.header.borrow().revision;
+        pending.uploaded = 1;
+        pending.sealed_chunk_hash.clear();
+        vault
+            .put_chunk_and_write_upload(
+                &peer,
+                &relay_id,
+                0,
+                b"encrypted-chunk-0",
+                &attempt_id,
+                Some(&pending),
+            )
+            .await
+            .expect("intermediate put_chunk_and_write_upload");
+        assert_eq!(
+            vault.header.borrow().revision,
+            rev_before + 1,
+            "combined chunk+checkpoint commit must increment revision exactly once"
+        );
+
+        // 3. Reopen vault and validate chunk bitmap, sealed metadata, and voice source survive.
+        drop(vault);
+        let (reopened, _, _, _) = Vault::unlock(b"round8e-dr14-pass", &open_root, &cancel)
+            .await
+            .expect("reopen vault");
+        assert_eq!(
+            reopened
+                .chunks_kept(&peer, &relay_id)
+                .await
+                .expect("chunks_kept"),
+            1
+        );
+        assert_eq!(
+            reopened
+                .chunk(&peer, &relay_id, 0)
+                .await
+                .expect("chunk 0")
+                .as_deref(),
+            Some(&b"encrypted-chunk-0"[..])
+        );
+        let loaded = reopened
+            .upload(&peer, &attempt_id)
+            .await
+            .expect("upload")
+            .expect("present");
+        assert_eq!(loaded.uploaded, 1);
+        assert!(
+            reopened
+                .has_upload_source(&peer, &attempt_id)
+                .await
+                .expect("has source")
+        );
+
+        // 4. Final `put_chunk_and_write_upload(..., None)` caches chunk 1 AND deletes both
+        //    PendingUpload and persisted voice source in ONE revision increment.
+        let rev_final = reopened.header.borrow().revision;
+        reopened
+            .put_chunk_and_write_upload(
+                &peer,
+                &relay_id,
+                1,
+                b"encrypted-chunk-1",
+                &attempt_id,
+                None,
+            )
+            .await
+            .expect("final put_chunk_and_write_upload");
+        assert_eq!(reopened.header.borrow().revision, rev_final + 1);
+        assert_eq!(
+            reopened
+                .chunks_kept(&peer, &relay_id)
+                .await
+                .expect("chunks_kept"),
+            2
+        );
+        assert!(
+            reopened
+                .upload(&peer, &attempt_id)
+                .await
+                .expect("upload gone")
+                .is_none()
+        );
+        assert!(
+            !reopened
+                .has_upload_source(&peer, &attempt_id)
+                .await
+                .expect("source deleted")
+        );
+
+        drop(reopened);
         clean_browser_vault().await;
     }
 }

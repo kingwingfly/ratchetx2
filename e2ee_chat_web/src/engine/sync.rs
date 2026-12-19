@@ -42,15 +42,30 @@ use std::rc::Rc;
 
 /// Maximum raw mailbox envelopes buffered per stalled/rekeying peer.
 pub(super) const MAX_DEFERRED_ENVELOPES_PER_PEER: usize = 64;
-/// Maximum raw mailbox envelopes buffered across all stalled/rekeying peers.
+/// Maximum raw mailbox envelopes buffered across all active stalled/rekeying peers.
 pub(super) const MAX_TOTAL_DEFERRED_ENVELOPES: usize = 256;
+/// Separate cap on raw mailbox envelopes preserved for quarantined (skipped) peers so saturated
+/// quarantined contacts can never block active mailbox traffic (`Round 8e DR #3`).
+pub(super) const MAX_TOTAL_QUARANTINED_DEFERRED_ENVELOPES: usize = 256;
 /// Safety bound on unified mailbox pages drained in a single `receive_mailbox` call.
 const MAX_MAILBOX_PAGES: usize = 20;
 
+fn active_deferred_envelope_count(envelopes: &[DeferredEnvelope], contacts: &[Contact]) -> usize {
+    envelopes
+        .iter()
+        .filter(|e| {
+            contacts
+                .iter()
+                .any(|c| c.peer.as_bytes() == e.peer.as_slice())
+        })
+        .count()
+}
+
 /// Prune expired (`> DEFERRED_REPLAY_WINDOW_MS`), malformed, duplicate, or unknown-peer
 /// `DeferredEnvelope`s on unlock or before replay, while preserving envelopes belonging to
-/// quarantined (skipped) contacts so unrelated unlocks never destroy recoverable sidecar data
-/// (`Round 8e M1`). Returns how many entries were removed.
+/// quarantined (skipped) contacts under an isolated budget so unrelated unlocks never destroy
+/// recoverable sidecar data and quarantined peers can never block active mailbox traffic
+/// (`Round 8e M1`, `DR #3`). Returns how many entries were removed.
 pub(super) fn prune_deferred_envelopes(
     envelopes: &mut Vec<DeferredEnvelope>,
     contacts: &mut [Contact],
@@ -60,7 +75,8 @@ pub(super) fn prune_deferred_envelopes(
     let before = envelopes.len();
     let mut seen: BTreeSet<(AccountId, u64)> = BTreeSet::new();
     let mut per_peer: HashMap<AccountId, usize> = HashMap::new();
-    let mut total: usize = 0;
+    let mut active_total: usize = 0;
+    let mut quarantined_total: usize = 0;
     let quarantined_peers: HashSet<AccountId> = preserved_invalid
         .iter()
         .filter_map(|c| AccountId::from_slice(c.peer.as_slice()).ok())
@@ -69,7 +85,8 @@ pub(super) fn prune_deferred_envelopes(
         let Ok(peer) = AccountId::from_slice(env.peer.as_slice()) else {
             return false;
         };
-        if !contacts.iter().any(|c| c.peer == peer) && !quarantined_peers.contains(&peer) {
+        let is_active = contacts.iter().any(|c| c.peer == peer);
+        if !is_active && !quarantined_peers.contains(&peer) {
             return false;
         }
         if env.deferred_at != 0
@@ -81,20 +98,32 @@ pub(super) fn prune_deferred_envelopes(
             return false;
         }
         let count = per_peer.entry(peer).or_insert(0);
-        if *count >= MAX_DEFERRED_ENVELOPES_PER_PEER || total >= MAX_TOTAL_DEFERRED_ENVELOPES {
+        if *count >= MAX_DEFERRED_ENVELOPES_PER_PEER {
             return false;
         }
+        if is_active {
+            if active_total >= MAX_TOTAL_DEFERRED_ENVELOPES {
+                return false;
+            }
+            active_total += 1;
+        } else {
+            if quarantined_total >= MAX_TOTAL_QUARANTINED_DEFERRED_ENVELOPES {
+                return false;
+            }
+            quarantined_total += 1;
+        }
         *count += 1;
-        total += 1;
         true
     });
     before - envelopes.len()
 }
 
-/// Buffer one raw mailbox envelope for `peer` into `envelopes`, enforcing per-peer (`64`) and
-/// total (`256`) caps. Returns `true` if stored or already present, `false` on cap overflow.
+/// Buffer one raw mailbox envelope for active `peer` into `envelopes`, enforcing per-peer (`64`)
+/// and active-only total (`256`) caps so quarantined peers never steal active replay budget
+/// (`Round 8e DR #3`). Returns `true` if stored or already present, `false` on cap overflow.
 pub(super) fn push_deferred_envelope(
     envelopes: &mut Vec<DeferredEnvelope>,
+    contacts: &[Contact],
     peer: &AccountId,
     sequence: u64,
     message: Option<party::EncryptedMessage>,
@@ -111,8 +140,8 @@ pub(super) fn push_deferred_envelope(
         .iter()
         .filter(|e| e.peer.as_slice() == peer.as_bytes())
         .count();
-    if peer_count >= MAX_DEFERRED_ENVELOPES_PER_PEER
-        || envelopes.len() >= MAX_TOTAL_DEFERRED_ENVELOPES
+    let active_total = active_deferred_envelope_count(envelopes, contacts);
+    if peer_count >= MAX_DEFERRED_ENVELOPES_PER_PEER || active_total >= MAX_TOTAL_DEFERRED_ENVELOPES
     {
         return false;
     }
@@ -1427,6 +1456,82 @@ impl<V: VaultStore> Engine<V> {
                     allow_fallback,
                     expected_id,
                     expected_key_hash,
+                )
+                .await
+            {
+                Ok(queued) => {
+                    active |= queued;
+                }
+                Err(e) => {
+                    if e != "no such chat" {
+                        failure.get_or_insert(e);
+                    }
+                }
+            }
+        }
+        if !self.is_live(vgen) {
+            return false;
+        }
+        // Round 8e DR #9: Drain durable overflow download receipts persisted on `ContactState`
+        // (surviving page reloads/teardown) as soon as `events.downloaded` has capacity.
+        struct DurablePendingReceiptItem {
+            peer: AccountId,
+            index: u64,
+            clock: u64,
+            conv_gen: u64,
+            expected_id: Option<[u8; 16]>,
+            expected_key_hash: Option<[u8; 32]>,
+        }
+        let durable_pending_receipts: Vec<DurablePendingReceiptItem> = {
+            let guard = self.lock_inner().await;
+            if !self.is_live(vgen) {
+                return false;
+            }
+            guard
+                .as_ref()
+                .map(|inner| {
+                    let mut out = Vec::new();
+                    for c in &inner.contacts {
+                        if c.state.pending_download_receipts.is_empty() {
+                            continue;
+                        }
+                        let current_downloaded =
+                            c.state.events.as_ref().map_or(0, |e| e.downloaded.len());
+                        let room = super::EVENTS_KEPT.saturating_sub(current_downloaded);
+                        if room == 0 {
+                            continue;
+                        }
+                        for r in c.state.pending_download_receipts.iter().take(room) {
+                            let expected_id = <[u8; 16]>::try_from(r.attachment_id.as_slice()).ok();
+                            let expected_key_hash =
+                                <[u8; 32]>::try_from(r.key_hash.as_slice()).ok();
+                            out.push(DurablePendingReceiptItem {
+                                peer: c.peer,
+                                index: r.history_index,
+                                clock: r.clock,
+                                conv_gen: c.state.conversation_gen,
+                                expected_id,
+                                expected_key_hash,
+                            });
+                        }
+                    }
+                    out
+                })
+                .unwrap_or_default()
+        };
+        for item in durable_pending_receipts {
+            if !self.is_live(vgen) {
+                return false;
+            }
+            match self
+                .queue_downloaded_for_gen_with_identity(
+                    item.peer,
+                    item.index,
+                    item.clock,
+                    Some(item.conv_gen),
+                    true,
+                    item.expected_id,
+                    item.expected_key_hash,
                 )
                 .await
             {
@@ -2998,6 +3103,7 @@ impl<V: VaultStore> Engine<V> {
                                 .map(|body| body.delivered(0, env.enqueued_at));
                             let buffered = push_deferred_envelope(
                                 &mut inner.deferred_envelopes,
+                                &inner.contacts,
                                 &peer,
                                 env.sequence,
                                 env.message,
@@ -3006,13 +3112,20 @@ impl<V: VaultStore> Engine<V> {
                             );
                             if !buffered {
                                 // Stop cleanly at `processed_up_to_seq` for ANY deferred-buffer
-                                // overflow (confirmed peer, unconfirmed initiator, or global cap)
-                                // without evicting valid envelopes or advancing the cursor past an
-                                // unprocessed message; the outer loop drains the inbox, replays
-                                // buffered envelopes, and resumes fetching (`DR-1`, `Round 8e H1`).
-                                if inner.deferred_envelopes.len() >= MAX_TOTAL_DEFERRED_ENVELOPES {
+                                // overflow (confirmed peer, unconfirmed initiator, or active global
+                                // cap) without evicting valid envelopes or advancing the cursor
+                                // past an unprocessed message; the outer loop drains the inbox,
+                                // replays buffered envelopes, and resumes fetching (`DR-1`,
+                                // `Round 8e H1`, `DR #3`).
+                                if active_deferred_envelope_count(
+                                    &inner.deferred_envelopes,
+                                    &inner.contacts,
+                                ) >= MAX_TOTAL_DEFERRED_ENVELOPES
+                                {
                                     for e in &inner.deferred_envelopes {
-                                        if let Ok(p) = AccountId::from_slice(e.peer.as_slice()) {
+                                        if let Ok(p) = AccountId::from_slice(e.peer.as_slice())
+                                            && inner.contacts.iter().any(|c| c.peer == p)
+                                        {
                                             peers_needing_replay.insert(p);
                                         }
                                     }
@@ -3099,6 +3212,7 @@ impl<V: VaultStore> Engine<V> {
                                 };
                                 let buffered = push_deferred_envelope(
                                     &mut inner.deferred_envelopes,
+                                    &inner.contacts,
                                     &peer,
                                     env.sequence,
                                     env.message,
@@ -3107,13 +3221,16 @@ impl<V: VaultStore> Engine<V> {
                                 );
                                 if !buffered {
                                     // Stop cleanly without evicting or advancing cursor past this
-                                    // envelope; drain/replay existing deferred peers and resume
-                                    // fetching (`Round 8e H1`).
-                                    if inner.deferred_envelopes.len()
-                                        >= MAX_TOTAL_DEFERRED_ENVELOPES
+                                    // envelope; drain/replay existing deferred active peers and
+                                    // resume fetching (`Round 8e H1`, `DR #3`).
+                                    if active_deferred_envelope_count(
+                                        &inner.deferred_envelopes,
+                                        &inner.contacts,
+                                    ) >= MAX_TOTAL_DEFERRED_ENVELOPES
                                     {
                                         for e in &inner.deferred_envelopes {
                                             if let Ok(p) = AccountId::from_slice(e.peer.as_slice())
+                                                && inner.contacts.iter().any(|c| c.peer == p)
                                             {
                                                 peers_needing_replay.insert(p);
                                             }
@@ -3549,7 +3666,7 @@ impl<V: VaultStore> Engine<V> {
                 guard.as_ref().map_or((0, 0), |inner| {
                     (
                         inner.client.mailbox_cursor(),
-                        inner.deferred_envelopes.len(),
+                        active_deferred_envelope_count(&inner.deferred_envelopes, &inner.contacts),
                     )
                 })
             } else {
@@ -3603,8 +3720,10 @@ impl<V: VaultStore> Engine<V> {
                     if self.is_live(vgen)
                         && let Some(inner) = guard.as_ref()
                     {
-                        freed_deferred_space =
-                            inner.deferred_envelopes.len() < deferred_before_replay;
+                        freed_deferred_space = active_deferred_envelope_count(
+                            &inner.deferred_envelopes,
+                            &inner.contacts,
+                        ) < deferred_before_replay;
                     }
                 }
             }
@@ -3662,6 +3781,34 @@ impl<V: VaultStore> Engine<V> {
             };
             if inner.deferred_envelopes.is_empty() {
                 return Ok((BTreeSet::new(), BTreeSet::new()));
+            }
+            // Round 8e DR #3: Prune expired quarantined/orphan deferred envelopes during runtime
+            // independently of active replay eligibility so expired quarantined sidecar entries
+            // clean up cleanly during uninterrupted unlocked sessions.
+            let before_quarantine_prune = inner.deferred_envelopes.len();
+            let contacts_ref = &inner.contacts;
+            let preserved_ref = &inner.preserved_invalid_contacts;
+            inner.deferred_envelopes.retain(|env| {
+                let Ok(peer) = AccountId::from_slice(env.peer.as_slice()) else {
+                    return false;
+                };
+                if contacts_ref.iter().any(|c| c.peer == peer) {
+                    return true;
+                }
+                let is_quarantined = preserved_ref
+                    .iter()
+                    .any(|c| c.peer.as_slice() == peer.as_bytes());
+                if !is_quarantined {
+                    return false;
+                }
+                !(env.deferred_at != 0
+                    && now_ms.saturating_sub(env.deferred_at) > DEFERRED_REPLAY_WINDOW_MS)
+            });
+            if inner.deferred_envelopes.len() != before_quarantine_prune {
+                let _ = inner.save_state().await;
+                if !self.is_live(vgen) {
+                    return Ok((BTreeSet::new(), BTreeSet::new()));
+                }
             }
             let mut initial_eligible = BTreeSet::new();
             for env in &inner.deferred_envelopes {

@@ -161,24 +161,16 @@ impl<V: VaultStore> Engine<V> {
                 // P2-2: Reject and settle already-expired uploads BEFORE reading/verifying file.
                 ResumeLookup::Expired(peer, pending)
             } else {
-                // Round 8e H2: If a voice upload was resumed before `restore_uploads_from_vault`
-                // ran, lazily restore its persisted encrypted source bytes from Vault v4.
+                // Round 8e H2 + DR #10: Record lightweight metadata-only voice-source availability
+                // (`get_key`) before permit acquisition; decrypt bytes lazily only after acquiring
+                // a bounded transfer permit.
                 if pending.voice_note
                     && provided_file.is_none()
                     && !self.uploads.has_upload_file(&attempt_id)
-                    && let Ok(Some(bytes)) = inner
-                        .vault
-                        .upload_source(&peer, &attempt_id, pending.conversation_gen)
-                        .await
+                    && let Ok(true) = inner.vault.has_upload_source(&peer, &attempt_id).await
                     && self.is_live(vgen)
-                    && bytes.len() as u64 == pending.size
                 {
-                    let restored = ChunkSource::from_zeroizing_bytes(
-                        pending.name.clone(),
-                        pending.mime.clone(),
-                        bytes,
-                    );
-                    self.uploads.insert_upload_file(attempt_id, peer, restored);
+                    self.uploads.mark_persisted_voice_source(attempt_id, peer);
                 }
                 if !self.is_live(vgen) {
                     return Err("locked".into());
@@ -240,14 +232,14 @@ impl<V: VaultStore> Engine<V> {
             );
             return Err(msg);
         }
-        let source = provided_file
-            .or_else(|| self.uploads.get_upload_file(&attempt_id))
-            .ok_or_else(|| RESUME_PICK_FILE.to_string())?;
-        if source.size() != pending.size || source.name() != pending.name {
-            if self
-                .uploads
-                .remove_upload_file_if_same(&attempt_id, &source)
-            {
+        let source_opt = provided_file.or_else(|| self.uploads.get_upload_file(&attempt_id));
+        if source_opt.is_none() && !self.uploads.has_persisted_voice_source(&attempt_id) {
+            return Err(RESUME_PICK_FILE.to_string());
+        }
+        if let Some(ref source) = source_opt
+            && (source.size() != pending.size || source.name() != pending.name)
+        {
+            if self.uploads.remove_upload_file_if_same(&attempt_id, source) {
                 self.uploads.clear_paused_for_sign_in(&attempt_id);
                 self.uploads.clear_deferred_retry(&attempt_id);
             }
@@ -262,7 +254,9 @@ impl<V: VaultStore> Engine<V> {
         }
 
         if pending.is_waiting() {
-            self.uploads.insert_upload_file(attempt_id, peer, source);
+            if let Some(source) = source_opt {
+                self.uploads.insert_upload_file(attempt_id, peer, source);
+            }
             return self
                 .promote_and_run_waiting(vgen, peer, attempt_id, background)
                 .await;
@@ -273,7 +267,9 @@ impl<V: VaultStore> Engine<V> {
         // once the deadline expires!
         if monotonic_now_ms() < self.uploads.start_waiting_retry_after_until_ms() {
             let msg = WAITS_RETRY.to_string();
-            self.uploads.insert_upload_file(attempt_id, peer, source);
+            if let Some(source) = source_opt {
+                self.uploads.insert_upload_file(attempt_id, peer, source);
+            }
             self.uploads.mark_deferred_retry(attempt_id, peer);
             self.uploads.mark_start_waiting_needed();
             self.show_upload_view_with_reason(
@@ -302,7 +298,8 @@ impl<V: VaultStore> Engine<V> {
         else {
             return Err("upload already running".into());
         };
-        // P2-23: Acquire a bounded transfer permit before verifying/buffering chunks.
+        // P2-23: Acquire a bounded transfer permit before decrypting persisted voice bytes or
+        // verifying/buffering chunks (`Round 8e DR #10`).
         let Some(_transfer_permit) = self.uploads.acquire_transfer_permit(&active_guard).await
         else {
             return Ok(());
@@ -310,6 +307,58 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) || active_guard.is_aborted() {
             return Ok(());
         }
+        let (source, restored_from_vault) = match source_opt {
+            Some(s) => (s, false),
+            None => {
+                let guard = self.lock_inner().await;
+                if !self.is_live(vgen) || active_guard.is_aborted() {
+                    return Ok(());
+                }
+                let inner = guard.as_ref().ok_or("locked")?;
+                let still_tracked = inner
+                    .vault
+                    .tracked_upload_checkpoint(&peer, &attempt_id)
+                    .is_some_and(|cp| cp.conversation_gen == conv_gen && cp.is_uploading());
+                if !still_tracked {
+                    return Ok(());
+                }
+                match inner
+                    .vault
+                    .upload_source(&peer, &attempt_id, conv_gen)
+                    .await
+                {
+                    _ if !self.is_live(vgen) || active_guard.is_aborted() => return Ok(()),
+                    Ok(Some(bytes)) if bytes.len() as u64 == pending.size => (
+                        ChunkSource::from_zeroizing_bytes(
+                            pending.name.clone(),
+                            pending.mime.clone(),
+                            bytes,
+                        ),
+                        true,
+                    ),
+                    Ok(_) | Err(crate::vault::Error::Corrupt(_)) => {
+                        self.uploads.clear_persisted_voice_source(&attempt_id);
+                        self.show_upload_view_with_reason(
+                            peer,
+                            &pending,
+                            UploadState::Paused(RESUME_PICK_FILE.into()),
+                            Some(UploadPauseReason::PickFile),
+                        );
+                        return Err(RESUME_PICK_FILE.into());
+                    }
+                    Err(e) => {
+                        let msg = describe(&e);
+                        self.show_upload_view_with_reason(
+                            peer,
+                            &pending,
+                            UploadState::Paused(msg.clone()),
+                            Some(UploadPauseReason::Error),
+                        );
+                        return Err(msg);
+                    }
+                }
+            }
+        };
 
         // Cryptographic anti-nonce-reuse prefix & sealed-chunk verification outside `Engine::inner`.
         self.show_upload_view(peer, &pending, UploadState::Checking);
@@ -355,11 +404,13 @@ impl<V: VaultStore> Engine<V> {
             }
         };
         let key_hash = attachment_key_hash(upload.key());
-        self.uploads
-            .insert_upload_file(attempt_id, peer, source.clone());
-        let _ = self
-            .uploads
-            .insert_preview_file((peer, conv_gen, relay_id, key_hash), source.clone());
+        if !restored_from_vault {
+            self.uploads
+                .insert_upload_file(attempt_id, peer, source.clone());
+            let _ = self
+                .uploads
+                .insert_preview_file((peer, conv_gen, relay_id, key_hash), source.clone());
+        }
         // P2-17: Replacing the resume source file bumps its preview revision AND invalidates any
         // previously cached outgoing local preview chunks so stale unsealed suffix bytes from the
         // old file can never be served.

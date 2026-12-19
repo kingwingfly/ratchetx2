@@ -140,8 +140,9 @@ pub fn call_id_hex(call_id: &[u8; CALL_ID_LENGTH]) -> String {
 /// Parsed response from stateless `POST /ice`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct IceConfig {
-    /// Canonical JSON array of `RTCIceServer` entries suitable for [`CallBridge::new`].
-    pub ice_servers_json: String,
+    /// Canonical JSON array of `RTCIceServer` entries suitable for [`CallBridge::new`],
+    /// zeroized on drop so ephemeral TURN credentials are scrubbed promptly (`Round 8e DR #15`).
+    pub ice_servers_json: zeroize::Zeroizing<String>,
     /// Whether at least one TURN relay server was provided by the deployment.
     pub relay_available: bool,
     /// Ephemeral credential TTL in seconds.
@@ -291,26 +292,48 @@ impl IceConfig {
     /// Empty local/direct-only ICE configuration (no STUN/TURN servers configured).
     pub fn empty() -> Self {
         Self {
-            ice_servers_json: "[]".to_string(),
+            ice_servers_json: zeroize::Zeroizing::new("[]".to_string()),
             relay_available: false,
             ttl: 0,
         }
     }
 }
 
+fn zeroize_json_value(val: &mut serde_json::Value) {
+    use zeroize::Zeroize;
+    match val {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                zeroize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                zeroize_json_value(v);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
 /// Parse the JSON contract returned by stateless `POST /ice`:
 /// `{ "iceServers": [...], "relayAvailable": bool, "ttl": number }`.
+/// Recursively zeroizes all parsed JSON strings on drop and stores the serialized `iceServers`
+/// array inside `Zeroizing<String>` so ephemeral TURN credentials are scrubbed promptly
+/// (`Round 8e DR #15`).
 pub fn parse_ice_response_json(json: &str) -> Result<IceConfig, String> {
-    let val: serde_json::Value =
+    let parsed: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("invalid /ice response JSON: {e}"))?;
+    let val = scopeguard::guard(parsed, |mut v| zeroize_json_value(&mut v));
     let obj = val
         .as_object()
         .ok_or_else(|| "invalid /ice response: expected JSON object".to_string())?;
     let servers = match obj.get("iceServers") {
-        Some(v) if v.is_array() => {
-            serde_json::to_string(v).map_err(|e| format!("failed to serialize iceServers: {e}"))?
-        }
-        None => "[]".to_string(),
+        Some(v) if v.is_array() => zeroize::Zeroizing::new(
+            serde_json::to_string(v).map_err(|e| format!("failed to serialize iceServers: {e}"))?,
+        ),
+        None => zeroize::Zeroizing::new("[]".to_string()),
         Some(_) => return Err("invalid /ice response: iceServers must be an array".to_string()),
     };
     let relay_available = obj
@@ -2651,7 +2674,7 @@ mod tests {
         let local_empty =
             parse_ice_response_json(r#"{"iceServers":[],"relayAvailable":false,"ttl":3600}"#)
                 .expect("empty /ice parses");
-        assert_eq!(local_empty.ice_servers_json, "[]");
+        assert_eq!(local_empty.ice_servers_json.as_str(), "[]");
         assert!(!local_empty.relay_available);
         assert_eq!(local_empty.ttl, 3600);
         assert!(enforce_relay_policy(false, &local_empty).is_ok());
@@ -2724,7 +2747,7 @@ mod tests {
 
         // Empty ICE config (even with non-zero TTL) does not schedule refreshes.
         let empty = IceConfig {
-            ice_servers_json: "[]".to_string(),
+            ice_servers_json: zeroize::Zeroizing::new("[]".to_string()),
             relay_available: false,
             ttl: 600,
         };
@@ -2733,7 +2756,9 @@ mod tests {
 
         // TURN relay config with 600s TTL expires at now + 600_000ms and refreshes within 60s.
         let turn = IceConfig {
-            ice_servers_json: r#"[{"urls":["turns:turn.example:443"]}]"#.to_string(),
+            ice_servers_json: zeroize::Zeroizing::new(
+                r#"[{"urls":["turns:turn.example:443"]}]"#.to_string(),
+            ),
             relay_available: true,
             ttl: 600,
         };

@@ -184,6 +184,9 @@ impl Drop for AllocationSlotGuard {
 /// Maximum sender-preview `ChunkSource` handles retained in memory within an unlocked session
 /// (LRU-evicted oldest-first; evicted outgoing previews fall back to encrypted relay streaming).
 pub(super) const MAX_PREVIEW_FILES: usize = 64;
+/// Maximum total in-memory plaintext bytes retained across `ChunkSource::Bytes` sender previews
+/// (`Round 8e DR #10`), preventing offline voice queues from retaining unbounded decrypted audio.
+pub(super) const MAX_PREVIEW_IN_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum queued outbound sends waiting in [`SendQueue`] before applying backpressure.
 pub(super) const MAX_QUEUED_SENDS: usize = 256;
 
@@ -200,6 +203,10 @@ pub(super) struct UploadRegistry {
     /// Local plaintext `ChunkSource` handles for active or sign-in-paused uploads, keyed by
     /// immutable `attempt_id` together with owning `peer`.
     upload_files: RefCell<HashMap<[u8; 16], (AccountId, ChunkSource)>>,
+    /// Lightweight metadata index of persisted encrypted voice recordings in Vault v4
+    /// (`attempt_id -> peer`), allowing restore/scheduling/UI to recognize resumable voice uploads
+    /// without eagerly decrypting megabytes of plaintext under `Engine::inner` (`Round 8e DR #10`).
+    persisted_voice_sources: RefCell<HashMap<[u8; 16], AccountId>>,
     /// Decoupled sender preview cache for reading/streaming our own outgoing attachments without
     /// re-downloading chunks from the relay. Stores `(source_rev, ChunkSource)` so replacing a
     /// resume file bumps the revision and never serves stale cached suffix chunks (`P2-17`).
@@ -370,12 +377,38 @@ impl UploadRegistry {
             .map(|(_, f)| f.clone())
     }
 
+    pub(super) fn mark_persisted_voice_source(&self, attempt_id: [u8; 16], peer: AccountId) {
+        self.persisted_voice_sources
+            .borrow_mut()
+            .insert(attempt_id, peer);
+    }
+
+    pub(super) fn clear_persisted_voice_source(&self, attempt_id: &[u8; 16]) {
+        self.persisted_voice_sources.borrow_mut().remove(attempt_id);
+    }
+
+    pub(super) fn has_persisted_voice_source(&self, attempt_id: &[u8; 16]) -> bool {
+        self.persisted_voice_sources
+            .borrow()
+            .contains_key(attempt_id)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn has_in_memory_upload_file(&self, attempt_id: &[u8; 16]) -> bool {
+        self.upload_files.borrow().contains_key(attempt_id)
+    }
+
     pub(super) fn has_upload_file(&self, attempt_id: &[u8; 16]) -> bool {
         self.upload_files.borrow().contains_key(attempt_id)
+            || self
+                .persisted_voice_sources
+                .borrow()
+                .contains_key(attempt_id)
     }
 
     pub(super) fn remove_upload_file(&self, attempt_id: &[u8; 16]) {
         self.upload_files.borrow_mut().remove(attempt_id);
+        self.persisted_voice_sources.borrow_mut().remove(attempt_id);
     }
 
     pub(super) fn remove_upload_file_if_same(
@@ -403,11 +436,28 @@ impl UploadRegistry {
         if let Some(pos) = order.iter().position(|existing| existing == &key) {
             order.remove(pos);
         }
+        // Skip pinning single oversized in-memory byte blobs above the preview budget.
+        let in_mem_size = |src: &ChunkSource| -> usize {
+            match src {
+                ChunkSource::Bytes { data, .. } => data.len(),
+                _ => 0,
+            }
+        };
+        if in_mem_size(&file) > MAX_PREVIEW_IN_MEMORY_BYTES {
+            map.remove(&key);
+            return rev;
+        }
         order.push_back(key);
         map.insert(key, (rev, file));
-        while map.len() > MAX_PREVIEW_FILES {
+        let mut total_in_mem: usize = map
+            .values()
+            .map(|(_, src)| in_mem_size(src))
+            .fold(0usize, usize::saturating_add);
+        while map.len() > MAX_PREVIEW_FILES || total_in_mem > MAX_PREVIEW_IN_MEMORY_BYTES {
             if let Some(oldest) = order.pop_front() {
-                map.remove(&oldest);
+                if let Some((_, evicted)) = map.remove(&oldest) {
+                    total_in_mem = total_in_mem.saturating_sub(in_mem_size(&evicted));
+                }
             } else {
                 break;
             }
@@ -910,6 +960,9 @@ impl UploadRegistry {
     pub(super) fn clear_peer(&self, peer: &AccountId) {
         self.abort_peer(peer);
         self.upload_files.borrow_mut().retain(|_, (p, _)| p != peer);
+        self.persisted_voice_sources
+            .borrow_mut()
+            .retain(|_, p| p != peer);
         self.preview_files
             .borrow_mut()
             .retain(|(p, _, _, _), _| p != peer);
@@ -939,6 +992,7 @@ impl UploadRegistry {
         }
         self.active.borrow_mut().clear();
         self.upload_files.borrow_mut().clear();
+        self.persisted_voice_sources.borrow_mut().clear();
         self.preview_files.borrow_mut().clear();
         self.preview_files_lru.borrow_mut().clear();
         self.in_flight_deletes.borrow_mut().clear();

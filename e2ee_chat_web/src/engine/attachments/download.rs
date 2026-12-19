@@ -528,23 +528,62 @@ impl<V: VaultStore> Engine<V> {
                 if matches_incoming {
                     let entry = entry_guard.as_mut().unwrap();
                     if entry.downloaded_notified {
-                        self.media
-                            .clear_pending_download_receipt(&peer, index, clock, conv_gen);
-                        self.media
-                            .mark_download_receipt_notified(peer, index, clock, conv_gen);
+                        if inner
+                            .contact(&peer)
+                            .is_some_and(|c| c.clear_durable_pending_download_receipt(index, clock))
+                        {
+                            let _ = inner.save(&[]).await;
+                        }
+                        if self.is_live(vgen) {
+                            self.media
+                                .clear_pending_download_receipt(&peer, index, clock, conv_gen);
+                            self.media
+                                .mark_download_receipt_notified(peer, index, clock, conv_gen);
+                        }
                         Ok(false)
                     } else {
                         let prev_events = inner
                             .contact(&peer)
                             .and_then(|contact| contact.state.events.clone());
+                        let prev_pending_receipts = inner
+                            .contact(&peer)
+                            .map(|contact| contact.state.pending_download_receipts.clone());
                         match inner
                             .contact(&peer)
                             .map(|contact| contact.tell_downloaded(clock))
                         {
                             Some(crate::engine::contact::QueueDownloadReceiptOutcome::Full) => {
-                                // Round 8e M6: Never silently evict an older durable receipt or
-                                // prematurely mark `downloaded_notified = true` when the bounded
-                                // wire batch is full; keep retryable until the batch drains.
+                                // Round 8e M6 + DR #9: Never silently evict an older durable
+                                // receipt or prematurely mark `downloaded_notified = true` when
+                                // the bounded wire batch is full; persist the overflow intent
+                                // durably on `ContactState` so it survives reloads/teardown.
+                                let added_durable = inner.contact(&peer).is_some_and(|c| {
+                                    c.record_durable_pending_download_receipt(
+                                        index,
+                                        clock,
+                                        expected_id,
+                                        expected_key_hash,
+                                    )
+                                });
+                                if added_durable && let Err(e) = inner.save(&[]).await {
+                                    if let (Some(contact), Some(prev)) =
+                                        (inner.contact(&peer), prev_pending_receipts)
+                                    {
+                                        contact.state.pending_download_receipts = prev;
+                                    }
+                                    if self.is_live(vgen) {
+                                        self.media.record_pending_download_receipt(
+                                            peer,
+                                            index,
+                                            clock,
+                                            conv_gen,
+                                            true,
+                                            expected_id,
+                                            expected_key_hash,
+                                        );
+                                    }
+                                    return Err(describe(&e));
+                                }
                                 if self.is_live(vgen) {
                                     self.media.record_pending_download_receipt(
                                         peer,
@@ -562,17 +601,26 @@ impl<V: VaultStore> Engine<V> {
                                 crate::engine::contact::QueueDownloadReceiptOutcome::Queued
                                 | crate::engine::contact::QueueDownloadReceiptOutcome::AlreadyQueued,
                             ) => {
-                                entry.downloaded_notified = true;
-                                // P2-22: Avoid intermediate `records()` clone — pass the single
-                                // owned record directly to `inner.save` and zeroize it immediately.
-                                let mut to_save = [(peer, index, entry_guard.take().unwrap())];
-                                let save_res = inner.save(&to_save).await;
-                                for (_, _, saved_entry) in &mut to_save {
-                                    saved_entry.zeroize_secrets();
+                                if let Some(contact) = inner.contact(&peer) {
+                                    contact.clear_durable_pending_download_receipt(index, clock);
                                 }
+                                entry.downloaded_notified = true;
+                                // P2-22 + Round 8e DR #11: Pass the single owned record wrapped in
+                                // RAII `ZeroizingHistoryRecords` so even future cancellation
+                                // during `inner.save(...).await` deterministically wipes secrets.
+                                let to_save = crate::vault::ZeroizingHistoryRecords(vec![(
+                                    peer,
+                                    index,
+                                    entry_guard.take().unwrap(),
+                                )]);
+                                let save_res = inner.save(&to_save).await;
+                                drop(to_save);
                                 if let Err(e) = save_res {
                                     if let Some(contact) = inner.contact(&peer) {
                                         contact.state.events = prev_events;
+                                        if let Some(prev) = prev_pending_receipts {
+                                            contact.state.pending_download_receipts = prev;
+                                        }
                                     }
                                     // P2-6: Never repopulate cleared runtime registries after teardown.
                                     if self.is_live(vgen) {
@@ -655,19 +703,34 @@ impl<V: VaultStore> Engine<V> {
     ) -> Result<bool, String> {
         let retry_pending = self
             .media
-            .has_pending_download_receipt_with_fallback(&peer, index, clock, conv_gen);
+            .has_pending_download_receipt_with_fallback(&peer, index, clock, conv_gen)
+            || inner.contact(&peer).is_some_and(|c| {
+                c.state
+                    .pending_download_receipts
+                    .iter()
+                    .any(|r| r.history_index == index && r.clock == clock)
+            });
         if from_server || retry_pending {
             let prev_events = inner
                 .contact(&peer)
                 .and_then(|contact| contact.state.events.clone());
+            let prev_pending_receipts = inner
+                .contact(&peer)
+                .map(|contact| contact.state.pending_download_receipts.clone());
             match inner
                 .contact(&peer)
                 .map(|contact| contact.tell_downloaded(clock))
             {
                 Some(crate::engine::contact::QueueDownloadReceiptOutcome::Queued) => {
+                    if let Some(contact) = inner.contact(&peer) {
+                        contact.clear_durable_pending_download_receipt(index, clock);
+                    }
                     if let Err(e) = inner.save_state().await {
                         if let Some(contact) = inner.contact(&peer) {
                             contact.state.events = prev_events;
+                            if let Some(prev) = prev_pending_receipts {
+                                contact.state.pending_download_receipts = prev;
+                            }
                         }
                         if self.is_live(vgen) {
                             self.media.record_pending_download_receipt(
@@ -692,13 +755,48 @@ impl<V: VaultStore> Engine<V> {
                     Ok(true)
                 }
                 Some(crate::engine::contact::QueueDownloadReceiptOutcome::AlreadyQueued) => {
-                    self.media
-                        .clear_pending_download_receipt(&peer, index, clock, conv_gen);
-                    self.media
-                        .mark_download_receipt_notified(peer, index, clock, conv_gen);
+                    if inner
+                        .contact(&peer)
+                        .is_some_and(|c| c.clear_durable_pending_download_receipt(index, clock))
+                    {
+                        let _ = inner.save_state().await;
+                    }
+                    if self.is_live(vgen) {
+                        self.media
+                            .clear_pending_download_receipt(&peer, index, clock, conv_gen);
+                        self.media
+                            .mark_download_receipt_notified(peer, index, clock, conv_gen);
+                    }
                     Ok(false)
                 }
                 Some(crate::engine::contact::QueueDownloadReceiptOutcome::Full) => {
+                    let added_durable = inner.contact(&peer).is_some_and(|c| {
+                        c.record_durable_pending_download_receipt(
+                            index,
+                            clock,
+                            expected_id,
+                            expected_key_hash,
+                        )
+                    });
+                    if added_durable && let Err(e) = inner.save_state().await {
+                        if let (Some(contact), Some(prev)) =
+                            (inner.contact(&peer), prev_pending_receipts)
+                        {
+                            contact.state.pending_download_receipts = prev;
+                        }
+                        if self.is_live(vgen) {
+                            self.media.record_pending_download_receipt(
+                                peer,
+                                index,
+                                clock,
+                                conv_gen,
+                                true,
+                                expected_id,
+                                expected_key_hash,
+                            );
+                        }
+                        return Err(describe(&e));
+                    }
                     if self.is_live(vgen) {
                         self.media.record_pending_download_receipt(
                             peer,

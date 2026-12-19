@@ -831,7 +831,6 @@ impl<V: VaultStore> Engine<V> {
         let signed_seq = request.cert_seq;
         let signs_in_here = same_server(server, &origin());
         let mut auth_epoch = self.startup.origin_auth_epoch();
-        let mut sign_out_gen = self.startup.sign_out_gen();
         let mut retried_after_auth = false;
         let result = loop {
             let res = Fetch::client_without_refused_hook(server)
@@ -850,7 +849,6 @@ impl<V: VaultStore> Engine<V> {
             {
                 retried_after_auth = true;
                 auth_epoch = self.startup.origin_auth_epoch();
-                sign_out_gen = self.startup.sign_out_gen();
                 continue;
             }
             break res;
@@ -858,14 +856,9 @@ impl<V: VaultStore> Engine<V> {
         if let Err(ref e) = result
             && e.kind() != ErrorKind::CertExpired
         {
-            if signs_in_here && e.is_server_refusal() && e.kind() != ErrorKind::SignInRequired {
-                let mut guard = self.lock_inner().await;
-                if self.is_live(vgen)
-                    && let Some(inner) = guard.as_mut()
-                {
-                    self.on_origin_auth_proven_locked(vgen, sign_out_gen, inner);
-                }
-            }
+            // Round 8e DR #6: `GetOwnStateV3` is excluded from worker `requires_sign_in()`, so
+            // server refusals on `GetOwnStateV3` MUST NOT call `on_origin_auth_proven_locked` or
+            // clear unrelated browser sign-in waits.
             self.handle_owner_recovery_rpc_error(vgen, server, auth_epoch, background, e)
                 .await;
             return Err(describe(e));
@@ -879,9 +872,9 @@ impl<V: VaultStore> Engine<V> {
             let mut near_expiry_wake = false;
             match result {
                 Ok(view) => {
-                    if signs_in_here {
-                        self.on_origin_auth_proven_locked(vgen, sign_out_gen, inner);
-                    }
+                    // Round 8e DR #6: `GetOwnStateV3` does not pass through the worker's sign-in
+                    // gate, so a 200 response MUST NOT advance `origin_auth_epoch` or clear
+                    // browser sign-in waits.
                     // M4: Discard obsolete snapshots when the pending operation changed or newer
                     // publication/cert state landed while `GetOwnStateV3` was in flight so stale
                     // server counts/timestamps can never overwrite newer engine bookkeeping.

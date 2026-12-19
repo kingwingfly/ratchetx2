@@ -416,6 +416,10 @@ enum AcceptOneOutcome {
     Accepted { peer: AccountId, grant: bool },
     /// Already committed earlier (`SHA-512` `carried_digest` dedup); safe to ACK/drop.
     Duplicate,
+    /// Delivery snapshot became stale while awaiting verification (conversation deleted/replaced
+    /// or deferred item already retired); caller MUST treat as a no-op without mutating queues
+    /// (`Round 8e DR #7`).
+    Stale,
     /// Permanently invalid or policy-rejected (OPK was NEVER consumed); safe to ACK/drop.
     PermanentDrop,
     /// Transient failure (e.g. relay unreachable during `GetManifestV3` or `ClockSkew`):
@@ -1026,7 +1030,7 @@ impl<V: VaultStore> Engine<V> {
                                     &inner.deferred_initials,
                                     prov.initial_digest(),
                                 ) {
-                                    return Ok(AcceptOneOutcome::Duplicate);
+                                    return Ok(AcceptOneOutcome::Stale);
                                 }
                                 if let Some(expected_gen) = expected_conv_gen
                                     && inner
@@ -1035,7 +1039,7 @@ impl<V: VaultStore> Engine<V> {
                                         .find(|c| c.peer == sender_id)
                                         .is_none_or(|c| c.state.conversation_gen != expected_gen)
                                 {
-                                    return Ok(AcceptOneOutcome::Duplicate);
+                                    return Ok(AcceptOneOutcome::Stale);
                                 }
                             }
                             InitialDeliverySource::Carried {
@@ -1056,7 +1060,7 @@ impl<V: VaultStore> Engine<V> {
                                     .find(|c| c.peer == sender_id)
                                     .is_none_or(|c| c.state.conversation_gen != expected_conv_gen)
                                 {
-                                    return Ok(AcceptOneOutcome::Duplicate);
+                                    return Ok(AcceptOneOutcome::Stale);
                                 }
                             }
                         }
@@ -1111,9 +1115,9 @@ impl<V: VaultStore> Engine<V> {
                 InitialDeliverySource::DeferredInbox { expected_conv_gen } => {
                     // Revalidate deferred queue membership and original conversation generation
                     // after network verification so deleting a conversation mid-verification can
-                    // never be resurrected by a stale snapshot (`Round 8e M3`).
+                    // never be resurrected by a stale snapshot (`Round 8e M3`, `DR #7`).
                     if !deferred_initials_contains_digest(&inner.deferred_initials, &digest) {
-                        return Ok(AcceptOneOutcome::Duplicate);
+                        return Ok(AcceptOneOutcome::Stale);
                     }
                     if let Some(expected_gen) = expected_conv_gen
                         && inner
@@ -1122,14 +1126,14 @@ impl<V: VaultStore> Engine<V> {
                             .find(|c| c.peer == sender_id)
                             .is_none_or(|c| c.state.conversation_gen != expected_gen)
                     {
-                        return Ok(AcceptOneOutcome::Duplicate);
+                        return Ok(AcceptOneOutcome::Stale);
                     }
                 }
                 InitialDeliverySource::Carried {
                     expected_conv_gen, ..
                 } => {
                     if !queued.is_some_and(|(conv_gen, _)| conv_gen == expected_conv_gen) {
-                        return Ok(AcceptOneOutcome::Duplicate);
+                        return Ok(AcceptOneOutcome::Stale);
                     }
                 }
             }
@@ -1244,8 +1248,7 @@ impl<V: VaultStore> Engine<V> {
         }
         state.contacts = contacts;
         let mut deferred = candidate.deferred_record();
-        prune_carried_timestamps_for_contacts(&mut deferred.carried_timestamps, &state.contacts);
-        let mut entries = vec![first];
+        let mut entries = crate::vault::ZeroizingHistoryRecords(vec![first]);
         let mut outbox = &[][..];
         if let Some(outcome) = &requeue {
             entries.extend(records(&peer, &outcome.history));
@@ -1254,42 +1257,71 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        // Round 8e M2: If this new contact replaces a skipped/quarantined contact, atomically
-        // retire its previous storage generation via `vault.forget` BEFORE writing the fresh
-        // contact at history index 0 so storage generations remain strictly isolated.
-        if new_contact && live.quarantined_contact_gen(&peer).is_some() {
-            live.retire_quarantined_peer(&peer)
-                .await
-                .map_err(|e| describe(&e))?;
+        // Round 8e M2 + DR #1, #4, #5, #8: When a new incoming contact replaces one or more
+        // skipped/quarantined records for `peer`, stage peerless relay deletes for the quarantined
+        // generation(s), filter `deferred` consistently, bump `conversation_gen` past the maximum
+        // quarantined generation, and commit forget + replacement in ONE atomic Vault v4 tx!
+        let max_quarantined_gen = if new_contact {
+            live.max_quarantined_contact_gen(&peer)
+        } else {
+            None
+        };
+        if let Some(max_q_gen) = max_quarantined_gen {
+            let mut staged_deletes = state.pending_attachment_deletes.clone();
+            self.stage_peerless_deletes_for_quarantined_peer(live, &peer, &mut staged_deletes)
+                .await?;
             if !self.is_live(vgen) {
                 return Err("locked".into());
             }
+            state.pending_attachment_deletes = staged_deletes.clone();
+            candidate.state.pending_attachment_deletes = staged_deletes;
+            let min_fresh_gen = max_q_gen
+                .checked_add(1)
+                .ok_or_else(|| "conversation generation overflow".to_string())?;
+            let state_next_gen = state.next_conversation_gen;
             if let Some(prospective) = state
                 .contacts
                 .iter_mut()
                 .find(|c| c.peer.as_slice() == peer.as_bytes())
-                && prospective.conversation_gen < live.state.next_conversation_gen
+                && prospective.conversation_gen < min_fresh_gen
             {
-                let fresh_gen = live.allocate_conversation_gen();
-                if fresh_gen == u64::MAX {
-                    return Err("conversation generation overflow".into());
-                }
+                let fresh_gen = live
+                    .state
+                    .next_conversation_gen
+                    .max(state_next_gen)
+                    .max(min_fresh_gen);
+                let next_after = fresh_gen
+                    .checked_add(1)
+                    .ok_or_else(|| "conversation generation overflow".to_string())?;
                 prospective.conversation_gen = fresh_gen;
                 if let Some(planned) = candidate.contacts.last_mut() {
                     planned.state.conversation_gen = fresh_gen;
                 }
-                candidate.state.next_conversation_gen = candidate
-                    .state
-                    .next_conversation_gen
-                    .max(live.state.next_conversation_gen);
-                state.next_conversation_gen = state
-                    .next_conversation_gen
-                    .max(live.state.next_conversation_gen);
+                candidate.state.next_conversation_gen =
+                    candidate.state.next_conversation_gen.max(next_after);
+                state.next_conversation_gen = state.next_conversation_gen.max(next_after);
             }
-        }
-        live.save_snapshot(state, &deferred, &entries, outbox)
+            deferred
+                .envelopes
+                .retain(|env| env.peer.as_slice() != peer.as_bytes());
+            prune_carried_timestamps_for_contacts(
+                &mut deferred.carried_timestamps,
+                &state.contacts,
+            );
+            live.save_snapshot_replacing_quarantined_peer(
+                state, &deferred, &peer, max_q_gen, &entries, outbox,
+            )
             .await
             .map_err(|e| describe(&e))?;
+        } else {
+            prune_carried_timestamps_for_contacts(
+                &mut deferred.carried_timestamps,
+                &state.contacts,
+            );
+            live.save_snapshot(state, &deferred, &entries, outbox)
+                .await
+                .map_err(|e| describe(&e))?;
+        }
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
@@ -1304,6 +1336,7 @@ impl<V: VaultStore> Engine<V> {
         live.opk_fallback_probe_pending = candidate.opk_fallback_probe_pending;
         live.deferred_initials = deferred.entries;
         live.carried_deferred_timestamps = deferred.carried_timestamps;
+        live.deferred_envelopes = deferred.envelopes;
         let contact = candidate.contacts.pop().expect("planned contact");
         let carried_cleared = contact.deferred_carried == 0;
         if let Some(existing) = live.contact(&peer) {
@@ -1353,25 +1386,34 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Persist ACKs and retirement of already processed or permanently rejected deliveries.
+    /// For carried initials (`carried_peer = Some((peer, expected_conv_gen))`), revalidates the
+    /// exact conversation generation under `self.inner` so a stale verification can never mutate
+    /// a replacement conversation (`Round 8e DR #7`).
     async fn retire_initials(
         &self,
         vgen: u64,
         ids: &[u64],
         wire: Option<&Incoming>,
-        carried_peer: Option<&AccountId>,
+        carried_peer: Option<(&AccountId, u64)>,
     ) -> Result<(), String> {
         let mut guard = self.lock_inner().await;
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
         let live = guard.as_mut().ok_or("locked")?;
+        let contact_index = carried_peer.and_then(|(p, expected_gen)| {
+            live.contacts
+                .iter()
+                .position(|c| &c.peer == p && c.state.conversation_gen == expected_gen)
+        });
+        if carried_peer.is_some() && contact_index.is_none() && ids.is_empty() {
+            return Ok(());
+        }
         let mut state = live.app_state();
         for &id in ids {
             stage_inbox_ack(&mut state.pending_inbox_acks, id);
         }
         let mut deferred = live.deferred_record();
-        let contact_index =
-            carried_peer.and_then(|p| live.contacts.iter().position(|c| &c.peer == p));
         if let Some(wire) = wire {
             let digest = wire
                 .checked_body()
@@ -1689,6 +1731,7 @@ impl<V: VaultStore> Engine<V> {
                     AcceptOneOutcome::Duplicate | AcceptOneOutcome::PermanentDrop => {
                         ids_to_ack.push(wire.id)
                     }
+                    AcceptOneOutcome::Stale => {}
                     AcceptOneOutcome::TransientKeep => any_transient_unacked = true,
                     AcceptOneOutcome::Aborted => return Ok((false, BTreeSet::new(), false)),
                 }
@@ -1852,7 +1895,7 @@ impl<V: VaultStore> Engine<V> {
                 AcceptOneOutcome::Duplicate | AcceptOneOutcome::PermanentDrop => {
                     self.retire_initials(vgen, &[], Some(wire), None).await?;
                 }
-                AcceptOneOutcome::TransientKeep => (),
+                AcceptOneOutcome::Stale | AcceptOneOutcome::TransientKeep => (),
                 AcceptOneOutcome::Aborted => break,
             }
         }
@@ -1904,9 +1947,10 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
                 AcceptOneOutcome::Duplicate | AcceptOneOutcome::PermanentDrop => {
-                    self.retire_initials(vgen, &[], Some(&wire), Some(peer))
+                    self.retire_initials(vgen, &[], Some(&wire), Some((peer, expected_conv_gen)))
                         .await?;
                 }
+                AcceptOneOutcome::Stale => return Ok(result),
                 AcceptOneOutcome::TransientKeep => {
                     deferred.insert(digest);
                 }
@@ -1918,6 +1962,7 @@ impl<V: VaultStore> Engine<V> {
             .await
             .as_mut()
             .and_then(|i| i.contact(peer))
+            .filter(|c| c.state.conversation_gen == expected_conv_gen)
         {
             contact.deferred_carried = contact
                 .state
@@ -3237,16 +3282,15 @@ impl<V: VaultStore> Engine<V> {
                 })
                 .map_err(|e| StartChatError::Other(describe(&e)))?;
 
-            let saved_farewells = inner.state.farewells.clone();
+            let mut next_farewells = Vec::with_capacity(inner.state.farewells.len());
             let mut retained_farewells = Vec::new();
-            inner.state.farewells.retain(|farewell| {
+            for farewell in &inner.state.farewells {
                 if farewell.recipient() == Some(peer) {
                     retained_farewells.push(farewell.clone());
-                    false
                 } else {
-                    true
+                    next_farewells.push(farewell.clone());
                 }
-            });
+            }
 
             let sent_at = now();
             let entry = HistoryEntry {
@@ -3263,20 +3307,26 @@ impl<V: VaultStore> Engine<V> {
                 ..HistoryEntry::default()
             };
             let last_message = Some(super::contact::preview_for_entry(&entry));
-            // Round 8e M2: Before creating a fresh contact for a peer that still has a
-            // skipped/quarantined record, explicitly retire the previous generation via
-            // `vault.forget` so the fresh contact never reuses/collides with the old storage index.
-            if inner.quarantined_contact_gen(&peer).is_some() {
-                inner
-                    .retire_quarantined_peer(&peer)
-                    .await
-                    .map_err(|e| StartChatError::Other(describe(&e)))?;
-                if !self.is_live(vgen) {
-                    return Err(StartChatError::Cancelled);
-                }
-            }
-            let conversation_gen = inner.allocate_conversation_gen();
-            inner.contacts.push(Contact {
+            // Round 8e M2 + DR #1, #4, #5, #8: If `peer` has one or more quarantined (skipped)
+            // records, stage peerless relay deletes, build the prospective replacement state and
+            // filtered deferred sidecar, and commit forget + replacement in ONE atomic Vault v4
+            // transaction before mutating any in-memory state!
+            let max_quarantined_gen = inner.max_quarantined_contact_gen(&peer);
+            let next_session_seq = initial_session_seq
+                .saturating_add(1)
+                .min(session::protocol::MAX_SAFE_INTEGER);
+            let conversation_gen = if let Some(max_q_gen) = max_quarantined_gen {
+                let min_fresh_gen = max_q_gen.checked_add(1).ok_or_else(|| {
+                    StartChatError::Other("conversation generation overflow".into())
+                })?;
+                inner.state.next_conversation_gen.max(min_fresh_gen).max(1)
+            } else {
+                inner.state.next_conversation_gen.max(1)
+            };
+            let next_conv_gen_after = conversation_gen
+                .checked_add(1)
+                .ok_or_else(|| StartChatError::Other("conversation generation overflow".into()))?;
+            let new_contact_entry = Contact {
                 peer,
                 root_pk,
                 session,
@@ -3300,28 +3350,83 @@ impl<V: VaultStore> Engine<V> {
                     awaiting_peer_acceptance: true,
                     ..ContactState::default()
                 },
-            });
-            let prev_next_session_seq = inner.state.next_session_seq;
-            let saved_preserved = inner.preserved_invalid_contacts.clone();
-            inner
-                .preserved_invalid_contacts
-                .retain(|raw| raw.peer.as_slice() != peer.as_bytes());
-            inner.state.next_session_seq = initial_session_seq
-                .saturating_add(1)
-                .min(session::protocol::MAX_SAFE_INTEGER);
-            let record = (peer, 0, entry);
-            if let Err(e) = inner.save(std::slice::from_ref(&record)).await {
-                inner.contacts.pop();
-                inner.preserved_invalid_contacts = saved_preserved;
-                inner.state.farewells = saved_farewells;
-                inner.state.next_session_seq = prev_next_session_seq;
+            };
+            let record = crate::vault::ZeroizingHistoryRecords(vec![(peer, 0, entry)]);
+            if let Some(max_q_gen) = max_quarantined_gen {
+                let mut staged_deletes = inner.state.pending_attachment_deletes.clone();
+                self.stage_peerless_deletes_for_quarantined_peer(inner, &peer, &mut staged_deletes)
+                    .await
+                    .map_err(StartChatError::Other)?;
                 if !self.is_live(vgen) {
                     return Err(StartChatError::Cancelled);
                 }
-                return Err(StartChatError::Other(describe(&e)));
-            }
-            if !self.is_live(vgen) {
-                return Err(StartChatError::Cancelled);
+                let mut state = inner.app_state();
+                state
+                    .contacts
+                    .retain(|c| c.peer.as_slice() != peer.as_bytes());
+                state
+                    .contacts
+                    .extend(super::contact::stored_contacts(std::slice::from_ref(
+                        &new_contact_entry,
+                    )));
+                state.farewells = next_farewells.clone();
+                state.pending_attachment_deletes = staged_deletes.clone();
+                state.next_session_seq = next_session_seq;
+                state.next_conversation_gen = state.next_conversation_gen.max(next_conv_gen_after);
+                let deferred = inner.deferred_record_without_peer(&peer);
+                if let Err(e) = inner
+                    .save_snapshot_replacing_quarantined_peer(
+                        state,
+                        &deferred,
+                        &peer,
+                        max_q_gen,
+                        &record,
+                        &[],
+                    )
+                    .await
+                {
+                    if !self.is_live(vgen) {
+                        return Err(StartChatError::Cancelled);
+                    }
+                    return Err(StartChatError::Other(describe(&e)));
+                }
+                if !self.is_live(vgen) {
+                    return Err(StartChatError::Cancelled);
+                }
+                inner.contacts.push(new_contact_entry);
+                inner
+                    .preserved_invalid_contacts
+                    .retain(|raw| raw.peer.as_slice() != peer.as_bytes());
+                inner.state.farewells = next_farewells;
+                inner.state.pending_attachment_deletes = staged_deletes;
+                inner.state.next_session_seq = next_session_seq;
+                inner.state.next_conversation_gen =
+                    inner.state.next_conversation_gen.max(next_conv_gen_after);
+                inner.deferred_initials = deferred.entries;
+                inner.carried_deferred_timestamps = deferred.carried_timestamps;
+                inner.deferred_envelopes = deferred.envelopes;
+            } else {
+                let saved_farewells = inner.state.farewells.clone();
+                let prev_next_session_seq = inner.state.next_session_seq;
+                let prev_next_conv_gen = inner.state.next_conversation_gen;
+                inner.state.farewells = next_farewells;
+                inner.state.next_session_seq = next_session_seq;
+                inner.state.next_conversation_gen =
+                    inner.state.next_conversation_gen.max(next_conv_gen_after);
+                inner.contacts.push(new_contact_entry);
+                if let Err(e) = inner.save(&record).await {
+                    inner.contacts.pop();
+                    inner.state.farewells = saved_farewells;
+                    inner.state.next_session_seq = prev_next_session_seq;
+                    inner.state.next_conversation_gen = prev_next_conv_gen;
+                    if !self.is_live(vgen) {
+                        return Err(StartChatError::Cancelled);
+                    }
+                    return Err(StartChatError::Other(describe(&e)));
+                }
+                if !self.is_live(vgen) {
+                    return Err(StartChatError::Cancelled);
+                }
             }
             (
                 created_session_id,

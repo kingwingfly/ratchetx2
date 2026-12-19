@@ -553,6 +553,52 @@ impl Contact {
         QueueDownloadReceiptOutcome::Queued
     }
 
+    /// Persist a verified overflow download receipt intent on `ContactState` so it survives
+    /// reloads and teardowns while `events.downloaded` is full (`Round 8e DR #9`).
+    pub(super) fn record_durable_pending_download_receipt(
+        &mut self,
+        history_index: u64,
+        clock: u64,
+        expected_id: Option<[u8; 16]>,
+        expected_key_hash: Option<[u8; 32]>,
+    ) -> bool {
+        const MAX_DURABLE_PENDING_DOWNLOAD_RECEIPTS: usize = 2_048;
+        if self
+            .state
+            .pending_download_receipts
+            .iter()
+            .any(|r| r.history_index == history_index && r.clock == clock)
+        {
+            return false;
+        }
+        if self.state.pending_download_receipts.len() >= MAX_DURABLE_PENDING_DOWNLOAD_RECEIPTS {
+            return false;
+        }
+        self.state
+            .pending_download_receipts
+            .push(crate::vault::PendingDownloadReceipt {
+                history_index,
+                clock,
+                attachment_id: expected_id.map_or_else(Vec::new, |id| id.to_vec()),
+                key_hash: expected_key_hash.map_or_else(Vec::new, |h| h.to_vec()),
+            });
+        true
+    }
+
+    /// Remove a durable overflow download receipt intent once queued into `events.downloaded` or
+    /// proven no longer needed (`Round 8e DR #9`).
+    pub(super) fn clear_durable_pending_download_receipt(
+        &mut self,
+        history_index: u64,
+        clock: u64,
+    ) -> bool {
+        let before = self.state.pending_download_receipts.len();
+        self.state
+            .pending_download_receipts
+            .retain(|r| !(r.history_index == history_index && r.clock == clock));
+        self.state.pending_download_receipts.len() != before
+    }
+
     /// Record that an already-displayed incoming history entry `index` has been acknowledged.
     pub(super) fn mark_index_acked(&mut self, index: u64) {
         insert_acked_range(&mut self.state.acked_ranges, index, index.saturating_add(1));

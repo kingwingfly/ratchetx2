@@ -2,13 +2,11 @@ use super::*;
 use crate::engine::attachments::machine::{
     AttemptEffect, AttemptEvent, AttemptState, OutboxLink, transition_attempt,
 };
-use crate::engine::attachments::{
-    ChunkSource, VerifiedResume, expected_chunk_len, expires_elapsed, read_chunk,
-};
+use crate::engine::attachments::{ChunkSource, VerifiedResume, expected_chunk_len, read_chunk};
 use crate::engine::runtime::ActiveAttemptGuard;
 use crate::engine::{
-    Engine, NOT_SIGNED_IN_HERE, RETRY_MAX, RETRY_MIN, STALLED, VaultStore, WAITS_SIGN_IN, origin,
-    same_server,
+    Engine, NOT_SIGNED_IN_HERE, RETRY_MAX, RETRY_MIN, STALLED, TrustedExpiry, VaultStore,
+    WAITS_SIGN_IN, origin, same_server, trusted_expiry_for_server,
 };
 use crate::state::{UploadPauseReason, UploadState};
 use crate::transport::{Fetch, MAX_RETRY_AFTER_MS};
@@ -99,7 +97,8 @@ impl<V: VaultStore> Engine<V> {
             if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
                 return Ok(());
             }
-            if expires_elapsed(pending.expires, clock.now()) {
+            if trusted_expiry_for_server(&server, &clock, pending.expires) == TrustedExpiry::Expired
+            {
                 self.settle_expired_uploading_attempt(vgen, peer, conv_gen, attempt_id, &pending)
                     .await;
                 return Ok(());
@@ -174,7 +173,8 @@ impl<V: VaultStore> Engine<V> {
             if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
                 return Ok(());
             }
-            if expires_elapsed(pending.expires, clock.now()) {
+            if trusted_expiry_for_server(&server, &clock, pending.expires) == TrustedExpiry::Expired
+            {
                 drop(plaintext);
                 self.settle_expired_uploading_attempt(vgen, peer, conv_gen, attempt_id, &pending)
                     .await;
@@ -207,7 +207,7 @@ impl<V: VaultStore> Engine<V> {
                     let Some(inner) = guard.as_ref() else {
                         return Err("locked".into());
                     };
-                    if expires_elapsed(pending.expires, inner.client.clock().now()) {
+                    if inner.trusted_expiry(pending.expires) == TrustedExpiry::Expired {
                         drop(guard);
                         drop(plaintext);
                         self.settle_expired_uploading_attempt(
@@ -305,8 +305,11 @@ impl<V: VaultStore> Engine<V> {
                 if active_guard.is_cancelled() {
                     return Ok(());
                 }
-                // P2-2: Never issue a PUT or retry after the relay allocation expired.
-                if expires_elapsed(pending.expires, clock.now()) {
+                // P2-2 + Round 8e DR #2: Never issue a PUT or retry after trustworthy server time
+                // confirms the relay allocation expired; preserve when server time is unknown.
+                if trusted_expiry_for_server(&server, &clock, pending.expires)
+                    == TrustedExpiry::Expired
+                {
                     self.settle_expired_uploading_attempt(
                         vgen, peer, conv_gen, attempt_id, &pending,
                     )
@@ -589,7 +592,8 @@ impl<V: VaultStore> Engine<V> {
             if active_guard.is_aborted() || self.uploads.is_cancelling(&attempt_id) {
                 return Ok(());
             }
-            if expires_elapsed(pending.expires, clock.now()) {
+            if trusted_expiry_for_server(&server, &clock, pending.expires) == TrustedExpiry::Expired
+            {
                 self.settle_expired_uploading_attempt(vgen, peer, conv_gen, attempt_id, &pending)
                     .await;
                 return Ok(());
@@ -626,7 +630,7 @@ impl<V: VaultStore> Engine<V> {
                 let Some(inner) = guard.as_ref() else {
                     return Err("locked".into());
                 };
-                if expires_elapsed(pending.expires, inner.client.clock().now()) {
+                if inner.trusted_expiry(pending.expires) == TrustedExpiry::Expired {
                     PostPutOutcome::Expired
                 } else {
                     let still_exists = inner

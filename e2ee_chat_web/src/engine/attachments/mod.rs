@@ -439,11 +439,6 @@ pub(super) fn expired(pointer: &AttachmentPointer, now: u64) -> bool {
     pointer.expires != 0 && pointer.expires <= now
 }
 
-/// Whether a server expiry timestamp (`0` = no expiry) has elapsed by `now`.
-pub(super) fn expires_elapsed(expires: u64, now: u64) -> bool {
-    expires != 0 && expires <= now
-}
-
 /// Construct a [`session::attachment::Upload`] from `pending` bound to verified chunk digests.
 pub(super) fn upload_of_with_digests(
     pending: &PendingUpload,

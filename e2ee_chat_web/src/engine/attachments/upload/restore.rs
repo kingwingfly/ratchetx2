@@ -116,10 +116,10 @@ impl<V: VaultStore> Engine<V> {
                     LoadedUpload::MissingOrCorrupt => None,
                 };
 
-                // Round 8e M1: Preserve upload checkpoints belonging to a quarantined (skipped)
-                // contact without activating, transmitting, or orphan-deleting them.
+                // Round 8e M1 + DR #8: Preserve upload checkpoints matching ANY quarantined
+                // (skipped) contact generation for `peer` without activating or orphan-deleting them.
                 if live_contact_gen.is_none()
-                    && inner.quarantined_contact_gen(&peer) == Some(cp.conversation_gen)
+                    && inner.quarantined_contact_matches(&peer, cp.conversation_gen)
                 {
                     continue;
                 }
@@ -756,25 +756,17 @@ impl<V: VaultStore> Engine<V> {
                     }
                     self.uploads.clear_quarantined(&attempt_id);
                     if !self.uploads.is_active(&attempt_id) {
-                        // Round 8e H2: Automatically restore persisted encrypted browser voice
-                        // recordings from Vault v4 so reloading while offline/waiting never asks
-                        // the user to pick a non-existent disk file.
+                        // Round 8e H2 + DR #10: Record lightweight metadata-only availability for
+                        // persisted encrypted browser voice recordings (IndexedDB `get_key`, zero
+                        // decryption or heap retention under `Engine::inner`) so offline reloads
+                        // never prompt `PickFile` and decrypt lazily only after permit acquisition.
                         if pending.voice_note && !self.uploads.has_upload_file(&attempt_id) {
-                            match inner
-                                .vault
-                                .upload_source(&peer, &attempt_id, pending.conversation_gen)
-                                .await
-                            {
+                            match inner.vault.has_upload_source(&peer, &attempt_id).await {
                                 _ if !self.is_live(vgen) => return,
-                                Ok(Some(bytes)) if bytes.len() as u64 == pending.size => {
-                                    let restored = crate::engine::attachments::ChunkSource::from_zeroizing_bytes(
-                                        pending.name.clone(),
-                                        pending.mime.clone(),
-                                        bytes,
-                                    );
-                                    self.uploads.insert_upload_file(attempt_id, peer, restored);
+                                Ok(true) => {
+                                    self.uploads.mark_persisted_voice_source(attempt_id, peer);
                                 }
-                                Ok(_) | Err(crate::vault::Error::Corrupt(_)) => {}
+                                Ok(false) | Err(crate::vault::Error::Corrupt(_)) => {}
                                 Err(_) => {
                                     had_transient_err = true;
                                 }
@@ -1104,26 +1096,16 @@ impl<V: VaultStore> Engine<V> {
                     continue;
                 }
 
-                // Intact resumable upload: automatically restore persisted voice source if needed
-                // (`Round 8e H2`), then show paused card (unless already actively running).
+                // Intact resumable upload: record lightweight voice-source availability (`get_key`)
+                // without eager decryption (`Round 8e H2`, `DR #10`), then show paused card.
                 if !self.uploads.is_active(&attempt_id) {
                     if pending.voice_note && !self.uploads.has_upload_file(&attempt_id) {
-                        match inner
-                            .vault
-                            .upload_source(&peer, &attempt_id, pending.conversation_gen)
-                            .await
-                        {
+                        match inner.vault.has_upload_source(&peer, &attempt_id).await {
                             _ if !self.is_live(vgen) => return,
-                            Ok(Some(bytes)) if bytes.len() as u64 == pending.size => {
-                                let restored =
-                                    crate::engine::attachments::ChunkSource::from_zeroizing_bytes(
-                                        pending.name.clone(),
-                                        pending.mime.clone(),
-                                        bytes,
-                                    );
-                                self.uploads.insert_upload_file(attempt_id, peer, restored);
+                            Ok(true) => {
+                                self.uploads.mark_persisted_voice_source(attempt_id, peer);
                             }
-                            Ok(_) | Err(crate::vault::Error::Corrupt(_)) => {}
+                            Ok(false) | Err(crate::vault::Error::Corrupt(_)) => {}
                             Err(_) => {
                                 had_transient_err = true;
                             }

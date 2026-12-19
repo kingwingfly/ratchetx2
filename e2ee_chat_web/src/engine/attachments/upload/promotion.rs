@@ -1,13 +1,13 @@
 use super::*;
 use crate::content::{AttachmentPointer, Content, Kind};
+use crate::engine::attachments::VerifiedResume;
 use crate::engine::attachments::machine::{
     AttemptEvent, AttemptState, OutboxLink, transition_attempt,
 };
-use crate::engine::attachments::{VerifiedResume, expires_elapsed};
 use crate::engine::runtime::ActiveAttemptGuard;
 use crate::engine::{
-    Engine, Inner, NOT_SIGNED_IN_HERE, VaultStore, WAITS_SIGN_IN, attachment_key_hash, origin,
-    records, same_server,
+    Engine, Inner, NOT_SIGNED_IN_HERE, TrustedExpiry, VaultStore, WAITS_SIGN_IN,
+    attachment_key_hash, origin, records, same_server,
 };
 use crate::state::{Delivery, UploadPauseReason, UploadState};
 use crate::transport::Fetch;
@@ -417,20 +417,43 @@ impl<V: VaultStore> Engine<V> {
                 }
                 return Err(err);
             }
-            let Some(file) = self.uploads.get_upload_file(&attempt_id) else {
-                self.show_upload_view_with_reason(
-                    peer,
-                    &pending,
-                    UploadState::Paused(RESUME_PICK_FILE.into()),
-                    Some(UploadPauseReason::PickFile),
-                );
-                return Err(RESUME_PICK_FILE.into());
-            };
+            let file_opt = self.uploads.get_upload_file(&attempt_id);
+            if file_opt.is_none() {
+                let has_persisted = pending.voice_note
+                    && (self.uploads.has_persisted_voice_source(&attempt_id)
+                        || match inner.vault.has_upload_source(&peer, &attempt_id).await {
+                            _ if !self.is_live(vgen) => return Err("locked".into()),
+                            Ok(true) => {
+                                self.uploads.mark_persisted_voice_source(attempt_id, peer);
+                                true
+                            }
+                            Ok(false) | Err(crate::vault::Error::Corrupt(_)) => false,
+                            Err(e) => {
+                                let msg = describe(&e);
+                                self.show_upload_view_with_reason(
+                                    peer,
+                                    &pending,
+                                    UploadState::Paused(msg.clone()),
+                                    Some(UploadPauseReason::Error),
+                                );
+                                return Err(msg);
+                            }
+                        });
+                if !has_persisted {
+                    self.show_upload_view_with_reason(
+                        peer,
+                        &pending,
+                        UploadState::Paused(RESUME_PICK_FILE.into()),
+                        Some(UploadPauseReason::PickFile),
+                    );
+                    return Err(RESUME_PICK_FILE.into());
+                }
+            }
             (
                 inner.server.clone(),
                 pending.conversation_gen,
                 pending,
-                file,
+                file_opt,
             )
         };
 
@@ -456,8 +479,10 @@ impl<V: VaultStore> Engine<V> {
             return Ok(());
         }
         let safe_name = sanitize_filename(&pending.name);
-        if file.size() != pending.size || file.name() != pending.name {
-            self.uploads.remove_upload_file_if_same(&attempt_id, &file);
+        if let Some(ref file) = file
+            && (file.size() != pending.size || file.name() != pending.name)
+        {
+            self.uploads.remove_upload_file_if_same(&attempt_id, file);
             let msg = format!("that is not {safe_name}, or it changed");
             self.show_upload_view_with_reason(
                 peer,
@@ -497,9 +522,10 @@ impl<V: VaultStore> Engine<V> {
             return Err(WAITS_SIGN_IN.into());
         }
 
-        // Phase 2: Now that we hold `_transfer_permit`, take any live staged allocation and
-        // reserve a cleanup slot under `Engine::inner` (`#11`, `R7-9`, `R7-10`).
-        let (staged_upload, alloc_slot) = {
+        // Phase 2: Now that we hold `_transfer_permit`, lazily decrypt any persisted encrypted
+        // voice source (bounded by transfer concurrency, `Round 8e DR #10`), take any live staged
+        // allocation, and reserve a cleanup slot under `Engine::inner` (`#11`, `R7-9`, `R7-10`).
+        let (file, restored_from_vault, staged_upload, alloc_slot) = {
             let mut guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Err("locked".into());
@@ -519,11 +545,52 @@ impl<V: VaultStore> Engine<V> {
                 self.reconcile_early_promotion_exit(vgen, inner, &peer, &attempt_id);
                 return Ok(());
             }
-            let server_now = inner.client.clock().now();
+            let (resolved_file, restored_from_vault) = match file {
+                Some(f) => (f, false),
+                None => {
+                    match inner
+                        .vault
+                        .upload_source(&peer, &attempt_id, conv_gen)
+                        .await
+                    {
+                        _ if !self.is_live(vgen) => return Err("locked".into()),
+                        Ok(Some(bytes)) if bytes.len() as u64 == pending.size => (
+                            crate::engine::attachments::ChunkSource::from_zeroizing_bytes(
+                                pending.name.clone(),
+                                pending.mime.clone(),
+                                bytes,
+                            ),
+                            true,
+                        ),
+                        Ok(_) | Err(crate::vault::Error::Corrupt(_)) => {
+                            self.uploads.clear_persisted_voice_source(&attempt_id);
+                            self.show_upload_view_with_reason(
+                                peer,
+                                &pending,
+                                UploadState::Paused(RESUME_PICK_FILE.into()),
+                                Some(UploadPauseReason::PickFile),
+                            );
+                            return Err(RESUME_PICK_FILE.into());
+                        }
+                        Err(e) => {
+                            let msg = describe(&e);
+                            self.show_upload_view_with_reason(
+                                peer,
+                                &pending,
+                                UploadState::Paused(msg.clone()),
+                                Some(UploadPauseReason::Error),
+                            );
+                            return Err(msg);
+                        }
+                    }
+                }
+            };
             let staged_upload = self
                 .uploads
                 .take_staged_allocation(&attempt_id)
-                .filter(|u| !expires_elapsed(u.expires().unwrap_or_default(), server_now));
+                .filter(|u| {
+                    inner.trusted_expiry(u.expires().unwrap_or_default()) != TrustedExpiry::Expired
+                });
             let alloc_slot = match self
                 .prepare_upload_allocation(inner, staged_upload.is_some())
                 .await
@@ -588,7 +655,12 @@ impl<V: VaultStore> Engine<V> {
                     return Err(msg);
                 }
             };
-            (staged_upload, alloc_slot)
+            (
+                resolved_file,
+                restored_from_vault,
+                staged_upload,
+                alloc_slot,
+            )
         };
 
         self.show_upload_view(peer, &pending, UploadState::Running);
@@ -843,10 +915,9 @@ impl<V: VaultStore> Engine<V> {
                                 Err(CommitNewUploadErr::ContactGone)
                             } else if self.uploads.is_cancelling(&attempt_id) {
                                 Err(CommitNewUploadErr::Cancelling)
-                            } else if expires_elapsed(
-                                upload.expires().unwrap_or_default(),
-                                inner.client.clock().now(),
-                            ) {
+                            } else if inner.trusted_expiry(upload.expires().unwrap_or_default())
+                                == TrustedExpiry::Expired
+                            {
                                 Err(CommitNewUploadErr::Expired(
                                     "the server returned an already-expired upload".into(),
                                 ))
@@ -1100,11 +1171,12 @@ impl<V: VaultStore> Engine<V> {
                                                 )))
                                             }
                                             (Ok(mut entry_guard_opt), Ok(false)) => {
-                                                // P2-2: Recheck relay expiry right before commit!
-                                                if expires_elapsed(
+                                                // P2-2 + Round 8e DR #2: Recheck relay expiry
+                                                // strictly via trustworthy server time before commit.
+                                                if inner.trusted_expiry(
                                                     upload.expires().unwrap_or_default(),
-                                                    inner.client.clock().now(),
-                                                ) {
+                                                ) == TrustedExpiry::Expired
+                                                {
                                                     Err(CommitNewUploadErr::Expired(
                                                         "the server returned an already-expired upload"
                                                             .into(),
@@ -1204,17 +1276,20 @@ impl<V: VaultStore> Engine<V> {
                                                                     .set_relay_id(*upload.id());
                                                                 self.uploads
                                                                     .clear_quarantined(&attempt_id);
-                                                                self.uploads.insert_preview_file(
-                                                                    (
-                                                                        peer,
-                                                                        conv_gen,
-                                                                        *upload.id(),
-                                                                        attachment_key_hash(
-                                                                            upload.key(),
-                                                                        ),
-                                                                    ),
-                                                                    file.clone(),
-                                                                );
+                                                                if !restored_from_vault {
+                                                                    self.uploads
+                                                                        .insert_preview_file(
+                                                                            (
+                                                                                peer,
+                                                                                conv_gen,
+                                                                                *upload.id(),
+                                                                                attachment_key_hash(
+                                                                                    upload.key(),
+                                                                                ),
+                                                                            ),
+                                                                            file.clone(),
+                                                                        );
+                                                                }
                                                                 self.uploads
                                                                     .reset_start_waiting_backoff();
                                                                 self.reconcile_waiting_sign_in_latch(
