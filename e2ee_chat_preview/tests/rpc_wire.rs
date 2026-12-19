@@ -9,10 +9,11 @@ use e2ee_chat_preview::{
         LANGUAGE_NAME_MAX, MARKDOWN_HTML_MAX, MARKDOWN_SOURCE_MAX, MATCHES_MAX, MAX_PAGES,
         MAX_PDF_BYTES, MAX_PDF_PIXELS, MAX_PDF_SIDE, MarkdownCall, Method, PATTERN_MAX_BYTES,
         PagePixels, PdfCloseCall, PdfOpenCall, PdfOpened, PdfRenderCall, RenderedPage, Request,
-        RequestFrame, Response, RpcCall, SLIDES_HTML_MAX, SLIDES_MAX, SearchFindCall, SearchFound,
-        SlidesCall, WorkerEvent, decode_audio_tags, decode_code_highlight, decode_diagram_svg,
-        decode_markdown, decode_pdf_close, decode_pdf_open, decode_pdf_render, decode_search_find,
-        decode_slides, encode_reply_frame, encode_request_frame,
+        RequestFrame, Response, RpcCall, SEARCH_TEXT_MAX_BYTES, SLIDES_HTML_MAX, SLIDES_MAX,
+        SearchFindCall, SearchFound, SlidesCall, WorkerEvent, decode_audio_tags,
+        decode_code_highlight, decode_diagram_svg, decode_markdown, decode_pdf_close,
+        decode_pdf_open, decode_pdf_render, decode_search_find, decode_slides, encode_reply_frame,
+        encode_request_frame,
     },
 };
 use js_sys::{
@@ -670,6 +671,17 @@ fn reply_decoders_reject_malformed_and_oversized_frames() {
     bad_find_frame.push(&JsValue::FALSE);
     let parsed_find = RequestFrame::decode(bad_find_frame.into()).unwrap();
     assert!(parsed_find.request().is_err());
+
+    let huge_text = "a".repeat(SEARCH_TEXT_MAX_BYTES + 1);
+    let bad_find_text_frame = Array::new();
+    bad_find_text_frame.push(&JsValue::from_f64(3.0));
+    bad_find_text_frame.push(&JsValue::from_str("find"));
+    bad_find_text_frame.push(&JsValue::from_str(&huge_text));
+    bad_find_text_frame.push(&JsValue::from_str("a"));
+    bad_find_text_frame.push(&JsValue::FALSE);
+    bad_find_text_frame.push(&JsValue::FALSE);
+    let parsed_find_text = RequestFrame::decode(bad_find_text_frame.into()).unwrap();
+    assert!(parsed_find_text.request().is_err());
 }
 
 #[cfg(feature = "worker")]

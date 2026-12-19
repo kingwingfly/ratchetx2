@@ -297,7 +297,13 @@ pub(super) fn Viewer() -> impl IntoView {
                 view! { <MarkdownView source=source.clone() slides_full /> }.into_any()
             }
             Kind::Code { text, language } => {
-                view! { <CodeView text=text.clone() language=*language /> }.into_any()
+                let original = (*language == Some("json"))
+                    .then(|| std::str::from_utf8(&entry.attachment.data).ok())
+                    .flatten()
+                    .filter(|raw| *raw != text.as_str())
+                    .map(ToOwned::to_owned);
+                view! { <CodeView text=text.clone() language=*language original=original /> }
+                    .into_any()
             }
             Kind::Table(table) => table_view(table),
             Kind::Archive(listing) => archive_view(listing),

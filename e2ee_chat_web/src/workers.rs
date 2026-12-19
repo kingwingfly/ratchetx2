@@ -15,9 +15,9 @@ use e2ee_chat_preview::{
     audio::Tags,
     language::Language,
     rpc::{
-        AudioTagsCall, CodeHighlightCall, DiagramSvgCall, MarkdownCall, PdfCloseCall, PdfOpenCall,
-        PdfRenderCall, RpcCall, SearchFindCall, SlidesCall, WirePayload, WorkerEvent,
-        encode_request_frame,
+        AudioTagsCall, CodeHighlightCall, DiagramSvgCall, MarkdownCall, PATTERN_MAX_BYTES,
+        PdfCloseCall, PdfOpenCall, PdfRenderCall, RpcCall, SEARCH_TEXT_MAX_BYTES, SearchFindCall,
+        SlidesCall, WirePayload, WorkerEvent, encode_request_frame,
     },
 };
 use futures_channel::oneshot;
@@ -31,6 +31,11 @@ use crate::util::{CancelSignal, EventListener, Timeout, js_error};
 
 /// How long an active head-of-line call or worker start may take, in milliseconds.
 const TIMEOUT: i32 = 60_000;
+/// Execution watchdog for interactive search calls, in milliseconds.
+const SEARCH_CALL_TIMEOUT_MS: i32 = 5_000;
+/// Execution watchdog for browser-side Mermaid diagram layout calls, matching the native 10 s
+/// deadline in `e2ee_chat_preview::diagram`.
+const DIAGRAM_CALL_TIMEOUT_MS: i32 = 10_000;
 /// Call ID reserved for the worker's initial `READY` handshake.
 const READY_ID: u32 = 0;
 
@@ -73,6 +78,18 @@ fn timeout_ms() -> i32 {
         return ms;
     }
     TIMEOUT
+}
+
+fn call_timeout_ms(kind: Worker) -> i32 {
+    #[cfg(all(test, target_arch = "wasm32"))]
+    if let Some(ms) = TEST_TIMEOUT_MS.with(Cell::get) {
+        return ms;
+    }
+    match kind {
+        Worker::Search => SEARCH_CALL_TIMEOUT_MS,
+        Worker::Diagram => DIAGRAM_CALL_TIMEOUT_MS,
+        _ => TIMEOUT,
+    }
 }
 
 fn is_online() -> bool {
@@ -162,8 +179,16 @@ struct TimeoutGuard {
 
 impl TimeoutGuard {
     fn arm(kind: Worker, calls: &Rc<Calls>, id: u32, reason: &'static str) -> Self {
+        Self::arm_with(kind, calls, id, timeout_ms(), reason)
+    }
+
+    fn arm_call(kind: Worker, calls: &Rc<Calls>, id: u32, reason: &'static str) -> Self {
+        Self::arm_with(kind, calls, id, call_timeout_ms(kind), reason)
+    }
+
+    fn arm_with(kind: Worker, calls: &Rc<Calls>, id: u32, ms: i32, reason: &'static str) -> Self {
         let calls = Rc::downgrade(calls);
-        let timeout = Timeout::new(timeout_ms(), move || {
+        let timeout = Timeout::new(ms, move || {
             if let Some(calls) = calls.upgrade()
                 && calls.pending.borrow().contains_key(&id)
             {
@@ -627,7 +652,7 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
         let _pending_guard = pending_guard;
         // Stuck, if it takes that long: whatever it is doing, it would not finish.
         let _call_timeout =
-            TimeoutGuard::arm(kind, &running_sup.calls, id, "the preview took too long");
+            TimeoutGuard::arm_call(kind, &running_sup.calls, id, "the preview took too long");
         let outcome = JsFuture::from(answer).await.map_err(failure);
         drop(_call_timeout);
         drop(_pending_guard);
@@ -794,6 +819,12 @@ pub async fn find(
     case: bool,
     regex: bool,
 ) -> Result<(Vec<(u32, u32)>, bool), String> {
+    if pattern.len() > PATTERN_MAX_BYTES {
+        return Err("the search pattern is too long".to_string());
+    }
+    if text.len() > SEARCH_TEXT_MAX_BYTES {
+        return Err("the text is too large to search".to_string());
+    }
     let (found, _) = call_typed(
         None,
         SearchFindCall {
@@ -818,6 +849,12 @@ pub async fn find_latest(
     cancel: &CancelSignal,
     is_current: impl Fn() -> bool,
 ) -> Result<Option<(Vec<(u32, u32)>, bool)>, String> {
+    if pattern.len() > PATTERN_MAX_BYTES {
+        return Err("the search pattern is too long".to_string());
+    }
+    if text.len() > SEARCH_TEXT_MAX_BYTES {
+        return Err("the text is too large to search".to_string());
+    }
     let my_seq = next_search_seq();
     let check = || LATEST_SEARCH_SEQ.get() == my_seq && is_current();
     match call_typed_with_cleanup(

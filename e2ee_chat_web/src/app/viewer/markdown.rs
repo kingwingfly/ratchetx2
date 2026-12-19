@@ -22,16 +22,18 @@ use super::slides::Slides;
 pub(in crate::app) const MAX_ENHANCE_BLOCKS: usize = 64;
 
 #[component]
-pub(super) fn CodeView(text: String, language: Option<&'static str>) -> impl IntoView {
-    let Some(lang) = language
-        .filter(|_| text.len() <= HIGHLIGHT_MAX)
-        .and_then(language::of_block)
-    else {
-        return view! { <pre class="code"><code data-lang=language>{text}</code></pre> }.into_any();
-    };
-    let highlighted = RwSignal::new(None::<String>);
+pub(super) fn CodeView(
+    text: String,
+    language: Option<&'static str>,
+    #[prop(optional_no_strip)] original: Option<String>,
+) -> impl IntoView {
+    let has_original = original.is_some();
+    let show_original = RwSignal::new(false);
+    let formatted_plain = StoredValue::new(text);
+    let original_plain = StoredValue::new(original);
+    let highlighted_formatted = RwSignal::new(None::<String>);
+    let highlighted_original = RwSignal::new(None::<String>);
     let error = RwSignal::new(None::<String>);
-    let plain = StoredValue::new(text.clone());
     let here = StoredValue::new(());
     let cancel = StoredValue::new_local(CancelSignal::default());
     on_cleanup(move || {
@@ -39,29 +41,105 @@ pub(super) fn CodeView(text: String, language: Option<&'static str>) -> impl Int
             sig.cancel();
         }
     });
-    let req_cancel = cancel.get_value();
-    spawn_local(async move {
-        let result = match workers::highlight_cancellable(lang, &text, &req_cancel).await {
-            Ok(Some(html)) => match validate_highlight_html(&html) {
-                Ok(()) => Ok(Some(html)),
-                Err(e) => Err(e),
-            },
-            Ok(None) => Ok(None),
-            Err(e) => Err(e),
+
+    let highlight_lang = language.and_then(language::of_block);
+    let launch_highlight = move |for_original: bool| {
+        let Some(lang) = highlight_lang else {
+            return;
         };
-        if here.try_get_value().is_some() && !req_cancel.is_cancelled() {
-            match result {
-                Ok(Some(html)) => highlighted.set(Some(html)),
-                Ok(None) => {}
-                Err(e) => error.set(Some(e)),
-            }
+        let target_signal = if for_original {
+            highlighted_original
+        } else {
+            highlighted_formatted
+        };
+        if target_signal.with_untracked(Option::is_some) {
+            return;
         }
-    });
+        let source = if for_original {
+            original_plain.with_value(|opt| opt.clone())
+        } else {
+            Some(formatted_plain.get_value())
+        };
+        let Some(source) = source.filter(|s| s.len() <= HIGHLIGHT_MAX) else {
+            return;
+        };
+        let req_cancel = cancel.get_value();
+        spawn_local(async move {
+            let result = match workers::highlight_cancellable(lang, &source, &req_cancel).await {
+                Ok(Some(html)) => match validate_highlight_html(&html) {
+                    Ok(()) => Ok(Some(html)),
+                    Err(e) => Err(e),
+                },
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            };
+            if here.try_get_value().is_some() && !req_cancel.is_cancelled() {
+                match result {
+                    Ok(Some(html)) => target_signal.set(Some(html)),
+                    Ok(None) => {}
+                    Err(e) => error.set(Some(e)),
+                }
+            }
+        });
+    };
+
+    launch_highlight(false);
+
     view! {
+        <Show when=move || has_original>
+            <div class="preview-bar code-view-bar">
+                <span class="code-view-label">
+                    {move || if show_original.get() { "Original JSON" } else { "Formatted JSON" }}
+                </span>
+                <div class="code-view-toggle" role="group" aria-label="JSON view">
+                    <button
+                        type="button"
+                        class="code-view-btn"
+                        aria-pressed=move || (!show_original.get()).to_string()
+                        on:click=move |_| {
+                            show_original.set(false);
+                            launch_highlight(false);
+                        }
+                    >
+                        "Formatted"
+                    </button>
+                    <button
+                        type="button"
+                        class="code-view-btn"
+                        aria-pressed=move || show_original.get().to_string()
+                        on:click=move |_| {
+                            show_original.set(true);
+                            launch_highlight(true);
+                        }
+                    >
+                        "Original"
+                    </button>
+                </div>
+            </div>
+        </Show>
         <pre class="code" data-error=move || error.get()>
-            {move || match highlighted.get() {
-                Some(html) => view! { <code data-lang=language inner_html=html></code> }.into_any(),
-                None => view! { <code data-lang=language>{plain.get_value()}</code> }.into_any(),
+            {move || {
+                let is_orig = show_original.get();
+                let html = if is_orig {
+                    highlighted_original.get()
+                } else {
+                    highlighted_formatted.get()
+                };
+                match html {
+                    Some(html) => {
+                        view! { <code data-lang=language inner_html=html></code> }.into_any()
+                    }
+                    None => {
+                        let raw = if is_orig {
+                            original_plain
+                                .with_value(|opt| opt.clone())
+                                .unwrap_or_else(|| formatted_plain.get_value())
+                        } else {
+                            formatted_plain.get_value()
+                        };
+                        view! { <code data-lang=language>{raw}</code> }.into_any()
+                    }
+                }
             }}
         </pre>
     }

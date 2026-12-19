@@ -1513,3 +1513,28 @@ fn reserved_prefix_heading_links_and_footnote_collision_precedence() {
     assert!(!html.contains(r#"id="hd-fn-mynote""#), "{html}");
     assert_eq!(sanitize_html(&html), html);
 }
+
+#[test]
+fn duplicate_heading_slugs_scale_linearly_and_preserve_collision_sequence() {
+    // Collision sequence `Foo`, `Foo`, `Foo-1`, `Foo` yields distinct IDs `foo`, `foo-1`,
+    // `foo-1-1`, `foo-2`.
+    let mut alloc = super::HeadingSlugAllocator::default();
+    assert_eq!(alloc.allocate("foo"), "foo");
+    assert_eq!(alloc.allocate("foo"), "foo-1");
+    assert_eq!(alloc.allocate("foo-1"), "foo-1-1");
+    assert_eq!(alloc.allocate("foo"), "foo-2");
+
+    // 10,000 duplicate headings MUST allocate in linear time (not ~50M quadratic probes).
+    let mut doc = String::from("[jump](#dup-9999)\n\n");
+    for _ in 0..10_000 {
+        doc.push_str("# Dup\n");
+    }
+    let started = std::time::Instant::now();
+    let targets = super::collect_internal_targets(&doc);
+    assert!(
+        started.elapsed().as_secs() < 2,
+        "collect_internal_targets took too long: {:?}",
+        started.elapsed()
+    );
+    assert!(targets.headings.contains("dup-9999"));
+}

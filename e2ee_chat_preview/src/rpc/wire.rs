@@ -7,7 +7,8 @@ use super::{
     DIAGRAM_SOURCE_MAX, DIAGRAM_SVG_MAX, HIGHLIGHT_HTML_MAX, HIGHLIGHT_MAX, LANGUAGE_NAME_MAX,
     MARKDOWN_HTML_MAX, MARKDOWN_SOURCE_MAX, MATCHES_MAX, MAX_PAGES, MAX_PDF_BYTES, MAX_PDF_PIXELS,
     MAX_PDF_SIDE, Method, PATTERN_MAX_BYTES, PdfOpened, RenderedPage, Request, Response,
-    SLIDES_HTML_MAX, SLIDES_MAX, SearchFound, Tags, pack_pairs, unpack_pairs, whole_u16, whole_u32,
+    SEARCH_TEXT_MAX_BYTES, SLIDES_HTML_MAX, SLIDES_MAX, SearchFound, Tags, pack_pairs,
+    unpack_pairs, whole_u16, whole_u32,
 };
 use crate::READY;
 use crate::audio::{COVER_MAX, MAX_AUDIO_BYTES, is_image_mime};
@@ -204,7 +205,11 @@ impl RequestFrame {
                 let case = boolean(case)?;
                 let regex = boolean(regex)?;
                 Request::Find {
-                    text: string(text)?,
+                    text: string_capped(
+                        text,
+                        SEARCH_TEXT_MAX_BYTES,
+                        "the text is too large to search",
+                    )?,
                     pattern,
                     case,
                     regex,

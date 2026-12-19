@@ -33,6 +33,9 @@ pub const PDF_NO_SUCH_DOCUMENT_ERROR: &str = "no such document";
 pub const MATCHES_MAX: usize = 10_000;
 /// Maximum byte length of a raw search pattern (4 KiB).
 pub const PATTERN_MAX_BYTES: usize = 4 * 1024;
+/// Maximum byte length of searchable document text accepted by the search worker and RPC decoder
+/// (8 MiB, safely covering the largest rendered preview representation while bounding memory).
+pub const SEARCH_TEXT_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum byte length of a language identifier passed to the syntax highlighter.
 pub const LANGUAGE_NAME_MAX: usize = 64;
 /// Maximum source code size accepted by the syntax highlighter (1,000,000 bytes).

@@ -137,6 +137,22 @@ fn kinds_come_from_contents_first() {
             language: Some("json")
         }
     );
+    // Token-aware JSON formatting preserves duplicate object keys, key order, empty containers,
+    // escape sequences, and exact numeric spelling verbatim.
+    assert_eq!(
+        kind_of(
+            "dup.json",
+            br#"{"z":1.00,"a":1e5,"a":-0.0,"big":9007199254740993,"empty":{},"arr":[]}"#
+        ),
+        Kind::Code {
+            text: "{\n  \"z\": 1.00,\n  \"a\": 1e5,\n  \"a\": -0.0,\n  \"big\": 9007199254740993,\n  \"empty\": {},\n  \"arr\": []\n}".into(),
+            language: Some("json")
+        }
+    );
+    // Oversized non-UTF-8 data is rejected before UTF-8 scanning without panicking.
+    let mut oversized_invalid = vec![0xFF; TEXT_MAX + 1];
+    oversized_invalid[0] = b'x';
+    assert_eq!(kind_of("big.bin", &oversized_invalid), Kind::None);
 }
 
 #[test]

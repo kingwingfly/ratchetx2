@@ -1885,6 +1885,16 @@ MANIFEST_JSON="${MANIFEST_JSON}}"
 [ "$LOADER_COUNT" -ge 1 ] || fail "no *_loader.js workers found in $ASSETS"
 [ "$CORE_WORKER_COUNT" -eq 2 ] || fail "expected 2 core workers (vault_kdf, slh_signer), found $CORE_WORKER_COUNT"
 
+# Independently verify all required core and preview worker manifest keys are present so omitting
+# any preview worker from staging fails the build instead of matching an incomplete loader count.
+REQUIRED_WORKER_KEYS="vault_kdf slh_signer call-crypto pdf audio search diagram markdown code_web code_systems code_apps code_scripts"
+for req_key in $REQUIRED_WORKER_KEYS; do
+    case " $MANIFEST_KEYS " in
+        *" $req_key "*) ;;
+        *) fail "required worker '$req_key' missing from generated worker manifest (found:$MANIFEST_KEYS)" ;;
+    esac
+done
+
 # 3b. Content-hash PWA icons into `$ASSETS`, rewrite `manifest.webmanifest`, and remove `icons/`.
 ICON_192_URL=""
 ICON_512_URL=""

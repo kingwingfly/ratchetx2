@@ -311,19 +311,32 @@ fn table_align_class(alignment: Alignment) -> Option<&'static str> {
     }
 }
 
-/// Allocate a globally unique slug so headings like `Foo`, `Foo`, `Foo-1` yield distinct IDs
-/// (`foo`, `foo-1`, `foo-1-1`) with zero collisions.
-fn allocate_heading_slug(allocated: &mut HashSet<String>, base: &str) -> String {
-    if allocated.insert(base.to_string()) {
-        return base.to_string();
-    }
-    let mut suffix = 1usize;
-    loop {
-        let candidate = format!("{base}-{suffix}");
-        if allocated.insert(candidate.clone()) {
-            return candidate;
+/// O(1)-amortized globally unique heading slug allocator so duplicate headings (`Foo`, `Foo`,
+/// `Foo-1`, `Foo`) yield distinct IDs (`foo`, `foo-1`, `foo-1-1`, `foo-2`) without quadratic
+/// rescans on documents containing thousands of identical headings.
+#[derive(Default)]
+struct HeadingSlugAllocator {
+    used: HashSet<String>,
+    next_suffix: HashMap<String, usize>,
+}
+
+impl HeadingSlugAllocator {
+    fn allocate(&mut self, base: &str) -> String {
+        if self.used.insert(base.to_string()) {
+            return base.to_string();
         }
-        suffix += 1;
+        let next = self.next_suffix.entry(base.to_string()).or_insert(1);
+        loop {
+            let candidate = format!("{base}-{next}");
+            *next += 1;
+            if self.used.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+    }
+
+    fn into_used(self) -> HashSet<String> {
+        self.used
     }
 }
 
@@ -378,7 +391,7 @@ fn collect_internal_targets(source: &str) -> InternalTargets {
     if !source.contains('#') {
         return InternalTargets::default();
     }
-    let mut heading_slugs = HashSet::new();
+    let mut heading_slugs = HeadingSlugAllocator::default();
     let mut footnotes = HashMap::new();
     let mut fragment_links = HashSet::new();
     let mut in_heading = false;
@@ -397,7 +410,7 @@ fn collect_internal_targets(source: &str) -> InternalTargets {
                 in_heading = false;
                 let base = heading_slug(&heading_text);
                 if !base.is_empty() && is_safe_footnote_id(&base) {
-                    allocate_heading_slug(&mut heading_slugs, &base);
+                    heading_slugs.allocate(&base);
                 }
             }
             Event::Start(Tag::FootnoteDefinition(label)) => {
@@ -428,6 +441,7 @@ fn collect_internal_targets(source: &str) -> InternalTargets {
         }
     }
 
+    let heading_slugs = heading_slugs.into_used();
     let headings = heading_slugs
         .intersection(&fragment_links)
         .filter(|slug| !footnotes.contains_key(*slug))
@@ -458,7 +472,7 @@ struct MarkdownEvents<'a, 'b> {
     table_col: usize,
     active_cell_tag: Option<&'static str>,
     internal_targets: InternalTargets,
-    allocated_heading_slugs: HashSet<String>,
+    allocated_heading_slugs: HeadingSlugAllocator,
     events_budget: PreviewBudget,
     math_count: PreviewBudget,
     math_bytes: PreviewBudget,
@@ -480,7 +494,7 @@ impl<'a, 'b> MarkdownEvents<'a, 'b> {
             table_col: 0,
             active_cell_tag: None,
             internal_targets,
-            allocated_heading_slugs: HashSet::new(),
+            allocated_heading_slugs: HeadingSlugAllocator::default(),
             events_budget: PreviewBudget::new(MARKDOWN_EVENTS_MAX),
             math_count: PreviewBudget::new(MARKDOWN_MATH_MAX),
             math_bytes: PreviewBudget::new(MARKDOWN_MATH_BYTES_MAX),
@@ -521,8 +535,7 @@ impl<'a, 'b> MarkdownEvents<'a, 'b> {
                     let tag = heading_tag_name(level);
                     let base = heading_slug(&plain_text);
                     let id_attr = if !base.is_empty() && is_safe_footnote_id(&base) {
-                        let unique =
-                            allocate_heading_slug(&mut self.allocated_heading_slugs, &base);
+                        let unique = self.allocated_heading_slugs.allocate(&base);
                         self.internal_targets
                             .headings
                             .contains(&unique)

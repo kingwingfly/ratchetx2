@@ -1657,6 +1657,12 @@ progress.bar::-moz-progress-bar { background: var(--accent-fill); border-radius:
 
 /* Previews: code, Markdown, slides, PDFs, tables, archives, cards. */
 .preview-bar { position: sticky; top: 0; z-index: 1; display: flex; justify-content: flex-end; padding: 10px 16px; background: var(--modal-sticky-bg); border-bottom: 1px solid var(--line); }
+.code-view-bar { justify-content: space-between; align-items: center; gap: 12px; }
+.code-view-label { font-size: 12px; color: var(--muted); }
+.code-view-toggle { display: inline-flex; gap: 4px; padding: 2px; border: 1px solid var(--line); border-radius: 8px; background: var(--sunken); }
+.code-view-btn { padding: 4px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); font-size: 12px; font-weight: 500; cursor: pointer; }
+.code-view-btn:hover { color: var(--text); }
+.code-view-btn[aria-pressed="true"] { background: var(--surface); color: var(--text-bright); box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12); }
 .preview-note { margin: 0 0 12px; color: var(--muted); font-size: 12px; }
 pre.code { margin: 0; padding: 24px; font-family: var(--mono); font-size: 13px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
 .hl-comment { color: var(--hl-comment); font-style: italic; }

@@ -14,9 +14,7 @@ use crate::Worker;
 use crate::rpc::{Method, Request, Response, WorkerService};
 
 /// The most matches examined and returned: the first are the ones to go through.
-pub use crate::rpc::MATCHES_MAX;
-/// Maximum byte length of a raw search pattern (4 KiB).
-pub use crate::rpc::PATTERN_MAX_BYTES;
+pub use crate::rpc::{MATCHES_MAX, PATTERN_MAX_BYTES, SEARCH_TEXT_MAX_BYTES};
 /// The most memory a pattern's compiled form may take, in bytes (1 MiB).
 const PATTERN_SIZE_MAX: usize = 1 << 20;
 /// Maximum memory used by the lazy DFA cache (2 MiB).
@@ -105,6 +103,9 @@ pub fn find(text: &str, pattern: &str, case: bool, regex: bool) -> Result<Found,
     if pattern.len() > PATTERN_MAX_BYTES {
         return Err("the search pattern is too long".to_string());
     }
+    if text.len() > SEARCH_TEXT_MAX_BYTES {
+        return Err("the text is too large to search".to_string());
+    }
     u32::try_from(text.len()).map_err(|_| "the text is too large to search".to_string())?;
     if pattern.is_empty() {
         return Ok(Found {
@@ -130,6 +131,7 @@ pub fn find(text: &str, pattern: &str, case: bool, regex: bool) -> Result<Found,
     let mut more = false;
     // Where the last match ended, in bytes and in UTF-16 code units.
     let (mut bytes, mut units) = (0, 0u32);
+    let mut last_end = 0usize;
     let mut advance = |to: usize| {
         units += text[bytes..to].encode_utf16().count() as u32;
         bytes = to;
@@ -139,6 +141,10 @@ pub fn find(text: &str, pattern: &str, case: bool, regex: bool) -> Result<Found,
     let mut iter = regex.find_iter(text);
     let mut examined = 0usize;
     loop {
+        if examined >= MATCHES_MAX {
+            more = last_end < text.len();
+            break;
+        }
         if examined > 0 && deadline.expired() {
             more = true;
             break;
@@ -146,11 +152,8 @@ pub fn find(text: &str, pattern: &str, case: bool, regex: bool) -> Result<Found,
         let Some(found) = iter.next() else {
             break;
         };
-        if examined == MATCHES_MAX {
-            more = true;
-            break;
-        }
         examined += 1;
+        last_end = found.end();
         if found.is_empty() {
             continue;
         }
@@ -284,10 +287,22 @@ mod tests {
 
     #[test]
     fn matches_stop_at_the_most() {
+        let exact = "a".repeat(MATCHES_MAX);
+        let found_exact = find(&exact, "a", true, true).unwrap();
+        assert_eq!(found_exact.matches.len(), MATCHES_MAX);
+        assert!(!found_exact.more);
+
         let text = "a".repeat(MATCHES_MAX + 5);
         let found = find(&text, "a", true, true).unwrap();
         assert_eq!(found.matches.len(), MATCHES_MAX);
         assert!(found.more);
+    }
+
+    #[test]
+    fn rejects_oversized_search_text_before_scanning() {
+        let oversized = "a".repeat(SEARCH_TEXT_MAX_BYTES + 1);
+        assert!(find(&oversized, "a", true, false).is_err());
+        assert!(find(&oversized, "", true, false).is_err());
     }
 
     #[test]
