@@ -6,7 +6,7 @@ The E2EE chat's Pure-PQC v3 client session engine: NIST Category-5 (`SLH-DSA-SHA
 Persist [`ClientState`] after preparation and before sending any owner mutation. Its [`PendingMutation`] includes the original operation ID, predecessor, effect digest, and rotation policy. [`Client::resume_mutation`] refreshes the authorization for that effect. [`Client::reconcile_with_server`] queries the active-key owner snapshot for a lost receipt and checks claimable leaf positions against the private inventory. A stale or expired signer discovers the relay certificate through the public manifest. Recovery installs a new generation with an empty batch, then allocates the next batch from the returned receipt.
 
 
-Both take any client of the [`protocol`] traits, so the same flow runs over Connect, in-process, or a transport of your own. Each session derives directional 32-byte write tokens (`wt_a_to_b`, `wt_b_to_a`) from its `HKDF-SHA512` master secret; the recipient registers `SHA-512("mailbox.v3/write-token\0" || token)` under a rotation-invariant `peer_slot_id` ([`Client::peer_slot_id`]) derived from a private `peer_slot_key` so the relay remains blind to the sender while enforcing human-approved bulk delivery. Signed v3 RPCs (`PublishV3`, `RefillPrekeysV3`, `ListInitialMessagesV3`, `AckInitialMessagesV3`, `FetchSignedV3`, `AckMessagesV3`, `RegisterWriteTokenV3`, `RevokeWriteTokenV3`) are bound to the relay's canonical audience and signed with `ML-DSA-87` (`active_op_key`) using the [`ServerClock`] kept to the server's time ([`Client::with_clock`]). Notification subscriptions use a private per-account `notify_key` (`HMAC-SHA512`) refreshed on each cert rotation.
+Both take any client of the [`protocol`] traits, so the same flow runs over Connect, in-process, or a transport of your own. Each session derives directional 32-byte write tokens (`wt_a_to_b`, `wt_b_to_a`) from its `HKDF-SHA512` master secret; the recipient registers `SHA-512("mailbox.v3/write-token\0" || token)` under a rotation-invariant `peer_slot_id` ([`Client::peer_slot_id`]) derived from a private `peer_slot_key` so the relay remains blind to the sender while enforcing human-approved bulk delivery. Signed v3 RPCs (`PublishV3`, `RefillPrekeysV3`, `GetOwnStateV3`, `ListInitialMessagesV3`, `AckInitialMessagesV3`, `FetchSignedV3`, `AckMessagesV3`, `RegisterWriteTokenV3`, `RevokeWriteTokenV3`) are bound to the relay's canonical audience and signed with `ML-DSA-87` (`active_op_key`) using the [`ServerClock`] kept to the server's time ([`Client::with_clock`]). Notification subscriptions use a private per-account `notify_key` (`HMAC-SHA512`) refreshed on each cert rotation.
 
 Alice's `InitialBodyV3` carries her `ML-KEM-1024` ciphertexts, `TH_full`-authenticated `InitialInnerPayload` (encrypted as Turn-1 message #0), and `cert_seq_a` (no 50 KB inline cert). Bob processes both standalone inbox initials and mailbox-carried initials through a single unified provisional path (`begin_accept_initial_v3` -> `fetch_and_verify_sender_cert_v3` -> `commit_accept_initial_v3`), verifying all 6 §5.2 checks — including `SLH-DSA-SHA2-256f` cert validity, `revoked_before_seq`, `superseded_at` grace cutoff, anti-rollback/anti-equivocation pinning, and `ML-DSA-87` signature over `TH_full` — strictly BEFORE consuming any OPK, inserting an SPK-only replay entry, or advancing pins.
 
@@ -55,11 +55,23 @@ let server = ConnectClient::new(Http);
 let (mut alice, _alice_root) = Client::generate(server.clone())?;
 let (mut bob, _bob_root) = Client::generate(server.clone())?;
 
-// Both publish v3 prekeys (SPK + RFC 9162 OPK batch) and signed CapabilityManifestV3.
+// Both prepare v3 prekeys (SPK + RFC 9162 OPK batch) and signed CapabilityManifestV3,
+// durably persisting `ClientState` (with its `PendingMutation` journal) BEFORE transmitting,
+// then committing via `resume_mutation()` and persisting the committed state.
+// (The convenience method `publish_v3()` combines prepare + transmit + commit in memory for
+// ephemeral/test clients that do not need crash recovery across the RPC boundary.)
+let _prepared_alice_pub = alice.prepare_publish_v3(audience, 16)?;
+// Persist `alice.state()` durably before transmitting.
+alice.resume_mutation().await?;
+// Persist committed `alice.state()`.
+
+let _prepared_bob_pub = bob.prepare_publish_v3(audience, 16)?;
+// Persist `bob.state()` durably before transmitting.
+bob.resume_mutation().await?;
+// Persist committed `bob.state()`.
+
 // Alice prepares the initial session, persists her state + session, pre-registers Bob's reply
 // write token on her relay, and then transmits `SendInitialV3`.
-alice.publish_v3(audience, 16).await?;
-bob.publish_v3(audience, 16).await?;
 let prepared = alice
     .prepare_initiate_v3(audience, &bob.root_pk(), b"Hi Bob", server.clone())
     .await?;
@@ -101,17 +113,25 @@ let Some(mut bob_session) = bob_sessions.remove(&alice.account_id()) else {
     return Ok(());
 };
 
-// Alice pushes a sealed message; Bob fetches his unified mailbox, decrypts, commits, and ACKs.
+// Alice pushes a sealed message; Bob fetches his unified mailbox, decrypts, commits the
+// cursor/pending ACK, durably persists content + session + client state, and THEN ACKs.
 let question = alice_session.encrypt(b"How are you?")?;
 alice_session.push_v3(&question).await?;
 let page = bob.fetch_mailbox_v3(&server, audience, 100, 0).await?;
+let mut received = Vec::with_capacity(page.messages.len());
 for env in &page.messages {
     let decrypted = bob_session.decrypt_envelope(env.message.as_ref().unwrap())?;
-    println!("{}", String::from_utf8_lossy(&decrypted.content));
+    received.push(decrypted.content);
 }
 if let Some(last) = page.last_sequence() {
     bob.commit_mailbox_page(last, last)?;
+    // Persist `received`, `bob_session.state()`, and `bob.state()` (including
+    // `pending_mailbox_ack`) atomically BEFORE acknowledging deletion on the server!
     bob.ack_mailbox_v3(&server, audience).await?;
+    // Persist `bob.state()` with `pending_mailbox_ack` cleared.
+}
+for body in received {
+    println!("{}", String::from_utf8_lossy(&body));
 }
 let reply = bob_session.encrypt(b"Hi Alice")?;
 bob_session.push_v3(&reply).await?;
