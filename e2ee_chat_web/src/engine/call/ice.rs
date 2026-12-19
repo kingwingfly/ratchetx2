@@ -345,6 +345,18 @@ impl<V: VaultStore> Engine<V> {
         seq: u64,
         allow_supersede_offer: bool,
     ) {
+        self.attempt_ice_restart_with_prior_offer(vgen, seq, allow_supersede_offer, false, false)
+            .await;
+    }
+
+    async fn attempt_ice_restart_with_prior_offer(
+        &self,
+        vgen: u64,
+        seq: u64,
+        allow_supersede_offer: bool,
+        preserve_installed_offer: bool,
+        already_verified_needs_restart: bool,
+    ) {
         if !self.is_live(vgen) {
             return;
         }
@@ -376,7 +388,9 @@ impl<V: VaultStore> Engine<V> {
         // Guard against clobbering an in-flight SDP renegotiation (`signalingState !== 'stable'`)
         // or restarting after ICE has already moved to `checking`/`connected`, unless explicitly
         // superseding a timed-out unanswered ICE restart offer in `have-local-offer`.
-        if !bridge.needs_ice_restart_with_options(allow_supersede_offer) {
+        if !already_verified_needs_restart
+            && !bridge.needs_ice_restart_with_options(allow_supersede_offer)
+        {
             return;
         }
         let prepared = {
@@ -391,7 +405,10 @@ impl<V: VaultStore> Engine<V> {
             }
             let restart_gen = active.ice_restart_gen.wrapping_add(1).max(1);
             active.ice_restart_in_flight = true;
-            active.ice_restart_offer_sent = false;
+            // Round 8f P2-9: Keep `ice_restart_offer_sent` true across superseding preparation
+            // whenever the browser still holds a previous `have-local-offer`, so mid-preparation
+            // connectivity recovery preserves negotiation ownership and arms the answer watchdog.
+            active.ice_restart_offer_sent = preserve_installed_offer;
             active.ice_restart_gen = restart_gen;
             let neg_gen = active.coord.begin_negotiation();
             active.coord.ice_restart_neg_gen = Some(neg_gen);
@@ -673,8 +690,29 @@ impl<V: VaultStore> Engine<V> {
                 .as_ref()
                 .is_some_and(|b| b.needs_ice_restart_with_options(true));
         if !can_supersede {
-            if had_offer_sent && let Some(ref b) = bridge {
-                let _ = b.rollback_local_offer().await;
+            if had_offer_sent
+                && let Some(ref b) = bridge
+                && let Err(err) = b.rollback_local_offer().await
+            {
+                // Round 8f P2-9: Never clear ownership over an unrecovered `have-local-offer`;
+                // terminate with an actionable error instead of wedging signaling.
+                self.log_if_live(
+                    vgen,
+                    format!("ICE restart offer rollback failed ({err}); ending call"),
+                );
+                if self.is_live(vgen) && self.call.is_active_seq(seq) {
+                    self.fail_active_call(
+                        vgen,
+                        seq,
+                        CallEndReason::Failed,
+                        Some(
+                            "Call reconnection could not recover cleanly. Please call again."
+                                .to_string(),
+                        ),
+                    )
+                    .await;
+                }
+                return;
             }
             if !self.is_live(vgen) {
                 return;
@@ -713,7 +751,8 @@ impl<V: VaultStore> Engine<V> {
                 vgen,
                 "call ICE restart offer timed out; attempting follow-up ICE restart",
             );
-            self.attempt_ice_restart_inner(vgen, seq, true).await;
+            self.attempt_ice_restart_with_prior_offer(vgen, seq, true, had_offer_sent, true)
+                .await;
         }
     }
 

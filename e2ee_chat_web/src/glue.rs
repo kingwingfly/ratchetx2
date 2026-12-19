@@ -1184,12 +1184,12 @@ pub fn install_pwa_listeners(on_available: impl Fn(bool) + 'static) {
 }
 
 /// Trigger Chrome's saved PWA install prompt. Returns `Some(true)` if accepted, `Some(false)` if
-/// dismissed, or `None` if no deferred prompt is available, `prompt()` rejected, or `userChoice`
-/// timed out (`Round 8f M12`).
+/// dismissed, or `None` if no deferred prompt is available, `prompt()` rejected, or the complete
+/// install interaction (`prompt()` + optional `userChoice`) timed out (`Round 8f M12` / `P2-13`).
 pub async fn prompt_install() -> Option<bool> {
     #[cfg(target_arch = "wasm32")]
     {
-        const USER_CHOICE_TIMEOUT_MS: i32 = 120_000;
+        const INSTALL_INTERACTION_TIMEOUT_MS: i32 = 120_000;
         let parse_outcome = |val: &JsValue| -> Option<bool> {
             let outcome = Reflect::get(val, &JsValue::from_str("outcome"))
                 .ok()?
@@ -1207,27 +1207,30 @@ pub async fn prompt_install() -> Option<bool> {
             .dyn_into::<Function>()
             .ok()?;
         let prompt_res = prompt_fn.call0(&event).ok()?;
-        if let Ok(prompt_promise) = prompt_res.dyn_into::<Promise>() {
-            // Round 8f M12: Handle `prompt()` rejection immediately instead of falling through
-            // into an unresolved `userChoice` promise, and consume a direct outcome object when
-            // returned by Chromium.
-            let prompt_val = JsFuture::from(prompt_promise).await.ok()?;
-            if let Some(direct) = parse_outcome(&prompt_val) {
-                return Some(direct);
+        let install_fut = std::pin::pin!(async {
+            if let Ok(prompt_promise) = prompt_res.dyn_into::<Promise>() {
+                // Round 8f M12 + P2-13: Await `prompt()` inside the shared deadline so an
+                // unsettled or rejected `prompt()` never hangs `install_busy` or falls through
+                // to an orphaned `userChoice`.
+                let prompt_val = JsFuture::from(prompt_promise).await.ok()?;
+                if let Some(direct) = parse_outcome(&prompt_val) {
+                    return Some(direct);
+                }
             }
-        }
-        if lock_released() {
-            return None;
-        }
-        let choice_promise = Reflect::get(&event, &JsValue::from_str("userChoice"))
-            .ok()?
-            .dyn_into::<Promise>()
-            .ok()?;
-        let choice_fut = std::pin::pin!(JsFuture::from(choice_promise));
-        let timeout_fut = std::pin::pin!(crate::util::sleep(USER_CHOICE_TIMEOUT_MS));
-        match futures_util::future::select(choice_fut, timeout_fut).await {
-            futures_util::future::Either::Left((Ok(choice), _)) => parse_outcome(&choice),
-            _ => None,
+            if lock_released() {
+                return None;
+            }
+            let choice_promise = Reflect::get(&event, &JsValue::from_str("userChoice"))
+                .ok()?
+                .dyn_into::<Promise>()
+                .ok()?;
+            let choice = JsFuture::from(choice_promise).await.ok()?;
+            parse_outcome(&choice)
+        });
+        let timeout_fut = std::pin::pin!(crate::util::sleep(INSTALL_INTERACTION_TIMEOUT_MS));
+        match futures_util::future::select(install_fut, timeout_fut).await {
+            futures_util::future::Either::Left((outcome, _)) => outcome,
+            futures_util::future::Either::Right(((), _)) => None,
         }
     }
     #[cfg(not(target_arch = "wasm32"))]

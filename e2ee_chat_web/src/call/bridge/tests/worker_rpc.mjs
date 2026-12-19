@@ -645,6 +645,135 @@ function ivBytes(fill) {
   } finally {
     webcrypto.subtle.decrypt = origDecrypt;
   }
+
+  // Round 8f Diff-Review P3-5: Use a fresh real crypto worker and verify that if frame delivery
+  // throws on BOTH zero-prefix audio AND prefixed VP8 video frames, the abandoned plaintext buffer
+  // is wiped to all-zeroes in `finally`!
+  const realWorker2 = createRealCryptoWorker();
+  const reinstallDone = new Promise((resolve, reject) => {
+    realWorker2.onmessage = ({ data }) => {
+      if (data?.type === 'keysInstalled') resolve(data);
+      if (data?.type === 'keysError') reject(new Error(data.error));
+    };
+  });
+  realWorker2.postMessage({
+    type: 'setKeys',
+    requestId: 1,
+    epoch: 0,
+    sendKey: keyBytes(0x31),
+    sendIv: ivBytes(0x41),
+    recvKey: keyBytes(0x31),
+    recvIv: ivBytes(0x41),
+    deferSendActivation: false,
+  });
+  await reinstallDone;
+
+  // Encrypt one VP8 keyframe (10-byte unencrypted prefix + 40-byte payload).
+  const rawVideo = new Uint8Array(50);
+  rawVideo[0] = 0x00; // VP8 keyframe bit 0 === 0 -> 10-byte prefix
+  rawVideo.fill(0x5a, 10);
+  const encVideoFrames = [];
+  realWorker2.dispatchRtcTransform({
+    readable: new ReadableStream({
+      start(c) {
+        c.enqueue({
+          type: 'key',
+          data: rawVideo.slice().buffer,
+          getMetadata() {
+            return {};
+          },
+        });
+        c.close();
+      },
+    }),
+    writable: new WritableStream({
+      write(frame) {
+        encVideoFrames.push(frame);
+      },
+    }),
+    options: { operation: 'encrypt', mediaKind: 'video', codecMime: 'video/VP8', transformId: 903 },
+  });
+  await waitForCondition(() => encVideoFrames.length === 1, 'P3-5 encrypt synthetic VP8 keyframe');
+
+  // Decrypt with a throwing/aborted frame setter so decrypt throws after decrypting!
+  // Zero-prefix audio path:
+  const origDecrypt2 = webcrypto.subtle.decrypt.bind(webcrypto.subtle);
+  let audioPlain = null;
+  let videoPlain = null;
+  webcrypto.subtle.decrypt = async (...args) => {
+    const buf = await origDecrypt2(...args);
+    if (!audioPlain) {
+      audioPlain = new Uint8Array(buf);
+    } else {
+      videoPlain = new Uint8Array(buf);
+    }
+    return buf;
+  };
+  try {
+    const throwingAudioFrame = {
+      type: 'audio',
+      get data() {
+        return this._data;
+      },
+      set data(v) {
+        this._data = v;
+        throw new Error('simulated enqueue/data setter failure');
+      },
+      _data: encryptedFrames[0].data.slice(0),
+      getMetadata() {
+        return {};
+      },
+    };
+    realWorker2.dispatchRtcTransform({
+      readable: new ReadableStream({
+        start(c) {
+          c.enqueue(throwingAudioFrame);
+          c.close();
+        },
+      }),
+      writable: new WritableStream({ write() {} }),
+      options: { operation: 'decrypt', mediaKind: 'audio', codecMime: 'audio/opus', transformId: 904 },
+    });
+    await waitForCondition(() => audioPlain !== null, 'P3-5 audio decrypt intercepted');
+    await flushMicrotasks();
+    assert.ok(
+      audioPlain.every((b) => b === 0),
+      'P3-5: audio plaintext zeroed in finally when frame assignment/enqueue throws',
+    );
+
+    const throwingVideoFrame = {
+      type: 'key',
+      get data() {
+        return this._data;
+      },
+      set data(v) {
+        this._data = v;
+        throw new Error('simulated video enqueue/data setter failure');
+      },
+      _data: encVideoFrames[0].data.slice(0),
+      getMetadata() {
+        return {};
+      },
+    };
+    realWorker2.dispatchRtcTransform({
+      readable: new ReadableStream({
+        start(c) {
+          c.enqueue(throwingVideoFrame);
+          c.close();
+        },
+      }),
+      writable: new WritableStream({ write() {} }),
+      options: { operation: 'decrypt', mediaKind: 'video', codecMime: 'video/VP8', transformId: 905 },
+    });
+    await waitForCondition(() => videoPlain !== null, 'P3-5 video decrypt intercepted');
+    await flushMicrotasks();
+    assert.ok(
+      videoPlain.every((b) => b === 0),
+      'P3-5: prefixed video plaintext zeroed in finally when frame assignment/enqueue throws',
+    );
+  } finally {
+    webcrypto.subtle.decrypt = origDecrypt2;
+  }
 }
 
 await flushMicrotasks();

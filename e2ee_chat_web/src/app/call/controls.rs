@@ -312,7 +312,7 @@ impl CallOpLock {
 /// `P2.7`, diff review #4), keeping microphone, speaker, and camera device locks isolated and
 /// token-checked across call replacements so stale completions never unlock or toast on a new call.
 #[derive(Clone, Copy)]
-pub(super) struct CallOpsState {
+pub(crate) struct CallOpsState {
     call_gen: StoredValue<u64>,
     pub(super) video_busy: CallOpLock,
     pub(super) flip_busy: CallOpLock,
@@ -326,7 +326,7 @@ pub(super) struct CallOpsState {
 }
 
 impl CallOpsState {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             call_gen: StoredValue::new(1),
             video_busy: CallOpLock::new(),

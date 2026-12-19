@@ -200,6 +200,10 @@ pub fn App() -> impl IntoView {
     });
     // Entering a chat pushes a browser history entry so Back gestures return to the chat list.
     history::install(ui);
+    // Share call-scoped operation locks across BOTH `<MinimizedCallBar />` and
+    // `<ActiveCallOverlay />` so priority Stop from the minimized bar clears `ops.share_busy`
+    // identically to dock/keyboard Stop (`Round 8f P2-3`).
+    provide_context(call::CallOpsState::new());
 
     // Isolate obscured `.app` content from keyboard/pointer interaction while an expanded active
     // call overlay is covering the viewport (`P1.5`), keeping sibling `<CallMediaSink />`,

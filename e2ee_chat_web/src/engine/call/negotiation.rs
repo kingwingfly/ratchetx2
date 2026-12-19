@@ -15,7 +15,29 @@ impl<V: VaultStore> Engine<V> {
         // P2-9: Treat incoming `reneg.video` / `reneg.screen_sharing` strictly as proposed state;
         // commit them ONLY after the corresponding SDP operation succeeds on `bridge` so ignored
         // glare collisions or failed negotiations never corrupt remote media visibility.
-        let info = {
+        enum RenegPlan {
+            Ignore,
+            ReplayCached {
+                seq: u64,
+                cgen: u64,
+                phase: CallPhase,
+                reply: CallSignal,
+            },
+            Proceed {
+                seq: u64,
+                active_cgen: u64,
+                role: CallRole,
+                phase: CallPhase,
+                expected_neg_gen: Option<u64>,
+                expected_answer_restart_gen: Option<u64>,
+                ice_expires_at_ms: Option<u64>,
+                call_relay_only: bool,
+                bridge: Rc<CallBridge>,
+                local_video: bool,
+                local_screen: bool,
+            },
+        }
+        let plan = {
             let state = self.call.inner.borrow();
             let Some(active) = state.active.as_ref() else {
                 return;
@@ -72,49 +94,63 @@ impl<V: VaultStore> Engine<V> {
                                 offer_gen: Some(remote_gen),
                             })),
                         };
-                        let dup_seq = active.seq;
-                        let dup_cgen = active.conversation_gen;
-                        let dup_phase = active.phase;
-                        drop(state);
-                        let _ =
-                            self.enqueue_call_side_effect(CallSideEffect::SendRenegotiateAnswer {
-                                vgen,
-                                conversation_gen: dup_cgen,
-                                seq: dup_seq,
-                                peer,
-                                signal: reply,
-                                force_mailbox: via_mailbox || dup_phase == CallPhase::Reconnecting,
-                                run_followup_after: false,
-                            });
-                        return;
+                        RenegPlan::ReplayCached {
+                            seq: active.seq,
+                            cgen: active.conversation_gen,
+                            phase: active.phase,
+                            reply,
+                        }
+                    } else {
+                        self.log_if_live(
+                            vgen,
+                            format!(
+                                "ignored duplicate remote renegotiation offer_gen {remote_gen} with no cached answer"
+                            ),
+                        );
+                        RenegPlan::Ignore
                     }
-                    self.log_if_live(
-                        vgen,
-                        format!(
-                            "ignored duplicate remote renegotiation offer_gen {remote_gen} with no cached answer"
-                        ),
-                    );
-                    return;
+                } else {
+                    match active.bridge.clone() {
+                        Some(b) => RenegPlan::Proceed {
+                            seq: active.seq,
+                            active_cgen: active.conversation_gen,
+                            role: active.role,
+                            phase: active.phase,
+                            expected_neg_gen: active.coord.negotiation_owner_gen,
+                            expected_answer_restart_gen: (active.ice_restart_in_flight
+                                && active.ice_restart_offer_sent)
+                                .then_some(active.ice_restart_gen),
+                            ice_expires_at_ms: active.ice_expires_at_ms,
+                            call_relay_only: active.relay_only,
+                            bridge: b,
+                            local_video: active.video_enabled,
+                            local_screen: active.screen_sharing,
+                        },
+                        None => RenegPlan::Ignore,
+                    }
+                }
+            } else {
+                match active.bridge.clone() {
+                    Some(b) => RenegPlan::Proceed {
+                        seq: active.seq,
+                        active_cgen: active.conversation_gen,
+                        role: active.role,
+                        phase: active.phase,
+                        expected_neg_gen: active.coord.negotiation_owner_gen,
+                        expected_answer_restart_gen: (active.ice_restart_in_flight
+                            && active.ice_restart_offer_sent)
+                            .then_some(active.ice_restart_gen),
+                        ice_expires_at_ms: active.ice_expires_at_ms,
+                        call_relay_only: active.relay_only,
+                        bridge: b,
+                        local_video: active.video_enabled,
+                        local_screen: active.screen_sharing,
+                    },
+                    None => RenegPlan::Ignore,
                 }
             }
-            active.bridge.clone().map(|b| {
-                (
-                    active.seq,
-                    active.conversation_gen,
-                    active.role,
-                    active.phase,
-                    active.coord.negotiation_owner_gen,
-                    (active.ice_restart_in_flight && active.ice_restart_offer_sent)
-                        .then_some(active.ice_restart_gen),
-                    active.ice_expires_at_ms,
-                    active.relay_only,
-                    b,
-                    active.video_enabled,
-                    active.screen_sharing,
-                )
-            })
         };
-        let Some((
+        let (
             seq,
             active_cgen,
             role,
@@ -126,9 +162,58 @@ impl<V: VaultStore> Engine<V> {
             bridge,
             local_video,
             local_screen,
-        )) = info
-        else {
-            return;
+        ) = match plan {
+            RenegPlan::Ignore => return,
+            RenegPlan::ReplayCached {
+                seq: dup_seq,
+                cgen: dup_cgen,
+                phase: dup_phase,
+                reply,
+            } => {
+                let force_mb = via_mailbox || dup_phase == CallPhase::Reconnecting;
+                if !self.enqueue_call_side_effect(CallSideEffect::SendRenegotiateAnswer {
+                    vgen,
+                    conversation_gen: dup_cgen,
+                    seq: dup_seq,
+                    peer,
+                    signal: reply.clone(),
+                    force_mailbox: force_mb,
+                    run_followup_after: false,
+                }) {
+                    let _ = if force_mb {
+                        self.push_call_signal_bound(vgen, peer, Some(dup_cgen), reply, false, None)
+                            .await
+                    } else {
+                        self.send_in_call_signal(peer, reply).await
+                    };
+                }
+                return;
+            }
+            RenegPlan::Proceed {
+                seq,
+                active_cgen,
+                role,
+                phase,
+                expected_neg_gen,
+                expected_answer_restart_gen,
+                ice_expires_at_ms,
+                call_relay_only,
+                bridge,
+                local_video,
+                local_screen,
+            } => (
+                seq,
+                active_cgen,
+                role,
+                phase,
+                expected_neg_gen,
+                expected_answer_restart_gen,
+                ice_expires_at_ms,
+                call_relay_only,
+                bridge,
+                local_video,
+                local_screen,
+            ),
         };
 
         if reneg.is_answer {
@@ -156,9 +241,25 @@ impl<V: VaultStore> Engine<V> {
                             if reneg.video || reneg.screen_sharing {
                                 active.video = true;
                             }
-                            if let Some(exp) = expected_neg_gen {
+                            // Round 8f P1-1: Determine whether this answer completes an active ICE
+                            // restart BEFORE clearing `ice_restart_offer_sent`, so the restart
+                            // watchdog and `ice_restart_in_flight` are always disarmed atomically.
+                            let completes_restart = expected_answer_restart_gen.is_some_and(|g| {
+                                active.ice_restart_in_flight
+                                    && active.ice_restart_offer_sent
+                                    && active.ice_restart_gen == g
+                            });
+                            if completes_restart {
+                                active.clear_ice_restart_state();
+                                if let Some(exp) = expected_neg_gen {
+                                    active.coord.clear_negotiation(exp);
+                                    active.prune_obsolete_queued_offers(Some(exp));
+                                }
+                            } else if let Some(exp) = expected_neg_gen {
                                 active.coord.clear_negotiation(exp);
                                 active.prune_obsolete_queued_offers(Some(exp));
+                                // Connectivity-already-recovered case (`H2`): clear the remaining
+                                // restart-offer markers once the matching answer lands.
                                 if active.coord.ice_restart_neg_gen == Some(exp) {
                                     active.coord.ice_restart_neg_gen = None;
                                     active.ice_restart_offer_sent = false;
@@ -166,13 +267,6 @@ impl<V: VaultStore> Engine<V> {
                             } else {
                                 active.coord.clear_any_negotiation();
                                 active.prune_obsolete_queued_offers(None);
-                            }
-                            if let Some(expected_gen) = expected_answer_restart_gen
-                                && active.ice_restart_in_flight
-                                && active.ice_restart_offer_sent
-                                && active.ice_restart_gen == expected_gen
-                            {
-                                active.clear_ice_restart_state();
                             }
                             active.coord.pending_renegotiation
                                 && !active.coord.negotiation_in_flight
@@ -224,6 +318,20 @@ impl<V: VaultStore> Engine<V> {
                 (active.ice_restart_in_flight, active.ice_restart_gen)
             };
             let polite = role == CallRole::Responder;
+            // Round 8f P1-2: Cancel any previous local negotiation watchdog BEFORE polite rollback
+            // takes ownership so an expired local offer timer cannot call `rollbackLocalOffer()`
+            // while `createAnswer()` is awaiting.
+            if polite
+                && let Some(active) = self
+                    .call
+                    .inner
+                    .borrow_mut()
+                    .active
+                    .as_mut()
+                    .filter(|a| a.seq == seq)
+            {
+                active.coord.negotiation_timeout = None;
+            }
             match bridge
                 .handle_offer_and_create_answer_with_glare(&reneg.sdp, polite)
                 .await
@@ -257,10 +365,16 @@ impl<V: VaultStore> Engine<V> {
                                     Some((remote_gen, answer_sdp.clone()));
                             }
                             if polite {
-                                // Accepting the peer's offer (including polite rollback of a
-                                // simultaneous responder ICE restart) clears our own in-flight
-                                // ICE restart / negotiation flags and prunes any queued local
-                                // offers that were rolled back (`Round 8f M1`).
+                                // Round 8f P2-4: Preserve any un-negotiated local media capture
+                                // delta BEFORE clearing ownership on polite glare so a follow-up
+                                // offer timeout still knows which newly acquired captures to clean up!
+                                let preempted_delta =
+                                    std::mem::take(&mut active.coord.negotiation_media)
+                                        .mask(active.video_enabled, active.screen_sharing);
+                                active
+                                    .coord
+                                    .pending_renegotiation_media
+                                    .merge(preempted_delta);
                                 active.clear_ice_restart_state();
                                 active.coord.clear_any_negotiation();
                                 active.prune_obsolete_queued_offers(None);
@@ -325,15 +439,47 @@ impl<V: VaultStore> Engine<V> {
                     // P2 #14: Offload the renegotiation SDP answer push (+ 1 retry, and any
                     // follow-up offer strictly after it) to the decoupled side-effect queue so a
                     // stalled push NEVER blocks a queued `Hangup` in the inbound FIFO!
-                    let _ = self.enqueue_call_side_effect(CallSideEffect::SendRenegotiateAnswer {
-                        vgen,
-                        conversation_gen: active_cgen,
-                        seq,
-                        peer,
-                        signal: reply,
-                        force_mailbox: via_mailbox || current_phase == CallPhase::Reconnecting,
-                        run_followup_after: need_followup,
-                    });
+                    let force_mb = via_mailbox || current_phase == CallPhase::Reconnecting;
+                    let enqueued =
+                        self.enqueue_call_side_effect(CallSideEffect::SendRenegotiateAnswer {
+                            vgen,
+                            conversation_gen: active_cgen,
+                            seq,
+                            peer,
+                            signal: reply.clone(),
+                            force_mailbox: force_mb,
+                            run_followup_after: need_followup,
+                        });
+                    if !enqueued {
+                        // Round 8f P2-11: Never silently lose an accepted remote offer's SDP
+                        // answer or follow-up renegotiation if the critical side-effect queue is
+                        // saturated — send directly as a bounded fallback.
+                        let res = if force_mb {
+                            self.push_call_signal_bound(
+                                vgen,
+                                peer,
+                                Some(active_cgen),
+                                reply,
+                                false,
+                                None,
+                            )
+                            .await
+                        } else {
+                            self.send_in_call_signal(peer, reply).await
+                        };
+                        if let Err(err) = res {
+                            self.log_if_live(
+                                vgen,
+                                format!("direct renegotiation answer fallback failed: {err}"),
+                            );
+                        } else if need_followup
+                            && self.is_live(vgen)
+                            && self.call.is_active_seq(seq)
+                        {
+                            self.drain_pending_renegotiation_if_stable(vgen, seq, &bridge, false)
+                                .await;
+                        }
+                    }
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -459,34 +605,12 @@ impl<V: VaultStore> Engine<V> {
                     stop_camera = true;
                 }
             }
-            (
-                active.phase,
-                active.peer,
-                active.call_id,
-                active.audio_muted,
-                active.video_enabled,
-                active.screen_sharing,
-                active.offer_delivery.is_acknowledged(),
-                stop_screen,
-                stop_camera,
-                !delta.is_empty(),
-            )
+            (active.phase, stop_screen, stop_camera, !delta.is_empty())
         };
         if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
             return;
         }
-        let (
-            next_phase,
-            peer,
-            call_id,
-            audio_muted,
-            video_enabled,
-            screen_sharing,
-            offer_sent,
-            stop_screen,
-            stop_camera,
-            had_media_delta,
-        ) = timeout_state;
+        let (next_phase, stop_screen, stop_camera, had_media_delta) = timeout_state;
         if next_phase == CallPhase::Reconnecting {
             if had_media_delta && let Err(err) = bridge.recover_rolled_back_video().await {
                 self.log_if_live(
@@ -501,40 +625,93 @@ impl<V: VaultStore> Engine<V> {
             return;
         }
         if stop_screen || stop_camera {
-            self.call.sync_active_ui(&self.ui);
-            if stop_screen {
-                let _ = bridge.stop_screen_share().await;
-            }
-            if stop_camera {
-                let _ = bridge.set_video_enabled(false).await;
-                self.sync_active_media_session_state(seq);
-            }
+            self.finalize_failed_media_negotiation(
+                vgen,
+                seq,
+                &bridge,
+                stop_camera,
+                stop_screen,
+                true,
+            )
+            .await;
             if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                 return;
-            }
-            if offer_sent {
-                self.spawn_media_state_signal(
-                    peer,
-                    call_id,
-                    audio_muted,
-                    video_enabled,
-                    screen_sharing,
-                );
-            }
-            let notice = match (stop_screen, stop_camera) {
-                (true, true) => {
-                    "Media negotiation timed out; camera and screen sharing were stopped."
-                }
-                (true, false) => "Screen share negotiation timed out; screen sharing was stopped.",
-                (false, true) => "Camera negotiation timed out; camera was turned off.",
-                (false, false) => "",
-            };
-            if !notice.is_empty() {
-                self.notify_if_live(vgen, notice);
             }
         }
         self.drain_pending_renegotiation_if_stable(vgen, seq, &bridge, false)
             .await;
+    }
+
+    /// Shared failure/timeout cleanup for un-negotiated local media captures (`Round 8f P2-4` /
+    /// `P2-5`): shuts down camera synchronously FIRST before awaiting screen-share mixer teardown,
+    /// then re-reads authoritative media flags immediately before publishing `MediaState`.
+    async fn finalize_failed_media_negotiation(
+        &self,
+        vgen: u64,
+        seq: u64,
+        bridge: &CallBridge,
+        stop_camera: bool,
+        stop_screen: bool,
+        is_timeout: bool,
+    ) {
+        self.call.sync_active_ui(&self.ui);
+        // Round 8f P2-5: Invoke synchronous Camera Off FIRST so camera capture stops immediately
+        // instead of waiting behind screen-share audio-mixer restoration!
+        if stop_camera {
+            let _ = bridge.set_video_enabled(false).await;
+            self.sync_active_media_session_state(seq);
+        }
+        if stop_screen {
+            let _ = bridge.stop_screen_share().await;
+        }
+        if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+            return;
+        }
+        // Re-read authoritative media flags AFTER the awaits so concurrent mic-ended / user
+        // actions are never overwritten by a stale pre-await snapshot (`Round 8f P2-5`).
+        let latest = {
+            let state = self.call.inner.borrow();
+            state.active.as_ref().filter(|a| a.seq == seq).map(|a| {
+                (
+                    a.peer,
+                    a.call_id,
+                    a.audio_muted,
+                    a.video_enabled,
+                    a.screen_sharing,
+                    a.offer_delivery.is_acknowledged(),
+                )
+            })
+        };
+        if let Some((peer, call_id, audio_muted, video_enabled, screen_sharing, offer_sent)) =
+            latest
+            && offer_sent
+        {
+            self.spawn_media_state_signal(
+                peer,
+                call_id,
+                audio_muted,
+                video_enabled,
+                screen_sharing,
+            );
+        }
+        let notice = match (stop_screen, stop_camera, is_timeout) {
+            (true, true, true) => {
+                "Media negotiation timed out; camera and screen sharing were stopped."
+            }
+            (true, false, true) => {
+                "Screen share negotiation timed out; screen sharing was stopped."
+            }
+            (false, true, true) => "Camera negotiation timed out; camera was turned off.",
+            (true, true, false) => {
+                "Media negotiation failed; camera and screen sharing were stopped."
+            }
+            (true, false, false) => "Screen share negotiation failed; screen sharing was stopped.",
+            (false, true, false) => "Camera negotiation failed; camera was turned off.",
+            (false, false, _) => "",
+        };
+        if !notice.is_empty() {
+            self.notify_if_live(vgen, notice);
+        }
     }
 
     /// Whenever signaling returns to `stable` (after an answer, polite rollback, cancellation,
@@ -708,16 +885,41 @@ impl<V: VaultStore> Engine<V> {
                         });
                     if still_owns {
                         let _ = bridge.rollback_local_offer().await;
-                        if let Some(active) = self
-                            .call
-                            .inner
-                            .borrow_mut()
-                            .active
-                            .as_mut()
-                            .filter(|a| a.seq == seq)
-                        {
-                            active.coord.clear_negotiation(neg_gen);
-                            active.prune_obsolete_queued_offers(Some(neg_gen));
+                        let cleanup_flags = {
+                            let mut state = self.call.inner.borrow_mut();
+                            if let Some(active) = state.active.as_mut().filter(|a| {
+                                a.seq == seq && a.coord.negotiation_owner_gen == Some(neg_gen)
+                            }) {
+                                let delta = active
+                                    .coord
+                                    .take_negotiation_media(neg_gen)
+                                    .mask(active.video_enabled, active.screen_sharing);
+                                active.coord.clear_negotiation(neg_gen);
+                                active.prune_obsolete_queued_offers(Some(neg_gen));
+                                let stop_cam = delta.camera && active.video_enabled;
+                                let stop_scr = delta.screen_share && active.screen_sharing;
+                                if stop_cam {
+                                    active.video_enabled = false;
+                                }
+                                if stop_scr {
+                                    active.screen_sharing = false;
+                                    active.screen_audio_sharing = false;
+                                }
+                                (stop_cam, stop_scr)
+                            } else {
+                                (false, false)
+                            }
+                        };
+                        if cleanup_flags.0 || cleanup_flags.1 {
+                            self.finalize_failed_media_negotiation(
+                                vgen,
+                                seq,
+                                bridge,
+                                cleanup_flags.0,
+                                cleanup_flags.1,
+                                false,
+                            )
+                            .await;
                         }
                     }
                     self.log_if_live(vgen, format!("follow-up video renegotiation failed: {err}"));
@@ -756,15 +958,41 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
             Err(err) => {
-                if let Some(active) = self
-                    .call
-                    .inner
-                    .borrow_mut()
-                    .active
-                    .as_mut()
-                    .filter(|a| a.seq == seq)
-                {
-                    active.coord.clear_negotiation(neg_gen);
+                let cleanup_flags =
+                    {
+                        let mut state = self.call.inner.borrow_mut();
+                        if let Some(active) = state.active.as_mut().filter(|a| {
+                            a.seq == seq && a.coord.negotiation_owner_gen == Some(neg_gen)
+                        }) {
+                            let delta = active
+                                .coord
+                                .take_negotiation_media(neg_gen)
+                                .mask(active.video_enabled, active.screen_sharing);
+                            active.coord.clear_negotiation(neg_gen);
+                            let stop_cam = delta.camera && active.video_enabled;
+                            let stop_scr = delta.screen_share && active.screen_sharing;
+                            if stop_cam {
+                                active.video_enabled = false;
+                            }
+                            if stop_scr {
+                                active.screen_sharing = false;
+                                active.screen_audio_sharing = false;
+                            }
+                            (stop_cam, stop_scr)
+                        } else {
+                            (false, false)
+                        }
+                    };
+                if cleanup_flags.0 || cleanup_flags.1 {
+                    self.finalize_failed_media_negotiation(
+                        vgen,
+                        seq,
+                        bridge,
+                        cleanup_flags.0,
+                        cleanup_flags.1,
+                        false,
+                    )
+                    .await;
                 }
                 self.log_if_live(
                     vgen,

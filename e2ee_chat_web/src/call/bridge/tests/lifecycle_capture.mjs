@@ -1729,6 +1729,328 @@ installEnv(doc);
   ctrl.dispose();
 }
 
+// ===========================================================================
+// Round 8f Diff-Review P1-2: Polite glare `rollbackLocalOffer()` mid-`createAnswer()`
+// must NOT defeat post-setRemoteDescription remote rollback when `createAnswer()` rejects.
+// ===========================================================================
+{
+  const doc = new FakeDocument();
+  installEnv(doc);
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic = new FakeTrack('audio', 'p12-mic');
+  nextUserMedia = async () => new FakeMediaStream([mic]);
+  await ctrl.startLocalMedia(true, false, null, null, null);
+  await ctrl.handleOfferAndCreateAnswer('v=0\r\na=ice-ufrag:ufrag-p12-base\r\n', true);
+
+  // Create a local offer so we are in `have-local-offer` for polite glare.
+  await ctrl.createOffer(false, false);
+  assert.equal(ctrl.pc.signalingState, 'have-local-offer');
+
+  const answerGate = deferred();
+  ctrl.pc.createAnswer = async () => {
+    await answerGate.promise;
+    throw new Error('simulated createAnswer failure after glare rollback');
+  };
+
+  const offerPromise = ctrl.handleOfferAndCreateAnswer(
+    'v=0\r\na=ice-ufrag:ufrag-p12-glare\r\n',
+    true,
+  );
+  await flushMicrotasks(12);
+  assert.equal(ctrl.pc.signalingState, 'have-remote-offer');
+
+  // A concurrent `rollbackLocalOffer()` bumps `negotiationGen` synchronously, NOT `remoteOfferOpGen`.
+  const rollbackPromise = ctrl.rollbackLocalOffer();
+  answerGate.resolve();
+  await assert.rejects(offerPromise, /simulated createAnswer failure/);
+  await rollbackPromise;
+  assert.equal(
+    ctrl.pc.signalingState,
+    'stable',
+    'P1-2: remote rollback must still run despite intervening negotiationGen bump',
+  );
+  assert.equal(
+    ctrl.acceptedRemoteUfrag,
+    'ufrag-p12-base',
+    'P1-2: acceptedRemoteUfrag restored after remote rollback',
+  );
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// Round 8f Diff-Review P1-4: Failing initial `startLocalMedia` audio output
+// routing keeps `pendingAudioOutputDeviceId`, keeps element muted, does not
+// play on default sink, and fires `onAudioOutputError`.
+// ===========================================================================
+{
+  const doc = new FakeDocument();
+  installEnv(doc);
+  const sinkErrors = [];
+  const ctrl = new JsCallController('/worker.js', '[]', false, {
+    onAudioOutputError: (msg) => sinkErrors.push(msg),
+  });
+  const aud = new FakeMediaElement('call-remote-audio');
+  aud.muted = true;
+  let audPlayed = false;
+  aud.setSinkId = async () => {
+    throw new Error('preferred speaker disconnected');
+  };
+  aud.play = () => {
+    audPlayed = true;
+    return Promise.resolve();
+  };
+  doc.register(aud);
+  // Real call flow: `#call-remote-audio` is registered in the DOM before `startLocalMedia`,
+  // then `startLocalMedia(..., 'spk-dead')` runs, then remote audio arrives.
+  ctrl.attachMediaStreams(null, null, null, null, 'call-remote-audio');
+
+  const mic = new FakeTrack('audio', 'p14-mic');
+  nextUserMedia = async () => new FakeMediaStream([mic]);
+  await ctrl.startLocalMedia(true, false, null, null, 'spk-dead');
+  await ctrl.sinkOpQueue;
+  await flushMicrotasks(10);
+
+  assert.equal(ctrl.pendingAudioOutputDeviceId, 'spk-dead', 'P1-4: pending speaker retained');
+  assert.equal(aud.muted, true, 'P1-4: audible element stays muted on initial routing failure');
+  assert.equal(audPlayed, false, 'P1-4: must NOT play onto default speaker after failure');
+  assert.equal(sinkErrors.length, 1, 'P1-4: onAudioOutputError emitted on initial routing failure');
+  assert.match(sinkErrors[0], /preferred speaker disconnected/);
+
+  // Even once remote audio arrives, routing failure keeps playback muted instead of leaking to default output.
+  ctrl.remoteAudioStream = new FakeMediaStream([new FakeTrack('audio', 'p14-rem')]);
+  ctrl.attachMediaStreams(null, null, null, null, 'call-remote-audio');
+  await ctrl.sinkOpQueue;
+  await flushMicrotasks(10);
+  assert.equal(aud.muted, true, 'P1-4: remote audio arrival stays muted while preferred sink fails');
+  assert.equal(audPlayed, false, 'P1-4: remote audio arrival must NOT play onto default sink');
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// Round 8f Diff-Review P2-1: Superseded Share A mixer teardown must NOT tear
+// down replacement Share B's active mixer & screen-audio track.
+// ===========================================================================
+{
+  const doc = new FakeDocument();
+  installEnv(doc);
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic = new FakeTrack('audio', 'p21-mic');
+  nextUserMedia = async () => new FakeMediaStream([mic]);
+  await ctrl.startLocalMedia(true, false, null, null, null);
+
+  // Suspend Share A's mixer audioSender.replaceTrack().
+  const shareAReplaceGate = deferred();
+  const origReplace = ctrl.audioSender.replaceTrack.bind(ctrl.audioSender);
+  let blockFirstMixed = true;
+  ctrl.audioSender.replaceTrack = async (track) => {
+    if (blockFirstMixed && track?.id?.startsWith('mixed-')) {
+      blockFirstMixed = false;
+      await shareAReplaceGate.promise;
+    }
+    return await origReplace(track);
+  };
+
+  nextDisplayMedia = async () =>
+    new FakeMediaStream([new FakeTrack('video', 'p21-vA'), new FakeTrack('audio', 'p21-aA')]);
+  const shareAPromise = ctrl.startScreenShare();
+  await flushMicrotasks(12);
+
+  // Stop Share A while its mixer install is blocked, then start Share B with audio!
+  const stopAPromise = ctrl.stopScreenShare();
+  shareAReplaceGate.resolve();
+  await assert.rejects(shareAPromise, /screen share superseded/);
+  await stopAPromise;
+
+  nextDisplayMedia = async () =>
+    new FakeMediaStream([new FakeTrack('video', 'p21-vB'), new FakeTrack('audio', 'p21-aB')]);
+  const shareBRes = await ctrl.startScreenShare();
+  assert.equal(shareBRes.hasAudio, true, 'P2-1: Share B installed audio mixer');
+  assert.ok(ctrl.screenAudioMixer, 'P2-1: Share B mixer active');
+  assert.equal(ctrl.screenAudioMixer.mixedTrack.readyState, 'live', 'P2-1: Share B mixed track live');
+  assert.equal(ctrl.audioSender.track, ctrl.screenAudioMixer.mixedTrack);
+
+  // Calling stale opGen teardown must be a no-op on Share B's mixer!
+  await ctrl._teardownScreenAudioMixerUnlocked(true, null, ctrl.screenAudioMixerOpGen - 1);
+  assert.ok(ctrl.screenAudioMixer, 'P2-1: stale opGen teardown must NOT dismantle Share B mixer');
+  assert.equal(ctrl.screenAudioMixer.mixedTrack.readyState, 'live');
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// Round 8f Diff-Review P2-6: Persistent mic restoration failure marks
+// `audioSenderBroken` so `setAudioMuted(false)` throws until a live mic is reattached.
+// ===========================================================================
+{
+  const doc = new FakeDocument();
+  installEnv(doc);
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic1 = new FakeTrack('audio', 'p26-mic1');
+  nextUserMedia = async () => new FakeMediaStream([mic1]);
+  await ctrl.startLocalMedia(true, false, null, null, null);
+
+  nextDisplayMedia = async () =>
+    new FakeMediaStream([new FakeTrack('video', 'p26-sv'), new FakeTrack('audio', 'p26-sa')]);
+  await ctrl.startScreenShare();
+
+  const origReplace = ctrl.audioSender.replaceTrack.bind(ctrl.audioSender);
+  ctrl.audioSender.replaceTrack = async () => {
+    throw new Error('persistent restore failure');
+  };
+  await ctrl.stopScreenShare();
+  assert.equal(ctrl.audioSenderBroken, true, 'P2-6: audioSenderBroken set on persistent restore fail');
+  assert.throws(
+    () => ctrl.setAudioMuted(false),
+    /Microphone audio output was lost/,
+    'P2-6: unmute must fail while audioSenderBroken is true',
+  );
+
+  // Reattaching a fresh mic via switchAudioDevice clears `audioSenderBroken` and allows unmute!
+  ctrl.audioSender.replaceTrack = origReplace;
+  const mic2 = new FakeTrack('audio', 'p26-mic2', 'mic-dev-2');
+  nextUserMedia = async () => new FakeMediaStream([mic2]);
+  await ctrl.switchAudioDevice('mic-dev-2');
+  assert.equal(ctrl.audioSenderBroken, false, 'P2-6: switchAudioDevice clears audioSenderBroken');
+  ctrl.setAudioMuted(false);
+  assert.equal(ctrl.audioMuted, false);
+  assert.equal(mic2.enabled, true);
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// Round 8f Diff-Review P2-7: Replacing `#call-remote-audio` during deferred
+// `setSinkId()` detaches & mutes the stale element so it never plays audio.
+// ===========================================================================
+{
+  const doc = new FakeDocument();
+  installEnv(doc);
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const audOld = new FakeMediaElement('call-remote-audio');
+  audOld.muted = true;
+  const oldSinkGate = deferred();
+  let oldPlayed = false;
+  audOld.setSinkId = async (id) => {
+    await oldSinkGate.promise;
+    audOld._sinkId = id;
+  };
+  audOld.play = () => {
+    oldPlayed = true;
+    return Promise.resolve();
+  };
+  doc.register(audOld);
+  ctrl.remoteAudioStream = new FakeMediaStream([new FakeTrack('audio', 'p27-rem')]);
+  ctrl.attachMediaStreams(null, null, null, null, 'call-remote-audio');
+  oldPlayed = false;
+  const setSinkPromise = ctrl.setAudioOutputDevice('spk-1');
+  await flushMicrotasks(5);
+
+  // Replace DOM element while `audOld.setSinkId()` is still in flight!
+  const audNew = new FakeMediaElement('call-remote-audio');
+  audNew.muted = true;
+  let newPlayed = false;
+  audNew.play = () => {
+    newPlayed = true;
+    return Promise.resolve();
+  };
+  doc.register(audNew);
+  ctrl.attachMediaStreams(null, null, null, null, 'call-remote-audio');
+  oldSinkGate.resolve();
+  await setSinkPromise.catch(() => {});
+  await ctrl.sinkOpQueue;
+  await flushMicrotasks(10);
+
+  assert.equal(audOld.srcObject, null, 'P2-7: replaced audio element detached');
+  assert.equal(audOld.muted, true, 'P2-7: replaced audio element stays muted');
+  assert.equal(oldPlayed, false, 'P2-7: replaced audio element must NOT call play()');
+  assert.equal(audNew.muted, false, 'P2-7: new mounted audio element unmuted after sink routing');
+  assert.equal(newPlayed, true, 'P2-7: new mounted audio element plays');
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// Round 8f Diff-Review P2-8: Early candidates/EOC for forthcoming remote answer C
+// arriving while impolite peer has `ignoreOffer = true` for colliding offer B
+// are preserved and flushed when answer C is applied.
+// ===========================================================================
+{
+  const doc = new FakeDocument();
+  installEnv(doc);
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic = new FakeTrack('audio', 'p28-mic');
+  nextUserMedia = async () => new FakeMediaStream([mic]);
+  await ctrl.startLocalMedia(true, false, null, null, null);
+  await ctrl.handleOfferAndCreateAnswer('v=0\r\na=ice-ufrag:ufrag-A\r\n', false);
+
+  // Create local offer (impolite) -> colliding remote offer B is ignored (`ignoreOffer = true`).
+  await ctrl.createOffer(false, false);
+  const ignored = await ctrl.handleOfferAndCreateAnswer('v=0\r\na=ice-ufrag:ufrag-B\r\n', false);
+  assert.equal(ignored, '', 'P2-8: impolite peer ignores colliding remote offer B');
+  assert.equal(ctrl.ignoreOffer, true);
+
+  // Candidate + EOC for forthcoming answer C arrive BEFORE setRemoteAnswer(C)!
+  const beforeCount = ctrl.pc._addedIce.length;
+  await ctrl.addIceCandidate('candidate:for-C', '0', 0, 'ufrag-C');
+  await ctrl.addIceCandidate('', null, null, 'ufrag-C');
+  // Untracked/ambiguous untagged candidate during ignoreOffer is still dropped.
+  await ctrl.addIceCandidate('candidate:untagged-ambiguous', '0', 0, null);
+  assert.equal(ctrl.pc._addedIce.length, beforeCount, 'P2-8: future C candidates buffered, not added yet');
+
+  await ctrl.handleAnswer('v=0\r\na=ice-ufrag:ufrag-C\r\n');
+  assert.equal(
+    ctrl.pc._addedIce.length,
+    beforeCount + 2,
+    'P2-8: buffered ufrag-C candidate + EOC flushed on setRemoteAnswer(C)',
+  );
+  assert.equal(ctrl.pc._addedIce[beforeCount].candidate, 'candidate:for-C');
+  assert.deepEqual(ctrl.pc._addedIce[beforeCount + 1], {
+    candidate: '',
+    usernameFragment: 'ufrag-C',
+  });
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// Round 8f Diff-Review P3-1: Camera Off while `_restorePreviousCamera` awaits
+// `replaceTrack()` detaches the abandoned track from `videoSender`.
+// ===========================================================================
+{
+  const doc = new FakeDocument();
+  installEnv(doc);
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic = new FakeTrack('audio', 'p31-mic');
+  const cam1 = new FakeTrack('video', 'p31-cam1', 'cam-1');
+  nextUserMedia = async () => new FakeMediaStream([mic, cam1]);
+  await ctrl.startLocalMedia(true, true, null, 'cam-1', null);
+
+  const restoreGate = deferred();
+  const camRestored = new FakeTrack('video', 'p31-cam-restored', 'cam-1');
+  nextUserMedia = async () => new FakeMediaStream([camRestored]);
+  const origReplace = ctrl.videoSender.replaceTrack.bind(ctrl.videoSender);
+  let gateOnce = true;
+  ctrl.videoSender.replaceTrack = async (t) => {
+    if (gateOnce && t === camRestored) {
+      gateOnce = false;
+      const res = await origReplace(t);
+      await restoreGate.promise;
+      return res;
+    }
+    return await origReplace(t);
+  };
+
+  const restoreOpGen = ctrl.cameraOpGen;
+  const restorePromise = ctrl._restorePreviousCamera('cam-1', null, true, restoreOpGen);
+  await flushMicrotasks(8);
+  assert.equal(ctrl.videoSender.track, camRestored);
+
+  // User turns camera off while `_restorePreviousCamera` is awaiting `replaceTrack()`!
+  await ctrl.setVideoEnabled(false);
+  restoreGate.resolve();
+  const restored = await restorePromise;
+  assert.equal(restored, false, 'P3-1: superseded camera restore returns false');
+  assert.equal(camRestored.readyState, 'ended', 'P3-1: abandoned restored track stopped');
+  assert.equal(ctrl.videoSender.track, null, 'P3-1: abandoned restored track detached from videoSender');
+  ctrl.dispose();
+}
+
 await flushMicrotasks(20);
 
 console.log('ALL_LIFECYCLE_CAPTURE_TESTS_PASSED');

@@ -488,14 +488,34 @@ impl<V: VaultStore> Engine<V> {
             }
             // P2 #14: Offload any mailbox-fallback queued control flushes to the decoupled
             // side-effect queue so a stalled network push never blocks a queued Hangup.
-            if !mailbox_fallbacks.is_empty() {
-                self.enqueue_call_side_effect(CallSideEffect::FlushQueuedControlMailbox {
+            // P2 #14 + Round 8f P2-11: Offload any mailbox-fallback queued control flushes to the
+            // decoupled side-effect queue; if saturated, push directly so controls are never lost.
+            if !mailbox_fallbacks.is_empty()
+                && !self.enqueue_call_side_effect(CallSideEffect::FlushQueuedControlMailbox {
                     vgen,
                     conversation_gen: active_cgen,
                     seq,
                     peer,
-                    signals: mailbox_fallbacks,
-                });
+                    signals: mailbox_fallbacks.clone(),
+                })
+            {
+                for sig in mailbox_fallbacks {
+                    if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                        break;
+                    }
+                    let _ = self
+                        .push_call_signal_bound_with_options(
+                            vgen,
+                            peer,
+                            Some(active_cgen),
+                            sig,
+                            false,
+                            None,
+                            Some((seq, false)),
+                            None,
+                        )
+                        .await;
+                }
             }
         } else if let Some(sig) = fallback_signal {
             // P2 #14 + Round 8f M3: Keep `dc_send_gated = true`, `rekey_in_flight = true`, and
@@ -560,7 +580,9 @@ impl<V: VaultStore> Engine<V> {
                 active.coord.prefer_mailbox_until_peer_epoch = Some(epoch);
                 active.coord.responder_rekey_pending_delivery_epoch = Some(epoch);
                 active.coord.responder_rekey_retry_epoch = Some(epoch);
-                active.coord.responder_rekey_retry_attempts = 1;
+                // Round 8f P2-10: Never regress retry attempt counter backward on a late failure.
+                active.coord.responder_rekey_retry_attempts =
+                    active.coord.responder_rekey_retry_attempts.max(1);
                 active.coord.responder_rekey_retry_answer = Some(answer_payload);
                 active.coord.responder_rekey_retry_timeout = Some(retry_timer);
             }
@@ -581,17 +603,53 @@ impl<V: VaultStore> Engine<V> {
         answer_payload: CallRekeyAnswer,
         sig: CallSignal,
     ) {
-        let still_pending = {
-            let state = self.call.inner.borrow();
-            state.active.as_ref().is_some_and(|a| {
-                a.seq == seq && a.coord.responder_rekey_pending_delivery_epoch == Some(epoch)
-            })
+        // Round 8f P2-10: Claim single-flight delivery ownership `(epoch, attempt_id)` so a
+        // watchdog timer cannot overlap an in-flight push for the same epoch.
+        let claim = {
+            let mut state = self.call.inner.borrow_mut();
+            state
+                .active
+                .as_mut()
+                .filter(|a| {
+                    a.seq == seq
+                        && a.coord.responder_rekey_pending_delivery_epoch == Some(epoch)
+                        && a.coord
+                            .responder_rekey_delivery_in_flight
+                            .is_none_or(|(ep, _)| ep != epoch)
+                })
+                .map(|a| {
+                    let aid = a.coord.next_responder_rekey_attempt_id();
+                    a.coord.responder_rekey_delivery_in_flight = Some((epoch, aid));
+                    (aid, a.coord.cancel.clone())
+                })
         };
-        if !self.is_live(vgen) || !still_pending {
+        let Some((attempt_id, cancel)) = claim else {
             return;
-        }
+        };
+        let _inflight_guard = scopeguard::guard((), |()| {
+            if let Some(active) = self
+                .call
+                .inner
+                .borrow_mut()
+                .active
+                .as_mut()
+                .filter(|a| a.seq == seq)
+                && active.coord.responder_rekey_delivery_in_flight == Some((epoch, attempt_id))
+            {
+                active.coord.responder_rekey_delivery_in_flight = None;
+            }
+        });
         let answer_sent = match self
-            .push_call_signal_bound(vgen, peer, Some(active_cgen), sig, false, None)
+            .push_call_signal_bound_with_options(
+                vgen,
+                peer,
+                Some(active_cgen),
+                sig,
+                false,
+                None,
+                Some((seq, false)),
+                Some(&cancel),
+            )
             .await
         {
             Ok(()) => true,
@@ -603,6 +661,7 @@ impl<V: VaultStore> Engine<V> {
                 false
             }
         };
+        drop(_inflight_guard);
         if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
             return;
         }
@@ -709,7 +768,16 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
             if let Err(err) = self
-                .push_call_signal_bound(vgen, peer, Some(active_cgen), sig, false, None)
+                .push_call_signal_bound_with_options(
+                    vgen,
+                    peer,
+                    Some(active_cgen),
+                    sig,
+                    false,
+                    None,
+                    Some((seq, false)),
+                    None,
+                )
                 .await
             {
                 self.log_if_live(
@@ -854,14 +922,32 @@ impl<V: VaultStore> Engine<V> {
                 mailbox_fallbacks.push(sig);
             }
         }
-        if !mailbox_fallbacks.is_empty() {
-            self.enqueue_call_side_effect(CallSideEffect::FlushQueuedControlMailbox {
+        if !mailbox_fallbacks.is_empty()
+            && !self.enqueue_call_side_effect(CallSideEffect::FlushQueuedControlMailbox {
                 vgen,
                 conversation_gen: active_cgen,
                 seq,
                 peer,
-                signals: mailbox_fallbacks,
-            });
+                signals: mailbox_fallbacks.clone(),
+            })
+        {
+            for sig in mailbox_fallbacks {
+                if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                    break;
+                }
+                let _ = self
+                    .push_call_signal_bound_with_options(
+                        vgen,
+                        peer,
+                        Some(active_cgen),
+                        sig,
+                        false,
+                        None,
+                        Some((seq, false)),
+                        None,
+                    )
+                    .await;
+            }
         }
     }
 
@@ -901,12 +987,15 @@ impl<V: VaultStore> Engine<V> {
         }
         enum Action {
             Ignore,
+            DeferWait,
             Retry {
                 conversation_gen: u64,
                 peer: AccountId,
                 call_id: [u8; CALL_ID_LENGTH],
                 answer: CallRekeyAnswer,
                 attempt: u8,
+                attempt_id: u64,
+                cancel: CancelSignal,
             },
             Exhausted,
         }
@@ -927,6 +1016,14 @@ impl<V: VaultStore> Engine<V> {
                 // retry state quietly without touching newer delivery or terminating the call!
                 active.clear_responder_rekey_retry_state();
                 Action::Ignore
+            } else if active
+                .coord
+                .responder_rekey_delivery_in_flight
+                .is_some_and(|(ep, _)| ep == target_epoch)
+            {
+                // Round 8f P2-10: An initial or prior retry push for this exact epoch is still in
+                // flight; re-arm the watchdog instead of launching an overlapping duplicate push.
+                Action::DeferWait
             } else if active.coord.responder_rekey_retry_attempts
                 >= crate::call::manager::CALL_REKEY_MAX_ATTEMPTS
             {
@@ -938,12 +1035,16 @@ impl<V: VaultStore> Engine<V> {
                     .responder_rekey_retry_attempts
                     .saturating_add(1);
                 active.coord.responder_rekey_retry_timeout = None;
+                let attempt_id = active.coord.next_responder_rekey_attempt_id();
+                active.coord.responder_rekey_delivery_in_flight = Some((target_epoch, attempt_id));
                 Action::Retry {
                     conversation_gen: active.conversation_gen,
                     peer: active.peer,
                     call_id: active.call_id,
                     answer,
                     attempt: active.coord.responder_rekey_retry_attempts,
+                    attempt_id,
+                    cancel: active.coord.cancel.clone(),
                 }
             } else {
                 Action::Exhausted
@@ -951,22 +1052,56 @@ impl<V: VaultStore> Engine<V> {
         };
         match action {
             Action::Ignore => {}
+            Action::DeferWait => {
+                let next_timer = self.make_responder_rekey_retry_timeout(vgen, seq, target_epoch);
+                if let Some(active) = self.call.inner.borrow_mut().active.as_mut().filter(|a| {
+                    a.seq == seq && a.coord.responder_rekey_retry_epoch == Some(target_epoch)
+                }) {
+                    active.coord.responder_rekey_retry_timeout = Some(next_timer);
+                }
+            }
             Action::Retry {
                 conversation_gen,
                 peer,
                 call_id,
                 answer,
                 attempt,
+                attempt_id,
+                cancel,
             } => {
+                let _inflight_guard = scopeguard::guard((), |()| {
+                    if let Some(active) = self
+                        .call
+                        .inner
+                        .borrow_mut()
+                        .active
+                        .as_mut()
+                        .filter(|a| a.seq == seq)
+                        && active.coord.responder_rekey_delivery_in_flight
+                            == Some((target_epoch, attempt_id))
+                    {
+                        active.coord.responder_rekey_delivery_in_flight = None;
+                    }
+                });
                 let signal = CallSignal {
                     call_id: call_id.to_vec(),
                     sent_at_ms: now(),
                     payload: Some(CallPayload::RekeyAnswer(answer)),
                 };
-                match self
-                    .push_call_signal_bound(vgen, peer, Some(conversation_gen), signal, false, None)
-                    .await
-                {
+                let push_res = self
+                    .push_call_signal_bound_with_options(
+                        vgen,
+                        peer,
+                        Some(conversation_gen),
+                        signal,
+                        false,
+                        None,
+                        Some((seq, false)),
+                        Some(&cancel),
+                    )
+                    .await;
+                drop(_inflight_guard);
+                match push_res {
                     Ok(()) => {
                         self.finish_responder_mailbox_rekey_delivery(
                             vgen,

@@ -1079,7 +1079,7 @@ impl<V: VaultStore> Engine<V> {
                 .inner
                 .borrow_mut()
                 .record_terminal_call(cgen, peer, call_id, now_ms);
-            self.enqueue_call_side_effect(CallSideEffect::RecordLog {
+            let _ = self.enqueue_call_side_effect(CallSideEffect::RecordLog {
                 vgen,
                 conversation_gen: cgen,
                 peer,
@@ -1159,7 +1159,7 @@ impl<V: VaultStore> Engine<V> {
                     .inner
                     .borrow_mut()
                     .record_terminal_call(cgen, peer, call_id, now_ms);
-                self.enqueue_call_side_effect(CallSideEffect::SendRejectAndLog {
+                let _ = self.enqueue_call_side_effect(CallSideEffect::SendRejectAndLog {
                     vgen,
                     conversation_gen: cgen,
                     peer,
@@ -1256,7 +1256,7 @@ impl<V: VaultStore> Engine<V> {
             if let Some(reason) = caps.reason {
                 self.notify_if_live(vgen, reason);
             }
-            self.enqueue_call_side_effect(CallSideEffect::SendRejectAndLog {
+            let _ = self.enqueue_call_side_effect(CallSideEffect::SendRejectAndLog {
                 vgen,
                 conversation_gen: cgen,
                 peer,
@@ -1303,7 +1303,7 @@ impl<V: VaultStore> Engine<V> {
                 .inner
                 .borrow_mut()
                 .record_terminal_call(cgen, peer, call_id, now_ms);
-            self.enqueue_call_side_effect(CallSideEffect::SendRejectAndLog {
+            let _ = self.enqueue_call_side_effect(CallSideEffect::SendRejectAndLog {
                 vgen,
                 conversation_gen: cgen,
                 peer,
@@ -1317,7 +1317,7 @@ impl<V: VaultStore> Engine<V> {
         };
         self.call.sync_incoming_ui(&self.ui);
         bridge::play_incoming_ringtone();
-        self.enqueue_call_side_effect(CallSideEffect::SendRinging {
+        let _ = self.enqueue_call_side_effect(CallSideEffect::SendRinging {
             vgen,
             conversation_gen: cgen,
             seq,

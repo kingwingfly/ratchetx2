@@ -69,7 +69,7 @@ impl<V: VaultStore> Engine<V> {
     ///   acquiring locks (before encrypting/saving) and immediately before HTTP transport handoff,
     ///   transitioning `OfferDeliveryState::Dispatching` ONLY at that handoff.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn push_call_signal_bound_with_options(
+    pub(in crate::engine) async fn push_call_signal_bound_with_options(
         &self,
         vgen: u64,
         peer: AccountId,
@@ -81,10 +81,50 @@ impl<V: VaultStore> Engine<V> {
         cancel: Option<&CancelSignal>,
     ) -> Result<(), String> {
         signal.validate().map_err(|e| describe(&e))?;
+        // Round 8f P1-3 + P2-10: Revalidate negotiation ownership for outbound renegotiation
+        // offers (and current epoch for responder rekey answers) BEFORE lock acquisition, AFTER
+        // `peer_flush_lock` & `Engine::inner`, and IMMEDIATELY before HTTP handoff so rolled-back
+        // offers or stale rekey retries can never reach mailbox transport.
+        let expected_offer_gen = match &signal.payload {
+            Some(CallPayload::Renegotiate(r)) if !r.is_answer => r.offer_gen,
+            _ => None,
+        };
+        let expected_rekey_answer_epoch = match &signal.payload {
+            Some(CallPayload::RekeyAnswer(ans)) => Some(ans.epoch),
+            _ => None,
+        };
         let seq_still_live = || {
-            self.is_live(vgen)
-                && dispatch_gate.is_none_or(|(seq, _)| self.call.is_active_seq(seq))
-                && !cancel.is_some_and(CancelSignal::is_cancelled)
+            if !self.is_live(vgen)
+                || dispatch_gate.is_some_and(|(seq, _)| !self.call.is_active_seq(seq))
+                || cancel.is_some_and(CancelSignal::is_cancelled)
+            {
+                return false;
+            }
+            if expected_offer_gen.is_some() || expected_rekey_answer_epoch.is_some() {
+                let state = self.call.inner.borrow();
+                let Some(active) = state.active.as_ref() else {
+                    return false;
+                };
+                if dispatch_gate.is_some_and(|(seq, _)| active.seq != seq)
+                    || active.peer != peer
+                    || active.call_id.as_slice() != signal.call_id.as_slice()
+                {
+                    return false;
+                }
+                if let Some(og) = expected_offer_gen
+                    && active.coord.negotiation_owner_gen != Some(og)
+                {
+                    return false;
+                }
+                if let Some(ans_ep) = expected_rekey_answer_epoch
+                    && active.epoch != ans_ep
+                    && active.coord.responder_rekey_pending_delivery_epoch != Some(ans_ep)
+                    && active.coord.responder_rekey_retry_epoch != Some(ans_ep)
+                {
+                    return false;
+                }
+            }
+            true
         };
         if !seq_still_live() {
             return Err("Call ended before signaling.".into());

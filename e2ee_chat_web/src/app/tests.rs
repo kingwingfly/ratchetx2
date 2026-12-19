@@ -4804,18 +4804,16 @@ class FakeCacheStorage {
   async delete(name) { return this.caches.delete(name); }
 }
 
-function makeBasicResponse(body, contentType) {
-  const res = new Response(body, { status: 200, headers: { 'Content-Type': contentType } });
+function markBasic(res) {
   Object.defineProperty(res, 'type', { value: 'basic' });
   Object.defineProperty(res, 'redirected', { value: false });
   const origClone = res.clone.bind(res);
-  res.clone = () => {
-    const c = origClone();
-    Object.defineProperty(c, 'type', { value: 'basic' });
-    Object.defineProperty(c, 'redirected', { value: false });
-    return c;
-  };
+  res.clone = () => markBasic(origClone());
   return res;
+}
+
+function makeBasicResponse(body, contentType) {
+  return markBasic(new Response(body, { status: 200, headers: { 'Content-Type': contentType } }));
 }
 
 (async () => {
@@ -4919,6 +4917,81 @@ function makeBasicResponse(body, contentType) {
     await cacheStorage.has('e2ee-shell-0000000000000001'),
     false,
     'L3: old cache pruned after SW restart using replacesClientId',
+  );
+
+  // 5. Diff-Review P2-12: Corrupt current cache entry at WASM URL invalidates verification
+  //    marker and falls back cleanly to a valid older shell cache entry!
+  const oldCache = await cacheStorage.open('e2ee-shell-1111111111111111');
+  await oldCache.put('/assets/app-12345678_bg.wasm', makeBasicResponse(wasmBytes, 'application/wasm'));
+  await shellCache.put('/assets/app-12345678_bg.wasm', makeBasicResponse('<html>corrupt</html>', 'text/html'));
+  const fallbackHit = await sandbox.matchAnyShellAsset('/assets/app-12345678_bg.wasm');
+  assert.ok(fallbackHit, 'P2-12: matchAnyShellAsset must fall through corrupt current entry to older valid cache');
+  assert.equal(fallbackHit.headers.get('content-type'), 'application/wasm');
+  assert.deepEqual(Buffer.from(await fallbackHit.arrayBuffer()), wasmBytes);
+  // Also verify same-MIME digest-corrupted WASM is repaired by `precacheAppShell({ isRepair: true, forceRehash: true })` (P3-5).
+  await shellCache.put('/assets/app-12345678_bg.wasm', makeBasicResponse(Buffer.from([0x00, 0x61, 0x73, 0x6d, 0xff, 0xff]), 'application/wasm'));
+  await sandbox.precacheAppShell({ isRepair: true, forceRehash: true });
+  const digestRepaired = await shellCache.match('/assets/app-12345678_bg.wasm');
+  assert.deepEqual(Buffer.from(await digestRepaired.arrayBuffer()), wasmBytes, 'P3-5: digest-corrupted WASM repaired');
+
+  // 6. Diff-Review P3-2: Cold SW restart with already-verified current shell cache does NOT re-hash
+  //    WASM/JS assets on first check (`crypto.subtle.digest` call count == 0).
+  let digestCalls = 0;
+  const countingCrypto = {
+    subtle: {
+      digest: async (...args) => {
+        digestCalls += 1;
+        return await globalThis.crypto.subtle.digest(...args);
+      },
+    },
+  };
+  const coldSandbox = {
+    ...sandbox,
+    crypto: countingCrypto,
+    self: { ...sandbox.self, addEventListener() {} },
+  };
+  vm.runInNewContext(stamped, coldSandbox);
+  const waitPromises = [];
+  coldSandbox.scheduleShellRepair(
+    { waitUntil(p) { waitPromises.push(p); } },
+    { checkPath: '/assets/app-12345678_bg.wasm' },
+  );
+  await Promise.all(waitPromises);
+  assert.equal(digestCalls, 0, 'P3-2: verified cold-start SW must not re-hash entire shell');
+
+  // 7. Diff-Review P3-3: Buggy initial Range reply (`start: 0` for `Range: bytes=10-`) fails with
+  //    502 instead of splicing wrong bytes; `null` continuation errors cleanly without TypeError.
+  pageHandler = (_msg, port) => {
+    port.postMessage({ start: 0, size: 20, mime: 'audio/ogg', bytes: new Uint8Array([1, 2]).buffer });
+  };
+  const badStartReq = new Request('https://chat.example/media/tok-bad-start', {
+    method: 'GET',
+    headers: { Range: 'bytes=10-' },
+  });
+  Object.defineProperty(badStartReq, 'destination', { value: 'audio' });
+  const badStartResp = await sandbox.serve(badStartReq, 'client-1', 'tok-bad-start');
+  assert.equal(badStartResp.status, 502, 'P3-3: mismatched initial Range reply start must return 502');
+
+  let nullContCalls = 0;
+  pageHandler = (_msg, port) => {
+    nullContCalls += 1;
+    if (nullContCalls === 1) {
+      port.postMessage({ start: 0, size: 4, mime: 'audio/ogg', bytes: new Uint8Array([1, 2]).buffer });
+    } else {
+      port.postMessage(null);
+    }
+  };
+  const nullContReq = new Request('https://chat.example/media/tok-null-cont', {
+    method: 'GET',
+    headers: { Range: 'bytes=0-3' },
+  });
+  Object.defineProperty(nullContReq, 'destination', { value: 'audio' });
+  const nullContResp = await sandbox.serve(nullContReq, 'client-1', 'tok-null-cont');
+  assert.equal(nullContResp.status, 206);
+  await assert.rejects(
+    async () => new Uint8Array(await nullContResp.arrayBuffer()),
+    /inconsistent-chunk/,
+    'P3-3: null continuation must cleanly error stream without uncaught TypeError',
   );
 
   console.log('ALL_MEDIA_WORKER_TESTS_PASSED');

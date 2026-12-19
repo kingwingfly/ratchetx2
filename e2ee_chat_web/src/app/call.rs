@@ -31,7 +31,7 @@ use super::{
     engine, history, ui,
 };
 
-pub(super) use controls::call_disabled_reason;
+pub(super) use controls::{CallOpsState, call_disabled_reason};
 pub(super) use incoming::{
     IncomingCallLayer, IncomingCallPopover, is_incoming_escape_held, release_incoming_escape_hold,
 };
@@ -97,7 +97,7 @@ use compositor::{
     sync_call_compositor_state as sync_compositor_state,
 };
 use controls::{
-    CallDock, CallOpsState, ScreenShareUiState as ShareUiState, call_phase_label as phase_label,
+    CallDock, ScreenShareUiState as ShareUiState, call_phase_label as phase_label,
     dispatch_toggle_camera, dispatch_toggle_screen_share,
     is_camera_control_disabled as check_camera_disabled,
     is_screen_share_disabled as check_share_disabled, should_show_flip_camera as check_show_flip,
@@ -143,6 +143,7 @@ pub(super) fn MinimizedCallBar() -> impl IntoView {
 #[component]
 fn MinimizedCallBarBody() -> impl IntoView {
     let ui = ui();
+    let ops = use_context::<CallOpsState>().unwrap_or_else(CallOpsState::new);
     let hangup_busy = RwSignal::new(false);
     let mini_pip_ref = NodeRef::<html::Div>::new();
     let mini_geometry = RwSignal::new(MiniGeometry::default());
@@ -262,9 +263,7 @@ fn MinimizedCallBarBody() -> impl IntoView {
                         aria-label="Stop screen sharing"
                         title="Stop screen sharing"
                         on:click=move |_| {
-                            super::common::act(async move {
-                                engine().toggle_screen_share().await.map(|_| ())
-                            });
+                            dispatch_toggle_screen_share(ops, true);
                         }
                     >
                         {icon(Icon::ScreenShareOff)}
@@ -681,7 +680,7 @@ pub(super) fn ActiveCallOverlay() -> impl IntoView {
     let ui = ui();
     let compositor = RwSignal::new(CompositorState::default());
     let compositor_call_id = StoredValue::new(None::<String>);
-    let ops = CallOpsState::new();
+    let ops = use_context::<CallOpsState>().unwrap_or_else(CallOpsState::new);
     let ops_call_id = StoredValue::new(None::<String>);
 
     let call_media_key = Memo::new(move |_| {

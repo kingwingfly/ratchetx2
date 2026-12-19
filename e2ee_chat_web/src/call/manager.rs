@@ -265,6 +265,11 @@ pub(crate) struct CallCoordinatorState {
     pub(crate) responder_rekey_retry_attempts: u8,
     pub(crate) responder_rekey_retry_answer: Option<CallRekeyAnswer>,
     pub(crate) responder_rekey_retry_timeout: Option<Timeout>,
+    /// Single-flight ownership `(epoch, attempt_id)` of an active responder mailbox delivery/retry
+    /// so watchdog expiry never overlaps an in-flight push or lets an older failure reset retry
+    /// counters (`Round 8f P2-10`).
+    pub(crate) responder_rekey_delivery_in_flight: Option<(u32, u64)>,
+    pub(crate) responder_rekey_attempt_seq: u64,
     /// Explicit screen-share startup tracking so priority Stop can cancel live display capture
     /// even while `start_screen_share().await` is still setting up its audio mixer (`P1 #3`).
     pub(crate) screen_share_starting: bool,
@@ -340,6 +345,12 @@ impl CallCoordinatorState {
         self.responder_rekey_retry_attempts = 0;
         self.responder_rekey_retry_answer = None;
         self.responder_rekey_retry_timeout = None;
+        self.responder_rekey_delivery_in_flight = None;
+    }
+
+    pub(crate) fn next_responder_rekey_attempt_id(&mut self) -> u64 {
+        self.responder_rekey_attempt_seq = self.responder_rekey_attempt_seq.wrapping_add(1).max(1);
+        self.responder_rekey_attempt_seq
     }
 
     /// Whether a signal previously buffered in `pending_outbound_control` while `dc_send_gated`
@@ -1578,7 +1589,8 @@ impl CallManager {
     pub(crate) fn enqueue_side_effect(&self, effect: CallSideEffect) -> SideEffectEnqueueResult {
         let mut state = self.inner.borrow_mut();
 
-        // Coalesce duplicate responder rekey delivery/replay entries for the same `(seq, epoch)`.
+        // Coalesce duplicate responder rekey delivery/replay entries for the same `(seq, epoch)`
+        // AND duplicate SDP renegotiation answers for the same `(seq, offer_gen)` (`Round 8f P2-11`).
         let coalesced_idx = match &effect {
             CallSideEffect::SendResponderRekeyAnswer { seq, epoch, .. } => {
                 state.side_effect_queue.iter().position(|existing| {
@@ -1608,18 +1620,68 @@ impl CallManager {
                     )
                 })
             }
+            CallSideEffect::SendRenegotiateAnswer { seq, signal, .. } => {
+                let target_gen = match &signal.payload {
+                    Some(CallPayload::Renegotiate(r)) => r.offer_gen,
+                    _ => None,
+                };
+                state.side_effect_queue.iter().position(|existing| {
+                    matches!(
+                        existing,
+                        CallSideEffect::SendRenegotiateAnswer {
+                            seq: eseq,
+                            signal: esig,
+                            ..
+                        } if *eseq == *seq
+                            && match &esig.payload {
+                                Some(CallPayload::Renegotiate(r)) => r.offer_gen == target_gen,
+                                _ => false,
+                            }
+                    )
+                })
+            }
             _ => None,
         };
         if let Some(idx) = coalesced_idx {
             // Keep `SendResponderRekeyAnswer` (which carries retry payload) if already queued
-            // when a duplicate `ReplayResponderRekeyAnswer` arrives.
-            if !(matches!(effect, CallSideEffect::ReplayResponderRekeyAnswer { .. })
-                && matches!(
-                    state.side_effect_queue.get(idx),
-                    Some(CallSideEffect::SendResponderRekeyAnswer { .. })
-                ))
-            {
-                state.side_effect_queue[idx] = effect;
+            // when a duplicate `ReplayResponderRekeyAnswer` arrives, and preserve `force_mailbox`
+            // / `run_followup_after` flags when coalescing duplicate `SendRenegotiateAnswer`.
+            match (&mut state.side_effect_queue[idx], effect) {
+                (
+                    CallSideEffect::SendRenegotiateAnswer {
+                        vgen: dst_vgen,
+                        conversation_gen: dst_cgen,
+                        seq: dst_seq,
+                        peer: dst_peer,
+                        signal: dst_signal,
+                        force_mailbox: prev_mb,
+                        run_followup_after: prev_follow,
+                    },
+                    CallSideEffect::SendRenegotiateAnswer {
+                        vgen,
+                        conversation_gen,
+                        seq,
+                        peer,
+                        signal,
+                        force_mailbox,
+                        run_followup_after,
+                    },
+                ) => {
+                    *dst_vgen = vgen;
+                    *dst_cgen = conversation_gen;
+                    *dst_seq = seq;
+                    *dst_peer = peer;
+                    *dst_signal = signal;
+                    *prev_mb |= force_mailbox;
+                    *prev_follow |= run_followup_after;
+                }
+                (
+                    CallSideEffect::SendResponderRekeyAnswer { .. },
+                    CallSideEffect::ReplayResponderRekeyAnswer { .. },
+                ) => {}
+                (slot, next) => {
+                    *slot = next;
+                }
             }
             let start_drain = if state.draining_side_effects {
                 false

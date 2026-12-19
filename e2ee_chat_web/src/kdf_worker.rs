@@ -600,6 +600,7 @@ pub(crate) mod ephemeral {
 
         let req_id = cfg.req_id;
         let cancel_for_msg = cancel.cloned();
+        let worker_err = cfg.worker_err;
         let on_message = {
             let c = cleanup.clone();
             Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
@@ -615,8 +616,16 @@ pub(crate) mod ephemeral {
                     c.finish(Err(cancelled_err()));
                     return;
                 }
-                if data.as_string().as_deref() == Some("ready") {
-                    c.mark_ready();
+                // Round 8f P3-4: Check JS string length before copying into WASM so an arbitrary
+                // oversized scalar message from a broken worker can never allocate large memory.
+                if let Some(js_str) = data.dyn_ref::<js_sys::JsString>() {
+                    if js_str.length() == 5 && js_str == "ready" {
+                        c.mark_ready();
+                        return;
+                    }
+                    c.finish(Err(worker_err(
+                        "unexpected scalar message from crypto worker".to_string(),
+                    )));
                     return;
                 }
                 if let Some(result) = parse_reply(data, req_id, c.posted.get()) {
@@ -625,7 +634,6 @@ pub(crate) mod ephemeral {
             })
         };
 
-        let worker_err = cfg.worker_err;
         let decode_error_msg = cfg.decode_error_msg;
         let on_message_error = {
             let c = cleanup.clone();

@@ -30,7 +30,9 @@ const APP_SHELL_ASSET_SET = new Set(APP_SHELL_ASSETS);
 const HASHED_CORE_ASSET_RE =
   /^\/assets\/(?:snippets\/[^/]+-[0-9a-f]{16}\/.+\.js|[A-Za-z0-9_.-]+-[0-9a-f]{8,}(?:_bg\.wasm|_loader\.js|\.(?:js|css|png)))$/;
 // Lazily verified once per worker lifetime so offline shell repair survives SW restarts.
+// `shellNeedsFullRehash` distinguishes known cache damage from cold-start unknown state (`P3-2`).
 let shellVerifiedComplete = false;
+let shellNeedsFullRehash = false;
 let shellRepairPromise = null;
 // Set when activated via `SKIP_WAITING` or while existing window clients are open so older
 // clients can keep loading their immutable hashed assets from the prior shell cache until a safe
@@ -237,7 +239,7 @@ async function sha256Hex(buffer) {
   return hex;
 }
 
-async function precacheAppShell({ isRepair = false } = {}) {
+async function precacheAppShell({ isRepair = false, forceRehash = false } = {}) {
   if (!APP_SHELL_CACHE || APP_SHELL_ASSETS.length === 0 || typeof self.caches === 'undefined') {
     return;
   }
@@ -252,11 +254,11 @@ async function precacheAppShell({ isRepair = false } = {}) {
     created = !alreadyExists;
 
     const entrypoints = ['/', '/manifest.webmanifest'];
-    // Round 8f M10: Fast-path ONLY when this exact shell generation already passed full integrity
-    // verification (recorded via `VERIFIED_SHELL_MARKER_URL`) AND every entry is still present
-    // with a valid cacheable response and expected Content-Type (avoiding repeated WASM hashing on
-    // ordinary navigations while repairing any corrupt/wrong-MIME cached entries).
-    if (alreadyExists && !isRepair) {
+    // Round 8f M10 + P3-2: Fast-path when this exact shell generation already passed full integrity
+    // verification (`VERIFIED_SHELL_MARKER_URL`) AND every entry is still present with a valid
+    // cacheable response and expected Content-Type, unless `forceRehash` was requested after
+    // detected damage.
+    if (alreadyExists && !forceRehash) {
       const markerOk = await hasVerifiedShellMarker(cache);
       if (markerOk) {
         const allPaths = [...entrypoints, ...APP_SHELL_ASSETS];
@@ -266,6 +268,7 @@ async function precacheAppShell({ isRepair = false } = {}) {
         );
         if (allValid) {
           shellVerifiedComplete = true;
+          shellNeedsFullRehash = false;
           return;
         }
       }
@@ -273,51 +276,53 @@ async function precacheAppShell({ isRepair = false } = {}) {
 
     // Fetch unhashed entrypoints fresh and verify their stamped SHA-256 digests + Content-Type so
     // a mid-deploy race can never cache HTML/manifest from build B alongside hashed assets from A.
-    await Promise.all(
-      entrypoints.map(async (path) => {
-        const existing = await cache.match(path);
-        if (existing && (await verifyResponseIntegrity(path, existing))) {
-          return;
-        }
-        const response = await fetch(new Request(path, { cache: 'no-cache' }));
-        if (!(await verifyResponseIntegrity(path, response))) {
-          throw new Error(`cannot precache ${path}: invalid response or digest mismatch`);
-        }
-        await cache.put(path, response);
-      }),
-    );
+    for (const path of entrypoints) {
+      const existing = await cache.match(path);
+      if (existing && (await verifyResponseIntegrity(path, existing))) {
+        continue;
+      }
+      if (existing) {
+        await cache.delete(path).catch(() => {});
+      }
+      const response = await fetch(new Request(path, { cache: 'no-cache' }));
+      if (!(await verifyResponseIntegrity(path, response))) {
+        throw new Error(`cannot precache ${path}: invalid response or digest mismatch`);
+      }
+      await cache.put(path, response);
+    }
 
     // Content-hashed `/assets/*` files are immutable, but both existing entries AND reused
     // older-cache entries must pass Content-Type + SHA-256 verification (`Round 8f M10`).
-    await Promise.all(
-      APP_SHELL_ASSETS.map(async (path) => {
-        const existing = await cache.match(path);
-        if (existing) {
-          if (await verifyResponseIntegrity(path, existing)) {
-            return;
-          }
-          await cache.delete(path).catch(() => {});
+    // Process sequentially to avoid holding multiple large WASM ArrayBuffer clones in memory
+    // simultaneously (`Round 8f P3-2`).
+    for (const path of APP_SHELL_ASSETS) {
+      const existing = await cache.match(path);
+      if (existing) {
+        if (await verifyResponseIntegrity(path, existing)) {
+          continue;
         }
-        let response = null;
-        for (const oldCache of existingCaches) {
-          const hit = await oldCache.match(path);
-          if (hit && (await verifyResponseIntegrity(path, hit))) {
-            response = hit;
-            break;
-          }
+        await cache.delete(path).catch(() => {});
+      }
+      let response = null;
+      for (const oldCache of existingCaches) {
+        const hit = await oldCache.match(path);
+        if (hit && (await verifyResponseIntegrity(path, hit))) {
+          response = hit;
+          break;
         }
-        if (!response) {
-          const fetched = await fetch(path);
-          if (!(await verifyResponseIntegrity(path, fetched))) {
-            throw new Error(`cannot precache ${path}: invalid response or digest mismatch`);
-          }
-          response = fetched;
+      }
+      if (!response) {
+        const fetched = await fetch(path);
+        if (!(await verifyResponseIntegrity(path, fetched))) {
+          throw new Error(`cannot precache ${path}: invalid response or digest mismatch`);
         }
-        await cache.put(path, response);
-      }),
-    );
+        response = fetched;
+      }
+      await cache.put(path, response);
+    }
     await writeVerifiedShellMarker(cache);
     shellVerifiedComplete = true;
+    shellNeedsFullRehash = false;
   } catch (err) {
     if (created) {
       await self.caches.delete(APP_SHELL_CACHE).catch(() => {});
@@ -346,6 +351,7 @@ async function verifyCurrentShellComplete(event, expectedPath = null) {
   try {
     if (!(await self.caches.has(APP_SHELL_CACHE))) {
       shellVerifiedComplete = false;
+      shellNeedsFullRehash = true;
       scheduleShellRepair(event);
       return;
     }
@@ -353,6 +359,7 @@ async function verifyCurrentShellComplete(event, expectedPath = null) {
     const markerOk = await hasVerifiedShellMarker(cache);
     if (!markerOk) {
       shellVerifiedComplete = false;
+      shellNeedsFullRehash = true;
       scheduleShellRepair(event);
       return;
     }
@@ -366,7 +373,13 @@ async function verifyCurrentShellComplete(event, expectedPath = null) {
     if (!allHealthy) {
       await cache.delete(VERIFIED_SHELL_MARKER_URL).catch(() => {});
       shellVerifiedComplete = false;
+      shellNeedsFullRehash = true;
       scheduleShellRepair(event);
+      return;
+    }
+    if (expectedPath === null) {
+      shellVerifiedComplete = true;
+      shellNeedsFullRehash = false;
     }
   } catch {
     // Ignore transient CacheStorage errors during background completeness probes.
@@ -377,8 +390,13 @@ function scheduleShellRepair(event, { checkPath = null } = {}) {
   if (!APP_SHELL_CACHE) {
     return;
   }
-  if (shellVerifiedComplete) {
-    const check = verifyCurrentShellComplete(event, checkPath);
+  // Round 8f P3-2: On cold start (`!shellVerifiedComplete && !shellNeedsFullRehash`), inspect the
+  // persisted verification marker and entry completeness FIRST before triggering a full rehash!
+  if (shellVerifiedComplete || !shellNeedsFullRehash) {
+    const check = verifyCurrentShellComplete(
+      event,
+      shellVerifiedComplete ? checkPath : null,
+    );
     if (event && typeof event.waitUntil === 'function') {
       event.waitUntil(check);
     }
@@ -387,7 +405,7 @@ function scheduleShellRepair(event, { checkPath = null } = {}) {
   if (shellRepairPromise) {
     return;
   }
-  const repair = precacheAppShell({ isRepair: true }).finally(() => {
+  const repair = precacheAppShell({ isRepair: true, forceRehash: true }).finally(() => {
     shellRepairPromise = null;
   });
   shellRepairPromise = repair;
@@ -528,9 +546,20 @@ async function matchAnyShellAsset(path) {
     return undefined;
   }
   try {
+    // Round 8f P2-12: Validate EVERY candidate inside the search loop so a corrupt/wrong-MIME
+    // entry in the current cache invalidates the verification marker and continues searching
+    // older caches for a valid copy!
     const currentHit = await matchCurrentShellCache(path);
     if (currentHit) {
-      return currentHit;
+      if (isCacheableResponse(currentHit) && isValidAssetContentType(path, currentHit)) {
+        return currentHit;
+      }
+      shellVerifiedComplete = false;
+      shellNeedsFullRehash = true;
+      if (APP_SHELL_CACHE && (await self.caches.has(APP_SHELL_CACHE))) {
+        const curCache = await self.caches.open(APP_SHELL_CACHE);
+        await curCache.delete(VERIFIED_SHELL_MARKER_URL).catch(() => {});
+      }
     }
     const names = (await self.caches.keys()).filter(
       (name) => name.startsWith(APP_SHELL_CACHE_PREFIX) && name !== APP_SHELL_CACHE,
@@ -538,7 +567,7 @@ async function matchAnyShellAsset(path) {
     for (const name of names) {
       const cache = await self.caches.open(name);
       const hit = await cache.match(path);
-      if (hit) {
+      if (hit && isCacheableResponse(hit) && isValidAssetContentType(path, hit)) {
         return hit;
       }
     }
@@ -595,11 +624,12 @@ async function networkFirstHashedAsset(request, cacheKey, event) {
       (response.ok && !isValidAssetContentType(cacheKey, response))
     ) {
       const cached = await matchAnyShellAsset(cacheKey);
-      if (cached && isValidAssetContentType(cacheKey, cached)) {
+      if (cached) {
         return cached;
       }
       if (isExpectedCurrentShellPath(cacheKey)) {
         shellVerifiedComplete = false;
+        shellNeedsFullRehash = true;
       }
       return response;
     }
@@ -618,6 +648,7 @@ async function networkFirstHashedAsset(request, cacheKey, event) {
     }
     if (isExpectedCurrentShellPath(cacheKey)) {
       shellVerifiedComplete = false;
+      shellNeedsFullRehash = true;
     }
     throw err;
   }
@@ -797,6 +828,43 @@ function parseRange(header) {
   return parseSingleByteRangeSpec(spec);
 }
 
+function extractValidatedChunkBytes(reply, { expectedStart = null, expectedSize = null, allowEmpty = false } = {}) {
+  if (!reply || typeof reply !== 'object') {
+    return null;
+  }
+  const { size, start, bytes } = reply;
+  if (!Number.isSafeInteger(size) || size < 0) {
+    return null;
+  }
+  if (expectedSize !== null && size !== expectedSize) {
+    return null;
+  }
+  if (start !== undefined && (!Number.isSafeInteger(start) || start < 0)) {
+    return null;
+  }
+  const actualStart = start ?? 0;
+  if (expectedStart !== null && actualStart !== expectedStart) {
+    return null;
+  }
+  const isBuffer =
+    bytes instanceof ArrayBuffer ||
+    (ArrayBuffer.isView(bytes) && !(bytes instanceof DataView));
+  if (!isBuffer) {
+    return null;
+  }
+  const view =
+    bytes instanceof ArrayBuffer
+      ? new Uint8Array(bytes)
+      : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (!allowEmpty && view.byteLength === 0) {
+    return null;
+  }
+  if (size > 0 && actualStart + view.byteLength > size) {
+    return null;
+  }
+  return { size, start: actualStart, bytes: view };
+}
+
 function createChunkedStream(
   page,
   token,
@@ -863,7 +931,7 @@ function createChunkedStream(
         { media: token, start: offset, end: endExclusive - 1 },
         streamAbort.signal,
       );
-      if (next.aborted || streamAbort.signal.aborted) {
+      if (streamAbort.signal.aborted || next?.aborted) {
         cleanupAbort();
         if (!settled) {
           settled = true;
@@ -871,21 +939,17 @@ function createChunkedStream(
         }
         return;
       }
-      const isBuffer =
-        next &&
-        (next.bytes instanceof ArrayBuffer ||
-          (ArrayBuffer.isView(next.bytes) && !(next.bytes instanceof DataView)));
-      // Round 8f L2: Validate expected start offset, stable resource size, valid byte buffer, and
-      // forward progress before enqueueing each continuation chunk so inconsistent replies can
-      // never silently splice corrupt bytes into a 200/206 response.
-      if (
-        !next ||
-        next.error !== undefined ||
-        !isBuffer ||
-        next.bytes.byteLength === 0 ||
-        next.start !== offset ||
-        next.size !== expectedSize
-      ) {
+      // Round 8f L2 + P3-3: Check null/non-object first, then validate expected start offset,
+      // stable resource size, valid byte buffer, and forward progress via shared validator.
+      const validated =
+        next && next.error === undefined
+          ? extractValidatedChunkBytes(next, {
+              expectedStart: offset,
+              expectedSize,
+              allowEmpty: false,
+            })
+          : null;
+      if (!validated) {
         cleanupAbort();
         if (!settled) {
           settled = true;
@@ -895,10 +959,7 @@ function createChunkedStream(
         }
         return;
       }
-      let nextChunk =
-        next.bytes instanceof ArrayBuffer
-          ? new Uint8Array(next.bytes)
-          : new Uint8Array(next.bytes.buffer, next.bytes.byteOffset, next.bytes.byteLength);
+      let nextChunk = validated.bytes;
       const remaining = endExclusive - offset;
       if (nextChunk.byteLength > remaining) {
         nextChunk = nextChunk.subarray(0, remaining);
@@ -945,16 +1006,33 @@ async function serve(request, clientId, token) {
   if (parsedRange !== null && !parsedRange.unsupportedUnit && !parsedRange.unsupportedMultiRange) {
     const spec = parsedRange.unsatisfiable ? { invalid: true } : parsedRange;
     const reply = await fetchRange(page, { media: token, ...spec }, request.signal);
+    if (!reply || typeof reply !== 'object') {
+      return errorResponse(502);
+    }
     if (reply.aborted) {
       return errorResponse(499);
     }
-    const { size, start, mime, bytes, error } = reply;
+    const { size: rawSize, mime, error } = reply;
     if (error !== undefined) {
-      return errorResponse(error, size);
+      return errorResponse(error, rawSize);
     }
-    if (size === 0 || !bytes || bytes.byteLength === 0) {
-      return errorResponse(416, size);
+    if (rawSize === 0) {
+      return errorResponse(416, rawSize);
     }
+    const expectedStart =
+      spec.start !== undefined
+        ? spec.start
+        : spec.suffix !== undefined && Number.isSafeInteger(rawSize) && rawSize > 0
+          ? Math.max(0, rawSize - spec.suffix)
+          : null;
+    const validated = extractValidatedChunkBytes(reply, {
+      expectedStart,
+      allowEmpty: false,
+    });
+    if (!validated) {
+      return errorResponse(502);
+    }
+    const { size, start, bytes } = validated;
     const explicitTargetEnd =
       spec.end !== undefined
         ? Math.min(spec.end, size - 1)
@@ -969,7 +1047,7 @@ async function serve(request, clientId, token) {
       // satisfied in a single reply.
       const slice =
         explicitTargetEnd !== null && start + bytes.byteLength - 1 > explicitTargetEnd
-          ? new Uint8Array(bytes).subarray(0, explicitTargetEnd - start + 1)
+          ? bytes.subarray(0, explicitTargetEnd - start + 1)
           : bytes;
       return new Response(slice, {
         status: 206,
@@ -996,7 +1074,7 @@ async function serve(request, clientId, token) {
     const body = createChunkedStream(
       page,
       token,
-      new Uint8Array(bytes),
+      bytes,
       start + bytes.byteLength,
       endExclusive,
       size,
@@ -1008,13 +1086,24 @@ async function serve(request, clientId, token) {
   // Non-Range GET: respond with RFC 9110 200 OK (including 0-byte streams) and stream chunks on
   // demand if multi-chunk, cancelling any pending MessagePort wait if the consumer aborts.
   const firstReply = await fetchRange(page, { media: token, whole: true }, request.signal);
+  if (!firstReply || typeof firstReply !== 'object') {
+    return errorResponse(502);
+  }
   if (firstReply.aborted) {
     return errorResponse(499);
   }
   if (firstReply.error !== undefined) {
     return errorResponse(firstReply.error, firstReply.size);
   }
-  const { size, mime, bytes } = firstReply;
+  const validatedFirst = extractValidatedChunkBytes(firstReply, {
+    expectedStart: 0,
+    allowEmpty: firstReply.size === 0,
+  });
+  if (!validatedFirst) {
+    return errorResponse(502);
+  }
+  const { size, bytes } = validatedFirst;
+  const { mime } = firstReply;
   const headers = {
     ...SECURITY_HEADERS,
     'Accept-Ranges': 'bytes',
@@ -1030,7 +1119,7 @@ async function serve(request, clientId, token) {
   const body = createChunkedStream(
     page,
     token,
-    new Uint8Array(bytes),
+    bytes,
     bytes.byteLength,
     size,
     size,

@@ -464,29 +464,40 @@ impl<V: VaultStore> Engine<V> {
                     if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                         return Ok(true);
                     }
-                    // P2 #10: Only roll back and clear negotiation if `neg_gen` STILL owns it!
+                    // P2 #10 + Round 8f P2-2: Only roll back AND tear down camera if `neg_gen`
+                    // STILL owns negotiation! A newer camera start must never be undone by an
+                    // earlier failed send.
                     let still_owns = self.call.inner.borrow().active.as_ref().is_some_and(|a| {
                         a.seq == seq && a.coord.negotiation_owner_gen == Some(neg_gen)
                     });
                     if still_owns {
                         let _ = bridge.rollback_local_offer().await;
                     }
-                    let already_stopped = {
+                    let should_teardown = {
                         let mut state = self.call.inner.borrow_mut();
-                        if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
+                        if let Some(active) = state.active.as_mut().filter(|a| {
+                            a.seq == seq && a.coord.negotiation_owner_gen == Some(neg_gen)
+                        }) {
                             active.coord.clear_negotiation(neg_gen);
                             active.prune_obsolete_queued_offers(Some(neg_gen));
-                            let off = !active.video_enabled;
+                            let was_on = active.video_enabled;
                             active.video_enabled = false;
-                            off
+                            was_on
                         } else {
-                            true
+                            false
                         }
                     };
-                    if already_stopped {
+                    if !should_teardown {
                         self.drain_pending_renegotiation_if_stable(vgen, seq, &bridge, false)
                             .await;
-                        return Ok(false);
+                        return Ok(self
+                            .call
+                            .inner
+                            .borrow()
+                            .active
+                            .as_ref()
+                            .filter(|a| a.seq == seq)
+                            .is_some_and(|a| a.video_enabled));
                     }
                     self.call.sync_active_ui(&self.ui);
                     let _ = bridge.set_video_enabled(false).await;
@@ -795,23 +806,37 @@ impl<V: VaultStore> Engine<V> {
                     if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                         return Ok(true);
                     }
-                    let already_stopped = {
+                    // Round 8f P2-2: Require `start_gen` ownership before clearing screen-share
+                    // flags or stopping capture so a late failure never stops a replacement share.
+                    let should_teardown = {
                         let mut state = self.call.inner.borrow_mut();
                         if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
                             active.coord.clear_negotiation(neg_gen);
                             active.prune_obsolete_queued_offers(Some(neg_gen));
-                            let off = !active.screen_sharing;
-                            active.screen_sharing = false;
-                            active.screen_audio_sharing = false;
-                            off
+                            if active.coord.screen_share_start_gen == start_gen
+                                && active.screen_sharing
+                            {
+                                active.screen_sharing = false;
+                                active.screen_audio_sharing = false;
+                                true
+                            } else {
+                                false
+                            }
                         } else {
-                            true
+                            false
                         }
                     };
-                    if already_stopped {
+                    if !should_teardown {
                         self.drain_pending_renegotiation_if_stable(vgen, seq, &bridge, false)
                             .await;
-                        return Ok(false);
+                        return Ok(self
+                            .call
+                            .inner
+                            .borrow()
+                            .active
+                            .as_ref()
+                            .filter(|a| a.seq == seq)
+                            .is_some_and(|a| a.screen_sharing));
                     }
                     self.call.sync_active_ui(&self.ui);
                     let _ = bridge.stop_screen_share().await;
@@ -885,30 +910,45 @@ impl<V: VaultStore> Engine<V> {
                     if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                         return Ok(true);
                     }
-                    // P2 #10: Only roll back if `neg_gen` STILL owns negotiation!
+                    // P2 #10 + Round 8f P2-2: Only roll back if `neg_gen` STILL owns negotiation,
+                    // AND revalidate `start_gen` + `neg_gen` AFTER rollback before stopping capture!
                     let still_owns = self.call.inner.borrow().active.as_ref().is_some_and(|a| {
                         a.seq == seq && a.coord.negotiation_owner_gen == Some(neg_gen)
                     });
                     if still_owns {
                         let _ = bridge.rollback_local_offer().await;
                     }
-                    let already_stopped = {
+                    let should_teardown = {
                         let mut state = self.call.inner.borrow_mut();
                         if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
+                            let owned_neg = active.coord.negotiation_owner_gen == Some(neg_gen);
                             active.coord.clear_negotiation(neg_gen);
                             active.prune_obsolete_queued_offers(Some(neg_gen));
-                            let off = !active.screen_sharing;
-                            active.screen_sharing = false;
-                            active.screen_audio_sharing = false;
-                            off
+                            if owned_neg
+                                && active.coord.screen_share_start_gen == start_gen
+                                && active.screen_sharing
+                            {
+                                active.screen_sharing = false;
+                                active.screen_audio_sharing = false;
+                                true
+                            } else {
+                                false
+                            }
                         } else {
-                            true
+                            false
                         }
                     };
-                    if already_stopped {
+                    if !should_teardown {
                         self.drain_pending_renegotiation_if_stable(vgen, seq, &bridge, false)
                             .await;
-                        return Ok(false);
+                        return Ok(self
+                            .call
+                            .inner
+                            .borrow()
+                            .active
+                            .as_ref()
+                            .filter(|a| a.seq == seq)
+                            .is_some_and(|a| a.screen_sharing));
                     }
                     self.call.sync_active_ui(&self.ui);
                     let _ = bridge.stop_screen_share().await;

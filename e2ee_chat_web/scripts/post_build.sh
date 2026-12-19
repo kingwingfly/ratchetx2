@@ -1394,6 +1394,37 @@ function cmdVerify(
     fail('media-worker.js APP_SHELL_ENTRYPOINT_HASHES does not match staged index.html/manifest.webmanifest');
   }
 
+  // Round 8f P3-5: Independently verify stamped `APP_SHELL_ASSET_META` key coverage, resource
+  // kinds, and staged-file SHA-256 digests against every entry in `APP_SHELL_ASSETS`.
+  const swAssetMetaMatch = swSrc.match(/^const APP_SHELL_ASSET_META = (\{.*\});$/m);
+  if (!swAssetMetaMatch) {
+    fail('missing stamped APP_SHELL_ASSET_META object in media-worker.js');
+  }
+  const swAssetMeta = JSON.parse(swAssetMetaMatch[1]);
+  const metaKeys = Object.keys(swAssetMeta);
+  if (metaKeys.length !== shellAssets.size) {
+    fail(`media-worker.js APP_SHELL_ASSET_META key count mismatch (${metaKeys.length} vs ${shellAssets.size})`);
+  }
+  const resolvedStage = path.resolve(stageDir);
+  for (const url of shellAssets) {
+    const entry = swAssetMeta[url];
+    if (!entry || typeof entry !== 'object') {
+      fail(`missing APP_SHELL_ASSET_META entry for ${url}`);
+    }
+    const expectedKind = inferAssetKind(url);
+    if (entry.kind !== expectedKind) {
+      fail(`APP_SHELL_ASSET_META kind mismatch for ${url}: expected ${expectedKind}, got ${entry.kind}`);
+    }
+    const stagedPath = path.resolve(resolvedStage, url.slice(1));
+    if (!stagedPath.startsWith(resolvedStage + path.sep) || !fs.existsSync(stagedPath)) {
+      fail(`staged file missing for APP_SHELL_ASSET_META entry ${url}`);
+    }
+    const actualSha = sha256HexFile(stagedPath);
+    if (entry.sha256 !== actualSha) {
+      fail(`APP_SHELL_ASSET_META sha256 mismatch for ${url}`);
+    }
+  }
+
   if (oldMainJs && oldMainJs !== mainJsFile) {
     if (fs.existsSync(path.join(assetsDir, oldMainJs))) {
       fail(`old main JS file still exists: ${oldMainJs}`);

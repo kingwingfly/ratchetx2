@@ -352,11 +352,12 @@ impl Calls {
         (id, promise)
     }
 
-    fn settle(&self, id: u32, ok: bool, value: &JsValue) {
+    fn settle(&self, id: u32, ok: bool, value: &JsValue) -> bool {
         let Some((resolve, reject)) = self.pending.borrow_mut().remove(&id) else {
-            return;
+            return false;
         };
         let _ = if ok { resolve } else { reject }.call1(&JsValue::NULL, value);
+        true
     }
 
     fn fail_all(&self, reason: &str) {
@@ -419,10 +420,23 @@ fn running(kind: Worker, captured_gen: u64) -> Result<Rc<Running>, String> {
                     calls.ready_timeout.borrow_mut().take();
                     calls.settle(READY_ID, true, &JsValue::UNDEFINED);
                 }
-                Ok(WorkerEvent::Reply { id, result }) if id != READY_ID => match result {
-                    Ok(value) => calls.settle(id, true, &value),
-                    Err(error) => calls.settle(id, false, &error),
-                },
+                Ok(WorkerEvent::Reply { id, result }) if id != READY_ID => {
+                    let matched = match result {
+                        Ok(value) => calls.settle(id, true, &value),
+                        Err(error) => calls.settle(id, false, &error),
+                    };
+                    // Round 8f P3-4: If a reply arrives with an unknown ID while an active call is
+                    // waiting (or carrying an ID never issued by this worker), fail immediately
+                    // instead of waiting for the full watchdog. Legitimate late replies after
+                    // cancellation arrive when `pending` is empty and `id < calls.next`.
+                    if !matched && (!calls.pending.borrow().is_empty() || id >= calls.next.get()) {
+                        calls.fail_all("unexpected reply id from preview worker");
+                        let calls = calls.clone();
+                        spawn_local(async move {
+                            stop(kind, &calls, "unexpected reply id from preview worker")
+                        });
+                    }
+                }
                 // Round 8f L6: Malformed worker replies that passed structured cloning must fail
                 // and restart the worker immediately instead of waiting out the full watchdog.
                 Ok(WorkerEvent::Reply { .. }) | Err(_) => {

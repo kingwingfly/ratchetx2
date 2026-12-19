@@ -7635,7 +7635,7 @@ mod cert_rotation_recovery_tests {
             sent_at_ms: i as u64,
             payload: Some(CallPayload::Renegotiate(CallRenegotiate {
                 sdp: format!("v=0\r\na={i}\r\n"),
-                is_answer: false,
+                is_answer: true,
                 video: true,
                 screen_sharing: false,
                 offer_gen: None,
@@ -22377,5 +22377,338 @@ mod round5c2_tests {
             }),
             "M5: duplicate rekey offer must offload replay to ReplayResponderRekeyAnswer side effect"
         );
+    }
+
+    #[test]
+    fn round8f_diff_review_p1_p2_call_signaling_glare_rekey_and_side_effects() {
+        use crate::call::manager::{CallSideEffect, SideEffectEnqueueResult};
+        use crate::content::{
+            CALL_ID_LENGTH, CallPayload, CallRekeyAnswer, CallRenegotiate, CallSignal,
+        };
+        use prost::Message as _;
+        use session::protocol::connect::ProcedureV3;
+        use session::protocol::mailbox_v3::PushV3Response;
+        use std::task::{Context, Poll};
+
+        let call_id = [0x96; CALL_ID_LENGTH];
+        let (alice_engine, bob_engine, _, _, alice_id, bob_id, _, _, _alice_mock, bob_mock) =
+            cert_rotation_recovery_tests::make_connected_call_pair(call_id);
+        let push_count = Rc::new(std::cell::Cell::new(0usize));
+        let push_count_cb = Rc::clone(&push_count);
+        let _mock = mock_fetch(move |_server, path, _body| {
+            match ProcedureV3::from_path(path).expect("known v3 path") {
+                ProcedureV3::PushV3 => {
+                    push_count_cb.set(push_count_cb.get() + 1);
+                    Ok((200, PushV3Response { sequence: 1 }.encode_to_vec()))
+                }
+                other => panic!("unexpected RPC: {other:?}"),
+            }
+        });
+        let alice_vgen = alice_engine.vault_gen();
+        let bob_vgen = bob_engine.vault_gen();
+        let alice_seq = alice_engine
+            .call
+            .inner
+            .borrow()
+            .active
+            .as_ref()
+            .unwrap()
+            .seq;
+        let alice_cgen = alice_engine
+            .call
+            .inner
+            .borrow()
+            .active
+            .as_ref()
+            .unwrap()
+            .conversation_gen;
+        let bob_seq = bob_engine.call.inner.borrow().active.as_ref().unwrap().seq;
+        let bob_cgen = bob_engine
+            .call
+            .inner
+            .borrow()
+            .active
+            .as_ref()
+            .unwrap()
+            .conversation_gen;
+
+        // 1. P1-1: ICE restart answer arrives BEFORE connectivity recovery -> clears all ICE
+        //    restart timers & ownership atomically (`completes_restart` evaluated first!).
+        let restart_ng = {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let active = st.active.as_mut().unwrap();
+            let ng = active.coord.begin_negotiation();
+            active.ice_restart_in_flight = true;
+            active.ice_restart_offer_sent = true;
+            active.ice_restart_gen = 7;
+            active.coord.ice_restart_neg_gen = Some(ng);
+            ng
+        };
+        let restart_ans = CallSignal {
+            call_id: call_id.to_vec(),
+            sent_at_ms: crate::util::now(),
+            payload: Some(CallPayload::Renegotiate(CallRenegotiate {
+                sdp: "v=0\r\na=ice-ufrag:p11-ans\r\n".into(),
+                is_answer: true,
+                video: false,
+                screen_sharing: false,
+                offer_gen: Some(restart_ng),
+            })),
+        };
+        futures::executor::block_on(alice_engine.handle_call_signal(
+            alice_vgen,
+            bob_id,
+            restart_ans,
+        ));
+        {
+            let st = alice_engine.call.inner.borrow();
+            let active = st.active.as_ref().unwrap();
+            assert!(
+                !active.ice_restart_in_flight,
+                "P1-1: ICE restart answer must clear ice_restart_in_flight"
+            );
+            assert!(
+                active.ice_restart_timeout.is_none(),
+                "P1-1: ICE restart answer must cancel ice_restart_timeout"
+            );
+            assert!(
+                !active.ice_restart_offer_sent,
+                "P1-1: ICE restart answer must clear ice_restart_offer_sent"
+            );
+            assert_eq!(active.coord.ice_restart_neg_gen, None);
+            assert!(!active.coord.negotiation_in_flight);
+        }
+
+        // 2. P1-3: Outbound gated renegotiation offer waiting on `peer_flush_lock` whose
+        //    `offer_gen` expires before the lock is acquired must NOT transmit HTTP `PushV3`!
+        let expired_ng = {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let active = st.active.as_mut().unwrap();
+            active.coord.begin_negotiation()
+        };
+        let offer_sig = CallSignal {
+            call_id: call_id.to_vec(),
+            sent_at_ms: crate::util::now(),
+            payload: Some(CallPayload::Renegotiate(CallRenegotiate {
+                sdp: "v=0\r\na=p13-offer\r\n".into(),
+                is_answer: false,
+                video: true,
+                screen_sharing: false,
+                offer_gen: Some(expired_ng),
+            })),
+        };
+        push_count.set(0);
+        {
+            let peer_lock = alice_engine.queue.peer_flush_lock(&bob_id);
+            let lock_guard = futures::executor::block_on(peer_lock.lock());
+            let mut push_fut = Box::pin(alice_engine.push_call_signal_bound_with_options(
+                alice_vgen,
+                bob_id,
+                Some(alice_cgen),
+                offer_sig,
+                false,
+                None,
+                Some((alice_seq, false)),
+                None,
+            ));
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(
+                matches!(push_fut.as_mut().poll(&mut cx), Poll::Pending),
+                "P1-3: push must suspend on held peer_flush_lock"
+            );
+            // Expire `expired_ng` while `push_fut` is queued on `peer_flush_lock`.
+            futures::executor::block_on(
+                alice_engine.handle_negotiation_timeout(alice_vgen, alice_seq, expired_ng),
+            );
+            drop(lock_guard);
+            let res = futures::executor::block_on(push_fut);
+            assert!(
+                res.is_err(),
+                "P1-3: expired offer must abort after acquiring lock"
+            );
+            assert_eq!(
+                push_count.get(),
+                0,
+                "P1-3: expired offer must NEVER invoke HTTP PushV3"
+            );
+        }
+
+        // 3. P2-4 + P2-5: Polite glare preempting local screen share preserves
+        //    `pending_renegotiation_media.screen_share`; combined camera+screen timeout shuts down
+        //    camera synchronously before stopping screen share.
+        {
+            let mut st = bob_engine.call.inner.borrow_mut();
+            st.defer_side_effects_in_tests = true;
+            let active = st.active.as_mut().unwrap();
+            let _ng = active.coord.begin_negotiation();
+            active.screen_sharing = true;
+            active.coord.negotiation_media.screen_share = true;
+            active.coord.pending_renegotiation = true;
+        }
+        bob_mock.glare_offers_handled.borrow_mut().clear();
+        let glare_offer = CallSignal {
+            call_id: call_id.to_vec(),
+            sent_at_ms: crate::util::now(),
+            payload: Some(CallPayload::Renegotiate(CallRenegotiate {
+                sdp: "v=0\r\na=p24-glare\r\n".into(),
+                is_answer: false,
+                video: false,
+                screen_sharing: false,
+                offer_gen: Some(42),
+            })),
+        };
+        futures::executor::block_on(bob_engine.handle_call_signal(bob_vgen, alice_id, glare_offer));
+        {
+            let st = bob_engine.call.inner.borrow();
+            let active = st.active.as_ref().unwrap();
+            assert!(
+                active.coord.pending_renegotiation_media.screen_share,
+                "P2-4: polite glare must preserve interrupted screen_share delta into pending_renegotiation_media"
+            );
+        }
+        // Now verify P2-5 combined camera + screen timeout teardown clears both and disables camera.
+        bob_mock.set_video_enabled_calls.borrow_mut().clear();
+        bob_mock.stop_screen_share_calls.set(0);
+        let both_ng = {
+            let mut st = bob_engine.call.inner.borrow_mut();
+            st.defer_side_effects_in_tests = false;
+            st.side_effect_queue.clear();
+            let active = st.active.as_mut().unwrap();
+            active.coord.pending_renegotiation = false;
+            active.coord.pending_renegotiation_media = Default::default();
+            let ng = active.coord.begin_negotiation();
+            active.video_enabled = true;
+            active.screen_sharing = true;
+            active.coord.negotiation_media.camera = true;
+            active.coord.negotiation_media.screen_share = true;
+            ng
+        };
+        futures::executor::block_on(
+            bob_engine.handle_negotiation_timeout(bob_vgen, bob_seq, both_ng),
+        );
+        assert_eq!(
+            bob_mock.set_video_enabled_calls.borrow().as_slice(),
+            &[false],
+            "P2-5: failed combined negotiation disables camera"
+        );
+        assert_eq!(
+            bob_mock.stop_screen_share_calls.get(),
+            1,
+            "P2-5: failed combined negotiation stops screen share"
+        );
+        {
+            let st = bob_engine.call.inner.borrow();
+            let active = st.active.as_ref().unwrap();
+            assert!(!active.video_enabled);
+            assert!(!active.screen_sharing);
+        }
+
+        // 4. P2-10: Single-flight responder rekey delivery causes watchdog retry to defer without
+        //    emitting overlapping HTTP PushV3 calls or bumping retry attempt counter.
+        push_count.set(0);
+        let live_ep = {
+            let mut st = bob_engine.call.inner.borrow_mut();
+            let active = st.active.as_mut().unwrap();
+            let cur_ep = active
+                .key_session
+                .as_ref()
+                .map(|ks| ks.epoch())
+                .unwrap_or(0);
+            active.epoch = cur_ep;
+            active.coord.responder_rekey_pending_delivery_epoch = Some(cur_ep);
+            active.coord.responder_rekey_retry_epoch = Some(cur_ep);
+            active.coord.responder_rekey_retry_attempts = 1;
+            active.coord.responder_rekey_delivery_in_flight = Some((cur_ep, 99));
+            active.coord.responder_rekey_retry_answer = Some(CallRekeyAnswer {
+                epoch: cur_ep,
+                kem_ciphertext: vec![7; 8],
+                nonce: vec![8; 8],
+            });
+            cur_ep
+        };
+        futures::executor::block_on(
+            bob_engine.handle_responder_rekey_retry(bob_vgen, bob_seq, live_ep),
+        );
+        assert_eq!(
+            push_count.get(),
+            0,
+            "P2-10: retry watchdog must defer while initial responder rekey delivery is in flight"
+        );
+        {
+            let st = bob_engine.call.inner.borrow();
+            let active = st.active.as_ref().unwrap();
+            assert_eq!(
+                active.coord.responder_rekey_retry_attempts, 1,
+                "P2-10: deferred retry must NOT consume a retry attempt"
+            );
+            assert!(active.coord.responder_rekey_retry_timeout.is_some());
+        }
+
+        // 5. P2-11: Duplicate `SendRenegotiateAnswer` coalesces by `(seq, offer_gen)` preserving
+        //    `force_mailbox` and `run_followup_after` flags!
+        {
+            let mut st = bob_engine.call.inner.borrow_mut();
+            st.side_effect_queue.clear();
+            st.draining_side_effects = true;
+        }
+        let ans_sig = CallSignal {
+            call_id: call_id.to_vec(),
+            sent_at_ms: crate::util::now(),
+            payload: Some(CallPayload::Renegotiate(CallRenegotiate {
+                sdp: "v=0\r\na=ans-p211\r\n".into(),
+                is_answer: true,
+                video: false,
+                screen_sharing: false,
+                offer_gen: Some(77),
+            })),
+        };
+        assert!(matches!(
+            bob_engine
+                .call
+                .enqueue_side_effect(CallSideEffect::SendRenegotiateAnswer {
+                    vgen: bob_vgen,
+                    conversation_gen: bob_cgen,
+                    seq: bob_seq,
+                    peer: alice_id,
+                    signal: ans_sig.clone(),
+                    force_mailbox: true,
+                    run_followup_after: false,
+                }),
+            SideEffectEnqueueResult::Enqueued { .. }
+        ));
+        assert!(matches!(
+            bob_engine
+                .call
+                .enqueue_side_effect(CallSideEffect::SendRenegotiateAnswer {
+                    vgen: bob_vgen,
+                    conversation_gen: bob_cgen,
+                    seq: bob_seq,
+                    peer: alice_id,
+                    signal: ans_sig,
+                    force_mailbox: false,
+                    run_followup_after: true,
+                }),
+            SideEffectEnqueueResult::Coalesced { .. }
+        ));
+        {
+            let mut st = bob_engine.call.inner.borrow_mut();
+            assert_eq!(st.side_effect_queue.len(), 1);
+            match &st.side_effect_queue[0] {
+                CallSideEffect::SendRenegotiateAnswer {
+                    force_mailbox,
+                    run_followup_after,
+                    ..
+                } => {
+                    assert!(
+                        *force_mailbox && *run_followup_after,
+                        "P2-11: coalesced SendRenegotiateAnswer must preserve both boolean flags"
+                    );
+                }
+                _ => panic!("unexpected side effect variant"),
+            }
+            st.side_effect_queue.clear();
+            st.draining_side_effects = false;
+        }
     }
 }

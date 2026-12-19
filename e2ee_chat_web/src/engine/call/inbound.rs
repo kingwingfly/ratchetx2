@@ -97,6 +97,7 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
+    #[must_use]
     pub(super) fn enqueue_call_side_effect(&self, effect: CallSideEffect) -> bool {
         if self.shutting_down.get() || crate::glue::lock_released() {
             return false;
@@ -440,12 +441,14 @@ impl<V: VaultStore> Engine<V> {
                             }
                         }
                         if let Err(err) = self
-                            .push_call_signal_bound(
+                            .push_call_signal_bound_with_options(
                                 vgen,
                                 peer,
                                 Some(conversation_gen),
                                 sig,
                                 false,
+                                None,
+                                Some((seq, false)),
                                 None,
                             )
                             .await
