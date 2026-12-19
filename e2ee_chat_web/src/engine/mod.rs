@@ -2051,17 +2051,11 @@ impl Engine<Vault> {
             &client.root_pk(),
             &address,
         );
-        // Round 8h P2-1: Use trustworthy server time (0 when offline or unsynchronized) for
-        // destructive expiry pruning of locally buffered deferred envelopes & initials so a fast
-        // device clock jump during offline unlock can never silently discard already-ACKed mail.
-        let trusted_now_ms = if crate::transport::has_recent_server_clock_sample(&address) {
-            client
-                .clock()
-                .trusted_clock_pair()
-                .map_or(0, |(_, server_now)| server_now)
-        } else {
-            0
-        };
+        // Round 8h P2-1 + DR #1: Use monotonic-anchored trustworthy server time (0 when offline or
+        // unsynchronized) for destructive expiry pruning and timestamp backfilling of locally
+        // buffered deferred envelopes & initials so a fast device clock jump can never discard
+        // already-ACKed mail.
+        let trusted_now_ms = trusted_server_now_for_server(&address, client.clock());
         let pruned = handshake::prune_invalid_inbox_acks(&mut state.pending_inbox_acks);
         let (pruned_deferred, modified_deferred) =
             handshake::sanitize_deferred_initials(&mut deferred.entries, trusted_now_ms);
@@ -2077,7 +2071,15 @@ impl Engine<Vault> {
                 .map(|c| &c.state)
                 .chain(preserved_invalid.iter()),
         );
-        let pruned_envelopes = sync::prune_deferred_envelopes(
+        let backfilled_carried_ts = handshake::backfill_carried_timestamps_for_contacts(
+            &mut deferred.carried_timestamps,
+            contacts
+                .iter()
+                .map(|c| &c.state)
+                .chain(preserved_invalid.iter()),
+            trusted_now_ms,
+        );
+        let (pruned_envelopes, modified_envelopes) = sync::prune_deferred_envelopes(
             &mut deferred.envelopes,
             &mut contacts,
             &preserved_invalid,
@@ -2098,7 +2100,9 @@ impl Engine<Vault> {
             || modified_deferred
             || normalized_carried
             || pruned_carried_ts > 0
+            || backfilled_carried_ts
             || pruned_envelopes > 0
+            || modified_envelopes
         {
             inner.unsaved_state = true;
         }
@@ -4338,17 +4342,11 @@ impl<V: VaultStore> Inner<V> {
         self.contacts_dirty_late |= std::mem::take(&mut self.unsaved_state);
     }
 
-    /// Trustworthy server timestamp (ms since Unix epoch) for destructive expiry pruning of
-    /// pending relay-delete credentials (`DR-P2-3`). Returns `0` (preserving all rows) whenever
+    /// Monotonic-anchored trustworthy server timestamp (ms since Unix epoch) for destructive
+    /// expiry pruning (`DR-P2-3`, `Round 8h DR #1`). Returns `0` (preserving all rows) whenever
     /// no recent server `Date` sample exists or the observed clock drift exceeds trusted bounds.
     pub(super) fn trusted_server_now_for_prune(&self) -> u64 {
-        if !crate::transport::has_recent_server_clock_sample(&self.server) {
-            return 0;
-        }
-        self.client
-            .clock()
-            .trusted_clock_pair()
-            .map_or(0, |(_, server_now)| server_now)
+        trusted_server_now_for_server(&self.server, self.client.clock())
     }
 
     /// Tri-state destructive expiry classification backed strictly by a recent trustworthy server
@@ -5250,8 +5248,18 @@ pub(super) fn normalize_update_reason(raw: &str) -> String {
     }
 }
 
+/// Shared monotonic-anchored trustworthy server timestamp (ms since Unix epoch) for destructive
+/// expiry pruning across unlock, runtime deferred replay, uploads, and relay deletes
+/// (`Round 8h DR #1`). Returns `0` when no recent valid server sample exists or drift is exceeded.
+pub(in crate::engine) fn trusted_server_now_for_server(
+    server: &str,
+    clock: &session::ServerClock,
+) -> u64 {
+    crate::transport::trusted_server_now_ms(server, clock).unwrap_or(0)
+}
+
 /// Tri-state destructive expiry classification for `server` backed strictly by a recent trustworthy
-/// server clock sample (`Round 8e H3`, `DR #2`).
+/// server clock sample (`Round 8e H3`, `DR #2`, `Round 8h DR #1`).
 pub(in crate::engine) fn trusted_expiry_for_server(
     server: &str,
     clock: &session::ServerClock,
@@ -5260,12 +5268,10 @@ pub(in crate::engine) fn trusted_expiry_for_server(
     if expires == 0 {
         return TrustedExpiry::Live;
     }
-    if !crate::transport::has_recent_server_clock_sample(server) {
+    let trusted_now = trusted_server_now_for_server(server, clock);
+    if trusted_now == 0 {
         return TrustedExpiry::Unknown;
     }
-    let Ok((_, trusted_now)) = clock.trusted_clock_pair() else {
-        return TrustedExpiry::Unknown;
-    };
     if expires <= trusted_now {
         TrustedExpiry::Expired
     } else {

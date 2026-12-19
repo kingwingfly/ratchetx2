@@ -32,7 +32,7 @@ use super::{
         resolve_video_fit_contain, resolved_device_display_label, resolved_device_selection,
         should_dispatch_device_switch, should_ignore_call_shortcut,
         should_ignore_call_shortcut_event, should_mirror_source, should_show_flip_camera,
-        should_show_speaker_picker, sync_call_compositor_state,
+        should_show_speaker_picker, speaker_picker_devices, sync_call_compositor_state,
     },
     chat::{security_badge_parts, upload_percent},
     common::{
@@ -3771,12 +3771,16 @@ fn round6b_call_ui_invariants() {
         label: "USB DAC".into(),
     };
     assert_eq!(
-        reconcile_highlighted_device_id(&[dev_a.clone(), dev_b.clone()], Some("spk-b"), "spk-a"),
+        reconcile_highlighted_device_id(
+            &[dev_a.clone(), dev_b.clone()],
+            Some("spk-b"),
+            Some("spk-a")
+        ),
         Some("spk-b".into())
     );
     // Unplug spk-b -> falls back to selected (spk-a).
     assert_eq!(
-        reconcile_highlighted_device_id(std::slice::from_ref(&dev_a), Some("spk-b"), "spk-a"),
+        reconcile_highlighted_device_id(std::slice::from_ref(&dev_a), Some("spk-b"), Some("spk-a")),
         Some("spk-a".into())
     );
     // Unconfirmed backend selection (`None`) MUST still dispatch when user picks first option
@@ -5353,17 +5357,96 @@ fn round8g1_bootstrap_pip_insets_device_scroll_files_and_forced_colors() {
 }
 
 #[test]
-fn round8h_speaker_reset_and_voice_source_retry_invariants() {
-    // 1. P2-3: Explicit system-default speaker reset button & preference clearing exist.
-    let ui_devices_src = include_str!("call/devices.rs");
-    assert!(ui_devices_src.contains("call-reset-speaker-default"));
-    assert!(ui_devices_src.contains("Use system default"));
-    let eng_devices_src = include_str!("../engine/call/devices.rs");
-    assert!(eng_devices_src.contains("if device_id.is_empty()"));
+fn round8h_speaker_picker_normalization_highlight_and_confirmed_default_behavior() {
+    let mic = MediaDeviceInfo {
+        device_id: "mic-1".into(),
+        kind: MediaDeviceKind::AudioInput,
+        label: "Built-in Mic".into(),
+    };
+    let redacted_out = MediaDeviceInfo {
+        device_id: String::new(),
+        kind: MediaDeviceKind::AudioOutput,
+        label: String::new(),
+    };
+    let spk_a = MediaDeviceInfo {
+        device_id: "spk-a".into(),
+        kind: MediaDeviceKind::AudioOutput,
+        label: "Built-in Speakers".into(),
+    };
+    let spk_b = MediaDeviceInfo {
+        device_id: "spk-b".into(),
+        kind: MediaDeviceKind::AudioOutput,
+        label: "USB DAC".into(),
+    };
 
-    // 2. P2-4: Transient background voice-source read errors re-arm scheduler backoff.
-    let promo_src = include_str!("../engine/attachments/upload/promotion.rs");
-    let resume_src = include_str!("../engine/attachments/upload/resume.rs");
-    assert!(promo_src.contains("Round 8h P2-4"));
-    assert!(resume_src.contains("Round 8h P2-4"));
+    // 1. Unsupported `setSinkId` or genuine empty speaker list yields empty (allowing the
+    //    dedicated `"Use system default"` fallback button when `can_set_audio_output` is true).
+    assert!(speaker_picker_devices(std::slice::from_ref(&spk_a), false).is_empty());
+    assert!(speaker_picker_devices(std::slice::from_ref(&mic), true).is_empty());
+
+    // 2. Redacted empty-ID browser output entries normalize into ONE explicitly labelled
+    //    "System default" (`""`) option instead of rendering "Speaker 1" while clearing prefs.
+    let redacted_only = speaker_picker_devices(&[redacted_out.clone(), redacted_out.clone()], true);
+    assert_eq!(redacted_only.len(), 1);
+    assert_eq!(redacted_only[0].device_id, "");
+    assert_eq!(redacted_only[0].label, "System default");
+
+    // 3. Mixed redacted + concrete speakers prepend ONE "System default" and deduplicate IDs.
+    let normalized = speaker_picker_devices(
+        &[redacted_out, spk_a.clone(), spk_b.clone(), spk_a.clone()],
+        true,
+    );
+    assert_eq!(
+        normalized
+            .iter()
+            .map(|d| (d.device_id.as_str(), d.label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("", "System default"),
+            ("spk-a", "Built-in Speakers"),
+            ("spk-b", "USB DAC"),
+        ]
+    );
+
+    // 4. Keyboard highlight reconciliation preserves System default (`Some("")`) across inventory
+    //    refreshes and never conflates `None` (unconfirmed) with `Some("")` (confirmed default).
+    assert_eq!(
+        reconcile_highlighted_device_id(&normalized, Some(""), Some("spk-a")),
+        Some(String::new())
+    );
+    assert_eq!(
+        reconcile_highlighted_device_id(&normalized, Some("unplugged"), Some("")),
+        Some(String::new())
+    );
+
+    // 5. Confirmed System default (`Some("")`) vs unknown/failed route (`None`):
+    //    - `None` leaves NO option `aria-selected="true"`, displays "System default", and still
+    //      dispatches `setSinkId("")` when the user clicks "System default".
+    //    - `Some("")` marks "System default" `aria-selected="true"`, displays "System default",
+    //      and treats re-selecting `""` as a no-op.
+    assert_eq!(active_selected_device_id(&normalized, None, true), None);
+    assert_eq!(
+        device_trigger_display_label(&normalized, None, true),
+        "System default"
+    );
+    assert!(should_dispatch_device_switch(None, ""));
+
+    assert_eq!(
+        active_selected_device_id(&normalized, Some(""), true),
+        Some(String::new())
+    );
+    assert_eq!(
+        device_trigger_display_label(&normalized, Some(""), true),
+        "System default"
+    );
+    assert!(!should_dispatch_device_switch(Some(""), ""));
+    assert!(should_dispatch_device_switch(Some("spk-a"), ""));
+    assert_eq!(
+        active_selected_device_id(&normalized, Some("spk-b"), true),
+        Some("spk-b".into())
+    );
+    assert_eq!(
+        device_trigger_display_label(&normalized, Some("spk-b"), true),
+        "USB DAC"
+    );
 }

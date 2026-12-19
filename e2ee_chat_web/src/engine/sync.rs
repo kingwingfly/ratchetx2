@@ -3,7 +3,8 @@
 
 use super::contact::Contact;
 use super::handshake::{
-    DEFERRED_REPLAY_WINDOW_MS, StageCarried, record_carried_timestamps, stage_carried_initial_one,
+    DEFERRED_REPLAY_WINDOW_MS, StageCarried, backfill_deferred_timestamps,
+    record_carried_timestamps, stage_carried_initial_one,
 };
 use super::outbox::{RekeyOutcome, RequeueOutcome, needs_new_session};
 use super::settings::{CertRecoveryNeed, CertRotationReason};
@@ -62,16 +63,17 @@ fn active_deferred_envelope_count(envelopes: &[DeferredEnvelope], contacts: &[Co
 }
 
 /// Prune expired (`> DEFERRED_REPLAY_WINDOW_MS`), malformed, duplicate, or unknown-peer
-/// `DeferredEnvelope`s on unlock or before replay, while preserving envelopes belonging to
-/// quarantined (skipped) contacts under an isolated budget so unrelated unlocks never destroy
-/// recoverable sidecar data and quarantined peers can never block active mailbox traffic
-/// (`Round 8e M1`, `DR #3`). Returns how many entries were removed.
+/// `DeferredEnvelope`s on unlock or before replay, and backfill unknown (`0`) `deferred_at`
+/// timestamps when trustworthy `now_ms > 0` is available (`Round 8e M1`, `DR #3`, `Round 8h DR #3`),
+/// while preserving envelopes belonging to quarantined (skipped) contacts under an isolated budget
+/// so unrelated unlocks never destroy recoverable sidecar data and quarantined peers can never
+/// block active mailbox traffic. Returns `(removed_count, modified)`.
 pub(super) fn prune_deferred_envelopes(
     envelopes: &mut Vec<DeferredEnvelope>,
     contacts: &mut [Contact],
     preserved_invalid: &[ContactState],
     now_ms: u64,
-) -> usize {
+) -> (usize, bool) {
     let before = envelopes.len();
     let mut seen: BTreeSet<(AccountId, u64)> = BTreeSet::new();
     let mut per_peer: HashMap<AccountId, usize> = HashMap::new();
@@ -118,7 +120,17 @@ pub(super) fn prune_deferred_envelopes(
         *count += 1;
         true
     });
-    before - envelopes.len()
+    let removed = before - envelopes.len();
+    let mut modified = removed > 0;
+    if now_ms > 0 {
+        for env in envelopes.iter_mut() {
+            if env.deferred_at == 0 {
+                env.deferred_at = now_ms;
+                modified = true;
+            }
+        }
+    }
+    (removed, modified)
 }
 
 /// Buffer one raw mailbox envelope for active `peer` into `envelopes`, enforcing per-peer (`64`)
@@ -3104,11 +3116,10 @@ impl<V: VaultStore> Engine<V> {
                                 .initial_message
                                 .filter(|wire| wire.validate().is_ok())
                                 .map(|body| body.delivered(0, env.enqueued_at));
-                            let deferred_stamp = if trusted_now_ms > 0 {
-                                trusted_now_ms
-                            } else {
-                                env.enqueued_at
-                            };
+                            // Round 8h DR #3: Record `0` (not relay `enqueued_at`) when no
+                            // trustworthy server timestamp is available; the first trusted
+                            // observation initializes `deferred_at` so aged relay envelopes
+                            // always receive a full local replay window.
                             let buffered = push_deferred_envelope(
                                 &mut inner.deferred_envelopes,
                                 &inner.contacts,
@@ -3116,7 +3127,7 @@ impl<V: VaultStore> Engine<V> {
                                 env.sequence,
                                 env.message,
                                 initial_message,
-                                deferred_stamp,
+                                trusted_now_ms,
                             );
                             if !buffered {
                                 // Stop cleanly at `processed_up_to_seq` for ANY deferred-buffer
@@ -3218,11 +3229,9 @@ impl<V: VaultStore> Engine<V> {
                                         .filter(|wire| wire.validate().is_ok())
                                         .map(|body| body.delivered(0, env.enqueued_at))
                                 };
-                                let deferred_stamp = if trusted_now_ms > 0 {
-                                    trusted_now_ms
-                                } else {
-                                    env.enqueued_at
-                                };
+                                // Round 8h DR #3: Store `0` (not relay `enqueued_at`) when
+                                // trustworthy server time is unavailable; backfilled on first
+                                // trusted observation.
                                 let buffered = push_deferred_envelope(
                                     &mut inner.deferred_envelopes,
                                     &inner.contacts,
@@ -3230,7 +3239,7 @@ impl<V: VaultStore> Engine<V> {
                                     env.sequence,
                                     env.message,
                                     deferred_init,
-                                    deferred_stamp,
+                                    trusted_now_ms,
                                 );
                                 if !buffered {
                                     // Stop cleanly without evicting or advancing cursor past this
@@ -3296,7 +3305,7 @@ impl<V: VaultStore> Engine<V> {
                                 && let Some(contact) = inner.contact(peer)
                             {
                                 let carried = contact.state.pending_carried_initials.clone();
-                                record_carried_timestamps(
+                                let _ = record_carried_timestamps(
                                     &mut inner.carried_deferred_timestamps,
                                     &carried,
                                     trusted_now_ms,
@@ -3794,6 +3803,10 @@ impl<V: VaultStore> Engine<V> {
                 return Ok((BTreeSet::new(), BTreeSet::new()));
             }
             let trusted_now_ms = inner.trusted_server_now_for_prune();
+            // Round 8h DR #2 & #3: Initialize unknown (`0`) deferral timestamps on the first
+            // trustworthy server observation BEFORE evaluating expiry so aged relay messages
+            // receive a full local replay window and offline-staged carried initials stay bounded.
+            let backfilled_ts = backfill_deferred_timestamps(inner, trusted_now_ms);
             // Round 8e DR #3 + Round 8h P2-1: Prune expired quarantined/orphan deferred envelopes
             // during runtime only when trustworthy server time is available (`trusted_now_ms > 0`).
             let before_quarantine_prune = inner.deferred_envelopes.len();
@@ -3816,7 +3829,7 @@ impl<V: VaultStore> Engine<V> {
                     && env.deferred_at != 0
                     && trusted_now_ms.saturating_sub(env.deferred_at) > DEFERRED_REPLAY_WINDOW_MS)
             });
-            if inner.deferred_envelopes.len() != before_quarantine_prune {
+            if backfilled_ts || inner.deferred_envelopes.len() != before_quarantine_prune {
                 let _ = inner.save_state().await;
                 if !self.is_live(vgen) {
                     return Ok((BTreeSet::new(), BTreeSet::new()));
@@ -3925,7 +3938,7 @@ impl<V: VaultStore> Engine<V> {
                 for peer in &peers_with_carried {
                     if let Some(contact) = inner.contact(peer) {
                         let carried = contact.state.pending_carried_initials.clone();
-                        record_carried_timestamps(
+                        let _ = record_carried_timestamps(
                             &mut inner.carried_deferred_timestamps,
                             &carried,
                             trusted_now_ms,
@@ -4048,6 +4061,7 @@ impl<V: VaultStore> Engine<V> {
         let saved_pending_deletes = inner.state.pending_attachment_deletes.clone();
         let mut contact_snapshots: HashMap<AccountId, (proto::SessionState, ContactState)> =
             HashMap::new();
+        let backfilled_phase_b = backfill_deferred_timestamps(inner, trusted_now_ms);
 
         let mut to_replay: Vec<DeferredEnvelope> = Vec::new();
         let mut retained: Vec<DeferredEnvelope> = Vec::new();
@@ -4094,7 +4108,7 @@ impl<V: VaultStore> Engine<V> {
         let mut skipped_counts: HashMap<AccountId, usize> = HashMap::new();
         let mut replayed_call_signals: Vec<crate::call::manager::ReceivedMailboxCallSignal> =
             Vec::new();
-        let mut mutated = false;
+        let mut mutated = backfilled_phase_b;
         let mut process_err: Option<String> = None;
 
         for env in to_replay {

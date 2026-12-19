@@ -6111,6 +6111,10 @@ export class JsCallController {
     return this.selectedAudioOutputDeviceId || '';
   }
 
+  getConfirmedAudioOutputDeviceId() {
+    return this.confirmedAudioOutputDeviceId;
+  }
+
   resumeMedia() {
     if (this.disposed || this.mediaStopped) {
       return;
@@ -7791,6 +7795,9 @@ extern "C" {
 
     #[wasm_bindgen(method, js_name = getSelectedAudioOutputDeviceId)]
     fn get_selected_audio_output_device_id(this: &JsCallController) -> String;
+
+    #[wasm_bindgen(method, js_name = getConfirmedAudioOutputDeviceId)]
+    fn get_confirmed_audio_output_device_id(this: &JsCallController) -> Option<String>;
 
     #[wasm_bindgen(method, js_name = resumeMedia, catch)]
     fn resume_media(this: &JsCallController) -> Result<(), JsValue>;

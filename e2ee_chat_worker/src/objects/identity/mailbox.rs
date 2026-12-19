@@ -70,6 +70,25 @@ fn encode_peer_delta_batch(batch: &[(Vec<u8>, u64, u64)]) -> WorkerResult<String
     serde_json::to_string(&encoded).map_err(|e| worker::Error::RustError(e.to_string()))
 }
 
+/// Production SQL for ACK alarm preflight (`L1`), shared with the `EXPLAIN QUERY PLAN` test so
+/// plan verification always targets the exact query executed at runtime (`Round 8h DR #7`).
+const ACK_ALARM_PREFLIGHT_SQL: &str = "SELECT min(pg.revoked_at) AS oldest \
+     FROM peer_grants pg \
+     WHERE pg.revoked_at > 0 \
+       AND pg.revoked_at >= ? \
+       AND pg.message_count > 0 \
+       AND NOT EXISTS ( \
+           SELECT 1 FROM write_tokens w WHERE w.peer_slot_id = pg.peer_slot_id \
+       ) \
+       AND NOT EXISTS ( \
+           SELECT 1 FROM mailbox_v3 m \
+           WHERE m.peer_slot_id = pg.peer_slot_id AND m.sequence > ? \
+       )";
+
+/// Return value of [`apply_deleted_usage`] and [`ack_messages_sql`]:
+/// `(deleted_count, earliest_revoked_tombstone_at, verified_post_delete_stats)`.
+pub(super) type DeletedUsageOutcome = (u64, Option<u64>, Option<(u64, u64)>);
+
 /// Decrements `peer_grants.{message_count, total_bytes}` and `recipient_stats.{message_count,
 /// total_bytes}` after rows are deleted from `mailbox_v3` (by prefix ACK or retention expiry),
 /// preserving `recipient_stats.last_sequence` monotonically.
@@ -77,22 +96,19 @@ fn encode_peer_delta_batch(batch: &[(Vec<u8>, u64, u64)]) -> WorkerResult<String
 /// Fails closed with `StorageErrorKind::Corrupt` (triggering transaction rollback) if any deleted
 /// row's persisted `bytes` is negative or disagrees with its actual payload length, if any matching
 /// `peer_grants` or `recipient_stats` row is missing or has understated counters, if a zeroed
-/// counter leaves non-zero bytes or remaining queued rows behind, or if a suspicious residual
-/// counter state (such as `message_count > 0` with `total_bytes == 0` or `total_bytes` exceeding
-/// quota) disagrees with retained `mailbox_v3` rows.
+/// counter leaves non-zero bytes or remaining queued rows behind, or if residual recipient counters
+/// disagree with either the warm verified expectation or the full `mailbox_v3` aggregate.
 ///
 /// Peer updates and residual checks execute in bounded set-based SQL batches (`PEER_DELETE_BATCH_SIZE`)
 /// so large multi-peer ACKs scale with batch count rather than peer count.
 ///
-/// When `now_ms` is supplied, any emptied revoked `peer_grants` tombstone whose
-/// `REVOCATION_TOMBSTONE_TTL_MS` has already elapsed is deleted immediately inside the same
-/// transaction; otherwise returns `(deleted_count, earliest_revoked_tombstone_at)` for scheduling.
+/// Returns `(deleted_count, earliest_revoked_tombstone_at, verified_post_delete_stats)`.
 pub(super) fn apply_deleted_usage<S: SqlExec>(
     sql: &S,
     deleted: Vec<DeletedPeerBytesRow>,
     now_ms: Option<u64>,
-    verify_full_recipient_aggregate: bool,
-) -> WorkerResult<StorageResult<(u64, Option<u64>)>> {
+    expected_before: Option<(u64, u64)>,
+) -> WorkerResult<StorageResult<DeletedUsageOutcome>> {
     #[derive(serde::Deserialize)]
     struct PeerAfterDeleteRow {
         peer_slot_id: Blob,
@@ -128,7 +144,7 @@ pub(super) fn apply_deleted_usage<S: SqlExec>(
     }
 
     if deleted.is_empty() {
-        return Ok(Ok((0, None)));
+        return Ok(Ok((0, None, None)));
     }
     let total_count = deleted.len() as u64;
     let mut total_bytes = 0u64;
@@ -385,42 +401,55 @@ pub(super) fn apply_deleted_usage<S: SqlExec>(
         let has_remaining = sql
             .query_opt::<CountRow>("SELECT 1 AS count FROM mailbox_v3 LIMIT 1", vec![])?
             .is_some();
-        if stats_bytes != 0 || has_remaining {
+        let expected_matches = expected_before.is_none_or(|(exp_c, exp_b)| {
+            exp_c.checked_sub(total_count) == Some(0) && exp_b.checked_sub(total_bytes) == Some(0)
+        });
+        if stats_bytes != 0 || has_remaining || !expected_matches {
             return Ok(Err(StorageError::new(
                 StorageErrorKind::Corrupt,
                 "inconsistent recipient_stats mailbox counters after deletion",
             )));
         }
-    } else if verify_full_recipient_aggregate {
-        let residual: RecipientResidualRow = sql.query_one(
-            "SELECT \
-                 count(*) AS message_count, \
-                 coalesce(sum(bytes), 0) AS sum_bytes, \
-                 coalesce(sum(length(header) + length(content) + coalesce(length(carried_initial), 0)), 0) AS sum_actual_bytes \
-             FROM mailbox_v3",
-            vec![],
-        )?;
-        let (Ok(actual_count), Ok(sum_bytes), Ok(sum_actual_bytes)) = (
-            u64::try_from(residual.message_count),
-            u64::try_from(residual.sum_bytes),
-            u64::try_from(residual.sum_actual_bytes),
-        ) else {
-            return Ok(Err(StorageError::new(
-                StorageErrorKind::Corrupt,
-                "negative recipient_stats residual mailbox counters after deletion",
-            )));
-        };
-        if actual_count != stats_count
-            || sum_bytes != stats_bytes
-            || sum_actual_bytes != stats_bytes
-        {
-            return Ok(Err(StorageError::new(
-                StorageErrorKind::Corrupt,
-                "inconsistent recipient_stats byte aggregate after partial deletion",
-            )));
+    } else {
+        let warm_matches = expected_before.is_some_and(|(exp_c, exp_b)| {
+            exp_c.checked_sub(total_count) == Some(stats_count)
+                && exp_b.checked_sub(total_bytes) == Some(stats_bytes)
+        });
+        if !warm_matches {
+            let residual: RecipientResidualRow = sql.query_one(
+                "SELECT \
+                     count(*) AS message_count, \
+                     coalesce(sum(bytes), 0) AS sum_bytes, \
+                     coalesce(sum(length(header) + length(content) + coalesce(length(carried_initial), 0)), 0) AS sum_actual_bytes \
+                 FROM mailbox_v3",
+                vec![],
+            )?;
+            let (Ok(actual_count), Ok(sum_bytes), Ok(sum_actual_bytes)) = (
+                u64::try_from(residual.message_count),
+                u64::try_from(residual.sum_bytes),
+                u64::try_from(residual.sum_actual_bytes),
+            ) else {
+                return Ok(Err(StorageError::new(
+                    StorageErrorKind::Corrupt,
+                    "negative recipient_stats residual mailbox counters after deletion",
+                )));
+            };
+            if actual_count != stats_count
+                || sum_bytes != stats_bytes
+                || sum_actual_bytes != stats_bytes
+            {
+                return Ok(Err(StorageError::new(
+                    StorageErrorKind::Corrupt,
+                    "inconsistent recipient_stats byte aggregate after partial deletion",
+                )));
+            }
         }
     }
-    Ok(Ok((total_count, earliest_revoked_prune)))
+    Ok(Ok((
+        total_count,
+        earliest_revoked_prune,
+        Some((stats_count, stats_bytes)),
+    )))
 }
 
 /// Prunes empty revoked `peer_grants` tombstones once
@@ -446,8 +475,8 @@ fn ack_messages_sql<S: SqlExec>(
     sql: &S,
     up_to_sequence: u64,
     now_ms: Option<u64>,
-    verify_full_recipient_aggregate: bool,
-) -> WorkerResult<StorageResult<(u64, Option<u64>)>> {
+    expected_before: Option<(u64, u64)>,
+) -> WorkerResult<StorageResult<DeletedUsageOutcome>> {
     if up_to_sequence == 0 || up_to_sequence > MAX_SAFE_INTEGER {
         return Ok(Err(StorageErrorKind::InvalidArgument.into()));
     }
@@ -466,7 +495,7 @@ fn ack_messages_sql<S: SqlExec>(
                    (length(header) + length(content) + coalesce(length(carried_initial), 0)) AS actual_bytes",
         params![up_to_sequence]?,
     )?;
-    apply_deleted_usage(sql, deleted, now_ms, verify_full_recipient_aggregate)
+    apply_deleted_usage(sql, deleted, now_ms, expected_before)
 }
 
 impl<S: SqlExec> IdentityStore<'_, S> {
@@ -532,18 +561,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         let oldest = self
             .sql
             .query_opt::<OldestRow>(
-                "SELECT min(pg.revoked_at) AS oldest \
-                 FROM peer_grants pg \
-                 WHERE pg.revoked_at > 0 \
-                   AND pg.revoked_at >= ? \
-                   AND pg.message_count > 0 \
-                   AND NOT EXISTS ( \
-                       SELECT 1 FROM write_tokens w WHERE w.peer_slot_id = pg.peer_slot_id \
-                   ) \
-                   AND NOT EXISTS ( \
-                       SELECT 1 FROM mailbox_v3 m \
-                       WHERE m.peer_slot_id = pg.peer_slot_id AND m.sequence > ? \
-                   )",
+                ACK_ALARM_PREFLIGHT_SQL,
                 params![min_not_yet_due, up_to_sequence]?,
             )?
             .and_then(|row| row.oldest);
@@ -596,8 +614,9 @@ impl<S: SqlExec> IdentityStore<'_, S> {
             return Err(StorageErrorKind::WriteTokenRejected.into());
         }
 
-        let verified_reclaim = std::cell::Cell::new(false);
-        let result = self
+        let cached_stats = self.cache.verified_recipient_stats.get();
+        let next_verified = std::cell::Cell::new(None);
+        let tx_res = self
             .sql
             .transaction_sync_result(|sql| -> WorkerResult<StorageResult<(u64, bool, Option<u64>)>> {
                 // 1. Auth-before-dedup: verify 64-byte `write_tokens` with constant-time comparison
@@ -685,6 +704,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 };
 
                 let mut revoked_tombstone_at: Option<u64> = None;
+                let mut expected_before_push = cached_stats;
                 let quota = MailboxQuotaSnapshot {
                     peer_message_count: peer.message_count,
                     peer_bytes: peer.total_bytes,
@@ -702,17 +722,12 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     if expired.is_empty() {
                         return Ok(Err(StorageErrorKind::MailboxFull.into()));
                     }
-                    let verify_full = !self.cache.recipient_stats_verified.get();
-                    let (_, reclaimed_tombstone_at) =
-                        match apply_deleted_usage(sql, expired, Some(now_ms), verify_full)? {
-                            Ok(usage) => {
-                                if verify_full {
-                                    verified_reclaim.set(true);
-                                }
-                                usage
-                            }
+                    let (_, reclaimed_tombstone_at, verified_after_reclaim) =
+                        match apply_deleted_usage(sql, expired, Some(now_ms), expected_before_push)? {
+                            Ok(usage) => usage,
                             Err(err) => return Ok(Err(err)),
                         };
+                    expected_before_push = verified_after_reclaim;
                     revoked_tombstone_at = reclaimed_tombstone_at;
                     let Some(raw_refreshed_peer) = sql.query_opt::<PeerGrantRow>(
                         "SELECT max_version, revoked_below_version, active_token_hash, \
@@ -783,22 +798,45 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                      WHERE peer_slot_id = ?",
                     params![incoming_bytes, peer_slot_id.as_ref()]?,
                 )?;
-                if sql
-                    .query_opt::<LastSequenceRow>(
-                        "UPDATE recipient_stats \
-                         SET last_sequence = ?, \
-                             message_count = message_count + 1, \
-                             total_bytes = total_bytes + ? \
-                         WHERE only = 0 \
-                         RETURNING last_sequence",
-                        params![next_sequence, incoming_bytes]?,
-                    )?
-                    .is_none()
-                {
+                #[derive(serde::Deserialize)]
+                struct StatsAfterPushRow {
+                    message_count: i64,
+                    total_bytes: i64,
+                }
+                let Some(updated_stats) = sql.query_opt::<StatsAfterPushRow>(
+                    "UPDATE recipient_stats \
+                     SET last_sequence = ?, \
+                         message_count = message_count + 1, \
+                         total_bytes = total_bytes + ? \
+                     WHERE only = 0 \
+                     RETURNING message_count, total_bytes",
+                    params![next_sequence, incoming_bytes]?,
+                )?
+                else {
                     return Ok(Err(StorageError::new(
                         StorageErrorKind::Corrupt,
                         "missing recipient_stats row during mailbox push update",
                     )));
+                };
+                let (Ok(actual_count), Ok(actual_bytes)) = (
+                    u64::try_from(updated_stats.message_count),
+                    u64::try_from(updated_stats.total_bytes),
+                ) else {
+                    return Ok(Err(StorageError::new(
+                        StorageErrorKind::Corrupt,
+                        "negative recipient_stats mailbox counters after push",
+                    )));
+                };
+                if let Some((exp_c, exp_b)) = expected_before_push {
+                    if exp_c.checked_add(1) != Some(actual_count)
+                        || exp_b.checked_add(incoming_bytes) != Some(actual_bytes)
+                    {
+                        return Ok(Err(StorageError::new(
+                            StorageErrorKind::Corrupt,
+                            "inconsistent recipient_stats mailbox counters after push",
+                        )));
+                    }
+                    next_verified.set(Some((actual_count, actual_bytes)));
                 }
 
                 if let Some(cid) = client_message_id {
@@ -812,12 +850,22 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     )?;
                 }
                 Ok(Ok((next_sequence, true, revoked_tombstone_at)))
-            })
-            .map_err(sql_err)?;
+            });
+        let result = match tx_res {
+            Ok(res) => res,
+            Err(err) => {
+                self.cache.verified_recipient_stats.set(None);
+                return Err(sql_err(err));
+            }
+        };
         match &result {
-            Ok(_) if verified_reclaim.get() => self.cache.recipient_stats_verified.set(true),
+            Ok((_, true, _)) => {
+                if let Some(verified) = next_verified.get() {
+                    self.cache.verified_recipient_stats.set(Some(verified));
+                }
+            }
             Err(err) if err.kind() == StorageErrorKind::Corrupt => {
-                self.cache.recipient_stats_verified.set(false);
+                self.cache.verified_recipient_stats.set(None);
             }
             _ => {}
         }
@@ -866,23 +914,20 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         }
 
         let cutoff = now_ms.saturating_sub(self.retention_ms);
-        let verify_full = !self.cache.recipient_stats_verified.get();
-        let verified_ack = std::cell::Cell::new(false);
-        let result = self.sql
-            .transaction_sync_result(
-                |sql| -> WorkerResult<StorageResult<(MailboxPageV3, Option<u64>)>> {
-                    let mut revoked_tombstone_at = None;
-                    if ack_up_to_sequence > 0 {
-                        match ack_messages_sql(sql, ack_up_to_sequence, Some(now_ms), verify_full)? {
-                            Ok((deleted, tombstone_at)) => {
-                                revoked_tombstone_at = tombstone_at;
-                                if deleted > 0 && verify_full {
-                                    verified_ack.set(true);
-                                }
-                            }
-                            Err(err) => return Ok(Err(err)),
+        let expected_stats = self.cache.verified_recipient_stats.get();
+        let next_verified = std::cell::Cell::new(None);
+        let tx_res = self.sql.transaction_sync_result(
+            |sql| -> WorkerResult<StorageResult<(MailboxPageV3, Option<u64>)>> {
+                let mut revoked_tombstone_at = None;
+                if ack_up_to_sequence > 0 {
+                    match ack_messages_sql(sql, ack_up_to_sequence, Some(now_ms), expected_stats)? {
+                        Ok((_, tombstone_at, verified_after)) => {
+                            revoked_tombstone_at = tombstone_at;
+                            next_verified.set(verified_after);
                         }
+                        Err(err) => return Ok(Err(err)),
                     }
+                }
 
                     if limit == 0 {
                         let any_more = sql
@@ -991,12 +1036,21 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                         revoked_tombstone_at,
                     )))
                 },
-            )
-            .map_err(sql_err)?;
+            );
+        let result = match tx_res {
+            Ok(res) => res,
+            Err(err) => {
+                self.cache.verified_recipient_stats.set(None);
+                return Err(sql_err(err));
+            }
+        };
         match &result {
-            Ok(_) if verified_ack.get() => self.cache.recipient_stats_verified.set(true),
-            Err(_) => self.cache.recipient_stats_verified.set(false),
-            Ok(_) => {}
+            Ok(_) => {
+                if let Some(verified) = next_verified.get() {
+                    self.cache.verified_recipient_stats.set(Some(verified));
+                }
+            }
+            Err(_) => self.cache.verified_recipient_stats.set(None),
         }
         result
     }
@@ -1021,21 +1075,29 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         if !self.has_tables().map_err(sql_err)? {
             return Err(StorageErrorKind::InvalidArgument.into());
         }
-        let verify_full = !self.cache.recipient_stats_verified.get();
-        let result = self
-            .sql
-            .transaction_sync_result(|sql| {
-                ack_messages_sql(sql, up_to_sequence, now_ms, verify_full)
-            })
-            .map_err(sql_err)?;
-        match &result {
-            Ok((deleted, _)) if *deleted > 0 && verify_full => {
-                self.cache.recipient_stats_verified.set(true);
+        let expected_stats = self.cache.verified_recipient_stats.get();
+        let tx_res = self.sql.transaction_sync_result(|sql| {
+            ack_messages_sql(sql, up_to_sequence, now_ms, expected_stats)
+        });
+        let result = match tx_res {
+            Ok(res) => res,
+            Err(err) => {
+                self.cache.verified_recipient_stats.set(None);
+                return Err(sql_err(err));
             }
-            Err(_) => self.cache.recipient_stats_verified.set(false),
-            Ok(_) => {}
+        };
+        match result {
+            Ok((deleted, tombstone_at, verified_after)) => {
+                if let Some(verified) = verified_after {
+                    self.cache.verified_recipient_stats.set(Some(verified));
+                }
+                Ok((deleted, tombstone_at))
+            }
+            Err(err) => {
+                self.cache.verified_recipient_stats.set(None);
+                Err(err)
+            }
         }
-        result
     }
 
     /// Registers a 64-byte write-token hash for `record.peer_slot_id` under recipient grant
@@ -3767,36 +3829,84 @@ mod tests {
 
         #[test]
         fn round8h_warm_ack_amortizes_full_scan_and_preflight_uses_partial_index() {
+            use serde::de::DeserializeOwned;
+            use std::cell::Cell;
+            use worker::SqlStorageValue;
+
             #[derive(serde::Deserialize)]
             struct PlanRow {
                 detail: String,
             }
 
+            struct ScanCountingSql<'a> {
+                inner: &'a crate::objects::sql::TestSql,
+                full_scans: Cell<usize>,
+            }
+
+            impl SqlExec for ScanCountingSql<'_> {
+                fn exec(
+                    &self,
+                    statement: &str,
+                    bindings: Vec<SqlStorageValue>,
+                ) -> WorkerResult<()> {
+                    self.inner.exec(statement, bindings)
+                }
+
+                fn exec_batch(&self, statements: &str) -> WorkerResult<()> {
+                    self.inner.exec_batch(statements)
+                }
+
+                fn query<T: DeserializeOwned>(
+                    &self,
+                    statement: &str,
+                    bindings: Vec<SqlStorageValue>,
+                ) -> WorkerResult<Vec<T>> {
+                    if statement.contains("sum(length(header) + length(content)")
+                        && !statement.contains("WHERE")
+                    {
+                        self.full_scans.set(self.full_scans.get() + 1);
+                    }
+                    self.inner.query(statement, bindings)
+                }
+
+                fn transaction_sync_result<T, E>(
+                    &self,
+                    f: impl FnOnce(&Self) -> WorkerResult<std::result::Result<T, E>>,
+                ) -> WorkerResult<std::result::Result<T, E>> {
+                    self.inner.transaction_sync_result(|_| f(self))
+                }
+            }
+
             let env = TestIdentity::new(100_000);
             let now = 2_600_000;
             let bob = publish_bob(&env, now);
-            let store = env.store();
+            let counting = ScanCountingSql {
+                inner: &env.sql,
+                full_scans: Cell::new(0),
+            };
+            let store = IdentityStore::new(&counting, &env.cache, 100_000);
 
-            // 1. L1: ACK alarm preflight query uses the dedicated `peer_grants_revoked_nonempty`
-            //    partial index instead of scanning `peer_grants`.
+            // 1. L1 + DR #7: Production ACK alarm preflight query uses the dedicated
+            //    `peer_grants_revoked_nonempty` partial index instead of scanning `peer_grants`.
+            let explain_sql = format!("EXPLAIN QUERY PLAN {ACK_ALARM_PREFLIGHT_SQL}");
             let plan: Vec<PlanRow> = env
                 .sql
                 .query(
-                    "EXPLAIN QUERY PLAN \
-                     SELECT 1 AS count FROM peer_grants \
-                     WHERE revoked_at > 0 AND message_count > 0 LIMIT 1",
-                    vec![],
+                    &explain_sql,
+                    params![now.saturating_sub(1_000), 1u64].unwrap(),
                 )
                 .unwrap();
             assert!(
                 plan.iter()
                     .any(|row| row.detail.contains("peer_grants_revoked_nonempty")),
-                "L1: expected preflight query to use peer_grants_revoked_nonempty index, got: {:?}",
+                "L1: expected production preflight query to use peer_grants_revoked_nonempty index, got: {:?}",
                 plan.iter().map(|r| &r.detail).collect::<Vec<_>>()
             );
 
-            // 2. P2-2: Cold partial ACK verifies recipient_stats once and caches verification so
-            //    subsequent partial ACKs on the same warm DO instance skip the full mailbox scan.
+            // 2. P2-2 + DR #4 + DR #7: Cold partial ACK runs exactly one full mailbox_v3 aggregate
+            //    scan and caches verified `(message_count, total_bytes)`. Subsequent warm partial
+            //    ACKs and pushes perform ZERO additional full-table scans while still failing
+            //    closed on out-of-band counter drift.
             store
                 .register_write_token_v3(
                     &RegisterWriteTokenV3Record {
@@ -3810,21 +3920,73 @@ mod tests {
                     now,
                 )
                 .unwrap();
-            for i in 0..3u64 {
+            for i in 0..4u64 {
                 store
                     .push_v3(&tok(1), b"hdr", b"payload", None, None, now + i)
                     .unwrap();
             }
-            assert!(!env.cache.recipient_stats_verified.get());
+            assert_eq!(env.cache.verified_recipient_stats.get(), None);
+            assert_eq!(counting.full_scans.get(), 0);
+
+            // Cold partial ACK -> 1 full scan, caches verified (3, 30).
             assert_eq!(store.ack_messages_v3(1).unwrap(), 1);
-            assert!(
-                env.cache.recipient_stats_verified.get(),
-                "P2-2: cold partial ACK must mark recipient_stats verified on warm DO"
-            );
+            assert_eq!(counting.full_scans.get(), 1);
+            assert_eq!(env.cache.verified_recipient_stats.get(), Some((3, 30)));
+
+            // Warm partial ACK -> 0 additional full scans, updates cached expectation to (2, 20).
             assert_eq!(store.ack_messages_v3(2).unwrap(), 1);
-            assert_eq!(stats(&env).message_count, 1);
+            assert_eq!(counting.full_scans.get(), 1);
+            assert_eq!(env.cache.verified_recipient_stats.get(), Some((2, 20)));
+
+            // Warm push updates cached expectation to (3, 30) with 0 full scans.
+            store
+                .push_v3(&tok(1), b"hdr", b"payload", None, None, now + 10)
+                .unwrap();
+            assert_eq!(counting.full_scans.get(), 1);
+            assert_eq!(env.cache.verified_recipient_stats.get(), Some((3, 30)));
+
+            // Another warm partial ACK -> still 0 additional full scans, cached (2, 20).
             assert_eq!(store.ack_messages_v3(3).unwrap(), 1);
+            assert_eq!(counting.full_scans.get(), 1);
+            assert_eq!(env.cache.verified_recipient_stats.get(), Some((2, 20)));
+
+            // DR #4: Inject out-of-band counter drift on a warm DO (`total_bytes` 20 -> 19).
+            // Next partial ACK MUST detect the delta mismatch, run full reconciliation, fail closed
+            // with Corrupt, invalidate the cache, and roll back the deletion!
+            env.sql
+                .exec(
+                    "UPDATE recipient_stats SET total_bytes = 19 WHERE only = 0",
+                    vec![],
+                )
+                .unwrap();
+            let err = store.ack_messages_v3(4).unwrap_err();
+            assert_eq!(err.kind(), StorageErrorKind::Corrupt);
+            assert_eq!(
+                counting.full_scans.get(),
+                2,
+                "DR #4: mismatch against warm verified counters must trigger full reconciliation"
+            );
+            assert_eq!(env.cache.verified_recipient_stats.get(), None);
+            // Both remaining messages (seq 4 & 5) must still exist after rollback.
+            assert_eq!(
+                env.sql
+                    .query_one::<CountRow>("SELECT count(*) AS count FROM mailbox_v3", vec![])
+                    .unwrap()
+                    .count,
+                2
+            );
+
+            // Restore exact counter and drain remaining messages cleanly.
+            env.sql
+                .exec(
+                    "UPDATE recipient_stats SET total_bytes = 20 WHERE only = 0",
+                    vec![],
+                )
+                .unwrap();
+            assert_eq!(store.ack_messages_v3(5).unwrap(), 2);
             assert_eq!(stats(&env).message_count, 0);
+            assert_eq!(stats(&env).total_bytes, 0);
+            assert_eq!(env.cache.verified_recipient_stats.get(), Some((0, 0)));
         }
     }
 }

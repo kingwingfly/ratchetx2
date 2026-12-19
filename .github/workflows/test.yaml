@@ -236,7 +236,12 @@ jobs:
 
       - name: Smoke-test production cf build integration
         if: steps.mode.outputs.release == 'true'
-        run: npm --prefix e2ee_chat_worker run build
+        run: |
+          set -euo pipefail
+          rm -rf e2ee_chat_web/dist e2ee_chat_worker/build
+          npm --prefix e2ee_chat_worker run build
+          test -s e2ee_chat_web/dist/index.html
+          test -s e2ee_chat_worker/build/worker/shim.mjs
 
       - name: Upload Playwright report on failure
         if: failure()

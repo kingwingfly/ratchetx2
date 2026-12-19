@@ -265,13 +265,15 @@ impl CallBridge {
         }
     }
 
-    /// Inspect the currently active audio output (speaker) `deviceId`, if set.
+    /// Inspect the currently confirmed audio output (speaker) `deviceId`: `None` when no output
+    /// route has been confirmed (or routing failed), `Some("")` when System default is confirmed,
+    /// or `Some(id)` when a specific output device is confirmed (`Round 8h DR #5`).
     pub fn selected_audio_output_device_id(&self) -> Option<String> {
         #[cfg(target_arch = "wasm32")]
         {
-            self.with_controller(JsCallController::get_selected_audio_output_device_id)
+            self.with_controller(JsCallController::get_confirmed_audio_output_device_id)
                 .ok()
-                .filter(|s| !s.is_empty())
+                .flatten()
         }
         #[cfg(not(target_arch = "wasm32"))]
         {

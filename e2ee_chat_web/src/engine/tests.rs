@@ -286,6 +286,7 @@ struct MemoryVault {
     corrupt_uploads: RefCell<HashMap<(AccountId, Vec<u8>), crate::vault::UploadCheckpoint>>,
     fail_save: Cell<bool>,
     fail_save_calls: RefCell<std::collections::VecDeque<bool>>,
+    fail_next_upload_source_read: RefCell<Option<crate::vault::Error>>,
     fail_outgoing_read: Cell<bool>,
     fail_put_chunk: Cell<bool>,
     fail_put_chunk_conflict: Cell<bool>,
@@ -766,6 +767,9 @@ impl VaultStore for MemoryVault {
         }
         self.upload_source_read_count
             .set(self.upload_source_read_count.get() + 1);
+        if let Some(err) = self.fail_next_upload_source_read.borrow_mut().take() {
+            return Err(err);
+        }
         Ok(self
             .upload_sources
             .borrow()
@@ -15666,7 +15670,7 @@ mod round5b2_tests {
                 DeferredRecord::default(),
             );
             inner.client.clock().observe(now_ms);
-            crate::transport::record_test_clock_sample(TEST_SERVER);
+            crate::transport::record_test_clock_sample_at(TEST_SERVER, now_ms);
             let _clear_clock_sample = scopeguard::guard((), |()| {
                 crate::transport::clear_test_clock_sample(TEST_SERVER);
             });
@@ -15723,6 +15727,7 @@ mod round5b2_tests {
                 "flush should suspend on dispatched=true save"
             );
             clock.observe(expires_at + 1_000);
+            crate::transport::record_test_clock_sample_at(TEST_SERVER, expires_at + 1_000);
             tx.send(()).unwrap();
             futures::executor::block_on(flush_fut).unwrap();
 
@@ -16567,7 +16572,7 @@ mod round5b2_tests {
                 DeferredRecord::default(),
             );
             inner.client.clock().observe(now_ms);
-            crate::transport::record_test_clock_sample(TEST_SERVER);
+            crate::transport::record_test_clock_sample_at(TEST_SERVER, now_ms);
             let _clear_clock_sample = scopeguard::guard((), |()| {
                 crate::transport::clear_test_clock_sample(TEST_SERVER);
             });
@@ -16621,6 +16626,7 @@ mod round5b2_tests {
             let mut cx = std::task::Context::from_waker(&waker);
             assert!(flush_fut.as_mut().poll(&mut cx).is_pending());
             clock.observe(expires_at + 1_000);
+            crate::transport::record_test_clock_sample_at(TEST_SERVER, expires_at + 1_000);
             tx.send(()).unwrap();
             let res = futures::executor::block_on(flush_fut);
             assert!(
@@ -21616,7 +21622,7 @@ mod round5c2_tests {
             assert_eq!(inner.deferred_envelopes.len(), 257);
 
             // Also verify `prune_deferred_envelopes` keeps both active and quarantined budgets separate.
-            let removed = crate::engine::sync::prune_deferred_envelopes(
+            let (removed, _) = crate::engine::sync::prune_deferred_envelopes(
                 &mut inner.deferred_envelopes,
                 &mut inner.contacts,
                 &inner.preserved_invalid_contacts,
@@ -22739,34 +22745,502 @@ mod round5c2_tests {
 
     #[test]
     fn round8h_p2_1_offline_clock_jump_preserves_deferred_envelopes() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+
         let peer = AccountId::from_bytes([0x44; 32]);
         let quarantined = vec![crate::vault::ContactState {
             peer: peer.as_bytes().to_vec(),
             ..Default::default()
         }];
+        let t0 = 1_793_162_018_500u64;
+        let server = "https://round8h-dr1-engine-jump.example";
+        crate::transport::clear_test_clock_sample(server);
+        let wall_clock = Arc::new(AtomicU64::new(t0));
+        let clk_ref = Arc::clone(&wall_clock);
+        let clock = session::ServerClock::with_local_clock(move || clk_ref.load(Ordering::Relaxed));
+        assert!(clock.observe_at(t0, t0));
+        crate::transport::record_test_clock_sample_at(server, t0);
+        let _clear = scopeguard::guard((), |()| {
+            crate::transport::clear_test_clock_sample(server);
+        });
+
+        // 1. DR #1: Simulate +31-day offline wall-clock jump while recent server sample is still
+        //    within the 10-minute monotonic freshness window -> derived trusted_now MUST remain
+        //    anchored at t0 and preserve deferred envelopes!
+        let jump_31d = 31 * 24 * 60 * 60 * 1000u64;
+        wall_clock.store(t0 + jump_31d, Ordering::Relaxed);
+        let derived_after_jump = crate::engine::trusted_server_now_for_server(server, &clock);
+        assert!(
+            derived_after_jump >= t0 && derived_after_jump < t0 + 60_000,
+            "DR #1: wall-clock jump must not advance monotonic-anchored trusted_server_now"
+        );
         let mut envelopes = vec![crate::vault::DeferredEnvelope {
             peer: peer.as_bytes().to_vec(),
             sequence: 1,
-            deferred_at: 1_000,
+            deferred_at: t0,
             ..Default::default()
         }];
-        let removed_offline =
-            crate::engine::sync::prune_deferred_envelopes(&mut envelopes, &mut [], &quarantined, 0);
-        assert_eq!(
-            removed_offline, 0,
-            "P2-1: offline/untrusted clock must preserve deferred envelopes"
-        );
-        assert_eq!(envelopes.len(), 1);
-        let removed_trusted = crate::engine::sync::prune_deferred_envelopes(
+        let (removed_jump, _) = crate::engine::sync::prune_deferred_envelopes(
             &mut envelopes,
             &mut [],
             &quarantined,
-            1_000 + (31 * 24 * 60 * 60 * 1000),
+            derived_after_jump,
+        );
+        assert_eq!(removed_jump, 0);
+        assert_eq!(envelopes.len(), 1);
+
+        // 2. DR #3: Aged relay envelope buffered without trusted clock (`deferred_at = 0`) gets
+        //    initialized to `trusted_now` on first trustworthy observation instead of expiring
+        //    immediately from an ancient relay `enqueued_at`.
+        let mut unknown_ts_env = vec![crate::vault::DeferredEnvelope {
+            peer: peer.as_bytes().to_vec(),
+            sequence: 2,
+            deferred_at: 0,
+            ..Default::default()
+        }];
+        let (removed_init, modified_init) = crate::engine::sync::prune_deferred_envelopes(
+            &mut unknown_ts_env,
+            &mut [],
+            &quarantined,
+            t0 + jump_31d,
+        );
+        assert_eq!(removed_init, 0);
+        assert!(modified_init);
+        assert_eq!(unknown_ts_env.len(), 1);
+        assert_eq!(unknown_ts_env[0].deferred_at, t0 + jump_31d);
+
+        // 3. Genuine server time > 30 days after `deferred_at` expires the envelope.
+        let (removed_trusted, _) = crate::engine::sync::prune_deferred_envelopes(
+            &mut envelopes,
+            &mut [],
+            &quarantined,
+            t0 + jump_31d,
+        );
+        assert_eq!(removed_trusted, 1);
+        assert!(envelopes.is_empty());
+    }
+
+    #[test]
+    fn round8h_dr2_carried_initial_unknown_timestamp_backfills_and_bounds_prekey_retention() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let vault = Rc::new(MemoryVault::default());
+            let (engine, bob_peer) =
+                make_engine_for_bob(now_ms, Rc::clone(&vault), Vec::new(), 1, Vec::new());
+
+            // Construct a valid carried initial wire message targeting an SPK.
+            let (_, _, _, _, wire_body) = v3_handshake_pair(now_ms);
+            let wire_incoming = wire_body
+                .checked_body()
+                .unwrap()
+                .clone()
+                .delivered(0, now_ms.saturating_sub(35 * 24 * 60 * 60 * 1000));
+            let wire_bytes = prost::Message::encode_to_vec(&wire_incoming);
+            let spk_id: [u8; 64] = wire_incoming
+                .checked_body()
+                .unwrap()
+                .spk_id
+                .as_ref()
+                .try_into()
+                .unwrap();
+
+            // Stage carried initial while offline (no trusted server clock sample -> deferred_at = 0).
+            crate::transport::clear_test_clock_sample(TEST_SERVER);
+            {
+                let mut guard = futures::executor::block_on(engine.lock_inner());
+                let inner = guard.as_mut().unwrap();
+                inner
+                    .contact(&bob_peer)
+                    .unwrap()
+                    .state
+                    .pending_carried_initials
+                    .push(wire_bytes);
+                let carried = inner
+                    .contact(&bob_peer)
+                    .unwrap()
+                    .state
+                    .pending_carried_initials
+                    .clone();
+                assert!(crate::engine::handshake::record_carried_timestamps(
+                    &mut inner.carried_deferred_timestamps,
+                    &carried,
+                    0,
+                ));
+                assert_eq!(inner.carried_deferred_timestamps[0].deferred_at, 0);
+            }
+
+            // Once trustworthy server time becomes available, backfilling (without any new staging)
+            // replaces `0` with `t1`, keeps SPK pinned within 30 days, and releases it after 30 days!
+            let t1 = now_ms;
+            crate::transport::record_test_clock_sample_at(TEST_SERVER, t1);
+            let _clear = scopeguard::guard((), |()| {
+                crate::transport::clear_test_clock_sample(TEST_SERVER);
+            });
+            {
+                let mut guard = futures::executor::block_on(engine.lock_inner());
+                let inner = guard.as_mut().unwrap();
+                let trusted = inner.trusted_server_now_for_prune();
+                assert!(trusted >= t1);
+                assert!(crate::engine::handshake::backfill_deferred_timestamps(
+                    inner, trusted,
+                ));
+                assert_eq!(inner.carried_deferred_timestamps[0].deferred_at, trusted);
+
+                let (spks_live, _) = crate::engine::handshake::preserved_deferred_prekeys(
+                    inner,
+                    trusted + 10 * 24 * 60 * 60 * 1000,
+                );
+                assert!(spks_live.contains(&spk_id));
+
+                let (spks_expired, _) = crate::engine::handshake::preserved_deferred_prekeys(
+                    inner,
+                    trusted + crate::engine::handshake::DEFERRED_REPLAY_WINDOW_MS + 1,
+                );
+                assert!(
+                    !spks_expired.contains(&spk_id),
+                    "DR #2: backfilled carried initial must stop pinning SPK after 30-day window"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn round8h_dr5_dr6_speaker_default_reset_persistence_and_failed_routing() {
+        use super::cert_rotation_recovery_tests::make_connected_call_pair;
+        use leptos::prelude::GetUntracked;
+
+        let call_id = [0x8Fu8; crate::content::CALL_ID_LENGTH];
+        let (
+            alice_engine,
+            _bob_engine,
+            alice_vault,
+            _bob_vault,
+            _alice_id,
+            _bob_id,
+            _,
+            _,
+            alice_mock,
+            _,
+        ) = make_connected_call_pair(call_id);
+
+        // Pre-populate Vault with a stale unavailable speaker preference and unconfirmed route.
+        {
+            let mut guard = futures::executor::block_on(alice_engine.lock_inner());
+            let inner = guard.as_mut().unwrap();
+            inner.state.preferred_audio_out = "spk-disconnected".into();
+            futures::executor::block_on(inner.save(&[])).unwrap();
+        }
+        {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let active = st.active.as_mut().unwrap();
+            active.can_set_audio_output = true;
+            active.selected_audio_out = None;
+        }
+        *alice_mock.confirmed_audio_output_device_id.borrow_mut() = None;
+        alice_engine.call.sync_active_ui(&alice_engine.ui);
+
+        // 1. Failed routing leaves `selected_audio_out == None` and does NOT overwrite Vault.
+        *alice_mock.set_audio_output_device_result.borrow_mut() = Err("NotFoundError".into());
+        let err =
+            futures::executor::block_on(alice_engine.switch_call_audio_output("spk-dead".into()))
+                .unwrap_err();
+        assert!(err.contains("NotFoundError"));
+        assert_eq!(
+            alice_engine
+                .ui
+                .call
+                .get_untracked()
+                .unwrap()
+                .selected_audio_out,
+            None
         );
         assert_eq!(
-            removed_trusted, 1,
-            "P2-1: trustworthy server clock > 30d expires deferred envelope"
+            alice_vault.state.borrow().preferred_audio_out,
+            "spk-disconnected"
         );
-        assert!(envelopes.is_empty());
+
+        // 2. Successful System default reset (`""`) confirms `Some("")` in UI AND clears the
+        //    persisted `preferred_audio_out` in Vault v4!
+        *alice_mock.set_audio_output_device_result.borrow_mut() = Ok(());
+        futures::executor::block_on(alice_engine.switch_call_audio_output(String::new())).unwrap();
+        assert_eq!(
+            alice_engine
+                .ui
+                .call
+                .get_untracked()
+                .unwrap()
+                .selected_audio_out,
+            Some(String::new()),
+            "DR #5: confirmed System default must be Some(\"\"), distinct from failed None"
+        );
+        assert_eq!(
+            alice_vault.state.borrow().preferred_audio_out,
+            "",
+            "P2-3: System default reset must clear persisted preferred_audio_out"
+        );
+
+        // 3. Switching to a concrete speaker confirms `Some("spk-dac")` and persists it.
+        futures::executor::block_on(alice_engine.switch_call_audio_output("spk-dac".into()))
+            .unwrap();
+        assert_eq!(
+            alice_engine
+                .ui
+                .call
+                .get_untracked()
+                .unwrap()
+                .selected_audio_out,
+            Some("spk-dac".into())
+        );
+        assert_eq!(alice_vault.state.borrow().preferred_audio_out, "spk-dac");
+    }
+
+    #[test]
+    fn round8h_dr6_background_voice_upload_transient_source_error_retries_while_missing_or_corrupt_picks_file()
+     {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let vault = Rc::new(MemoryVault::default());
+            let (engine, bob_peer) =
+                make_engine_for_bob(now_ms, Rc::clone(&vault), Vec::new(), 1, Vec::new());
+
+            let voice_bytes = vec![0x4Fu8, 0x67, 0x67, 0x53, 0xAA, 0xBB, 0xCC, 0xDD];
+            let make_meta = || crate::engine::attachments::upload::VoiceNoteMeta {
+                duration_ms: 1_500,
+                waveform: vec![16, 48, 80, 112],
+            };
+
+            // --- Part A: Promotion path (`promote_and_run_waiting`, background = true) ---
+            let promo_id = futures::executor::block_on(engine.park_waiting_upload(
+                engine.vault_gen(),
+                bob_peer,
+                1,
+                crate::engine::attachments::ChunkSource::from_bytes(
+                    "voice-promo.ogg",
+                    "audio/ogg",
+                    voice_bytes.clone(),
+                ),
+                true,
+                Some(make_meta()),
+            ))
+            .expect("park waiting voice upload for promotion");
+            engine.uploads.clear_on_teardown();
+            futures::executor::block_on(engine.restore_uploads_from_vault());
+            engine.uploads.clear_start_waiting_needed();
+            engine.uploads.reset_start_waiting_backoff();
+
+            // Inject one-shot transient storage error on `upload_source`.
+            *vault.fail_next_upload_source_read.borrow_mut() =
+                Some(crate::vault::Error::Storage("IndexedDB transaction aborted".into()));
+            let err = futures::executor::block_on(engine.promote_and_run_waiting(
+                engine.vault_gen(),
+                bob_peer,
+                promo_id,
+                true,
+            ))
+            .unwrap_err();
+            assert!(err.contains("IndexedDB") || !err.is_empty());
+            assert!(
+                engine.uploads.start_waiting_needed(),
+                "P2-4: transient background promotion source error must re-arm start_waiting_needed"
+            );
+            assert!(
+                engine.uploads.start_waiting_backoff_until_ms() > 0,
+                "P2-4: transient background promotion source error must arm retry backoff"
+            );
+            assert_eq!(
+                engine
+                    .ui
+                    .uploads
+                    .get_untracked()
+                    .iter()
+                    .find(|u| u.attempt_id == promo_id)
+                    .and_then(|u| u.pause_reason),
+                Some(crate::state::UploadPauseReason::Error)
+            );
+
+            // Second attempt (retry) succeeds end-to-end without PickFile.
+            let rid = [0xE1u8; 16];
+            let token = [0xE2u8; 16];
+            let _mock = mock_fetch(move |_server, path, _body| {
+                if path.ends_with("StartUpload") {
+                    Ok((
+                        200,
+                        prost::Message::encode_to_vec(
+                            &session::protocol::attachment::StartUploadResponse {
+                                id: rid.to_vec().into(),
+                                upload_token: token.to_vec().into(),
+                                expires: now_ms + 3_600_000,
+                            },
+                        ),
+                    ))
+                } else if path.ends_with("PutChunk") {
+                    Ok((
+                        200,
+                        prost::Message::encode_to_vec(
+                            &session::protocol::attachment::PutChunkResponse {},
+                        ),
+                    ))
+                } else {
+                    Ok((
+                        200,
+                        prost::Message::encode_to_vec(
+                            &session::protocol::mailbox_v3::PushV3Response { sequence: 1 },
+                        ),
+                    ))
+                }
+            });
+            engine.uploads.reset_start_waiting_backoff();
+            futures::executor::block_on(engine.promote_and_run_waiting(
+                engine.vault_gen(),
+                bob_peer,
+                promo_id,
+                true,
+            ))
+            .expect("second promotion attempt must succeed after transient read error clears");
+
+            // Corrupt voice source during promotion must fall back to manual PickFile, NOT auto-retry.
+            let corrupt_promo_id = futures::executor::block_on(engine.park_waiting_upload(
+                engine.vault_gen(),
+                bob_peer,
+                1,
+                crate::engine::attachments::ChunkSource::from_bytes(
+                    "voice-corrupt.ogg",
+                    "audio/ogg",
+                    voice_bytes.clone(),
+                ),
+                true,
+                Some(make_meta()),
+            ))
+            .expect("park waiting voice upload for corrupt check");
+            engine.uploads.clear_on_teardown();
+            futures::executor::block_on(engine.restore_uploads_from_vault());
+            engine.uploads.clear_start_waiting_needed();
+            *vault.fail_next_upload_source_read.borrow_mut() =
+                Some(crate::vault::Error::Corrupt("bad voice tag".into()));
+            assert!(
+                futures::executor::block_on(engine.promote_and_run_waiting(
+                    engine.vault_gen(),
+                    bob_peer,
+                    corrupt_promo_id,
+                    true,
+                ))
+                .is_err()
+            );
+            assert!(
+                !engine.uploads.start_waiting_needed(),
+                "DR #6: corrupt source must stay in manual PickFile recovery without re-arming auto-retry"
+            );
+            assert_eq!(
+                engine
+                    .ui
+                    .uploads
+                    .get_untracked()
+                    .iter()
+                    .find(|u| u.attempt_id == corrupt_promo_id)
+                    .and_then(|u| u.pause_reason),
+                Some(crate::state::UploadPauseReason::PickFile)
+            );
+
+            // --- Part B: Resume path (`resume_upload_attempt_inner`, background = true) ---
+            let resume_id = [0xF1u8; 16];
+            let resume_relay_id = [0xF2u8; 16];
+            let resume_key = [0x31u8; 32];
+            use sha2::Digest as _;
+            let prefix_hash = sha2::Sha256::digest([]).to_vec();
+            let mut uploading = PendingUpload::default();
+            uploading.attempt_id = resume_id.to_vec();
+            uploading.relay_id = resume_relay_id.to_vec();
+            uploading.key = resume_key.to_vec();
+            uploading.token = [0x42u8; 16].to_vec();
+            uploading.name = "voice-resume.ogg".into();
+            uploading.mime = "audio/ogg".into();
+            uploading.size = voice_bytes.len() as u64;
+            uploading.uploaded = 0;
+            uploading.expires = now_ms + 3_600_000;
+            uploading.phase = crate::vault::UPLOAD_PHASE_UPLOADING;
+            uploading.conversation_gen = 1;
+            uploading.voice_note = true;
+            uploading.duration_ms = 1_500;
+            uploading.waveform = vec![16, 48, 80, 112];
+            uploading.prefix_hash = prefix_hash;
+            vault
+                .uploads
+                .borrow_mut()
+                .insert((bob_peer, resume_id.to_vec()), uploading);
+            vault
+                .upload_sources
+                .borrow_mut()
+                .insert((bob_peer, resume_id.to_vec(), 1), voice_bytes.clone());
+            engine.uploads.clear_on_teardown();
+            futures::executor::block_on(engine.restore_uploads_from_vault());
+            engine.uploads.clear_start_waiting_needed();
+            engine.uploads.reset_start_waiting_backoff();
+
+            // One-shot transient storage error on resume -> re-arms scheduler + backoff + Error pause.
+            *vault.fail_next_upload_source_read.borrow_mut() =
+                Some(crate::vault::Error::Storage("IndexedDB locked".into()));
+            assert!(
+                futures::executor::block_on(engine.resume_upload_attempt_inner(
+                    resume_id, None, true,
+                ))
+                .is_err()
+            );
+            assert!(
+                engine.uploads.start_waiting_needed(),
+                "P2-4: transient background resume source error must re-arm start_waiting_needed"
+            );
+            assert!(
+                engine.uploads.start_waiting_backoff_until_ms() > 0,
+                "P2-4: transient background resume source error must arm retry backoff"
+            );
+            assert_eq!(
+                engine
+                    .ui
+                    .uploads
+                    .get_untracked()
+                    .iter()
+                    .find(|u| u.attempt_id == resume_id)
+                    .and_then(|u| u.pause_reason),
+                Some(crate::state::UploadPauseReason::Error)
+            );
+
+            // Missing source on resume -> manual PickFile recovery without re-arming auto-retry.
+            vault
+                .upload_sources
+                .borrow_mut()
+                .remove(&(bob_peer, resume_id.to_vec(), 1));
+            engine.uploads.clear_start_waiting_needed();
+            assert!(
+                futures::executor::block_on(engine.resume_upload_attempt_inner(
+                    resume_id, None, true,
+                ))
+                .is_err()
+            );
+            assert!(!engine.uploads.start_waiting_needed());
+            assert_eq!(
+                engine
+                    .ui
+                    .uploads
+                    .get_untracked()
+                    .iter()
+                    .find(|u| u.attempt_id == resume_id)
+                    .and_then(|u| u.pause_reason),
+                Some(crate::state::UploadPauseReason::PickFile)
+            );
+
+            // Restore source bytes -> automatic retry succeeds cleanly!
+            vault
+                .upload_sources
+                .borrow_mut()
+                .insert((bob_peer, resume_id.to_vec(), 1), voice_bytes);
+            engine.uploads.mark_persisted_voice_source(resume_id, bob_peer);
+            futures::executor::block_on(engine.resume_upload_attempt_inner(resume_id, None, true))
+                .expect("resuming voice upload after transient failure must succeed");
+        });
     }
 }

@@ -61,6 +61,7 @@ pub(super) use devices::{
     compute_nearest_scroll_top, device_display_label, device_trigger_display_label,
     next_device_option_index, reconcile_highlighted_device_id, resolved_device_display_label,
     resolved_device_selection, should_dispatch_device_switch, should_show_speaker_picker,
+    speaker_picker_devices,
 };
 #[cfg(test)]
 pub(super) use fullscreen::{

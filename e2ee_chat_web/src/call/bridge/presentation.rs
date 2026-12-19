@@ -188,7 +188,7 @@ impl CallBridge {
                 let res = mock.set_audio_output_device_result.borrow().clone();
                 if res.is_ok() {
                     *mock.confirmed_audio_output_device_id.borrow_mut() =
-                        (!device_id.is_empty()).then(|| device_id.to_string());
+                        Some(device_id.to_string());
                 }
                 return res;
             }

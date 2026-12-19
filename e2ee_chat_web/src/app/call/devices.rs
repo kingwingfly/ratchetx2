@@ -145,20 +145,55 @@ pub(in crate::app) fn classify_device_picker_key(
     }
 }
 
-/// Keep keyboard highlight anchored to a valid option across device plug/unplug (`P2.8`).
+/// Build the normalized speaker picker inventory when `setSinkId` output routing is supported
+/// (`Round 8h P2-3`, `DR #5`):
+/// - Returns empty when `can_set_audio_output` is false or the browser reported zero `audiooutput`
+///   devices (allowing the explicit `"Use system default"` recovery button to render).
+/// - Otherwise normalizes any redacted/empty-ID browser output entries into a single explicitly
+///   labelled `"System default"` (`device_id: ""`) option at index 0, followed by unique non-empty
+///   speaker IDs so redacted entries never render as `"Speaker 1"` while clearing saved prefs.
+pub(in crate::app) fn speaker_picker_devices(
+    all: &[MediaDeviceInfo],
+    can_set_audio_output: bool,
+) -> Vec<MediaDeviceInfo> {
+    if !can_set_audio_output {
+        return Vec::new();
+    }
+    let raw = devices_of_kind(all, MediaDeviceKind::AudioOutput);
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut normalized = Vec::with_capacity(raw.len() + 1);
+    normalized.push(MediaDeviceInfo {
+        device_id: String::new(),
+        kind: MediaDeviceKind::AudioOutput,
+        label: "System default".to_string(),
+    });
+    for dev in raw {
+        if !dev.device_id.is_empty() && !normalized.iter().any(|d| d.device_id == dev.device_id) {
+            normalized.push(dev);
+        }
+    }
+    normalized
+}
+
+/// Keep keyboard highlight anchored to a valid option across device plug/unplug (`P2.8`),
+/// preserving the explicit `"System default"` (`""`) option across inventory refreshes
+/// (`Round 8h DR #5`).
 pub(in crate::app) fn reconcile_highlighted_device_id(
     devices: &[MediaDeviceInfo],
     current_highlighted: Option<&str>,
-    selected_id: &str,
+    selected_id: Option<&str>,
 ) -> Option<String> {
     if let Some(cur) = current_highlighted
-        && !cur.is_empty()
         && devices.iter().any(|d| d.device_id == cur)
     {
         return Some(cur.to_string());
     }
-    if !selected_id.is_empty() && devices.iter().any(|d| d.device_id == selected_id) {
-        return Some(selected_id.to_string());
+    if let Some(sel) = selected_id
+        && devices.iter().any(|d| d.device_id == sel)
+    {
+        return Some(sel.to_string());
     }
     devices.first().map(|d| d.device_id.clone())
 }
@@ -174,8 +209,9 @@ pub(in crate::app) fn should_dispatch_device_switch(
 }
 
 /// Return the confirmed selected device ID when `require_confirmed` is true (speaker output, so
-/// unconfirmed/unplugged speakers are never falsely marked `aria-selected="true"`, `P2` #7), or
-/// fall back to `resolved_device_selection` for input pickers backed by an active capture track.
+/// unconfirmed/unplugged speakers are never falsely marked `aria-selected="true"`, `P2` #7, while
+/// a confirmed System default route `Some("")` IS marked selected, `Round 8h DR #5`), or fall back
+/// to `resolved_device_selection` for input pickers backed by an active capture track.
 pub(in crate::app) fn active_selected_device_id(
     devices: &[MediaDeviceInfo],
     selected: Option<&str>,
@@ -183,7 +219,7 @@ pub(in crate::app) fn active_selected_device_id(
 ) -> Option<String> {
     if require_confirmed {
         selected
-            .filter(|sel| !sel.is_empty() && devices.iter().any(|d| d.device_id == *sel))
+            .filter(|sel| devices.iter().any(|d| d.device_id == *sel))
             .map(str::to_owned)
     } else {
         let resolved = resolved_device_selection(devices, selected);
@@ -200,7 +236,12 @@ pub(in crate::app) fn device_trigger_display_label(
 ) -> String {
     if require_confirmed {
         if let Some(confirmed) = active_selected_device_id(devices, selected, true) {
-            return resolved_device_display_label(devices, Some(&confirmed));
+            return devices
+                .iter()
+                .enumerate()
+                .find(|(_, d)| d.device_id == confirmed)
+                .map(|(i, d)| device_display_label(d.kind, &d.label, i))
+                .unwrap_or_else(|| "System default".to_string());
         }
         return "System default".to_string();
     }
@@ -349,27 +390,10 @@ pub(super) fn CallDevicesPanel(
             .with(|all| devices_of_kind(all, MediaDeviceKind::VideoInput))
     });
     let speakers = Memo::new(move |_| {
-        if slices.can_set_audio_output.get() {
-            let mut list = slices
-                .devices
-                .with(|all| devices_of_kind(all, MediaDeviceKind::AudioOutput));
-            // Round 8h P2-3: Always offer an explicit "System default" (`device_id: ""`) option
-            // when output routing is supported and speakers are listed so users can recover from
-            // an unavailable saved speaker preference without staying muted.
-            if !list.is_empty() && !list.iter().any(|d| d.device_id.is_empty()) {
-                list.insert(
-                    0,
-                    MediaDeviceInfo {
-                        device_id: String::new(),
-                        kind: MediaDeviceKind::AudioOutput,
-                        label: "System default".to_string(),
-                    },
-                );
-            }
-            list
-        } else {
-            Vec::new()
-        }
+        let can_set = slices.can_set_audio_output.get();
+        slices
+            .devices
+            .with(|all| speaker_picker_devices(all, can_set))
     });
 
     let has_any_devices = Memo::new(move |_| {
@@ -606,12 +630,15 @@ where
     Effect::new(move || {
         let open = is_open.get();
         let list = devices.get();
-        let sel = selected_id.get().unwrap_or_default();
+        let sel = selected_id.get();
         if !open {
             return;
         }
-        let next =
-            reconcile_highlighted_device_id(&list, highlighted_id.get_untracked().as_deref(), &sel);
+        let next = reconcile_highlighted_device_id(
+            &list,
+            highlighted_id.get_untracked().as_deref(),
+            sel.as_deref(),
+        );
         if highlighted_id.get_untracked() != next {
             highlighted_id.set(next);
         }
@@ -623,8 +650,10 @@ where
         if list.is_empty() {
             return;
         }
-        let sel = selected_id.get_untracked().unwrap_or_default();
-        let initial = if !sel.is_empty() && list.iter().any(|d| d.device_id == sel) {
+        let sel = selected_id.get_untracked();
+        let initial = if let Some(sel) = sel
+            && list.iter().any(|d| d.device_id == sel)
+        {
             Some(sel)
         } else if prefer_last {
             list.last().map(|d| d.device_id.clone())

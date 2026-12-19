@@ -79,15 +79,19 @@ pub(super) fn sql_err(err: Error) -> StorageError {
     }
 }
 
-/// Per-instance schema and aggregate-verification cache shared between [`IdentityV3`] and
+/// Per-instance schema and verified-counter cache shared between [`IdentityV3`] and
 /// [`IdentityStore`].
 #[derive(Default)]
 pub(crate) struct SchemaCache {
     pub(super) schema_ready: Cell<bool>,
-    /// Set to `true` after a cold-start deletion verifies `recipient_stats` against the full
-    /// `mailbox_v3` aggregate (`Round 8h P2-2`), amortizing O(N) full-table scans across a warm
-    /// Durable Object lifetime while keeping transactional counter & per-peer checks on every ACK.
-    pub(super) recipient_stats_verified: Cell<bool>,
+    /// Last verified `(message_count, total_bytes)` of `recipient_stats` for this warm Durable
+    /// Object instance (`Round 8h P2-2`, `DR #4`).
+    ///
+    /// On cold start (or after any error/mismatch), deletions verify `recipient_stats` against the
+    /// full `mailbox_v3` aggregate and cache the resulting `(message_count, total_bytes)`. Warm
+    /// pushes and deletions validate returned counters against the expected delta, amortizing O(N)
+    /// full-table scans while still failing closed on any out-of-band counter drift.
+    pub(super) verified_recipient_stats: Cell<Option<(u64, u64)>>,
 }
 
 /// SQL-backed core of [`IdentityV3`], parameterized over [`SqlExec`] and timestamps so native
@@ -113,8 +117,8 @@ impl<'a, S: SqlExec> IdentityStore<'a, S> {
     /// `recipient_stats` counters (preserving `last_sequence`).
     pub(super) fn expire_messages_and_initials(&self, now_ms: u64) -> Result<()> {
         let before = now_ms.saturating_sub(self.retention_ms);
-        let verify_full = !self.cache.recipient_stats_verified.get();
-        let verified_now = Cell::new(false);
+        let expected_stats = self.cache.verified_recipient_stats.get();
+        let next_verified = Cell::new(None);
         let res = self.sql.transaction_sync(|sql| {
             let deleted: Vec<DeletedPeerBytesRow> = sql.query(
                 "DELETE FROM mailbox_v3 WHERE created_at < ? \
@@ -122,12 +126,11 @@ impl<'a, S: SqlExec> IdentityStore<'a, S> {
                            (length(header) + length(content) + coalesce(length(carried_initial), 0)) AS actual_bytes",
                 params![before]?,
             )?;
-            let ran_delete = !deleted.is_empty();
-            if let Err(err) = mailbox::apply_deleted_usage(sql, deleted, Some(now_ms), verify_full)? {
-                return Err(Error::RustError(err.to_string()));
-            }
-            if ran_delete && verify_full {
-                verified_now.set(true);
+            match mailbox::apply_deleted_usage(sql, deleted, Some(now_ms), expected_stats)? {
+                Ok((_, _, verified_after)) => {
+                    next_verified.set(verified_after);
+                }
+                Err(err) => return Err(Error::RustError(err.to_string())),
             }
             sql.exec(
                 "DELETE FROM inbox_v3 WHERE enqueued_at <= ?",
@@ -143,9 +146,12 @@ impl<'a, S: SqlExec> IdentityStore<'a, S> {
             )
         });
         match &res {
-            Ok(()) if verified_now.get() => self.cache.recipient_stats_verified.set(true),
-            Err(_) => self.cache.recipient_stats_verified.set(false),
-            Ok(()) => {}
+            Ok(()) => {
+                if let Some(verified) = next_verified.get() {
+                    self.cache.verified_recipient_stats.set(Some(verified));
+                }
+            }
+            Err(_) => self.cache.verified_recipient_stats.set(None),
         }
         res
     }

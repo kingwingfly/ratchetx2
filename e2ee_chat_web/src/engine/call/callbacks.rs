@@ -566,13 +566,15 @@ impl<V: VaultStore> Engine<V> {
                 if !eng.is_live(vgen) || !eng.call.is_active_seq(seq) {
                     return;
                 }
-                let normalized = (!device_id.is_empty()).then_some(device_id);
+                // Round 8h DR #5: Preserve `Some("")` when `setSinkId("")` confirms System default
+                // so UI accessibility (`aria-selected`) distinguishes confirmed default routing
+                // from an unconfirmed/failed route (`None`), and clear persisted preference.
+                let confirmed = Some(device_id);
                 if eng
                     .call
-                    .apply_audio_output_confirmed(seq, normalized.clone(), &eng.ui)
-                    && let Some(confirmed) = normalized
+                    .apply_audio_output_confirmed(seq, confirmed.clone(), &eng.ui)
                 {
-                    eng.spawn_persist_preferred_device(vgen, None, None, Some(confirmed));
+                    eng.spawn_persist_preferred_device(vgen, None, None, confirmed);
                 }
             })
         };

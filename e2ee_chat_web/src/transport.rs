@@ -69,6 +69,10 @@ struct ClockSampleTracker {
     has_sample: bool,
     last_accepted_seq: u64,
     last_accepted_mono_ms: u64,
+    /// Server timestamp (ms since Unix epoch) parsed from the latest accepted HTTP `Date` header,
+    /// anchored to `last_accepted_mono_ms` so offline device wall-clock jumps cannot fabricate
+    /// elapsed expiry time (`Round 8h DR #1`).
+    last_accepted_server_ms: u64,
 }
 
 impl ClockSampleTracker {
@@ -91,10 +95,11 @@ impl ClockSampleTracker {
         true
     }
 
-    fn record(&mut self, request_seq: u64, observed_mono_ms: u64) {
+    fn record(&mut self, request_seq: u64, observed_mono_ms: u64, server_ms: u64) {
         self.has_sample = true;
         self.last_accepted_seq = request_seq;
         self.last_accepted_mono_ms = observed_mono_ms;
+        self.last_accepted_server_ms = server_ms;
     }
 }
 
@@ -192,22 +197,41 @@ pub fn clock(server: &str) -> ServerClock {
     })
 }
 
-/// Whether `server` has a sufficiently recent server HTTP `Date` observation to authorize
-/// destructive expiry pruning of pending delete credentials (`DR-P2-3`).
-pub fn has_recent_server_clock_sample(server: &str) -> bool {
+/// Pure monotonic-anchored derivation helper shared by [`trusted_server_now_ms`] and unit tests.
+fn derive_trusted_server_now_ms(
+    tracker: &ClockSampleTracker,
+    now_mono: u64,
+    clock: &ServerClock,
+) -> Option<u64> {
+    if clock.is_drift_exceeded() || !tracker.has_sample || tracker.last_accepted_server_ms == 0 {
+        return None;
+    }
+    let elapsed = now_mono.checked_sub(tracker.last_accepted_mono_ms)?;
+    if elapsed > MAX_EXPIRY_PRUNE_SAMPLE_AGE_MS {
+        return None;
+    }
+    let derived = tracker.last_accepted_server_ms.checked_add(elapsed)?;
+    (derived > 0 && derived <= protocol::MAX_SAFE_INTEGER).then_some(derived)
+}
+
+/// Monotonic-anchored server timestamp (ms since Unix epoch) for destructive expiry pruning
+/// (`DR-P2-3`, `Round 8h DR #1`).
+///
+/// Advances from the latest accepted HTTP `Date` observation strictly by monotonic elapsed time
+/// (`last_accepted_server_ms + elapsed_mono`), ignoring subsequent device wall-clock jumps while
+/// offline. Returns `None` when no recent valid server sample exists, observed clock drift exceeds
+/// trusted bounds, or the derived timestamp is out of safe bounds.
+pub fn trusted_server_now_ms(server: &str, clock: &ServerClock) -> Option<u64> {
     let key = server.trim_end_matches('/');
     let now_mono = monotonic_now_ms();
     CLOCK_SAMPLES.with_borrow(|samples| {
-        samples.get(key).is_some_and(|tracker| {
-            tracker.has_sample
-                && now_mono.saturating_sub(tracker.last_accepted_mono_ms)
-                    <= MAX_EXPIRY_PRUNE_SAMPLE_AGE_MS
-        })
+        let tracker = samples.get(key)?;
+        derive_trusted_server_now_ms(tracker, now_mono, clock)
     })
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) fn record_test_clock_sample(server: &str) {
+pub(crate) fn record_test_clock_sample_at(server: &str, server_ms: u64) {
     let key = server.trim_end_matches('/').to_string();
     let seq = NEXT_REQUEST_SEQ.get().wrapping_add(1).max(1);
     NEXT_REQUEST_SEQ.set(seq);
@@ -215,8 +239,13 @@ pub(crate) fn record_test_clock_sample(server: &str) {
         samples
             .entry(key)
             .or_default()
-            .record(seq, monotonic_now_ms());
+            .record(seq, monotonic_now_ms(), server_ms);
     });
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn record_test_clock_sample(server: &str) {
+    record_test_clock_sample_at(server, crate::util::now());
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -249,15 +278,22 @@ fn observe_date_sample(
     if !acceptable {
         return false;
     }
+    let Some(millis) = parse_http_date_millis(date) else {
+        return false;
+    };
+    let midpoint = millis.saturating_add(500);
+    if midpoint == 0 || midpoint > protocol::MAX_SAFE_INTEGER {
+        return false;
+    }
     let clk = clock(key);
-    if !clk.observe_date_at(date, local_now_ms) {
+    if !clk.observe_at(midpoint, local_now_ms) {
         return false;
     }
     CLOCK_SAMPLES.with_borrow_mut(|samples| {
         samples
             .entry(key.to_string())
             .or_default()
-            .record(request_seq, observed_mono_ms);
+            .record(request_seq, observed_mono_ms, midpoint);
     });
     if clk.is_drift_exceeded()
         && let Some(handler) = CLOCK_SKEW.with_borrow(Clone::clone)
@@ -1125,5 +1161,70 @@ mod tests {
         let err = decode_utf8_zeroizing(Zeroizing::new(vec![0xFF, 0xFE, 0xFD]))
             .expect_err("invalid UTF-8 must fail");
         assert!(err.contains("UTF-8"));
+    }
+
+    #[test]
+    fn round8h_dr1_trusted_server_now_ignores_offline_wall_clock_jump() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+
+        let server = "https://round8h-dr1-wall-jump.example";
+        clear_test_clock_sample(server);
+        let t0 = 1_793_162_018_500u64; // Wed, 28 Oct 2026 04:33:38.500 GMT
+        let wall_clock = Arc::new(AtomicU64::new(t0));
+        let clk_ref = Arc::clone(&wall_clock);
+        let local_clock = ServerClock::with_local_clock(move || clk_ref.load(Ordering::Relaxed));
+        // Valid observation at t0 -> offset 0.
+        assert!(local_clock.observe_at(t0, t0));
+        let mono_now = monotonic_now_ms();
+        assert!(observe_date_sample(
+            server,
+            1,
+            mono_now,
+            mono_now,
+            t0,
+            "Wed, 28 Oct 2026 04:33:38 GMT",
+        ));
+
+        // Simulate offline +31-day device wall-clock jump within the 10-minute freshness window.
+        let jump = 31 * 24 * 60 * 60 * 1000u64;
+        wall_clock.store(t0 + jump, Ordering::Relaxed);
+        // `trusted_clock_pair()` reflects the jumped wall clock...
+        assert_eq!(
+            local_clock.trusted_clock_pair().unwrap().1,
+            t0 + jump,
+            "sanity: wall-clock-based trusted_clock_pair advances with device wall clock"
+        );
+        // ...but monotonic-anchored `trusted_server_now_ms` MUST stay anchored near `t0`!
+        let trusted = trusted_server_now_ms(server, &local_clock)
+            .expect("fresh sample remains valid across wall-clock jump");
+        assert!(
+            trusted >= t0 && trusted < t0 + 60_000,
+            "DR #1: trusted_server_now_ms must advance monotonically from t0, got {trusted} vs t0={t0}"
+        );
+
+        // Boundary freshness check: exact window limit succeeds, 1 ms past limit returns None.
+        let tracker = CLOCK_SAMPLES.with_borrow(|samples| *samples.get(server).unwrap());
+        assert_eq!(
+            derive_trusted_server_now_ms(
+                &tracker,
+                tracker.last_accepted_mono_ms + MAX_EXPIRY_PRUNE_SAMPLE_AGE_MS,
+                &local_clock,
+            ),
+            Some(t0 + MAX_EXPIRY_PRUNE_SAMPLE_AGE_MS),
+        );
+        assert_eq!(
+            derive_trusted_server_now_ms(
+                &tracker,
+                tracker.last_accepted_mono_ms + MAX_EXPIRY_PRUNE_SAMPLE_AGE_MS + 1,
+                &local_clock,
+            ),
+            None,
+            "DR #1: stale server sample must return None"
+        );
+
+        clear_test_clock_sample(server);
     }
 }

@@ -232,12 +232,15 @@ fn initial_spk_and_digest(wire: &Incoming) -> Option<(PrekeyId, [u8; 64])> {
 }
 
 /// Record earliest retention timestamps for carried initials staged in `pending_carried_initials`
-/// so prekey preservation stays bounded to [`DEFERRED_REPLAY_WINDOW_MS`].
+/// so prekey preservation stays bounded to [`DEFERRED_REPLAY_WINDOW_MS`]. Also backfills any
+/// previously unknown (`0`) timestamp once trustworthy `now_ms > 0` becomes available
+/// (`Round 8h DR #2`). Returns whether `timestamps` was modified.
 pub(super) fn record_carried_timestamps(
     timestamps: &mut Vec<CarriedDeferredTimestamp>,
     pending_carried: &[Vec<u8>],
     now_ms: u64,
-) {
+) -> bool {
+    let mut modified = false;
     for bytes in pending_carried {
         let Some(wire) = Incoming::decode(bytes.as_slice()).ok() else {
             continue;
@@ -245,16 +248,83 @@ pub(super) fn record_carried_timestamps(
         let Some((spk_id, _)) = initial_spk_and_digest(&wire) else {
             continue;
         };
-        if !timestamps
-            .iter()
-            .any(|t| t.signed_prekey.as_slice() == spk_id.as_slice())
+        if let Some(existing) = timestamps
+            .iter_mut()
+            .find(|t| t.signed_prekey.as_slice() == spk_id.as_slice())
         {
+            if existing.deferred_at == 0 && now_ms != 0 {
+                existing.deferred_at = now_ms;
+                modified = true;
+            }
+        } else {
             timestamps.push(CarriedDeferredTimestamp {
                 signed_prekey: spk_id.to_vec(),
                 deferred_at: now_ms,
             });
+            modified = true;
         }
     }
+    modified
+}
+
+/// Backfill unknown (`0`) carried-initial retention timestamps across all active and quarantined
+/// contacts once trustworthy `now_ms > 0` is available (`Round 8h DR #2`). Returns whether any
+/// entry was added or updated.
+pub(super) fn backfill_carried_timestamps_for_contacts<'a>(
+    timestamps: &mut Vec<CarriedDeferredTimestamp>,
+    contacts: impl IntoIterator<Item = &'a ContactState>,
+    now_ms: u64,
+) -> bool {
+    if now_ms == 0 {
+        return false;
+    }
+    let mut modified = false;
+    for contact in contacts {
+        if !contact.pending_carried_initials.is_empty() {
+            modified |=
+                record_carried_timestamps(timestamps, &contact.pending_carried_initials, now_ms);
+        }
+    }
+    for entry in timestamps.iter_mut() {
+        if entry.deferred_at == 0 {
+            entry.deferred_at = now_ms;
+            modified = true;
+        }
+    }
+    modified
+}
+
+/// Backfill all unknown (`0`) local deferral timestamps across deferred initials, deferred
+/// envelopes, and carried-initial timestamps when trustworthy `now_ms > 0` is available
+/// (`Round 8h DR #2` & `#3`). Returns whether any timestamp was initialized.
+pub(super) fn backfill_deferred_timestamps<V: VaultStore>(
+    inner: &mut Inner<V>,
+    now_ms: u64,
+) -> bool {
+    if now_ms == 0 {
+        return false;
+    }
+    let mut modified = false;
+    for entry in &mut inner.deferred_initials {
+        if entry.deferred_at == 0 {
+            entry.deferred_at = now_ms;
+            modified = true;
+        }
+    }
+    for env in &mut inner.deferred_envelopes {
+        if env.deferred_at == 0 {
+            env.deferred_at = now_ms;
+            modified = true;
+        }
+    }
+    let contacts = &inner.contacts;
+    let preserved = &inner.preserved_invalid_contacts;
+    modified |= backfill_carried_timestamps_for_contacts(
+        &mut inner.carried_deferred_timestamps,
+        contacts.iter().map(|c| &c.state).chain(preserved.iter()),
+        now_ms,
+    );
+    modified
 }
 
 /// Prune `carried_deferred_timestamps` entries whose 64-byte `spk_id` is no longer referenced by
@@ -1850,7 +1920,10 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(BTreeSet::new());
             }
             let inner = guard.as_mut().ok_or("locked")?;
-            let (_, modified) = sanitize_deferred_initials(&mut inner.deferred_initials, now());
+            let trusted_now_ms = inner.trusted_server_now_for_prune();
+            let (_, mut modified) =
+                sanitize_deferred_initials(&mut inner.deferred_initials, trusted_now_ms);
+            modified |= backfill_deferred_timestamps(inner, trusted_now_ms);
             if modified {
                 inner.save_state().await.map_err(|e| describe(&e))?;
             }
@@ -1909,14 +1982,21 @@ impl<V: VaultStore> Engine<V> {
         peer: &AccountId,
     ) -> Result<JoinCarriedOutcome, String> {
         let (queue, expected_conv_gen) = {
-            let guard = self.lock_inner().await;
+            let mut guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Ok(JoinCarriedOutcome::default());
             }
-            let Some(contact) = guard
-                .as_ref()
-                .and_then(|i| i.contacts.iter().find(|c| c.peer == *peer))
-            else {
+            let Some(inner) = guard.as_mut() else {
+                return Ok(JoinCarriedOutcome::default());
+            };
+            let trusted_now_ms = inner.trusted_server_now_for_prune();
+            if backfill_deferred_timestamps(inner, trusted_now_ms) {
+                let _ = inner.save_state().await;
+                if !self.is_live(vgen) {
+                    return Ok(JoinCarriedOutcome::default());
+                }
+            }
+            let Some(contact) = inner.contacts.iter().find(|c| c.peer == *peer) else {
                 return Ok(JoinCarriedOutcome::default());
             };
             (
@@ -2056,7 +2136,12 @@ impl<V: VaultStore> Engine<V> {
             if inner.client.has_pending_cert() {
                 return Ok(PublishLockedOutcome::Skipped);
             }
-            let (preserve_spks, preserve_digests) = preserved_deferred_prekeys(inner, now());
+            let trusted_now_ms = inner.trusted_server_now_for_prune();
+            if backfill_deferred_timestamps(inner, trusted_now_ms) {
+                inner.unsaved_state = true;
+            }
+            let (preserve_spks, preserve_digests) =
+                preserved_deferred_prekeys(inner, trusted_now_ms);
             let prepared = match inner.client.prepare_publish_v3_preserving(
                 &inner.audience,
                 ONE_TIME_PREKEYS,

@@ -478,8 +478,9 @@ impl<S: SqlExec> IdentityStore<'_, S> {
     /// Ensures all `SCHEMA_V8` tables and indexes exist, failing closed on unsupported
     /// `meta.schema_version`.
     ///
-    /// Fast path: zero SQL statements after the first check in this DO instance, and zero DDL
-    /// statements on cold start when `meta.schema_version == 8`.
+    /// Fast path: zero SQL statements after the first check in this DO instance, and only a single
+    /// idempotent `CREATE INDEX IF NOT EXISTS peer_grants_revoked_nonempty` backfill on cold start
+    /// when `meta.schema_version == 8`.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn ensure_v8_tables(&self) -> Result<()> {
         if self.has_tables()? {
