@@ -1194,6 +1194,12 @@ impl ConfirmGuard {
         self.armed.get().is_armed()
     }
 
+    pub(super) fn is_armed_untracked(self) -> bool {
+        self.armed
+            .try_get_untracked()
+            .is_some_and(ConfirmPolicy::is_armed)
+    }
+
     fn clear_timer(self) {
         if let Some(handle) = self.timer.try_update_value(Option::take).flatten() {
             handle.clear();

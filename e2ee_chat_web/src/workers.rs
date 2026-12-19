@@ -685,23 +685,8 @@ async fn call_typed_cancellable<'a, C: RpcCall<'a>>(
     }
 }
 
-/// `text`, highlighted as `language`, as HTML: escaped text in spans.
-#[cfg_attr(not(test), allow(dead_code))]
-pub async fn highlight(language: &Language, text: &str) -> Result<String, String> {
-    let (html, _) = call_typed(
-        None,
-        CodeHighlightCall {
-            group: language.group,
-            language: language.name,
-            text,
-        },
-    )
-    .await?;
-    Ok(html)
-}
-
-/// Cancellable variant of [`highlight`] that drops queued requests when `cancel` fires (`P2-05`).
-#[allow(dead_code)]
+/// Highlight `text` as `language` HTML (escaped text in spans), dropping queued requests if
+/// `cancel` fires (`P2-05`).
 pub async fn highlight_cancellable(
     language: &Language,
     text: &str,
@@ -720,15 +705,7 @@ pub async fn highlight_cancellable(
     .map(|(html, _)| html))
 }
 
-/// The Mermaid diagram `source`, as SVG.
-#[cfg_attr(not(test), allow(dead_code))]
-pub async fn diagram(source: &str) -> Result<String, String> {
-    let (svg, _) = call_typed(None, DiagramSvgCall(source)).await?;
-    Ok(svg)
-}
-
-/// Cancellable variant of [`diagram`] (`P2-05`).
-#[allow(dead_code)]
+/// Render the Mermaid diagram `source` as SVG, dropping queued requests if `cancel` fires (`P2-05`).
 pub async fn diagram_cancellable(
     source: &str,
     cancel: &CancelSignal,
@@ -739,14 +716,13 @@ pub async fn diagram_cancellable(
 }
 
 /// Markdown `source`, rendered as sanitized HTML (including MathML) in the Markdown worker.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(all(test, target_arch = "wasm32"))]
 pub async fn markdown(source: &str) -> Result<String, String> {
     let (html, _) = call_typed(None, MarkdownCall(source)).await?;
     Ok(html)
 }
 
 /// Cancellable variant of [`markdown`] (`P2-05`).
-#[allow(dead_code)]
 pub async fn markdown_cancellable(
     source: &str,
     cancel: &CancelSignal,
@@ -757,14 +733,13 @@ pub async fn markdown_cancellable(
 }
 
 /// reveal.js Markdown `source`, rendered as columns of sanitized HTML slides in the Markdown worker.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(all(test, target_arch = "wasm32"))]
 pub async fn slides(source: &str) -> Result<Vec<Vec<String>>, String> {
     let (deck, _) = call_typed(None, SlidesCall(source)).await?;
     Ok(deck)
 }
 
 /// Cancellable variant of [`slides`] (`P2-05`).
-#[allow(dead_code)]
 pub async fn slides_cancellable(
     source: &str,
     cancel: &CancelSignal,
@@ -799,7 +774,6 @@ pub async fn audio_tags(data: &[u8]) -> Result<Option<Tags>, String> {
 }
 
 /// Cancellable variant of [`audio_tags`] (`P2-05`).
-#[allow(dead_code)]
 pub async fn audio_tags_cancellable(
     data: &[u8],
     cancel: &CancelSignal,
@@ -873,8 +847,18 @@ pub struct Pdf {
     id: u32,
 }
 
+/// Whether the PDF worker generation owning `pdf` is still live (`P3-10`).
+pub fn is_pdf_handle_live(pdf: Pdf) -> bool {
+    RUNNING.with(|running| {
+        running
+            .borrow()
+            .get(&Worker::Pdf)
+            .is_some_and(|w| w.start == pdf.start && w.calls.stopped.borrow().is_none())
+    })
+}
+
 /// Open the PDF `data`: the document, and its pages' sizes, in points.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(all(test, target_arch = "wasm32"))]
 pub async fn open_pdf(data: &[u8]) -> Result<(Pdf, Vec<(f64, f64)>), String> {
     preflight_pdf_size(data.len())?;
     fn close_abandoned_pdf(start: u32, raw: JsValue) {
@@ -907,7 +891,6 @@ pub async fn open_pdf(data: &[u8]) -> Result<(Pdf, Vec<(f64, f64)>), String> {
 }
 
 /// Cancellable variant of [`open_pdf`] (`P2-05`).
-#[allow(dead_code)]
 pub async fn open_pdf_cancellable(
     data: &[u8],
     cancel: &CancelSignal,
@@ -943,7 +926,7 @@ pub async fn open_pdf_cancellable(
 }
 
 /// The page `index` of `pdf`, drawn `width` pixels wide.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(all(test, target_arch = "wasm32"))]
 pub async fn render_pdf(pdf: Pdf, index: usize, width: u32) -> Result<ImageData, String> {
     let page = u32::try_from(index).map_err(|_| "invalid page index")?;
     let (rendered, _) = call_typed(
@@ -964,7 +947,6 @@ pub async fn render_pdf(pdf: Pdf, index: usize, width: u32) -> Result<ImageData,
 }
 
 /// Cancellable variant of [`render_pdf`] (`P2-05`).
-#[allow(dead_code)]
 pub async fn render_pdf_cancellable(
     pdf: Pdf,
     index: usize,

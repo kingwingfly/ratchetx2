@@ -3090,6 +3090,26 @@ fn voice_css_defines_seven_theme_waveform_tokens_and_respects_paused_indicator()
 }
 
 #[test]
+fn pdf_and_viewer_enforce_zero_inline_styles_strict_csp_contract() {
+    let sources = [
+        ("pdf.rs", include_str!("pdf.rs")),
+        ("viewer.rs", include_str!("viewer.rs")),
+        ("viewer/diff.rs", include_str!("viewer/diff.rs")),
+        ("viewer/download.rs", include_str!("viewer/download.rs")),
+        ("viewer/markdown.rs", include_str!("viewer/markdown.rs")),
+        ("viewer/media.rs", include_str!("viewer/media.rs")),
+        ("viewer/slides.rs", include_str!("viewer/slides.rs")),
+        ("viewer/structured.rs", include_str!("viewer/structured.rs")),
+    ];
+    for (name, src) in sources {
+        assert!(
+            !src.contains("style:") && !src.contains("style="),
+            "{name} must not emit inline style bindings or style= attributes under strict CSP"
+        );
+    }
+}
+
+#[test]
 fn composer_voice_status_announcements_fire_only_on_meaningful_transitions() {
     assert_eq!(
         voice_recorder_status_announcement(RecorderPhase::Idle, RecorderPhase::Starting, false),

@@ -11,7 +11,10 @@ use web_sys::{
     IntersectionObserverInit, ResizeObserver,
 };
 
-use crate::{util::js_error, workers};
+use crate::{
+    util::{CancelSignal, js_error},
+    workers,
+};
 
 pub(super) const MAX_PDF_PAGES: usize = e2ee_chat_preview::rpc::MAX_PAGES;
 const PDF_MIN_ASPECT_RATIO: f64 = 0.1;
@@ -19,6 +22,12 @@ const PDF_MAX_ASPECT_RATIO: f64 = 10.0;
 const PDF_PAGE_BUFFER: usize = 2;
 const PDF_MAX_ACTIVE_CANVASES: usize = 9;
 const PDF_MAX_IN_FLIGHT_RENDERS: usize = 1;
+/// Aggregate RGBA backing-pixel budget across all mounted PDF canvases (~192 MiB ceiling across
+/// up to 9 canvases while keeping ordinary pages crisp at up to 2× DPR) (`P2-10`).
+const PDF_MAX_AGGREGATE_PIXELS: u64 = 48 * 1024 * 1024;
+/// Default Letter aspect dimensions when a PDF page omits or reports invalid MediaBox bounds.
+const PDF_DEFAULT_WIDTH: f64 = 612.0;
+const PDF_DEFAULT_HEIGHT: f64 = 792.0;
 
 struct PdfRenderScheduler<T> {
     max_in_flight: usize,
@@ -26,7 +35,10 @@ struct PdfRenderScheduler<T> {
     pending: BTreeMap<usize, (u64, T)>,
     last_token: u64,
     active_window: Range<usize>,
+    /// Pages currently intersecting the actual scroll viewport (`rootMargin: "0px"`) (`P2-08`).
     visible: BTreeSet<usize>,
+    /// Pages intersecting the prefetch margin (`rootMargin: "200px 0px"`).
+    prefetch: BTreeSet<usize>,
     anchor: usize,
 }
 
@@ -39,6 +51,7 @@ impl<T> PdfRenderScheduler<T> {
             last_token: 0,
             active_window: 0..0,
             visible: BTreeSet::new(),
+            prefetch: BTreeSet::new(),
             anchor: 0,
         }
     }
@@ -59,6 +72,17 @@ impl<T> PdfRenderScheduler<T> {
         self.anchor = anchor;
     }
 
+    fn update_viewport_layers(
+        &mut self,
+        window: Range<usize>,
+        visible: BTreeSet<usize>,
+        prefetch: BTreeSet<usize>,
+        anchor: usize,
+    ) {
+        self.prefetch = prefetch;
+        self.update_viewport(window, visible, anchor);
+    }
+
     fn cancel(&mut self, page: usize, token: u64) {
         if self.pending.get(&page).is_some_and(|(id, _)| *id == token) {
             self.pending.remove(&page);
@@ -72,11 +96,14 @@ impl<T> PdfRenderScheduler<T> {
         self.pending
             .retain(|page, _| self.active_window.contains(page));
         let page = *self.pending.keys().min_by_key(|&&page| {
-            (
-                !self.visible.contains(&page),
-                page.abs_diff(self.anchor),
-                page,
-            )
+            let tier = if self.visible.contains(&page) {
+                0u8
+            } else if self.prefetch.contains(&page) {
+                1u8
+            } else {
+                2u8
+            };
+            (tier, page.abs_diff(self.anchor), page)
         })?;
         let (token, job) = self.pending.remove(&page)?;
         self.in_flight.insert(token);
@@ -88,22 +115,69 @@ impl<T> PdfRenderScheduler<T> {
     }
 
     fn clear(&mut self) {
+        self.prefetch.clear();
         self.update_viewport(0..0, BTreeSet::new(), 0);
     }
 }
 
+/// Desired or painted render specification: `(css_width, high_res_dpr)`.
+type RenderSpec = (i32, bool);
+
+/// Whether an existing or in-flight `spec` satisfies a new `(css_width, need_high_res)` request:
+/// width must match exactly, and a 2× viewport render satisfies a 1.25× prefetch request without
+/// downgrading, whereas a 1.25× prefetch render promotes when `need_high_res` becomes `true`.
+fn pdf_render_satisfies(spec: Option<RenderSpec>, css_width: i32, need_high_res: bool) -> bool {
+    matches!(spec, Some((w, high_res)) if w == css_width && (high_res || !need_high_res))
+}
+
+/// Pure decision returned when evaluating a layout/visibility change on a PDF canvas slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PdfRenderAction {
+    /// An equivalent or sharper render is already in flight.
+    KeepInFlight,
+    /// Cancel any mismatched in-flight render; the currently painted canvas already satisfies.
+    CancelInFlightAndKeepRendered,
+    /// Cancel any mismatched in-flight render and enqueue a new render.
+    CancelInFlightAndDispatch,
+}
+
+fn decide_pdf_render_action(
+    in_flight: Option<RenderSpec>,
+    rendered: Option<RenderSpec>,
+    css_width: i32,
+    need_high_res: bool,
+    force_retry: bool,
+) -> PdfRenderAction {
+    if !force_retry && pdf_render_satisfies(in_flight, css_width, need_high_res) {
+        return PdfRenderAction::KeepInFlight;
+    }
+    if !force_retry && pdf_render_satisfies(rendered, css_width, need_high_res) {
+        return PdfRenderAction::CancelInFlightAndKeepRendered;
+    }
+    PdfRenderAction::CancelInFlightAndDispatch
+}
+
 struct RenderJob {
     pdf: workers::Pdf,
+    page_w: f64,
+    page_h: f64,
+    target_css_width: i32,
+    target_high_res: bool,
+    max_canvases: usize,
     canvas: HtmlCanvasElement,
     mounted: StoredValue<bool>,
     request_token: StoredValue<Option<u64>>,
+    requested_spec: StoredValue<Option<RenderSpec>>,
+    rendered_spec: StoredValue<Option<RenderSpec>>,
+    cancel: CancelSignal,
     drawn: RwSignal<bool>,
     error: RwSignal<Option<String>>,
 }
 
 impl RenderJob {
     fn is_current(&self, token: u64) -> bool {
-        self.mounted.try_get_value() == Some(true)
+        !self.cancel.is_cancelled()
+            && self.mounted.try_get_value() == Some(true)
             && self.canvas.is_connected()
             && self.request_token.try_get_value().flatten() == Some(token)
     }
@@ -133,20 +207,30 @@ fn pump_renders(scheduler: RenderQueue) {
                 let result = draw_page(
                     job.pdf,
                     page,
+                    job.page_w,
+                    job.page_h,
+                    job.target_css_width,
+                    job.target_high_res,
+                    job.max_canvases,
                     &job.canvas,
                     job.mounted,
                     job.request_token,
                     token,
+                    &job.cancel,
                 )
                 .await;
                 if job.is_current(token) {
+                    let _ = job.requested_spec.try_set_value(None);
                     match result {
-                        Ok(true) => {
-                            job.error.set(None);
-                            job.drawn.set(true);
+                        Ok(Some(painted_spec)) => {
+                            let _ = job.rendered_spec.try_set_value(Some(painted_spec));
+                            let _ = job.error.try_set(None);
+                            let _ = job.drawn.try_set(true);
                         }
-                        Ok(false) => {}
-                        Err(e) => job.error.set(Some(e)),
+                        Ok(None) => {}
+                        Err(e) => {
+                            let _ = job.error.try_set(Some(e));
+                        }
                     }
                 }
             }
@@ -162,21 +246,78 @@ pub(super) fn cap_pdf_pages<T>(mut pages: Vec<T>) -> (Vec<T>, usize) {
     (pages, total)
 }
 
-pub(super) fn pdf_aspect_ratio(width: f64, height: f64) -> String {
+/// Clamped `(width, height)` pair used for layout stability (both [`pdf_aspect_ratio`] and the
+/// zero-inline-style `<svg class="pdf-page-sizer" viewBox=...>` element) (`P2-07`, `P2-10`).
+pub(super) fn pdf_slot_viewbox_dims(width: f64, height: f64) -> (f64, f64) {
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
-        return "612 / 792".to_string();
+        return (PDF_DEFAULT_WIDTH, PDF_DEFAULT_HEIGHT);
     }
     let ratio = width / height;
     if !ratio.is_finite() || ratio <= 0.0 {
-        return "612 / 792".to_string();
+        return (PDF_DEFAULT_WIDTH, PDF_DEFAULT_HEIGHT);
     }
     if ratio < PDF_MIN_ASPECT_RATIO {
-        "1 / 10".to_string()
+        (1.0, 10.0)
     } else if ratio > PDF_MAX_ASPECT_RATIO {
-        "10 / 1".to_string()
+        (10.0, 1.0)
     } else {
-        format!("{width} / {height}")
+        (width, height)
     }
+}
+
+#[cfg(test)]
+pub(super) fn pdf_aspect_ratio(width: f64, height: f64) -> String {
+    let (w, h) = pdf_slot_viewbox_dims(width, height);
+    format!("{w} / {h}")
+}
+
+/// Compute target raster pixel width for page `(page_w, page_h)` at CSS `css_width` and `dpr`,
+/// bounding every canvas by the document's fixed worst-case canvas ceiling `max_canvases`
+/// (`total_pages.min(PDF_MAX_ACTIVE_CANVASES)`) so expanding the active window can never exceed
+/// [`PDF_MAX_AGGREGATE_PIXELS`] (`P2-10`).
+pub(super) fn pdf_target_render_width(
+    css_width: i32,
+    dpr: f64,
+    page_w: f64,
+    page_h: f64,
+    high_res: bool,
+    max_canvases: usize,
+) -> Option<u32> {
+    if css_width <= 0 {
+        return None;
+    }
+    let max_canvases = max_canvases.clamp(1, PDF_MAX_ACTIVE_CANVASES);
+    let max_dpr = if high_res || max_canvases <= 3 {
+        2.0
+    } else {
+        1.25
+    };
+    let clamped_dpr = if dpr.is_finite() && dpr > 0.0 {
+        dpr.clamp(1.0, max_dpr)
+    } else {
+        1.0
+    };
+    let desired_w = (f64::from(css_width) * clamped_dpr).round().max(1.0) as u64;
+    let aspect = if page_w.is_finite() && page_h.is_finite() && page_w > 0.0 && page_h > 0.0 {
+        (page_w / page_h).clamp(0.05, 20.0)
+    } else {
+        PDF_DEFAULT_WIDTH / PDF_DEFAULT_HEIGHT
+    };
+    let per_canvas_pixels = (PDF_MAX_AGGREGATE_PIXELS / max_canvases as u64)
+        .min(u64::from(e2ee_chat_preview::rpc::MAX_PDF_PIXELS))
+        .max(1);
+    let mut budget_max_w = ((per_canvas_pixels as f64) * aspect)
+        .sqrt()
+        .floor()
+        .max(1.0) as u64;
+    while budget_max_w > 1
+        && budget_max_w.saturating_mul(((budget_max_w as f64) / aspect).ceil().max(1.0) as u64)
+            > per_canvas_pixels
+    {
+        budget_max_w -= 1;
+    }
+    let final_w = desired_w.min(budget_max_w).max(1);
+    Some(final_w.min(u64::from(u32::MAX)) as u32)
 }
 
 /// Keep a buffer around the visible pages, centered on the last anchor during a gap.
@@ -206,121 +347,313 @@ fn pdf_active_window(
     start..start + max_active
 }
 
-/// Every page has a sized slot. A single observer selects the slots that need canvases.
+/// Select the bounded active canvas window prioritizing actual viewport intersections (`visible`)
+/// ahead of 200 px prefetch-margin intersections (`prefetch`) so top/bottom visible pages are not
+/// displaced by offscreen prefetch entries (`P2-08`).
+fn pdf_active_window_prioritized(
+    total_pages: usize,
+    visible: &BTreeSet<usize>,
+    prefetch: &BTreeSet<usize>,
+    anchor: usize,
+    buffer: usize,
+    max_active: usize,
+) -> Range<usize> {
+    if total_pages == 0 || max_active == 0 {
+        return 0..0;
+    }
+    let mut valid_vis = visible.range(..total_pages);
+    if let Some(&first_vis) = valid_vis.next() {
+        let last_vis = valid_vis.next_back().copied().unwrap_or(first_vis);
+        let vis_span = last_vis - first_vis + 1;
+        if vis_span >= max_active {
+            // More pages intersect the real viewport than our 9-canvas ceiling: anchor the top of
+            // the document at page 0, anchor the bottom of the document at its trailing pages, and
+            // center middle windows so every page remains reachable (`P2-08`).
+            let start = if first_vis == 0 {
+                0
+            } else if last_vis + 1 == total_pages {
+                total_pages - max_active
+            } else {
+                let mid = first_vis + (last_vis - first_vis) / 2;
+                mid.saturating_sub(max_active / 2)
+                    .clamp(first_vis, (last_vis + 1).saturating_sub(max_active))
+                    .min(total_pages - max_active)
+            };
+            return start..start + max_active;
+        }
+        let slack = max_active - vis_span;
+        let before = (slack / 2).min(buffer);
+        let after = (slack - before).min(buffer);
+        let start = first_vis.saturating_sub(before);
+        let end = (last_vis + 1).saturating_add(after).min(total_pages);
+        return start..end;
+    }
+    pdf_active_window(total_pages, prefetch, anchor, buffer, max_active)
+}
+
+/// Format an actionable user-facing message when `workers::open_pdf` rejects a document, aligning
+/// the page-limit notice with `e2ee_chat_preview`'s actual rejection error.
+pub(super) fn format_pdf_open_error(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("pages") && (lower.contains("too many") || lower.contains("limit")) {
+        format!(
+            "This PDF has more than {MAX_PDF_PAGES} pages and cannot be previewed. Download it to view it."
+        )
+    } else {
+        format!("The PDF does not show: {err}")
+    }
+}
+
+/// Whether a per-page render error indicates that the PDF worker restarted and invalidated the
+/// open document handle (`P2-09`).
+pub(super) fn is_pdf_worker_restart_error(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("restarted")
+}
+
+/// Offer `"Reopen PDF"` immediately whenever the open worker handle is no longer live (worker
+/// crash, timeout, or restart) or the error message indicates a restart.
+pub(super) fn should_offer_pdf_reopen(err: &str, handle_live: bool) -> bool {
+    !handle_live || is_pdf_worker_restart_error(err)
+}
+
+/// Every page has a sized slot. Dual observers distinguish real viewport visibility from the
+/// 200 px prefetch margin while keeping at most 9 active canvases mounted (`P2-07`, `P2-08`).
 #[component]
 pub(super) fn PdfView(data: Arc<session::protocol::Zeroizing<Vec<u8>>>) -> impl IntoView {
     let container = NodeRef::<html::Div>::new();
     let pdf_handle = StoredValue::new_local(None::<workers::Pdf>);
-    let pages = RwSignal::new(Vec::<(usize, f64, f64)>::new());
+    let doc_gen = RwSignal::new(0u64);
+    let doc_cancel = StoredValue::new_local(CancelSignal::default());
+    let pages = RwSignal::new(Vec::<(u64, usize, f64, f64)>::new());
+    let max_canvases = RwSignal::new(PDF_MAX_ACTIVE_CANVASES);
     let truncated_total = RwSignal::new(None::<usize>);
     let active_window = RwSignal::new(0..0);
+    let visible_pages = RwSignal::new(BTreeSet::<usize>::new());
     let scheduler = RenderQueue::new_local(PdfRenderScheduler::new(PDF_MAX_IN_FLIGHT_RENDERS));
     let failed = RwSignal::new(None::<String>);
     let here = StoredValue::new(());
+    let data_stored = StoredValue::new(data);
 
-    let observer = StoredValue::new_local(None::<IntersectionObserver>);
+    let viewport_observer = StoredValue::new_local(None::<IntersectionObserver>);
+    let prefetch_observer = StoredValue::new_local(None::<IntersectionObserver>);
     let observer_ready = RwSignal::new(false);
-    let on_intersection = StoredValue::new_local(Closure::<dyn FnMut(js_sys::Array)>::new(
-        move |entries: js_sys::Array| {
+
+    let recompute_window = move || {
+        let Some(total) = pages.try_with_untracked(Vec::len) else {
+            return;
+        };
+        if total == 0 {
+            return;
+        }
+        let (visible, prefetch, mut anchor) =
+            scheduler.with_value(|s| (s.visible.clone(), s.prefetch.clone(), s.anchor));
+        if let (Some(&first), Some(&last)) = (visible.first(), visible.last()) {
+            anchor = first + (last - first) / 2;
+        } else if let (Some(&first), Some(&last)) = (prefetch.first(), prefetch.last()) {
+            anchor = first + (last - first) / 2;
+        }
+        let next = pdf_active_window_prioritized(
+            total,
+            &visible,
+            &prefetch,
+            anchor,
+            PDF_PAGE_BUFFER,
+            PDF_MAX_ACTIVE_CANVASES,
+        );
+        if visible_pages.with_untracked(|cur| *cur != visible) {
+            visible_pages.set(visible.clone());
+        }
+        scheduler
+            .update_value(|s| s.update_viewport_layers(next.clone(), visible, prefetch, anchor));
+        if active_window.with_untracked(|current| *current != next) {
+            active_window.set(next);
+        }
+        pump_renders(scheduler);
+    };
+
+    let on_viewport_intersection = StoredValue::new_local(
+        Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {
             let Some(total) = pages.try_with_untracked(Vec::len) else {
                 return;
             };
-            let (mut visible, mut anchor) = scheduler.with_value(|s| (s.visible.clone(), s.anchor));
-            for entry in entries.iter() {
-                let entry: IntersectionObserverEntry = entry.unchecked_into();
-                let Some(index) = entry
-                    .target()
-                    .get_attribute("data-page")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|&index| index < total)
-                else {
-                    continue;
-                };
-                if entry.is_intersecting() {
-                    visible.insert(index);
-                } else {
-                    visible.remove(&index);
+            let _ = scheduler.try_update_value(|s| {
+                for entry in entries.iter() {
+                    let entry: IntersectionObserverEntry = entry.unchecked_into();
+                    let Some(index) = entry
+                        .target()
+                        .get_attribute("data-page")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&index| index < total)
+                    else {
+                        continue;
+                    };
+                    if entry.is_intersecting() {
+                        s.visible.insert(index);
+                    } else {
+                        s.visible.remove(&index);
+                    }
                 }
-            }
-            if let (Some(&first), Some(&last)) = (visible.first(), visible.last()) {
-                anchor = first + (last - first) / 2;
-            }
-            let next = pdf_active_window(
-                total,
-                &visible,
-                anchor,
-                PDF_PAGE_BUFFER,
-                PDF_MAX_ACTIVE_CANVASES,
-            );
-            scheduler.update_value(|s| s.update_viewport(next.clone(), visible, anchor));
-            if active_window.with_untracked(|current| *current != next) {
-                active_window.set(next);
-            }
-            pump_renders(scheduler);
-        },
-    ));
+            });
+            recompute_window();
+        }),
+    );
+
+    let on_prefetch_intersection = StoredValue::new_local(
+        Closure::<dyn FnMut(js_sys::Array)>::new(move |entries: js_sys::Array| {
+            let Some(total) = pages.try_with_untracked(Vec::len) else {
+                return;
+            };
+            let _ = scheduler.try_update_value(|s| {
+                for entry in entries.iter() {
+                    let entry: IntersectionObserverEntry = entry.unchecked_into();
+                    let Some(index) = entry
+                        .target()
+                        .get_attribute("data-page")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&index| index < total)
+                    else {
+                        continue;
+                    };
+                    if entry.is_intersecting() {
+                        s.prefetch.insert(index);
+                    } else {
+                        s.prefetch.remove(&index);
+                    }
+                }
+            });
+            recompute_window();
+        }),
+    );
+
     container.on_load(move |element| {
-        let options = IntersectionObserverInit::new();
         let root = element.closest(".viewer-content").ok().flatten();
-        options.set_root(root.as_ref());
-        options.set_root_margin("200px 0px");
-        let result = on_intersection.with_value(|callback| {
-            IntersectionObserver::new_with_options(callback.as_ref().unchecked_ref(), &options)
+
+        let vp_opts = IntersectionObserverInit::new();
+        vp_opts.set_root(root.as_ref());
+        vp_opts.set_root_margin("0px");
+        let vp_res = on_viewport_intersection.with_value(|cb| {
+            IntersectionObserver::new_with_options(cb.as_ref().unchecked_ref(), &vp_opts)
         });
-        match result {
-            Ok(shared) => {
-                observer.set_value(Some(shared));
+
+        let pf_opts = IntersectionObserverInit::new();
+        pf_opts.set_root(root.as_ref());
+        pf_opts.set_root_margin("200px 0px");
+        let pf_res = on_prefetch_intersection.with_value(|cb| {
+            IntersectionObserver::new_with_options(cb.as_ref().unchecked_ref(), &pf_opts)
+        });
+
+        match (vp_res, pf_res) {
+            (Ok(vp), Ok(pf)) => {
+                viewport_observer.set_value(Some(vp));
+                prefetch_observer.set_value(Some(pf));
                 observer_ready.set(true);
             }
-            Err(e) => failed.set(Some(js_error(e))),
+            (Err(e), _) | (_, Err(e)) => failed.set(Some(format_pdf_open_error(&js_error(e)))),
         }
     });
 
-    spawn_local(async move {
-        match workers::open_pdf(&data).await {
-            Ok((pdf, dims)) => {
-                if here.try_get_value().is_none() {
-                    workers::close_pdf(pdf);
-                    return;
-                }
-                pdf_handle.set_value(Some(pdf));
-                let (dims, total_pages) = cap_pdf_pages(dims);
-                if total_pages > dims.len() {
-                    truncated_total.set(Some(total_pages));
-                }
-                let initial = pdf_active_window(
-                    dims.len(),
-                    &BTreeSet::new(),
-                    0,
-                    PDF_PAGE_BUFFER,
-                    PDF_MAX_ACTIVE_CANVASES,
-                );
-                scheduler.update_value(|s| s.update_viewport(initial.clone(), BTreeSet::new(), 0));
-                active_window.set(initial);
-                pages.set(
-                    dims.into_iter()
-                        .enumerate()
-                        .map(|(index, (width, height))| (index, width, height))
-                        .collect(),
-                );
-                pump_renders(scheduler);
-            }
-            Err(e) => {
-                failed.try_set(Some(e));
-            }
+    let open_document = move || {
+        if let Some(prev_cancel) = doc_cancel.try_get_value() {
+            prev_cancel.cancel();
         }
-    });
-    on_cleanup(move || {
+        let next_cancel = CancelSignal::default();
+        let _ = doc_cancel.try_set_value(next_cancel.clone());
+        let next_gen = doc_gen
+            .try_get_untracked()
+            .unwrap_or(0)
+            .wrapping_add(1)
+            .max(1);
+        let _ = doc_gen.try_set(next_gen);
         scheduler.try_update_value(PdfRenderScheduler::clear);
-        if let Some(shared) = observer.try_update_value(Option::take).flatten() {
+        if let Some(old_pdf) = pdf_handle.try_update_value(Option::take).flatten() {
+            workers::close_pdf(old_pdf);
+        }
+        let _ = pages.try_set(Vec::new());
+        let _ = max_canvases.try_set(PDF_MAX_ACTIVE_CANVASES);
+        let _ = truncated_total.try_set(None);
+        let _ = active_window.try_set(0..0);
+        let _ = visible_pages.try_set(BTreeSet::new());
+        let _ = failed.try_set(None);
+
+        let Some(data) = data_stored.try_get_value() else {
+            return;
+        };
+        spawn_local(async move {
+            match workers::open_pdf_cancellable(&data, &next_cancel).await {
+                Ok(Some((pdf, dims))) => {
+                    if here.try_get_value().is_none()
+                        || next_cancel.is_cancelled()
+                        || doc_gen.try_get_untracked() != Some(next_gen)
+                    {
+                        workers::close_pdf(pdf);
+                        return;
+                    }
+                    pdf_handle.set_value(Some(pdf));
+                    let (dims, total_pages) = cap_pdf_pages(dims);
+                    let doc_max_canvases = dims.len().clamp(1, PDF_MAX_ACTIVE_CANVASES);
+                    max_canvases.set(doc_max_canvases);
+                    if total_pages > dims.len() {
+                        truncated_total.set(Some(total_pages));
+                    }
+                    let initial = pdf_active_window(
+                        dims.len(),
+                        &BTreeSet::new(),
+                        0,
+                        PDF_PAGE_BUFFER,
+                        PDF_MAX_ACTIVE_CANVASES,
+                    );
+                    scheduler.update_value(|s| {
+                        s.update_viewport_layers(
+                            initial.clone(),
+                            BTreeSet::new(),
+                            BTreeSet::new(),
+                            0,
+                        )
+                    });
+                    active_window.set(initial);
+                    pages.set(
+                        dims.into_iter()
+                            .enumerate()
+                            .map(|(index, (width, height))| (next_gen, index, width, height))
+                            .collect(),
+                    );
+                    pump_renders(scheduler);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if here.try_get_value().is_some()
+                        && !next_cancel.is_cancelled()
+                        && doc_gen.try_get_untracked() == Some(next_gen)
+                    {
+                        let _ = failed.try_set(Some(format_pdf_open_error(&e)));
+                    }
+                }
+            }
+        });
+    };
+
+    open_document();
+
+    on_cleanup(move || {
+        if let Some(sig) = doc_cancel.try_get_value() {
+            sig.cancel();
+        }
+        scheduler.try_update_value(PdfRenderScheduler::clear);
+        if let Some(shared) = viewport_observer.try_update_value(Option::take).flatten() {
             shared.disconnect();
-            // Discard pending entries before the callback is dropped.
+            shared.take_records();
+        }
+        if let Some(shared) = prefetch_observer.try_update_value(Option::take).flatten() {
+            shared.disconnect();
             shared.take_records();
         }
         if let Some(pdf) = pdf_handle.try_update_value(Option::take).flatten() {
             workers::close_pdf(pdf);
         }
     });
+
+    let reopen_cb = Callback::new(move |()| open_document());
+
     view! {
         <div class="pdf" node_ref=container>
             {move || {
@@ -334,17 +667,44 @@ pub(super) fn PdfView(data: Arc<session::protocol::Zeroizing<Vec<u8>>>) -> impl 
             }}
             <For
                 each=move || pages.get()
-                key=|(index, _, _)| *index
-                children=move |(index, width, height)| {
+                key=|(generation, index, _, _)| (*generation, *index)
+                children=move |(_, index, width, height)| {
                     let pdf = pdf_handle.get_value().expect("the PDF is open before its pages are listed");
+                    let doc_max_canvases = max_canvases.get_untracked();
                     view! {
-                        <PdfPageSlot pdf index width height active_window scheduler observer observer_ready />
+                        <PdfPageSlot
+                            pdf
+                            index
+                            width
+                            height
+                            max_canvases=doc_max_canvases
+                            active_window
+                            visible_pages
+                            scheduler
+                            viewport_observer
+                            prefetch_observer
+                            observer_ready
+                            on_reopen=reopen_cb
+                        />
                     }
                 }
             />
         </div>
         {move || {
-            failed.get().map(|e| view! { <p class="no-preview">{format!("The PDF does not show: {e}")}</p> })
+            failed.get().map(|msg| {
+                view! {
+                    <div class="pdf-open-error" role="status">
+                        <p class="no-preview">{msg}</p>
+                        <button
+                            type="button"
+                            class="btn small"
+                            on:click=move |_| reopen_cb.run(())
+                        >
+                            "Reopen PDF"
+                        </button>
+                    </div>
+                }
+            })
         }}
     }
 }
@@ -355,73 +715,145 @@ fn PdfPageSlot(
     index: usize,
     width: f64,
     height: f64,
+    max_canvases: usize,
     active_window: RwSignal<Range<usize>>,
+    visible_pages: RwSignal<BTreeSet<usize>>,
     scheduler: RenderQueue,
-    observer: StoredValue<Option<IntersectionObserver>, LocalStorage>,
+    viewport_observer: StoredValue<Option<IntersectionObserver>, LocalStorage>,
+    prefetch_observer: StoredValue<Option<IntersectionObserver>, LocalStorage>,
     observer_ready: RwSignal<bool>,
+    on_reopen: Callback<()>,
 ) -> impl IntoView {
     let slot_ref = NodeRef::<html::Div>::new();
-    let aspect = pdf_aspect_ratio(width, height);
+    let (vb_w, vb_h) = pdf_slot_viewbox_dims(width, height);
+    let view_box = format!("0 0 {vb_w} {vb_h}");
     let is_active = Memo::new(move |_| active_window.with(|w| w.contains(&index)));
+    let is_visible =
+        Memo::new(move |_| visible_pages.with(|vis| vis.is_empty() || vis.contains(&index)));
     Effect::new(move || {
         if observer_ready.get()
             && let Some(el) = slot_ref.get()
-            && let Some(shared) = observer.get_value()
         {
-            shared.observe(&el);
+            if let Some(vp) = viewport_observer.get_value() {
+                vp.observe(&el);
+            }
+            if let Some(pf) = prefetch_observer.get_value() {
+                pf.observe(&el);
+            }
         }
     });
     on_cleanup(move || {
-        if let Some(el) = slot_ref.try_get_untracked().flatten()
-            && let Some(shared) = observer.try_get_value().flatten()
-        {
-            shared.unobserve(&el);
+        if let Some(el) = slot_ref.try_get_untracked().flatten() {
+            if let Some(vp) = viewport_observer.try_get_value().flatten() {
+                vp.unobserve(&el);
+            }
+            if let Some(pf) = prefetch_observer.try_get_value().flatten() {
+                pf.unobserve(&el);
+            }
         }
     });
     view! {
-        // A flex item's automatic minimum height can otherwise let the initial canvas
-        // dimensions stretch short pages.
+        // Strict CSP zero-inline-style intrinsic aspect sizer: the invisible `<svg viewBox>`
+        // sizes `.pdf-page` to the exact page ratio without any `[style]` attribute (`P2-07`).
         <div
             class="pdf-page"
             node_ref=slot_ref
-            style:aspect-ratio=aspect
-            style:min-height="0"
             data-page=index.to_string()
         >
+            <svg class="pdf-page-sizer" viewBox=view_box aria-hidden="true"></svg>
             <Show when=move || is_active.get()>
-                <PdfPageCanvas pdf index scheduler />
+                <PdfPageCanvas
+                    pdf
+                    index
+                    page_w=width
+                    page_h=height
+                    max_canvases
+                    is_visible
+                    scheduler
+                    on_reopen
+                />
             </Show>
         </div>
     }
 }
 
 #[component]
-fn PdfPageCanvas(pdf: workers::Pdf, index: usize, scheduler: RenderQueue) -> impl IntoView {
+fn PdfPageCanvas(
+    pdf: workers::Pdf,
+    index: usize,
+    page_w: f64,
+    page_h: f64,
+    max_canvases: usize,
+    is_visible: Memo<bool>,
+    scheduler: RenderQueue,
+    on_reopen: Callback<()>,
+) -> impl IntoView {
     let canvas = NodeRef::<html::Canvas>::new();
     let element = StoredValue::new_local(None::<HtmlCanvasElement>);
     let resize_guard = StoredValue::new_local(None::<ResizeObserverGuard>);
     let mounted = StoredValue::new(true);
     let request_token = StoredValue::new(None::<u64>);
-    let last_width = StoredValue::new(0i32);
+    let active_cancel = StoredValue::new_local(None::<CancelSignal>);
+    // Track in-flight and painted `(css_width, high_res)` specs separately so failed renders never
+    // block retries, resize reversals cancel obsolete renders before deduplication, and 1.25×
+    // prefetched pages promote cleanly to 2× when scrolled into the viewport (`P2-09`, `P2-10`).
+    let requested_spec = StoredValue::new(None::<RenderSpec>);
+    let rendered_spec = StoredValue::new(None::<RenderSpec>);
     let drawn = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
-    let enqueue_if_sized = move |canvas_el: &HtmlCanvasElement| {
+
+    let cancel_in_flight = move || {
+        let _ = requested_spec.try_set_value(None);
+        if let Some(prev) = request_token.try_update_value(Option::take).flatten() {
+            scheduler.try_update_value(|s| s.cancel(index, prev));
+        }
+        if let Some(Some(prev_cancel)) = active_cancel.try_update_value(Option::take) {
+            prev_cancel.cancel();
+        }
+    };
+
+    let enqueue_if_sized = move |canvas_el: &HtmlCanvasElement, force_retry: bool| {
         if mounted.try_get_value() != Some(true) || !canvas_el.is_connected() {
             return;
         }
         let css_width = canvas_el.client_width();
-        if css_width <= 0 || last_width.try_get_value() == Some(css_width) {
+        if css_width <= 0 {
             return;
         }
-        last_width.try_set_value(css_width);
-        if let Some(prev) = request_token.try_get_value().flatten() {
-            scheduler.try_update_value(|s| s.cancel(index, prev));
+        let need_high_res = is_visible.try_get_untracked().unwrap_or(true) || max_canvases <= 3;
+        match decide_pdf_render_action(
+            requested_spec.try_get_value().flatten(),
+            rendered_spec.try_get_value().flatten(),
+            css_width,
+            need_high_res,
+            force_retry,
+        ) {
+            PdfRenderAction::KeepInFlight => return,
+            PdfRenderAction::CancelInFlightAndKeepRendered => {
+                cancel_in_flight();
+                return;
+            }
+            PdfRenderAction::CancelInFlightAndDispatch => {
+                cancel_in_flight();
+            }
         }
+        let _ = requested_spec.try_set_value(Some((css_width, need_high_res)));
+        let _ = error.try_set(None);
+        let cancel = CancelSignal::default();
+        let _ = active_cancel.try_set_value(Some(cancel.clone()));
         let job = RenderJob {
             pdf,
+            page_w,
+            page_h,
+            target_css_width: css_width,
+            target_high_res: need_high_res,
+            max_canvases,
             canvas: canvas_el.clone(),
             mounted,
             request_token,
+            requested_spec,
+            rendered_spec,
+            cancel,
             drawn,
             error,
         };
@@ -429,10 +861,30 @@ fn PdfPageCanvas(pdf: workers::Pdf, index: usize, scheduler: RenderQueue) -> imp
             .try_update_value(|s| s.enqueue(index, job))
             .flatten()
         {
-            request_token.try_set_value(Some(token));
+            let _ = request_token.try_set_value(Some(token));
             pump_renders(scheduler);
+        } else {
+            let _ = requested_spec.try_set_value(None);
         }
     };
+
+    let retry_page = move |_| {
+        let _ = rendered_spec.try_set_value(None);
+        cancel_in_flight();
+        if let Some(canvas_el) = canvas.try_get_untracked().flatten() {
+            enqueue_if_sized(&canvas_el, true);
+        }
+    };
+
+    // Promote any 1.25× prefetched canvas to full 2× DPR when it scrolls into the real viewport.
+    Effect::new(move || {
+        if is_visible.get()
+            && let Some(canvas_el) = canvas.try_get_untracked().flatten()
+        {
+            enqueue_if_sized(&canvas_el, false);
+        }
+    });
+
     Effect::new(move || {
         resize_guard.set_value(None);
         let Some(canvas_el) = canvas.get() else {
@@ -441,7 +893,7 @@ fn PdfPageCanvas(pdf: workers::Pdf, index: usize, scheduler: RenderQueue) -> imp
         element.set_value(Some(canvas_el.clone()));
         let observed = canvas_el.clone();
         let on_resize = Closure::<dyn FnMut(js_sys::Array)>::new(move |_entries: js_sys::Array| {
-            enqueue_if_sized(&observed);
+            enqueue_if_sized(&observed, false);
         });
         if let Ok(observer) = ResizeObserver::new(on_resize.as_ref().unchecked_ref()) {
             observer.observe(&canvas_el);
@@ -449,21 +901,19 @@ fn PdfPageCanvas(pdf: workers::Pdf, index: usize, scheduler: RenderQueue) -> imp
                 observer,
                 _callback: on_resize,
             }));
-            enqueue_if_sized(&canvas_el);
+            enqueue_if_sized(&canvas_el, false);
         } else {
             // Fallback when ResizeObserver is unavailable: render once layout settles.
-            enqueue_if_sized(&canvas_el);
-            if last_width.try_get_value() == Some(0) {
-                request_animation_frame(move || enqueue_if_sized(&canvas_el));
+            enqueue_if_sized(&canvas_el, false);
+            if requested_spec.try_get_value().flatten().is_none() {
+                request_animation_frame(move || enqueue_if_sized(&canvas_el, false));
             }
         }
     });
     on_cleanup(move || {
         mounted.try_set_value(false);
         resize_guard.try_set_value(None);
-        if let Some(token) = request_token.try_get_value().flatten() {
-            scheduler.try_update_value(|s| s.cancel(index, token));
-        }
+        cancel_in_flight();
         if let Some(el) = element
             .try_update_value(Option::take)
             .flatten()
@@ -476,41 +926,84 @@ fn PdfPageCanvas(pdf: workers::Pdf, index: usize, scheduler: RenderQueue) -> imp
     view! {
         <canvas
             node_ref=canvas
-            style:display="block"
-            style:width="100%"
-            style:height="100%"
             data-page=index.to_string()
             data-drawn=move || drawn.get().then_some("yes")
             data-error=move || error.get()
         ></canvas>
+        {move || {
+            error.get().map(|err| {
+                let offer_reopen = should_offer_pdf_reopen(&err, workers::is_pdf_handle_live(pdf));
+                view! {
+                    <div class="pdf-page-error" role="status">
+                        <strong>{format!("Page {} failed to render", index + 1)}</strong>
+                        <span>{err}</span>
+                        <div class="pdf-page-error-actions">
+                            <button type="button" class="btn small" on:click=retry_page>
+                                "Retry"
+                            </button>
+                            {offer_reopen.then(|| {
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="btn small primary"
+                                        on:click=move |_| on_reopen.run(())
+                                    >
+                                        "Reopen PDF"
+                                    </button>
+                                }
+                            })}
+                        </div>
+                    </div>
+                }
+            })
+        }}
     }
 }
 
-/// Draw page `index` of `pdf` onto `canvas`, as sharp as the screen shows it, at most twice as
-/// sharp as CSS pixels. Returns `Ok(true)` when pixels were painted, or `Ok(false)` when skipped
-/// due to zero width or supersession.
+/// Draw page `index` of `pdf` onto `canvas`, sharp up to 2× DPR while honoring the aggregate
+/// canvas backing-pixel budget (`P2-10`). Returns `Ok(Some((css_width, high_res)))` when pixels
+/// were painted, or `Ok(None)` when skipped due to zero width, resize, cancellation, or
+/// supersession.
+#[allow(clippy::too_many_arguments)]
 async fn draw_page(
     pdf: workers::Pdf,
     index: usize,
+    page_w: f64,
+    page_h: f64,
+    target_css_width: i32,
+    target_high_res: bool,
+    max_canvases: usize,
     canvas: &HtmlCanvasElement,
     mounted: StoredValue<bool>,
     request_token: StoredValue<Option<u64>>,
     token: u64,
-) -> Result<bool, String> {
-    let css_width = canvas.client_width();
-    if css_width <= 0 {
-        return Ok(false);
+    cancel: &CancelSignal,
+) -> Result<Option<RenderSpec>, String> {
+    let live_width = canvas.client_width();
+    if live_width <= 0 || live_width != target_css_width {
+        return Ok(None);
     }
-    let ratio = web_sys::window()
-        .map_or(1.0, |window| window.device_pixel_ratio())
-        .clamp(1.0, 2.0);
-    let width = (f64::from(css_width) * ratio).round().max(1.0) as u32;
-    let image = workers::render_pdf(pdf, index, width).await?;
-    if mounted.try_get_value() != Some(true)
+    let dpr = web_sys::window().map_or(1.0, |window| window.device_pixel_ratio());
+    let Some(width) = pdf_target_render_width(
+        target_css_width,
+        dpr,
+        page_w,
+        page_h,
+        target_high_res,
+        max_canvases,
+    ) else {
+        return Ok(None);
+    };
+    let Some(image) = workers::render_pdf_cancellable(pdf, index, width, cancel).await? else {
+        return Ok(None);
+    };
+    if cancel.is_cancelled()
+        || mounted.try_get_value() != Some(true)
         || !canvas.is_connected()
         || request_token.try_get_value().flatten() != Some(token)
+        || canvas.client_width() != target_css_width
     {
-        return Ok(false);
+        return Ok(None);
     }
     canvas.set_width(image.width());
     canvas.set_height(image.height());
@@ -520,7 +1013,7 @@ async fn draw_page(
         .ok_or("no 2D context")?
         .unchecked_into();
     context.put_image_data(&image, 0.0, 0.0).map_err(js_error)?;
-    Ok(true)
+    Ok(Some((target_css_width, target_high_res)))
 }
 
 #[cfg(test)]
@@ -674,5 +1167,134 @@ mod tests {
             assert_eq!(pdf_aspect_ratio(invalid, 842.0), "612 / 792");
             assert_eq!(pdf_aspect_ratio(595.5, invalid), "612 / 792");
         }
+    }
+
+    #[test]
+    fn prioritized_window_anchors_top_visible_pages_over_prefetch_margin() {
+        // Short landscape pages at top of document: pages 0..=15 visible in viewport and 0..=19
+        // in 200 px prefetch margin MUST start at page 0..9 rather than leaving 0..4 blank (`P2-08`).
+        let real_vis: BTreeSet<usize> = (0..=15).collect();
+        let prefetch: BTreeSet<usize> = (0..=19).collect();
+        assert_eq!(
+            pdf_active_window_prioritized(
+                30,
+                &real_vis,
+                &prefetch,
+                0,
+                PDF_PAGE_BUFFER,
+                PDF_MAX_ACTIVE_CANVASES,
+            ),
+            0..9
+        );
+
+        // When fewer than 9 pages are genuinely visible, buffer stays bounded <= 9.
+        let real_vis = BTreeSet::from([0, 1]);
+        let prefetch: BTreeSet<usize> = (0..=14).collect();
+        assert_eq!(
+            pdf_active_window_prioritized(
+                30,
+                &real_vis,
+                &prefetch,
+                0,
+                PDF_PAGE_BUFFER,
+                PDF_MAX_ACTIVE_CANVASES,
+            ),
+            0..4
+        );
+
+        // Bottom of document anchors trailing pages when > 9 intersect so final pages stay reachable.
+        let bottom_vis: BTreeSet<usize> = (15..=29).collect();
+        assert_eq!(
+            pdf_active_window_prioritized(
+                30,
+                &bottom_vis,
+                &bottom_vis,
+                22,
+                PDF_PAGE_BUFFER,
+                PDF_MAX_ACTIVE_CANVASES,
+            ),
+            21..30
+        );
+
+        // During fast-scroll gap (empty real_vis), falls back to prefetch set.
+        assert_eq!(
+            pdf_active_window_prioritized(
+                30,
+                &BTreeSet::new(),
+                &BTreeSet::from([10, 11]),
+                10,
+                PDF_PAGE_BUFFER,
+                PDF_MAX_ACTIVE_CANVASES,
+            ),
+            8..14
+        );
+    }
+
+    #[test]
+    fn pdf_target_render_width_enforces_aggregate_pixel_budget_and_copy_helpers() {
+        // Ordinary Letter page at 860 CSS px, 2× DPR, 9 max canvases stays sharp at 1720 px.
+        assert_eq!(
+            pdf_target_render_width(860, 2.0, 612.0, 792.0, true, 9),
+            Some(1720)
+        );
+        // Prefetch-only page when > 3 max canvases caps DPR at 1.25× to save raster budget.
+        assert_eq!(
+            pdf_target_render_width(860, 2.0, 612.0, 792.0, false, 9),
+            Some(1075)
+        );
+        // Tall 1:4.75 and 1:10 portrait pages strictly obey the aggregate ceiling across all 9
+        // active canvases without requiring canvas rebalancing on window expansion.
+        for (pw, ph) in [(100.0, 475.0), (100.0, 1000.0)] {
+            let aspect = pw / ph;
+            let w = pdf_target_render_width(860, 2.0, pw, ph, true, 9).unwrap() as u64;
+            let h = ((w as f64) / aspect).ceil() as u64;
+            assert!(
+                w * h * 9 <= PDF_MAX_AGGREGATE_PIXELS,
+                "9x {w}x{h} exceeded aggregate ceiling"
+            );
+        }
+        assert_eq!(pdf_target_render_width(0, 2.0, 612.0, 792.0, true, 9), None);
+
+        assert!(
+            format_pdf_open_error("PDF has too many pages (limit 200)")
+                .contains(&format!("more than {MAX_PDF_PAGES} pages"))
+        );
+        assert!(is_pdf_worker_restart_error(
+            "the preview restarted: open the file again"
+        ));
+        assert!(!is_pdf_worker_restart_error("corrupt page stream"));
+        // Worker crashes/timeouts with dead handle offer Reopen PDF immediately.
+        assert!(should_offer_pdf_reopen("the preview failed", false));
+        assert!(should_offer_pdf_reopen("the preview took too long", false));
+        assert!(!should_offer_pdf_reopen("corrupt page stream", true));
+    }
+
+    #[test]
+    fn pdf_render_decision_cancels_resize_reversals_and_promotes_prefetched_pages() {
+        // Resize reversal A(860) -> B(600) in flight -> back to A(860) cancels B and keeps A.
+        assert_eq!(
+            decide_pdf_render_action(Some((600, true)), Some((860, true)), 860, true, false),
+            PdfRenderAction::CancelInFlightAndKeepRendered
+        );
+        // Matching in-flight render is preserved without re-dispatching.
+        assert_eq!(
+            decide_pdf_render_action(Some((600, true)), Some((860, true)), 600, true, false),
+            PdfRenderAction::KeepInFlight
+        );
+        // Prefetched 1.25× canvas promotes to 2× DPR when scrolled into the viewport.
+        assert_eq!(
+            decide_pdf_render_action(None, Some((860, false)), 860, true, false),
+            PdfRenderAction::CancelInFlightAndDispatch
+        );
+        // Already-crisp 2× canvas does not downgrade when scrolling back into the prefetch margin.
+        assert_eq!(
+            decide_pdf_render_action(None, Some((860, true)), 860, false, false),
+            PdfRenderAction::CancelInFlightAndKeepRendered
+        );
+        // Explicit Retry always cancels and dispatches even when width/quality match.
+        assert_eq!(
+            decide_pdf_render_action(Some((860, true)), Some((860, true)), 860, true, true),
+            PdfRenderAction::CancelInFlightAndDispatch
+        );
     }
 }

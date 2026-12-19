@@ -574,14 +574,13 @@ pub fn Search(
         let query_changed = last_query_key.try_get_value().as_ref() != Some(&query_key);
         if query_changed {
             last_query_key.set_value(query_key);
-            // Invalidate stale hits & highlights immediately so Enter/Prev/Next never jumps to
-            // outdated matches during the debounce interval.
+            // Invalidate stale hits, highlights, and outcome immediately so Enter/Prev/Next and
+            // polite live announcements never surface results from the previous query during
+            // debounce (`P3-14`).
             clear(hits);
             pending_reveal.set_value(None);
             current.set(0);
-            if pattern.is_empty() {
-                outcome.set(Outcome::Idle);
-            }
+            outcome.set(Outcome::Idle);
         }
         if provider.is_none() && root.is_none() {
             return;
@@ -756,6 +755,8 @@ pub fn Search(
         unhighlight(CURRENT);
     });
 
+    let opts_open = RwSignal::new(false);
+    let any_opt_active = move || case.get() || regex.get();
     let count = move || match outcome.get() {
         Outcome::Idle => String::new(),
         Outcome::Found(0, true) => "limit".to_string(),
@@ -768,6 +769,21 @@ pub fn Search(
             )
         }
         Outcome::Invalid(_) => "invalid".to_string(),
+    };
+    let live_count_announcement = move || match outcome.get() {
+        Outcome::Idle => String::new(),
+        Outcome::Found(0, true) => "Search limit reached before finding matches.".to_string(),
+        Outcome::Found(0, false) => "No matches found.".to_string(),
+        Outcome::Found(count, more) => {
+            let suffix = if more { " or more" } else { "" };
+            let unit = if count == 1 && !more {
+                "match"
+            } else {
+                "matches"
+            };
+            format!("Match {} of {count}{suffix} {unit}.", current.get() + 1)
+        }
+        Outcome::Invalid(e) => format!("Invalid search pattern: {e}"),
     };
     let problem = move || match outcome.get() {
         Outcome::Invalid(e) => e,
@@ -804,8 +820,24 @@ pub fn Search(
                 on:keydown=on_keydown
             />
             <span class="search-count" title=problem>{count}</span>
-            {toggle(case, "Match case", "Aa")}
-            {toggle(regex, "Regular expression", ".*")}
+            <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+                {live_count_announcement}
+            </span>
+            <button
+                type="button"
+                class="btn icon small toggle search-opts-btn"
+                class:on=any_opt_active
+                title="Search options"
+                aria-label="Search options"
+                aria-expanded=move || opts_open.get().to_string()
+                on:click=move |_| opts_open.update(|open| *open = !*open)
+            >
+                "Aa"
+            </button>
+            <div class="search-options" class:open=move || opts_open.get()>
+                {toggle(case, "Match case", "Aa")}
+                {toggle(regex, "Regular expression", ".*")}
+            </div>
             <button
                 type="button"
                 class="btn icon small"

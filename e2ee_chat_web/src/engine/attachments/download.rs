@@ -1413,13 +1413,24 @@ impl<V: VaultStore> Engine<V> {
 
     /// The files of the chat with `peer`, newest first, for the chat's file browser.
     ///
-    /// P2-15: Pins the chat's `conversation_gen` across paginated history reads so deleting and
-    /// recreating a chat mid-listing can never combine history pages across generations.
-    pub async fn files(&self, peer: AccountId) -> Result<Vec<FileView>, String> {
+    /// P2-15 / P2-12: List files for `peer`, pinning `conversation_gen` across paginated history
+    /// reads and checking `cancel` between pages so superseded shelf refreshes or closed file
+    /// browsers stop scanning immediately.
+    pub async fn files_cancellable(
+        &self,
+        peer: AccountId,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<Option<Vec<FileView>>, String> {
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Ok(None);
+        }
         let vgen = self.vault_gen();
         let mut files = vec![];
         let (now, pinned_gen) = {
             let guard = self.lock_inner().await;
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return Ok(None);
+            }
             if !self.is_live(vgen) {
                 return Err("locked".into());
             }
@@ -1434,7 +1445,13 @@ impl<V: VaultStore> Engine<V> {
         };
         let mut end = u64::MAX;
         loop {
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return Ok(None);
+            }
             let guard = self.lock_inner().await;
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                return Ok(None);
+            }
             if !self.is_live(vgen) {
                 return Err("locked".into());
             }
@@ -1457,10 +1474,18 @@ impl<V: VaultStore> Engine<V> {
                 .await
                 .map_err(|e| describe(&e))?
                 .entries;
-            for (index, entry) in page.into_iter().rev() {
-                // P2-22: Guard every read entry so non-file plaintext entries (e.g. text messages)
-                // wipe their secret buffers cleanly on drop without even constructing a MessageView.
-                let mut entry_guard = crate::vault::ZeroizingHistoryEntry::new(entry);
+            // Guard every decrypted entry before checking cancellation so an early exit never
+            // drops unguarded plaintext entries without zeroizing them (`P2-01`).
+            let mut guarded_page: Vec<(u64, crate::vault::ZeroizingHistoryEntry)> = page
+                .into_iter()
+                .rev()
+                .map(|(index, entry)| (index, crate::vault::ZeroizingHistoryEntry::new(entry)))
+                .collect();
+            if cancel.is_some_and(CancelSignal::is_cancelled) {
+                drop(guarded_page);
+                return Ok(None);
+            }
+            for (index, mut entry_guard) in guarded_page.drain(..) {
                 let is_file_or_remote = entry_guard.as_ref().is_some_and(|e| {
                     !e.evicted
                         && !e.synthetic_attachment_placeholder
@@ -1514,6 +1539,6 @@ impl<V: VaultStore> Engine<V> {
             }
             end = end.saturating_sub(HISTORY_SHOWN);
         }
-        Ok(files)
+        Ok(Some(files))
     }
 }
