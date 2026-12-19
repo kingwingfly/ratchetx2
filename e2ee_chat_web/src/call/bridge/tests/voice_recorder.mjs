@@ -593,6 +593,52 @@ globalThis.MediaRecorder = FakeMediaRecorder;
   assert.equal(res.stopStatus, 'complete');
 }
 
+// ===========================================================================
+// Round 8d diff P2 (case M): Interrupted JS finalization immediately reports
+// `js_voice_is_finalizing() === true` before terminal `onstop` fires, so a
+// call arriving in that window skips cancel and `js_voice_stop()` recovers
+// the full 640-byte clip as `stop_error`
+// ===========================================================================
+{
+  let activeRecorder = null;
+  mediaRecorderFactory = (rec) => {
+    activeRecorder = rec;
+    rec.stop = () => {
+      rec.state = 'inactive';
+      // Delay terminal chunk + `onstop` until caller triggers them.
+    };
+  };
+  const maxEvents = [];
+  const errors = [];
+  await js_voice_start(
+    ['audio/webm;codecs=opus'],
+    null,
+    (unexpected) => maxEvents.push(unexpected),
+    (msg) => errors.push(msg),
+  );
+  assert.equal(js_voice_is_finalizing(), false);
+  fakeNow += 2600;
+  activeRecorder.emitChunk(512, 'audio/webm;codecs=opus');
+  // Simulate track interruption before `stop_and_collect()` has been called.
+  lastTrack.onended?.();
+  assert.equal(
+    js_voice_is_finalizing(),
+    true,
+    'JS interrupted finalization must report finalizing immediately before terminal onstop',
+  );
+  // Incoming call path checks `js_voice_is_finalizing()` and adopts finalization via `js_voice_stop()`
+  // instead of cancelling.
+  const stopPromise = js_voice_stop();
+  activeRecorder.emitChunk(128, 'audio/webm;codecs=opus');
+  activeRecorder.onstop?.();
+  const res = await stopPromise;
+  assert.equal(res.stopStatus, 'stop_error');
+  assert.equal(res.blob.size, 640);
+  assert.equal(res.durationMs, 2600);
+  assert.deepEqual(errors, []);
+  assert.equal(js_voice_is_finalizing(), false);
+}
+
 await flushMicrotasks();
 
 console.log('ALL_VOICE_RECORDER_TESTS_PASSED');

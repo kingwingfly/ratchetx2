@@ -1696,6 +1696,9 @@ pub struct Ui {
     /// Volatile failed voice submissions awaiting user Restore/Dismiss across chat switches,
     /// cleared on lock/delete/conversation reset (`Round 8d H2`).
     pub failed_voice_commits: RwSignal<Vec<FailedVoiceCommitSummary>>,
+    /// Monotonic counter incremented whenever the vault-scoped voice commit pool changes so
+    /// composers reactively enforce per-chat and global recovery capacity (`Round 8d diff P2`).
+    pub voice_commit_pool_version: RwSignal<u64>,
     /// Number of in-flight draft-tracked text submissions holding reserved recovery capacity.
     pub pending_draft_sends: RwSignal<usize>,
     pub contacts: RwSignal<Vec<ContactView>>,
@@ -1721,6 +1724,9 @@ pub struct Ui {
     /// Whether an in-flight server sign-in credential request is active inside `Dialog::SignIn`
     /// so Escape and backdrop dismissal match the disabled "Not now" button (`Round 8d M7`).
     pub sign_in_busy: RwSignal<bool>,
+    /// Token identifying which `SignInDialog` submission currently owns `sign_in_busy` so a
+    /// stale unmounted completion can never clear a newer dialog's busy state (`Round 8d diff P2`).
+    sign_in_busy_owner: RwSignal<u64>,
     /// A message for the notice, and its number, so that a newer one is not hidden early.
     pub notice: RwSignal<Option<(u64, String)>>,
     /// Set when the server rejects this client's protocol (e.g. a confirmed
@@ -1794,6 +1800,7 @@ impl Ui {
             drafts: RwSignal::new(HashMap::new()),
             failed_drafts: RwSignal::new(vec![]),
             failed_voice_commits: RwSignal::new(vec![]),
+            voice_commit_pool_version: RwSignal::new(0),
             pending_draft_sends: RwSignal::new(0),
             contacts: RwSignal::new(vec![]),
             contact_order: RwSignal::new(vec![]),
@@ -1805,6 +1812,7 @@ impl Ui {
             deleted_peer: RwSignal::new(None),
             log: RwSignal::new(vec![]),
             sign_in_busy: RwSignal::new(false),
+            sign_in_busy_owner: RwSignal::new(0),
             notice: RwSignal::new(None),
             update_required: RwSignal::new(None),
             install_available: RwSignal::new(false),
@@ -2430,6 +2438,43 @@ impl Ui {
         removed
     }
 
+    /// Acquire scoped ownership of `sign_in_busy` for a `SignInDialog` submission, returning a
+    /// non-zero owner token to pass to [`Ui::end_sign_in_busy`] (`Round 8d diff P2`).
+    pub fn begin_sign_in_busy(&self) -> u64 {
+        let mut next = 1u64;
+        let _ = self.sign_in_busy_owner.try_update(|owner| {
+            next = owner.wrapping_add(1).max(1);
+            *owner = next;
+        });
+        let _ = self.sign_in_busy.try_set(true);
+        next
+    }
+
+    /// Release `sign_in_busy` only if `token` is still the active owner so stale unmounted
+    /// completions never clear a newer sign-in submission's busy flag (`Round 8d diff P2`).
+    pub fn end_sign_in_busy(&self, token: u64) {
+        if token == 0 {
+            return;
+        }
+        let mut released = false;
+        let _ = self.sign_in_busy_owner.try_update(|owner| {
+            if *owner == token {
+                *owner = 0;
+                released = true;
+            }
+        });
+        if released {
+            let _ = self.sign_in_busy.try_set(false);
+        }
+    }
+
+    /// Notify subscribers that the vault-scoped voice commit pool changed capacity or membership.
+    pub fn bump_voice_commit_pool_version(&self) {
+        let _ = self
+            .voice_commit_pool_version
+            .try_update(|v| *v = v.wrapping_add(1));
+    }
+
     /// Scrub all volatile drafts, failed drafts, and unsent voice recoveries for `peer`
     /// (e.g. on chat deletion).
     pub fn clear_drafts_for_peer(&self, peer: &AccountId) {
@@ -2443,6 +2488,7 @@ impl Ui {
         let _ = self
             .failed_voice_commits
             .try_update(|list| list.retain(|item| item.peer != *peer));
+        self.bump_voice_commit_pool_version();
     }
 
     /// Scrub all volatile drafts, failed drafts, unsent voice recoveries, and Settings op state
@@ -2453,7 +2499,9 @@ impl Ui {
         let _ = self.failed_drafts.try_set(vec![]);
         crate::app::clear_all_voice_commits();
         let _ = self.failed_voice_commits.try_set(vec![]);
+        self.bump_voice_commit_pool_version();
         let _ = self.pending_draft_sends.try_set(0);
+        let _ = self.sign_in_busy_owner.try_set(0);
         let _ = self.sign_in_busy.try_set(false);
     }
 

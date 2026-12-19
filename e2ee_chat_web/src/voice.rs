@@ -28,8 +28,9 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 #[cfg(target_arch = "wasm32")]
 use crate::{
     call::bridge::{
-        js_voice_cancel_active, js_voice_is_paused, js_voice_is_recording, js_voice_is_supported,
-        js_voice_make_file, js_voice_pause, js_voice_resume, js_voice_start, js_voice_stop,
+        js_voice_cancel_active, js_voice_is_finalizing, js_voice_is_paused, js_voice_is_recording,
+        js_voice_is_supported, js_voice_make_file, js_voice_pause, js_voice_resume, js_voice_start,
+        js_voice_stop,
     },
     content::MAX_VOICE_WAVEFORM_BYTES,
     util::js_error,
@@ -223,9 +224,17 @@ impl Drop for FinalizingGuard {
     }
 }
 
-/// Whether `stop_and_collect()` is currently finalizing a stopped recording into a `Blob`/`File`.
+/// Whether either Rust's `stop_and_collect()` or JS's interrupted-finalization pipeline is
+/// currently flushing a stopped recording into a `Blob`/`File` (`Round 8d H1`, `diff P2`).
 pub fn is_finalizing() -> bool {
-    VOICE_FINALIZING_DEPTH.with(|depth| depth.get() > 0)
+    #[cfg(target_arch = "wasm32")]
+    {
+        VOICE_FINALIZING_DEPTH.with(|depth| depth.get() > 0) || js_voice_is_finalizing()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        VOICE_FINALIZING_DEPTH.with(|depth| depth.get() > 0)
+    }
 }
 
 #[cfg(any(target_arch = "wasm32", test))]

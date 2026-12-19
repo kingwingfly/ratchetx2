@@ -77,6 +77,27 @@ pub(in crate::app) fn resolve_resume_position(
     (pos.is_finite() && pos > 0.0).then_some(pos)
 }
 
+/// Whether a DOM `waiting` or `stalled` event represents genuine playback starvation rather than
+/// a network idle event while sufficient audio is already buffered (`Round 8d diff P3`).
+pub(in crate::app) const fn should_enter_buffering(ready_state: u16, paused: bool) -> bool {
+    !paused && ready_state < 3
+}
+
+/// Whether a `timeupdate` advancing `currentTime` confirms playback has resumed out of
+/// [`VoicePlaybackPhase::Buffering`] even if no subsequent `playing` event fired (`Round 8d diff P3`).
+pub(in crate::app) fn should_clear_buffering_on_timeupdate(
+    phase: VoicePlaybackPhase,
+    paused: bool,
+    prev_secs: f64,
+    next_secs: f64,
+) -> bool {
+    phase == VoicePlaybackPhase::Buffering
+        && !paused
+        && prev_secs.is_finite()
+        && next_secs.is_finite()
+        && next_secs > prev_secs + 0.01
+}
+
 /// Shared reactive controller for `VoiceMessageBubble` and `VoicePreviewPlayer`.
 #[derive(Clone, Copy)]
 pub(super) struct VoicePlayerCore {
@@ -275,6 +296,10 @@ impl VoicePlayerCore {
                 {
                     return;
                 }
+                let was_installed_loading = matches!(
+                    current_phase,
+                    Some(VoicePlaybackPhase::Streaming | VoicePlaybackPhase::Buffering)
+                );
                 if my_attempt != 0 {
                     let _ = self.attempt_gen.try_set_value(0);
                     self.cancel_preparation();
@@ -291,20 +316,23 @@ impl VoicePlayerCore {
                         self.bump_source_gen();
                     }
                 }
-                if let Some(audio) = self.audio_ref.try_get_untracked().flatten()
+                if was_installed_loading {
+                    self.detach_loading_source();
+                } else if let Some(audio) = self.audio_ref.try_get_untracked().flatten()
                     && !audio.paused()
                 {
                     let _ = audio.pause();
                 }
                 match current_phase {
+                    Some(VoicePlaybackPhase::Playing) => {
+                        let _ = self.phase.try_set(VoicePlaybackPhase::Paused);
+                    }
                     Some(
-                        VoicePlaybackPhase::Playing
+                        VoicePlaybackPhase::Preparing
+                        | VoicePlaybackPhase::PreparingFallback
                         | VoicePlaybackPhase::Streaming
                         | VoicePlaybackPhase::Buffering,
                     ) => {
-                        let _ = self.phase.try_set(VoicePlaybackPhase::Paused);
-                    }
-                    Some(VoicePlaybackPhase::Preparing | VoicePlaybackPhase::PreparingFallback) => {
                         let _ = self.phase.try_set(VoicePlaybackPhase::Idle);
                     }
                     _ => {}
@@ -526,29 +554,51 @@ impl VoicePlayerCore {
         }
     }
 
+    /// Detach an in-flight loading/buffering `<audio>` source cleanly so canceling loading aborts
+    /// any hung Service Worker stream or fetch, ignores late `<audio on:error>` events, preserves
+    /// playback position for retry, and releases only player-owned URLs (preserving composer
+    /// ownership of borrowed preview URLs) (`Round 8d diff P2`).
+    fn detach_loading_source(self) {
+        self.preserve_resume_position();
+        let _ = self.source_installed.try_set_value(false);
+        self.bump_source_gen();
+        if let Some(audio) = self.audio_ref.try_get_untracked().flatten() {
+            stop_media(&audio);
+        }
+        if let Some(Some((url, _))) = self.owned_src.try_update_value(Option::take) {
+            release(&url);
+        }
+    }
+
     pub(super) fn pause_user(self) {
+        let current_phase = self.phase.try_get_untracked();
         let was_preparing = matches!(
-            self.phase.try_get_untracked(),
+            current_phase,
             Some(VoicePlaybackPhase::Preparing | VoicePlaybackPhase::PreparingFallback)
         );
+        let was_installed_loading = matches!(
+            current_phase,
+            Some(VoicePlaybackPhase::Streaming | VoicePlaybackPhase::Buffering)
+        );
         self.cancel_preparation();
-        if was_preparing
-            || matches!(
-                self.phase.try_get_untracked(),
-                Some(VoicePlaybackPhase::Streaming | VoicePlaybackPhase::Buffering)
-            )
-        {
-            self.bump_source_gen();
-        }
-        if let Some(audio) = self.audio_ref.try_get_untracked().flatten() {
-            let _ = audio.pause();
+        if was_installed_loading {
+            self.detach_loading_source();
+        } else {
+            if was_preparing {
+                self.bump_source_gen();
+            }
+            if let Some(audio) = self.audio_ref.try_get_untracked().flatten() {
+                let _ = audio.pause();
+            }
         }
         let _ = self.release_attempt(false);
-        let _ = self.phase.try_set(if was_preparing {
-            VoicePlaybackPhase::Idle
-        } else {
-            VoicePlaybackPhase::Paused
-        });
+        let _ = self
+            .phase
+            .try_set(if was_preparing || was_installed_loading {
+                VoicePlaybackPhase::Idle
+            } else {
+                VoicePlaybackPhase::Paused
+            });
     }
 
     pub(super) fn seek_to_secs(self, target_secs: f64) {
@@ -645,7 +695,16 @@ impl VoicePlayerCore {
         if let Some(audio) = self.audio_ref.try_get_untracked().flatten() {
             let t = audio.current_time();
             if t.is_finite() && t >= 0.0 {
+                let prev = self.current_secs.try_get_untracked().unwrap_or(0.0);
                 let _ = self.current_secs.try_set(t);
+                let my_attempt = self.attempt_gen.try_get_value().unwrap_or(0);
+                if let Some(phase) = self.phase.try_get_untracked()
+                    && self.is_current_attempt(my_attempt)
+                    && should_clear_buffering_on_timeupdate(phase, audio.paused(), prev, t)
+                {
+                    let _ = self.phase.try_set(VoicePlaybackPhase::Playing);
+                    let _ = self.error_msg.try_set(None);
+                }
             }
         }
     }
@@ -715,14 +774,20 @@ impl VoicePlayerCore {
         let _ = self.error_msg.try_set(None);
     }
 
-    /// DOM `waiting`/`stalled` handler: keep busy state visible while an active playback attempt
-    /// stalls waiting for bytes (`Round 8d M5`).
+    /// DOM `waiting` handler: keep busy state visible when an active playback attempt genuinely
+    /// lacks future buffered audio (`readyState < HAVE_FUTURE_DATA`) (`Round 8d M5`, `diff P3`).
     pub(super) fn on_waiting(self) {
         if !self.is_alive() {
             return;
         }
         let my_attempt = self.attempt_gen.try_get_value().unwrap_or(0);
-        if self.is_current_attempt(my_attempt)
+        let should_buffer = self
+            .audio_ref
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|audio| should_enter_buffering(audio.ready_state(), audio.paused()));
+        if should_buffer
+            && self.is_current_attempt(my_attempt)
             && matches!(
                 self.phase.try_get_untracked(),
                 Some(VoicePlaybackPhase::Playing | VoicePlaybackPhase::Streaming)
@@ -730,6 +795,12 @@ impl VoicePlayerCore {
         {
             let _ = self.phase.try_set(VoicePlaybackPhase::Buffering);
         }
+    }
+
+    /// DOM `stalled` handler: only show buffering when `<audio>` actually lacks future data to
+    /// advance (`readyState < 3`), avoiding a stuck spinner while buffered audio keeps playing.
+    pub(super) fn on_stalled(self) {
+        self.on_waiting();
     }
 
     pub(super) fn on_pause(self) {

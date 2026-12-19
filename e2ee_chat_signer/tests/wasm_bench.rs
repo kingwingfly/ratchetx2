@@ -418,29 +418,83 @@ fn wire_deliver_reply_wipes_outputs_and_reports_double_delivery_failure() {
     use std::{cell::RefCell, rc::Rc};
     use wasm_bindgen::closure::Closure;
 
-    let keygen_req = Array::of2(&JsValue::from(99u32), &JsValue::from_str(OP_SLH_KEYGEN));
-    let reply = wire::process_request(keygen_req.into());
+    // 1. First transfer fails, second fallback succeeds: root_sk is wiped, fallback frame carries
+    //    exact request ID, ok=false, sanitized error string, and no transfer list.
+    {
+        let keygen_req = Array::of2(&JsValue::from(98u32), &JsValue::from_str(OP_SLH_KEYGEN));
+        let reply = wire::process_request(keygen_req.into());
 
-    let captured_sk = Rc::new(RefCell::new(None::<Uint8Array>));
-    let captured_sk_ref = captured_sk.clone();
-    let calls = Rc::new(RefCell::new(0u32));
-    let calls_ref = calls.clone();
-    let throwing = Closure::<dyn FnMut(JsValue, JsValue) -> Result<(), JsValue>>::new(
-        move |f: JsValue, _t: JsValue| {
-            *calls_ref.borrow_mut() += 1;
-            if let Some(arr) = f.dyn_ref::<Array>()
-                && let Ok(sk) = arr.get(2).dyn_into::<Uint8Array>()
-            {
-                *captured_sk_ref.borrow_mut() = Some(sk);
-            }
-            Err(JsValue::from_str("postMessage failed"))
-        },
-    );
-    let scope_obj = js_sys::Object::new();
-    let _ = js_sys::Reflect::set(&scope_obj, &"postMessage".into(), throwing.as_ref());
-    let scope: web_sys::DedicatedWorkerGlobalScope = scope_obj.unchecked_into();
-    assert!(wire::deliver_reply(&scope, reply, "failed to transfer signer output").is_err());
-    assert_eq!(*calls.borrow(), 2);
-    let sk_view = captured_sk.borrow_mut().take().expect("captured root_sk");
-    assert!(is_all_zero(&sk_view));
+        let captured_sk = Rc::new(RefCell::new(None::<Uint8Array>));
+        let captured_sk_ref = captured_sk.clone();
+        let fallback_seen = Rc::new(RefCell::new(None::<(Array, JsValue)>));
+        let fallback_ref = fallback_seen.clone();
+        let calls = Rc::new(RefCell::new(0u32));
+        let calls_ref = calls.clone();
+        let mock = Closure::<dyn FnMut(JsValue, JsValue) -> Result<(), JsValue>>::new(
+            move |f: JsValue, t: JsValue| {
+                let n = {
+                    let mut c = calls_ref.borrow_mut();
+                    *c += 1;
+                    *c
+                };
+                if n == 1 {
+                    if let Some(arr) = f.dyn_ref::<Array>()
+                        && let Ok(sk) = arr.get(2).dyn_into::<Uint8Array>()
+                    {
+                        *captured_sk_ref.borrow_mut() = Some(sk);
+                    }
+                    Err(JsValue::from_str("transfer failed"))
+                } else {
+                    let arr = f.dyn_into::<Array>().expect("fallback error array");
+                    *fallback_ref.borrow_mut() = Some((arr, t));
+                    Ok(())
+                }
+            },
+        );
+        let scope_obj = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&scope_obj, &"postMessage".into(), mock.as_ref());
+        let scope: web_sys::DedicatedWorkerGlobalScope = scope_obj.unchecked_into();
+        let fallback_msg = "failed to transfer signer output";
+        assert!(wire::deliver_reply(&scope, reply, fallback_msg).is_ok());
+        assert_eq!(*calls.borrow(), 2);
+        let sk_view = captured_sk.borrow_mut().take().expect("captured root_sk");
+        assert!(is_all_zero(&sk_view));
+        let (fb_frame, fb_transfer) = fallback_seen
+            .borrow_mut()
+            .take()
+            .expect("captured fallback frame");
+        assert_eq!(fb_frame.get(0).as_f64(), Some(98.0));
+        assert_eq!(fb_frame.get(1).as_bool(), Some(false));
+        assert_eq!(fb_frame.get(2).as_string().as_deref(), Some(fallback_msg));
+        assert!(fb_transfer.is_undefined());
+    }
+
+    // 2. Both primary transfer and fallback postMessage fail: root_sk is wiped and Err returned.
+    {
+        let keygen_req = Array::of2(&JsValue::from(99u32), &JsValue::from_str(OP_SLH_KEYGEN));
+        let reply = wire::process_request(keygen_req.into());
+
+        let captured_sk = Rc::new(RefCell::new(None::<Uint8Array>));
+        let captured_sk_ref = captured_sk.clone();
+        let calls = Rc::new(RefCell::new(0u32));
+        let calls_ref = calls.clone();
+        let throwing = Closure::<dyn FnMut(JsValue, JsValue) -> Result<(), JsValue>>::new(
+            move |f: JsValue, _t: JsValue| {
+                *calls_ref.borrow_mut() += 1;
+                if let Some(arr) = f.dyn_ref::<Array>()
+                    && let Ok(sk) = arr.get(2).dyn_into::<Uint8Array>()
+                {
+                    *captured_sk_ref.borrow_mut() = Some(sk);
+                }
+                Err(JsValue::from_str("postMessage failed"))
+            },
+        );
+        let scope_obj = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&scope_obj, &"postMessage".into(), throwing.as_ref());
+        let scope: web_sys::DedicatedWorkerGlobalScope = scope_obj.unchecked_into();
+        assert!(wire::deliver_reply(&scope, reply, "failed to transfer signer output").is_err());
+        assert_eq!(*calls.borrow(), 2);
+        let sk_view = captured_sk.borrow_mut().take().expect("captured root_sk");
+        assert!(is_all_zero(&sk_view));
+    }
 }

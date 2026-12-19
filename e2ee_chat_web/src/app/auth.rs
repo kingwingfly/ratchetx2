@@ -23,12 +23,17 @@ use super::{
 pub(super) fn SignInDialog() -> impl IntoView {
     let password_input = SecretInput::new();
     let active_submit = StoredValue::new(None::<(u64, history::Reservation)>);
+    let busy_token = StoredValue::new(0u64);
     // Bind async sign-in completions strictly to this mounted form instance so dismissing a
     // password-only SignInDialog never allows its late completion to adopt a newer auto-start draft.
     let alive = StoredValue::new_local(Rc::new(Cell::new(true)));
     on_cleanup(move || {
         let _ = alive.try_with_value(|flag| flag.set(false));
-        let _ = engine().ui().sign_in_busy.try_set(false);
+        if let Some(tok) = busy_token.try_update_value(|slot| std::mem::replace(slot, 0))
+            && tok != 0
+        {
+            engine().ui().end_sign_in_busy(tok);
+        }
         password_input.clear();
         if let Some((auto_start_id, reservation)) =
             active_submit.try_update_value(Option::take).flatten()
@@ -65,12 +70,20 @@ pub(super) fn SignInDialog() -> impl IntoView {
             active_submit.set_value(Some((id, res)));
         }
         let alive = alive.get_value();
-        let _ = engine.ui().sign_in_busy.try_set(true);
+        let my_busy_token = engine.ui().begin_sign_in_busy();
+        busy_token.set_value(my_busy_token);
         progress.start("Signing in…");
         spawn_local(async move {
             let result = engine.sign_in(&secret).await;
-            let _ = engine.ui().sign_in_busy.try_set(false);
             drop(secret);
+            if alive.get() {
+                let _ = busy_token.try_update_value(|slot| {
+                    if *slot == my_busy_token {
+                        *slot = 0;
+                    }
+                });
+            }
+            engine.ui().end_sign_in_busy(my_busy_token);
             let clear_active = |target_id: Option<u64>| {
                 if let Some(target_id) = target_id {
                     let _ = active_submit.try_update_value(|slot| {

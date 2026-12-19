@@ -172,20 +172,26 @@ pub(super) enum ComposerContextAction {
     Keep,
     /// Preserve any completed voice preview in memory, pausing its local playback only.
     PausePreviewOnly,
+    /// Adopt an already-finalizing JS recording (`js_voice_is_finalizing()`) into `Stopping` ->
+    /// `Preview` instead of aborting its chunks when a call arrives mid-interruption
+    /// (`Round 8d diff P2`).
+    AdoptFinalizing,
     /// Abort active microphone capture (`Starting | Recording | Paused`) so calls never compete
     /// with `MediaRecorder`, without discarding any unrelated preview state.
     CancelActiveCapture,
-    /// Hard-reset everything: stop microphone capture, revoke preview URL, and clear backups.
+    /// Hard-reset local recording/preview state (preserving vault-scoped failed-save backups for
+    /// navigation; vault lock / peer delete / conv-gen change scrub those centrally).
     CancelAll,
 }
 
 /// Decide how the voice recorder / completed preview should react to vault, chat, and call state
-/// changes (`Round 7d #4`).
+/// changes (`Round 7d #4`, `Round 8d diff P2`).
 pub(super) fn composer_context_action(
     unlocked: bool,
     open_matches_peer: bool,
     disabled: bool,
     in_call: bool,
+    voice_finalizing: bool,
     phase: RecorderPhase,
     has_preview: bool,
 ) -> ComposerContextAction {
@@ -199,7 +205,11 @@ pub(super) fn composer_context_action(
     if in_call {
         return match phase {
             RecorderPhase::Starting | RecorderPhase::Recording | RecorderPhase::Paused => {
-                ComposerContextAction::CancelActiveCapture
+                if voice_finalizing {
+                    ComposerContextAction::AdoptFinalizing
+                } else {
+                    ComposerContextAction::CancelActiveCapture
+                }
             }
             RecorderPhase::Stopping | RecorderPhase::Finishing => ComposerContextAction::Keep,
             RecorderPhase::Preview => ComposerContextAction::PausePreviewOnly,
@@ -214,131 +224,19 @@ pub(super) fn composer_context_action(
 /// while awaiting local IndexedDB upload commit or explicit user recovery (`Round 7d #2`).
 pub(super) const MAX_PENDING_VOICE_COMMITS: usize = 2;
 
-/// Summary surfaced in `.draft-recovery-list` for a voice clip whose local save failed while the
-/// user was busy recording or previewing another clip.
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct FailedVoiceSummary {
-    pub(super) token: u64,
-    pub(super) duration_ms: u32,
-    pub(super) error: String,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum VoiceCommitState {
     Pending,
     Failed { error: String },
 }
 
-#[cfg(test)]
-struct VoiceCommitEntry<T> {
-    token: u64,
-    conversation_gen: u64,
-    duration_ms: u32,
-    recorded: T,
-    state: VoiceCommitState,
-}
-
-/// Outcome of recording a pre-commit storage failure inside [`VoiceCommitTracker`] /
-/// [`VaultVoiceCommitPool`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum VoiceFailureResolution<T> {
-    /// Composer is currently idle; restore `T` directly into Preview.
-    #[allow(dead_code)]
-    RestoreNow(T),
-    /// Composer is currently busy or not open on this chat; entry remains retained as `Failed`
-    /// until restored, dismissed, or invalidated.
-    RetainedAsFailed,
-    /// Entry was already cleared (vault locked or conversation changed/deleted).
-    Missing,
-}
-
-/// Strict bounded recovery pool for queued and failed voice messages (`Round 7d #2`).
-#[cfg(test)]
-pub(super) struct VoiceCommitTracker<T> {
-    entries: Vec<VoiceCommitEntry<T>>,
-}
-
-#[cfg(test)]
-impl<T> Default for VoiceCommitTracker<T> {
-    fn default() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
-    }
-}
-
-#[cfg(test)]
-impl<T> VoiceCommitTracker<T> {
-    pub(super) fn reserve(
-        &mut self,
-        token: u64,
-        conversation_gen: u64,
-        duration_ms: u32,
-        recorded: T,
-    ) -> Result<(), T> {
-        if self.entries.len() >= MAX_PENDING_VOICE_COMMITS {
-            return Err(recorded);
-        }
-        self.entries.push(VoiceCommitEntry {
-            token,
-            conversation_gen,
-            duration_ms,
-            recorded,
-            state: VoiceCommitState::Pending,
-        });
-        Ok(())
-    }
-
-    pub(super) fn take(&mut self, token: u64) -> Option<(u64, T)> {
-        self.entries
-            .iter()
-            .position(|entry| entry.token == token)
-            .map(|idx| {
-                let entry = self.entries.remove(idx);
-                (entry.conversation_gen, entry.recorded)
-            })
-    }
-
-    /// Resolve a pre-commit failure for `token` when `same_live_chat` holds: either pop it for
-    /// immediate preview restoration (when `can_restore_now` is true), or retain it in place as
-    /// `Failed` so the user can restore or dismiss it after finishing their current recording.
-    pub(super) fn on_commit_failed(
-        &mut self,
-        token: u64,
-        same_live_chat: bool,
-        can_restore_now: bool,
-        error: String,
-    ) -> VoiceFailureResolution<T> {
-        let Some(idx) = self.entries.iter().position(|entry| entry.token == token) else {
-            return VoiceFailureResolution::Missing;
-        };
-        if !same_live_chat {
-            self.entries.remove(idx);
-            return VoiceFailureResolution::Missing;
-        }
-        if can_restore_now {
-            let entry = self.entries.remove(idx);
-            VoiceFailureResolution::RestoreNow(entry.recorded)
-        } else {
-            self.entries[idx].state = VoiceCommitState::Failed { error };
-            VoiceFailureResolution::RetainedAsFailed
-        }
-    }
-
-    pub(super) fn failed_summaries(&self) -> Vec<FailedVoiceSummary> {
-        self.entries
-            .iter()
-            .filter_map(|entry| match &entry.state {
-                VoiceCommitState::Failed { error } => Some(FailedVoiceSummary {
-                    token: entry.token,
-                    duration_ms: entry.duration_ms,
-                    error: error.clone(),
-                }),
-                VoiceCommitState::Pending => None,
-            })
-            .collect()
-    }
+/// Capacity status for admitting a new voice commit into [`VaultVoiceCommitPool`]
+/// (`Round 8d diff P2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VoiceCapacityStatus {
+    Available,
+    ChatFull,
+    GlobalFull,
 }
 
 /// Global bounded cap on vault-scoped memory-only voice commit backups across all open/visited
@@ -357,7 +255,7 @@ struct ScopedVoiceCommitEntry<T> {
 
 /// Vault-scoped bounded recovery pool for pending and failed voice commits surviving A -> B -> A
 /// chat navigation while staying strictly memory-only and cleared on lock, teardown, peer
-/// deletion, or conversation-generation change (`Round 8d H2`).
+/// deletion, or conversation-generation change (`Round 8d H2`, `diff P2`).
 pub(super) struct VaultVoiceCommitPool<T> {
     entries: Vec<ScopedVoiceCommitEntry<T>>,
 }
@@ -371,6 +269,28 @@ impl<T> Default for VaultVoiceCommitPool<T> {
 }
 
 impl<T> VaultVoiceCommitPool<T> {
+    pub(super) fn capacity_status(
+        &self,
+        vault_gen: u64,
+        peer: AccountId,
+        conversation_gen: u64,
+    ) -> VoiceCapacityStatus {
+        let per_chat = self
+            .entries
+            .iter()
+            .filter(|e| {
+                e.vault_gen == vault_gen && e.peer == peer && e.conversation_gen == conversation_gen
+            })
+            .count();
+        if per_chat >= MAX_PENDING_VOICE_COMMITS {
+            VoiceCapacityStatus::ChatFull
+        } else if self.entries.len() >= MAX_TOTAL_VOICE_COMMITS {
+            VoiceCapacityStatus::GlobalFull
+        } else {
+            VoiceCapacityStatus::Available
+        }
+    }
+
     pub(super) fn reserve(
         &mut self,
         vault_gen: u64,
@@ -380,14 +300,8 @@ impl<T> VaultVoiceCommitPool<T> {
         duration_ms: u32,
         recorded: T,
     ) -> Result<(), T> {
-        let per_chat = self
-            .entries
-            .iter()
-            .filter(|e| {
-                e.vault_gen == vault_gen && e.peer == peer && e.conversation_gen == conversation_gen
-            })
-            .count();
-        if per_chat >= MAX_PENDING_VOICE_COMMITS || self.entries.len() >= MAX_TOTAL_VOICE_COMMITS {
+        if self.capacity_status(vault_gen, peer, conversation_gen) != VoiceCapacityStatus::Available
+        {
             return Err(recorded);
         }
         self.entries.push(ScopedVoiceCommitEntry {
@@ -417,49 +331,88 @@ impl<T> VaultVoiceCommitPool<T> {
             })
     }
 
-    /// Prepare restoration (e.g. creating a preview `blob:` URL) while borrowing the stored audio
-    /// BEFORE removing the entry, so a preparation failure leaves the recovery card intact
-    /// (`Round 8d H2`).
-    pub(super) fn try_take_prepared<R>(
-        &mut self,
+    /// Prepare preview restoration (e.g. creating a preview `blob:` URL) while RETAINING the
+    /// failed recovery entry in the vault-scoped pool so navigating away before resending or
+    /// explicitly discarding never loses the clip (`Round 8d H2`, `diff P2`).
+    pub(super) fn try_prepare_preview<R>(
+        &self,
         token: u64,
         expected_vault_gen: u64,
         expected_peer: AccountId,
         expected_conv_gen: u64,
         prepare: impl FnOnce(&T) -> Option<R>,
-    ) -> Option<(T, R)> {
-        let idx = self.entries.iter().position(|e| {
+    ) -> Option<(T, R)>
+    where
+        T: Clone,
+    {
+        let entry = self.entries.iter().find(|e| {
             e.token == token
                 && e.vault_gen == expected_vault_gen
                 && e.peer == expected_peer
                 && e.conversation_gen == expected_conv_gen
+                && matches!(e.state, VoiceCommitState::Failed { .. })
         })?;
-        let prepared = prepare(&self.entries[idx].recorded)?;
-        let entry = self.entries.remove(idx);
-        Some((entry.recorded, prepared))
+        let prepared = prepare(&entry.recorded)?;
+        Some((entry.recorded.clone(), prepared))
     }
 
-    pub(super) fn on_commit_failed(
+    /// Re-arm an existing `Failed` recovery entry in place back to `Pending` when the user
+    /// retries sending from Preview, reusing its own slot even at full capacity (`Round 8d diff P2`).
+    pub(super) fn rearm_failed_as_pending(
+        &mut self,
+        token: u64,
+        expected_vault_gen: u64,
+        expected_peer: AccountId,
+        expected_conv_gen: u64,
+    ) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|e| {
+            e.token == token
+                && e.vault_gen == expected_vault_gen
+                && e.peer == expected_peer
+                && e.conversation_gen == expected_conv_gen
+                && matches!(e.state, VoiceCommitState::Failed { .. })
+        }) else {
+            return false;
+        };
+        entry.state = VoiceCommitState::Pending;
+        true
+    }
+
+    /// Mark an in-flight commit as `Failed` (if the conversation is still live) or drop it if
+    /// the conversation was deleted/rotated (`Round 8d H2`, `diff P2`).
+    pub(super) fn mark_failed(
         &mut self,
         token: u64,
         same_live_conversation: bool,
-        can_restore_now: bool,
         error: String,
-    ) -> VoiceFailureResolution<T> {
+    ) -> bool {
         let Some(idx) = self.entries.iter().position(|entry| entry.token == token) else {
-            return VoiceFailureResolution::Missing;
+            return false;
         };
         if !same_live_conversation {
             self.entries.remove(idx);
-            return VoiceFailureResolution::Missing;
+            return false;
         }
-        if can_restore_now {
-            let entry = self.entries.remove(idx);
-            VoiceFailureResolution::RestoreNow(entry.recorded)
-        } else {
-            self.entries[idx].state = VoiceCommitState::Failed { error };
-            VoiceFailureResolution::RetainedAsFailed
-        }
+        self.entries[idx].state = VoiceCommitState::Failed { error };
+        true
+    }
+
+    /// Dismiss all `Failed` recovery entries belonging to OTHER chats so a user can clear global
+    /// capacity without navigating away and losing an active Preview (`Round 8d diff P2`).
+    pub(super) fn dismiss_failed_other_chats(
+        &mut self,
+        vault_gen: u64,
+        peer: AccountId,
+        conversation_gen: u64,
+    ) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|entry| {
+            let is_this_chat = entry.vault_gen == vault_gen
+                && entry.peer == peer
+                && entry.conversation_gen == conversation_gen;
+            is_this_chat || !matches!(entry.state, VoiceCommitState::Failed { .. })
+        });
+        before.saturating_sub(self.entries.len())
     }
 
     pub(super) fn failed_summaries(&self) -> Vec<FailedVoiceCommitSummary> {
@@ -511,6 +464,7 @@ thread_local! {
 fn sync_vault_voice_summaries(ui: Ui) {
     let summaries = VAULT_VOICE_COMMITS.with(|pool| pool.borrow().failed_summaries());
     let _ = ui.failed_voice_commits.try_set(summaries);
+    ui.bump_voice_commit_pool_version();
 }
 
 pub(crate) fn clear_all_voice_commits() {
@@ -545,12 +499,14 @@ enum ComposerMode {
 }
 
 /// Recorded voice clip held locally during [`RecorderPhase::Preview`] alongside its tracked
-/// `blob:` URL (revoked via [`release`] on discard, send, chat switch, lock, call, or cleanup).
+/// `blob:` URL (revoked via [`release`] on discard, send, chat switch, lock, call, or cleanup)
+/// and optional vault-scoped recovery token (`Round 8d diff P2`).
 #[derive(Clone)]
 struct PreviewVoice {
     recorded: crate::voice::RecordedVoice,
     blob_url: String,
     player_id: String,
+    recovery_token: Option<u64>,
 }
 
 /// Whether entering a chat should auto-focus the composer textarea and submit on bare `Enter`.
@@ -625,14 +581,34 @@ pub(super) fn Composer(
     let rec_bars = RwSignal::new(vec![0u8; LIVE_WAVEFORM_BARS]);
     let rec_gen = StoredValue::new(0u64);
     let preview_voice = StoredValue::new_local(None::<PreviewVoice>);
+    let preview_recovery_token = RwSignal::new(None::<u64>);
     let failed_voice_commits = Memo::new(move |_| {
         let conv_gen = current_conv_gen();
+        let active_preview_token = preview_recovery_token.get();
         ui.failed_voice_commits.with(|list| {
             list.iter()
-                .filter(|item| item.peer == peer && item.conversation_gen == conv_gen)
+                .filter(|item| {
+                    item.peer == peer
+                        && item.conversation_gen == conv_gen
+                        && active_preview_token != Some(item.token)
+                })
                 .cloned()
                 .collect::<Vec<_>>()
         })
+    });
+    let other_chats_failed_voice = Memo::new(move |_| {
+        let conv_gen = current_conv_gen();
+        ui.failed_voice_commits.with(|list| {
+            list.iter()
+                .filter(|item| item.peer != peer || item.conversation_gen != conv_gen)
+                .count()
+        })
+    });
+    let voice_capacity = Memo::new(move |_| {
+        let _ = ui.voice_commit_pool_version.get();
+        let conv_gen = current_conv_gen();
+        let vgen = engine().current_vault_gen();
+        VAULT_VOICE_COMMITS.with(|pool| pool.borrow().capacity_status(vgen, peer, conv_gen))
     });
     let voice_supported = StoredValue::new(crate::voice::is_supported());
     let last_voice_idle_reason = StoredValue::new(VoiceIdleReason::Discarded);
@@ -644,7 +620,12 @@ pub(super) fn Composer(
         ui.call.try_with_untracked(Option::is_some) == Some(true)
             || ui.incoming_call.try_with_untracked(Option::is_some) == Some(true)
     };
-    let voice_disabled = move || disabled.get() || !voice_supported.get_value() || in_call();
+    let voice_disabled = move || {
+        disabled.get()
+            || !voice_supported.get_value()
+            || in_call()
+            || voice_capacity.get() != VoiceCapacityStatus::Available
+    };
     let voice_title = move || {
         if !voice_supported.get_value() {
             "Voice recording is not supported in this browser"
@@ -653,11 +634,20 @@ pub(super) fn Composer(
         } else if disabled.get() {
             "Accept the request to record a voice message"
         } else {
-            "Record voice message"
+            match voice_capacity.get() {
+                VoiceCapacityStatus::Available => "Record voice message",
+                VoiceCapacityStatus::ChatFull => {
+                    "Wait for pending voice messages to save, or restore/dismiss unsent clips in this chat first"
+                }
+                VoiceCapacityStatus::GlobalFull => {
+                    "Voice recovery limit reached — dismiss unsent voice messages in other chats first"
+                }
+            }
         }
     };
 
     let clear_preview = move || {
+        let _ = preview_recovery_token.try_set(None);
         if let Some(prev) = preview_voice.try_update_value(Option::take).flatten() {
             ui.clear_active_voice_if_key(&prev.player_id, false);
             release(&prev.blob_url);
@@ -673,6 +663,9 @@ pub(super) fn Composer(
     };
 
     let cancel_active_capture_only = move || {
+        if crate::voice::is_finalizing() {
+            return;
+        }
         let _ = rec_gen.try_update_value(|g| *g = g.wrapping_add(1));
         let _ = last_voice_idle_reason.try_set_value(VoiceIdleReason::Discarded);
         let _ = next_preview_announcement.try_set_value(None);
@@ -682,6 +675,8 @@ pub(super) fn Composer(
         let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
     };
 
+    // Local cleanup for navigation / context loss: revokes temporary preview URL without removing
+    // any vault-scoped recovery backup so failed saves survive chat switches uniformly (`Round 8d diff P2`).
     let cancel_recording = move || {
         let _ = rec_gen.try_update_value(|g| *g = g.wrapping_add(1));
         let _ = last_voice_idle_reason.try_set_value(VoiceIdleReason::Discarded);
@@ -691,6 +686,18 @@ pub(super) fn Composer(
         let _ = rec_phase.try_set(RecorderPhase::Idle);
         let _ = rec_elapsed_ms.try_set(0);
         let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
+    };
+
+    // Explicit user discard (Trash button / Escape): also removes any vault-scoped recovery entry
+    // currently being previewed so discarding truly frees its slot.
+    let discard_recording = move || {
+        let recovery_tok = preview_voice
+            .try_with_value(|slot| slot.as_ref().and_then(|p| p.recovery_token))
+            .flatten();
+        cancel_recording();
+        if let Some(tok) = recovery_tok {
+            let _ = take_pending_commit(tok);
+        }
     };
 
     // Re-sync composer draft and drop voice drafts/backups if the conversation generation changes
@@ -733,6 +740,7 @@ pub(super) fn Composer(
     let enter_preview_with_blob =
         move |recorded: crate::voice::RecordedVoice,
               blob_url: String,
+              recovery_token: Option<u64>,
               my_gen: u64,
               incomplete_notice: Option<&'static str>,
               status_announcement: Option<&'static str>| {
@@ -741,10 +749,12 @@ pub(super) fn Composer(
                 ui.clear_active_voice(true);
             }
             let player_id = format!("voice-preview:{}:{my_gen}", hex(peer.as_bytes()));
+            let _ = preview_recovery_token.try_set(recovery_token);
             let _ = preview_voice.try_set_value(Some(PreviewVoice {
                 recorded,
                 blob_url,
                 player_id,
+                recovery_token,
             }));
             let _ = next_preview_announcement.try_set_value(status_announcement);
             let _ = rec_elapsed_ms.try_set(0);
@@ -790,6 +800,7 @@ pub(super) fn Composer(
         enter_preview_with_blob(
             recorded,
             blob_url,
+            None,
             my_gen,
             incomplete_notice,
             status_announcement,
@@ -823,16 +834,25 @@ pub(super) fn Composer(
                             && ui.contact(&peer).is_some_and(|c| {
                                 c.conversation_gen == expected_conv_gen && !c.request
                             });
-                        let composer_is_live_idle = same_live_conversation
+                        // Always retain the failed clip in the vault-scoped pool first so
+                        // navigating away after auto-previewing still preserves recovery
+                        // identically to failing while away (`Round 8d H2`, `diff P2`).
+                        let retained = VAULT_VOICE_COMMITS.with(|pool| {
+                            pool.borrow_mut().mark_failed(
+                                token,
+                                same_live_conversation,
+                                err_msg.clone(),
+                            )
+                        });
+                        sync_vault_voice_summaries(ui);
+                        let composer_is_live_idle = retained
                             && ui.open.try_get_untracked().flatten() == Some(peer)
                             && disabled.try_get_untracked() == Some(false)
                             && rec_phase.try_get_untracked() == Some(RecorderPhase::Idle)
                             && preview_voice.try_with_value(Option::is_none) == Some(true);
-                        // Only restore immediately if creating the preview blob URL also succeeds;
-                        // otherwise retain the failed entry in the vault-scoped pool (`Round 8d H2`).
                         let restored_with_url = if composer_is_live_idle {
                             VAULT_VOICE_COMMITS.with(|pool| {
-                                pool.borrow_mut().try_take_prepared(
+                                pool.borrow().try_prepare_preview(
                                     token,
                                     expected_vault_gen,
                                     peer,
@@ -844,7 +864,6 @@ pub(super) fn Composer(
                             None
                         };
                         if let Some((recorded, blob_url)) = restored_with_url {
-                            sync_vault_voice_summaries(ui);
                             let next_gen = rec_gen
                                 .try_update_value(|g| {
                                     *g = g.wrapping_add(1).max(1);
@@ -854,27 +873,15 @@ pub(super) fn Composer(
                             enter_preview_with_blob(
                                 recorded,
                                 blob_url,
+                                Some(token),
                                 next_gen,
                                 None,
                                 Some("Voice message could not be saved. Preview restored."),
                             );
-                        } else {
-                            let resolution = VAULT_VOICE_COMMITS.with(|pool| {
-                                pool.borrow_mut().on_commit_failed(
-                                    token,
-                                    same_live_conversation,
-                                    false,
-                                    err_msg.clone(),
-                                )
-                            });
-                            sync_vault_voice_summaries(ui);
-                            if matches!(resolution, VoiceFailureResolution::RetainedAsFailed)
-                                && ui.open.try_get_untracked().flatten() == Some(peer)
-                            {
-                                let _ = voice_status_announcement.try_set(
-                                    "Voice message could not be saved. Use Restore to recover it.",
-                                );
-                            }
+                        } else if retained && ui.open.try_get_untracked().flatten() == Some(peer) {
+                            let _ = voice_status_announcement.try_set(
+                                "Voice message could not be saved. Use Restore to recover it.",
+                            );
                         }
                         if ui.phase.try_get_untracked() == Some(Phase::Unlocked)
                             && engine().current_vault_gen() == expected_vault_gen
@@ -890,10 +897,14 @@ pub(super) fn Composer(
         };
 
     let stop_for_preview = move || {
+        let phase = rec_phase.try_get_untracked();
+        let can_adopt_starting =
+            phase == Some(RecorderPhase::Starting) && crate::voice::is_finalizing();
         if !matches!(
-            rec_phase.try_get_untracked(),
+            phase,
             Some(RecorderPhase::Recording | RecorderPhase::Paused)
-        ) {
+        ) && !can_adopt_starting
+        {
             return;
         }
         let my_gen = rec_gen.try_get_value().unwrap_or(0);
@@ -911,6 +922,7 @@ pub(super) fn Composer(
                     enter_preview(recorded, my_gen, notice, None);
                 }
                 Err(err) => {
+                    let _ = rec_gen.try_update_value(|g| *g = g.wrapping_add(1));
                     let _ = rec_phase.try_set(RecorderPhase::Idle);
                     let _ = rec_elapsed_ms.try_set(0);
                     let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
@@ -990,7 +1002,9 @@ pub(super) fn Composer(
                         )
                     });
                     match reserved {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            ui.bump_voice_commit_pool_version();
+                        }
                         Err(recorded) => {
                             enter_preview(recorded, my_gen, None, None);
                             ui.notify(VOICE_CAPACITY_BACKPRESSURE_MSG);
@@ -1055,12 +1069,17 @@ pub(super) fn Composer(
             return;
         }
         let Some(prev) = preview_voice.try_update_value(Option::take).flatten() else {
+            let _ = preview_recovery_token.try_set(None);
             let _ = rec_phase.try_set(RecorderPhase::Idle);
             return;
         };
+        let _ = preview_recovery_token.try_set(None);
         if prev.recorded.duration_ms < MIN_VOICE_DURATION_MS || prev.recorded.file.size() == 0.0 {
             ui.clear_active_voice_if_key(&prev.player_id, false);
             release(&prev.blob_url);
+            if let Some(tok) = prev.recovery_token {
+                let _ = take_pending_commit(tok);
+            }
             let _ = last_voice_idle_reason.try_set_value(VoiceIdleReason::Discarded);
             let _ = rec_phase.try_set(RecorderPhase::Idle);
             let _ = rec_elapsed_ms.try_set(0);
@@ -1068,33 +1087,50 @@ pub(super) fn Composer(
             ui.notify("Voice message was too short to send.");
             return;
         }
-        let token = next_draft_id();
         let expected_vault_gen = engine().current_vault_gen();
         let file_clone = prev.recorded.file.clone();
         let duration_ms = prev.recorded.duration_ms;
         let waveform_clone = prev.recorded.waveform.clone();
-        let reserved = VAULT_VOICE_COMMITS.with(|pool| {
-            pool.borrow_mut().reserve(
-                expected_vault_gen,
-                peer,
-                expected_conv_gen,
-                token,
-                duration_ms,
-                prev.recorded,
-            )
+        // If this preview came from an existing failed recovery entry, reuse its own slot in
+        // place so retrying succeeds even when per-chat or global capacity is full (`Round 8d diff P2`).
+        let rearmed_existing = prev.recovery_token.filter(|&tok| {
+            VAULT_VOICE_COMMITS.with(|pool| {
+                pool.borrow_mut().rearm_failed_as_pending(
+                    tok,
+                    expected_vault_gen,
+                    peer,
+                    expected_conv_gen,
+                )
+            })
         });
-        match reserved {
-            Ok(()) => {}
-            Err(recorded) => {
-                let _ = preview_voice.try_set_value(Some(PreviewVoice {
-                    recorded,
-                    blob_url: prev.blob_url,
-                    player_id: prev.player_id,
-                }));
-                ui.notify(VOICE_CAPACITY_BACKPRESSURE_MSG);
-                return;
+        let (token, reused_existing) = if let Some(tok) = rearmed_existing {
+            sync_vault_voice_summaries(ui);
+            (tok, true)
+        } else {
+            let new_token = next_draft_id();
+            let reserved = VAULT_VOICE_COMMITS.with(|pool| {
+                pool.borrow_mut().reserve(
+                    expected_vault_gen,
+                    peer,
+                    expected_conv_gen,
+                    new_token,
+                    duration_ms,
+                    prev.recorded.clone(),
+                )
+            });
+            match reserved {
+                Ok(()) => {
+                    ui.bump_voice_commit_pool_version();
+                    (new_token, false)
+                }
+                Err(_) => {
+                    let _ = preview_recovery_token.try_set(prev.recovery_token);
+                    let _ = preview_voice.try_set_value(Some(prev));
+                    ui.notify(VOICE_CAPACITY_BACKPRESSURE_MSG);
+                    return;
+                }
             }
-        }
+        };
         match engine().send_voice_note_tracked(
             peer,
             Some(expected_conv_gen),
@@ -1113,12 +1149,28 @@ pub(super) fn Composer(
                 let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
             }
             Err(err) => {
-                // Release reserved slot and restore the preview intact when queue admission fails (`DR-14`).
-                if let Some((_, recorded)) = take_pending_commit(token) {
+                // Keep the preview intact when queue admission fails (`DR-14`): if we reused a
+                // vault-scoped recovery entry, mark it Failed again; otherwise release the fresh slot.
+                if reused_existing {
+                    let _ = VAULT_VOICE_COMMITS.with(|pool| {
+                        pool.borrow_mut()
+                            .mark_failed(token, true, err.message.clone())
+                    });
+                    sync_vault_voice_summaries(ui);
+                    let _ = preview_recovery_token.try_set(Some(token));
+                    let _ = preview_voice.try_set_value(Some(PreviewVoice {
+                        recorded: prev.recorded,
+                        blob_url: prev.blob_url,
+                        player_id: prev.player_id,
+                        recovery_token: Some(token),
+                    }));
+                } else if let Some((_, recorded)) = take_pending_commit(token) {
+                    let _ = preview_recovery_token.try_set(None);
                     let _ = preview_voice.try_set_value(Some(PreviewVoice {
                         recorded,
                         blob_url: prev.blob_url,
                         player_id: prev.player_id,
+                        recovery_token: None,
                     }));
                 } else {
                     ui.clear_active_voice_if_key(&prev.player_id, false);
@@ -1135,6 +1187,10 @@ pub(super) fn Composer(
             || !voice_supported.get_value()
             || in_call_untracked()
         {
+            return;
+        }
+        if voice_capacity.get_untracked() != VoiceCapacityStatus::Available {
+            ui.notify(VOICE_CAPACITY_BACKPRESSURE_MSG);
             return;
         }
         // Pause any active voice message bubble and clear autoplay before capturing the mic.
@@ -1218,11 +1274,13 @@ pub(super) fn Composer(
         let disabled_now = disabled.get();
         let phase_now = rec_phase.get_untracked();
         let has_preview = preview_voice.try_with_value(Option::is_some) == Some(true);
+        let voice_finalizing = crate::voice::is_finalizing();
         match composer_context_action(
             unlocked_now,
             open_now == Some(peer),
             disabled_now,
             call_now,
+            voice_finalizing,
             phase_now,
             has_preview,
         ) {
@@ -1236,6 +1294,9 @@ pub(super) fn Composer(
                         ui.clear_active_voice_if_key(&prev.player_id, true);
                     }
                 });
+            }
+            ComposerContextAction::AdoptFinalizing => {
+                stop_for_preview();
             }
             ComposerContextAction::CancelActiveCapture => {
                 cancel_active_capture_only();
@@ -1310,7 +1371,7 @@ pub(super) fn Composer(
             VoiceShortcutAction::None => {}
             VoiceShortcutAction::Cancel => {
                 event.prevent_default();
-                cancel_recording();
+                discard_recording();
             }
             VoiceShortcutAction::Send => {
                 event.prevent_default();
@@ -1575,9 +1636,51 @@ pub(super) fn Composer(
 
     view! {
         <Show when=move || {
-            !failed_for_chat.with(Vec::is_empty) || !failed_voice_commits.with(Vec::is_empty)
+            !failed_for_chat.with(Vec::is_empty)
+                || !failed_voice_commits.with(Vec::is_empty)
+                || (voice_capacity.get() == VoiceCapacityStatus::GlobalFull
+                    && other_chats_failed_voice.get() > 0)
         }>
             <div class="draft-recovery-list" role="region" aria-label="Unsent messages">
+                <Show when=move || {
+                    voice_capacity.get() == VoiceCapacityStatus::GlobalFull
+                        && other_chats_failed_voice.get() > 0
+                }>
+                    <div class="draft-recovery" role="alert">
+                        <div class="draft-recovery-copy">
+                            <strong>"Voice recovery limit reached"</strong>
+                            <span class="draft-recovery-error">
+                                {move || {
+                                    let n = other_chats_failed_voice.get();
+                                    if n == 1 {
+                                        "1 unsent voice message in another chat is using recovery capacity.".to_string()
+                                    } else {
+                                        format!("{n} unsent voice messages in other chats are using recovery capacity.")
+                                    }
+                                }}
+                            </span>
+                        </div>
+                        <div class="draft-recovery-actions">
+                            <button
+                                type="button"
+                                class="btn small"
+                                on:click=move |_| {
+                                    let vgen = engine().current_vault_gen();
+                                    let conv_gen = current_conv_gen();
+                                    let dismissed = VAULT_VOICE_COMMITS.with(|pool| {
+                                        pool.borrow_mut()
+                                            .dismiss_failed_other_chats(vgen, peer, conv_gen)
+                                    });
+                                    if dismissed > 0 {
+                                        sync_vault_voice_summaries(ui);
+                                    }
+                                }
+                            >
+                                "Dismiss other chats"
+                            </button>
+                        </div>
+                    </div>
+                </Show>
                 <For
                     each=move || failed_voice_commits.get()
                     key=|item: &FailedVoiceCommitSummary| item.token
@@ -1608,10 +1711,10 @@ pub(super) fn Composer(
                                             }
                                             let conv_gen = current_conv_gen();
                                             let vgen = engine().current_vault_gen();
-                                            // Prepare preview blob URL BEFORE consuming the entry
-                                            // so a blob-URL failure never loses the clip (`Round 8d H2`).
+                                            // Prepare preview blob URL while RETAINING the vault-scoped
+                                            // backup until explicit discard or successful send (`Round 8d diff P2`).
                                             let prepared = VAULT_VOICE_COMMITS.with(|pool| {
-                                                pool.borrow_mut().try_take_prepared(
+                                                pool.borrow().try_prepare_preview(
                                                     token,
                                                     vgen,
                                                     peer,
@@ -1627,7 +1730,6 @@ pub(super) fn Composer(
                                                 )
                                             });
                                             if let Some((recorded, blob_url)) = prepared {
-                                                sync_vault_voice_summaries(ui);
                                                 let next_gen = rec_gen
                                                     .try_update_value(|g| {
                                                         *g = g.wrapping_add(1).max(1);
@@ -1637,6 +1739,7 @@ pub(super) fn Composer(
                                                 enter_preview_with_blob(
                                                     recorded,
                                                     blob_url,
+                                                    Some(token),
                                                     next_gen,
                                                     None,
                                                     Some("Unsent voice message restored to preview."),
@@ -1932,7 +2035,7 @@ pub(super) fn Composer(
                             data-testid="voice-cancel-btn"
                             title="Discard voice message (Esc)"
                             aria-label="Discard voice message"
-                            on:click=move |_| cancel_recording()
+                            on:click=move |_| discard_recording()
                         >
                             {icon(Icon::Delete)}
                         </button>

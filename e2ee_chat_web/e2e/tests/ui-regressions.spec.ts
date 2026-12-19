@@ -141,28 +141,25 @@ test.describe('UI lifecycle regressions (PdfView, InlineMedia, FileBrowser)', ()
       await expect(pixelThumb).toHaveCount(1);
       await expect(pixelThumb.locator('img')).toHaveCount(0);
 
-      // Wait for `<audio>` source hydration before spying on `URL.revokeObjectURL` (`Round 8d L10`).
+      // Wait for `corrupt.wav` to finish falling back after remount and specifically observe
+      // `sample.wav`'s `<audio>` element so a transient decode error on `corrupt.wav` cannot
+      // satisfy the cleanup assertion prematurely (`Round 8d L10`).
+      await expect(corruptFallback).toBeVisible();
+      await expect(
+        bobPage.locator('.messages .inline-media', { hasText: 'corrupt.wav' }).locator('audio'),
+      ).toHaveCount(0);
+      await expect(wavAudio).toBeVisible();
       await expect
-        .poll(
-          () =>
-            bobPage.evaluate(
-              () =>
-                document
-                  .querySelector<HTMLAudioElement>('.messages .inline-media audio')
-                  ?.getAttribute('src') ?? '',
-            ),
-          { timeout: 10_000 },
-        )
+        .poll(async () => (await wavAudio.getAttribute('src')) ?? '', { timeout: 10_000 })
         .toMatch(/^(blob:|\/media\/)/);
-      const trackedAudioSrc = await bobPage.evaluate(() => {
+      const trackedAudioSrc = await wavAudio.evaluate((audio: HTMLAudioElement) => {
         const revoked: string[] = [];
         const origRevoke = URL.revokeObjectURL.bind(URL);
         URL.revokeObjectURL = (url: string) => {
           revoked.push(url);
           return origRevoke(url);
         };
-        const audio = document.querySelector<HTMLAudioElement>('.messages .inline-media audio');
-        const src = audio?.getAttribute('src') ?? '';
+        const src = audio.getAttribute('src') ?? '';
         (window as unknown as Record<string, unknown>).__mediaReleaseCheck = { revoked, audio };
         return src;
       });

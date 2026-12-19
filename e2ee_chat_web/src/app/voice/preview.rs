@@ -100,7 +100,7 @@ pub(in crate::app) fn VoicePreviewPlayer(
                 on:play=move |_| core.on_play()
                 on:playing=move |_| core.on_playing()
                 on:waiting=move |_| core.on_waiting()
-                on:stalled=move |_| core.on_waiting()
+                on:stalled=move |_| core.on_stalled()
                 on:pause=move |_| core.on_pause()
                 on:ended=move |_| {
                     let _ = core.on_ended_reset();

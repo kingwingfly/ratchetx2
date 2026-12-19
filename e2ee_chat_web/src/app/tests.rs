@@ -3828,8 +3828,8 @@ fn round6b_call_ui_invariants() {
 #[test]
 fn round7d2_drag_blur_and_voice_draft_invariants() {
     use super::composer::{
-        ComposerContextAction, MAX_PENDING_VOICE_COMMITS, VoiceCommitTracker,
-        VoiceFailureResolution, VoiceIdleReason, composer_context_action,
+        ComposerContextAction, MAX_PENDING_VOICE_COMMITS, VaultVoiceCommitPool,
+        VoiceCapacityStatus, VoiceIdleReason, composer_context_action,
         voice_recorder_transition_announcement,
     };
 
@@ -3918,92 +3918,178 @@ fn round7d2_drag_blur_and_voice_draft_invariants() {
         None
     );
 
-    // 3. Round 7d #4: Calls preserve completed previews (pausing playback only), let in-flight
+    // 3. Round 7d #4 + Round 8d diff P2: Calls preserve completed previews (pausing playback only),
+    //    adopt already-finalizing JS recordings (`voice_finalizing=true`), let in-flight
     //    `Stopping` / `Finishing` finalizations settle safely into preview, cancel only live mic
-    //    capture (`Starting | Recording | Paused`), and hard-clear on lock / chat switch / disabled.
+    //    capture (`Starting | Recording | Paused` when not finalizing), and hard-clear on lock /
+    //    chat switch / disabled.
     assert_eq!(
-        composer_context_action(true, true, false, true, RecorderPhase::Preview, true),
+        composer_context_action(true, true, false, true, false, RecorderPhase::Preview, true),
         ComposerContextAction::PausePreviewOnly
     );
     assert_eq!(
-        composer_context_action(true, true, false, true, RecorderPhase::Starting, false),
+        composer_context_action(
+            true,
+            true,
+            false,
+            true,
+            false,
+            RecorderPhase::Starting,
+            false
+        ),
         ComposerContextAction::CancelActiveCapture
     );
     assert_eq!(
-        composer_context_action(true, true, false, true, RecorderPhase::Recording, false),
+        composer_context_action(
+            true,
+            true,
+            false,
+            true,
+            false,
+            RecorderPhase::Recording,
+            false
+        ),
         ComposerContextAction::CancelActiveCapture
     );
     assert_eq!(
-        composer_context_action(true, true, false, true, RecorderPhase::Paused, false),
+        composer_context_action(
+            true,
+            true,
+            false,
+            true,
+            true,
+            RecorderPhase::Recording,
+            false
+        ),
+        ComposerContextAction::AdoptFinalizing
+    );
+    assert_eq!(
+        composer_context_action(true, true, false, true, true, RecorderPhase::Paused, false),
+        ComposerContextAction::AdoptFinalizing
+    );
+    assert_eq!(
+        composer_context_action(true, true, false, true, false, RecorderPhase::Paused, false),
         ComposerContextAction::CancelActiveCapture
     );
     assert_eq!(
-        composer_context_action(true, true, false, true, RecorderPhase::Stopping, false),
+        composer_context_action(
+            true,
+            true,
+            false,
+            true,
+            false,
+            RecorderPhase::Stopping,
+            false
+        ),
         ComposerContextAction::Keep
     );
     assert_eq!(
-        composer_context_action(true, true, false, true, RecorderPhase::Finishing, false),
+        composer_context_action(
+            true,
+            true,
+            false,
+            true,
+            false,
+            RecorderPhase::Finishing,
+            false
+        ),
         ComposerContextAction::Keep
     );
     assert_eq!(
-        composer_context_action(true, true, false, true, RecorderPhase::Idle, false),
+        composer_context_action(true, true, false, true, false, RecorderPhase::Idle, false),
         ComposerContextAction::Keep
     );
     assert_eq!(
-        composer_context_action(false, true, false, false, RecorderPhase::Preview, true),
+        composer_context_action(
+            false,
+            true,
+            false,
+            false,
+            false,
+            RecorderPhase::Preview,
+            true
+        ),
         ComposerContextAction::CancelAll
     );
     assert_eq!(
-        composer_context_action(true, false, false, false, RecorderPhase::Preview, true),
+        composer_context_action(
+            true,
+            false,
+            false,
+            false,
+            false,
+            RecorderPhase::Preview,
+            true
+        ),
         ComposerContextAction::CancelAll
     );
     assert_eq!(
-        composer_context_action(true, true, true, false, RecorderPhase::Preview, true),
+        composer_context_action(true, true, true, false, false, RecorderPhase::Preview, true),
         ComposerContextAction::CancelAll
     );
     assert_eq!(
-        composer_context_action(true, true, false, false, RecorderPhase::Preview, true),
+        composer_context_action(
+            true,
+            true,
+            false,
+            false,
+            false,
+            RecorderPhase::Preview,
+            true
+        ),
         ComposerContextAction::Keep
     );
 
-    // 4. Round 7d #2 (P1 diff catch): VoiceCommitTracker applies strict capacity backpressure
-    //    (never silently evicting older recordings) and retains failed saves while the user is
-    //    recording/previewing another clip until explicitly restored or dismissed.
+    // 4. Round 7d #2 + Round 8d diff P3: Production `VaultVoiceCommitPool` applies strict per-chat
+    //    capacity backpressure across mixed pending + failed entries (never silently evicting older
+    //    recordings) and retains failed saves until explicitly discarded or successfully sent.
     assert_eq!(MAX_PENDING_VOICE_COMMITS, 2);
-    let mut tracker = VoiceCommitTracker::<&'static str>::default();
-    assert_eq!(tracker.reserve(1, 7, 1500, "clip-a"), Ok(()));
-    assert_eq!(tracker.reserve(2, 7, 2500, "clip-b"), Ok(()));
-    assert_eq!(tracker.reserve(3, 7, 3500, "clip-c"), Err("clip-c"));
-
-    // Clip A fails while composer is busy -> retained as Failed (not dropped!).
+    let mut pool = VaultVoiceCommitPool::<&'static str>::default();
     assert_eq!(
-        tracker.on_commit_failed(1, true, false, "quota exceeded".into()),
-        VoiceFailureResolution::RetainedAsFailed
+        pool.capacity_status(1, target_a.peer, 7),
+        VoiceCapacityStatus::Available
     );
-    let summaries = tracker.failed_summaries();
+    assert_eq!(pool.reserve(1, target_a.peer, 7, 1, 1500, "clip-a"), Ok(()));
+    assert_eq!(pool.reserve(1, target_a.peer, 7, 2, 2500, "clip-b"), Ok(()));
+    assert_eq!(
+        pool.capacity_status(1, target_a.peer, 7),
+        VoiceCapacityStatus::ChatFull
+    );
+    assert_eq!(
+        pool.reserve(1, target_a.peer, 7, 3, 3500, "clip-c"),
+        Err("clip-c")
+    );
+
+    // Clip A fails while Clip B is still pending -> mixed 1 failed + 1 pending still rejects 3rd!
+    assert!(pool.mark_failed(1, true, "quota exceeded".into()));
+    let summaries = pool.failed_summaries();
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].token, 1);
+    assert_eq!(summaries[0].peer, target_a.peer);
+    assert_eq!(summaries[0].conversation_gen, 7);
     assert_eq!(summaries[0].duration_ms, 1500);
     assert_eq!(summaries[0].error, "quota exceeded");
-    // Capacity still full because clip A is retained + clip B is pending.
-    assert_eq!(tracker.reserve(3, 7, 3500, "clip-c"), Err("clip-c"));
-
-    // Clip B fails while composer is idle -> immediately popped for preview restoration.
     assert_eq!(
-        tracker.on_commit_failed(2, true, true, "tx aborted".into()),
-        VoiceFailureResolution::RestoreNow("clip-b")
+        pool.capacity_status(1, target_a.peer, 7),
+        VoiceCapacityStatus::ChatFull
     );
-    // Restoring clip A later recovers its exact payload and frees its slot.
-    assert_eq!(tracker.take(1), Some((7, "clip-a")));
-    assert!(tracker.failed_summaries().is_empty());
-    assert_eq!(tracker.reserve(3, 7, 3500, "clip-c"), Ok(()));
-
-    // Failing after chat switch removes the stale entry without retaining or restoring.
     assert_eq!(
-        tracker.on_commit_failed(3, false, true, "gone".into()),
-        VoiceFailureResolution::Missing
+        pool.reserve(1, target_a.peer, 7, 3, 3500, "clip-c"),
+        Err("clip-c")
     );
-    assert!(tracker.failed_summaries().is_empty());
+
+    // Explicitly discarding/consuming Clip A frees its slot while Clip B completes.
+    assert_eq!(pool.take(1), Some((1, target_a.peer, 7, "clip-a")));
+    assert!(pool.failed_summaries().is_empty());
+    assert_eq!(
+        pool.capacity_status(1, target_a.peer, 7),
+        VoiceCapacityStatus::Available
+    );
+    assert_eq!(pool.reserve(1, target_a.peer, 7, 3, 3500, "clip-c"), Ok(()));
+
+    // Failing after conversation deletion drops the stale entry cleanly.
+    assert!(!pool.mark_failed(3, false, "gone".into()));
+    assert!(pool.failed_summaries().is_empty());
 }
 
 #[test]
@@ -4726,13 +4812,18 @@ fn round8d1_css_accessibility_sidebar_and_composer_invariants() {
 
 #[test]
 fn round8d2_voice_finalizing_recovery_pool_and_buffering_invariants() {
-    use super::composer::{MAX_TOTAL_VOICE_COMMITS, VaultVoiceCommitPool, VoiceFailureResolution};
-    use super::voice::VoicePlaybackPhase;
+    use super::composer::{MAX_TOTAL_VOICE_COMMITS, VaultVoiceCommitPool, VoiceCapacityStatus};
+    use super::voice::{
+        VoicePlaybackPhase, should_clear_buffering_on_timeupdate, should_enter_buffering,
+    };
 
-    // 1. H1: Call setup uses `cancel_active_unless_finalizing` and validates contact/session
+    // 1. H1 + diff P2: Call setup uses `cancel_active_unless_finalizing` (which respects both
+    //    Rust `FinalizingGuard` and JS `js_voice_is_finalizing`) and validates contact/session
     //    BEFORE interrupting voice recording/playback.
     let call_src = include_str!("../engine/call.rs");
     assert!(call_src.contains("crate::voice::cancel_active_unless_finalizing()"));
+    let voice_src = include_str!("../voice.rs");
+    assert!(voice_src.contains("js_voice_is_finalizing()"));
     let setup_src = include_str!("../engine/call/setup.rs");
     let validate_pos = setup_src
         .find("if contact.session.has_pending_active_grant()")
@@ -4746,69 +4837,84 @@ fn round8d2_voice_finalizing_recovery_pool_and_buffering_invariants() {
     );
     assert!(!crate::voice::is_finalizing());
 
-    // 2. H2: VaultVoiceCommitPool retains pending/failed entries across A -> B -> A chat
-    //    navigation, keeps entry intact when `try_take_prepared` returns `None` (e.g. failed
-    //    blob URL creation), enforces per-chat and global caps, and clears cleanly on peer
-    //    deletion, conversation-gen change, and vault lock/reset.
+    // 2. H2 + diff P2: VaultVoiceCommitPool retains failed entries even while previewing so
+    //    navigating away after auto-previewing preserves recovery identically to failing while
+    //    away, supports in-place retry re-arming at full capacity, and lets users dismiss failed
+    //    entries in other chats without leaving the active chat.
     let peer_a = AccountId::from_bytes([0xA1; 32]);
     let peer_b = AccountId::from_bytes([0xB2; 32]);
     let mut pool = VaultVoiceCommitPool::<&'static str>::default();
     pool.reserve(1, peer_a, 10, 101, 4_200, "audio-a1").unwrap();
-    // Navigating to chat B while commit is pending -> commit fails (`same_live_conversation=true`,
-    // `can_restore_now=false`) -> retained as Failed!
-    assert_eq!(
-        pool.on_commit_failed(101, true, false, "quota exceeded".into()),
-        VoiceFailureResolution::RetainedAsFailed
-    );
+    assert!(pool.mark_failed(101, true, "quota exceeded".into()));
     let summaries = pool.failed_summaries();
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].peer, peer_a);
     assert_eq!(summaries[0].conversation_gen, 10);
 
-    // Failed blob-URL preparation does NOT consume the entry!
+    // Failed blob-URL preparation leaves the entry intact.
     assert!(
-        pool.try_take_prepared::<String>(101, 1, peer_a, 10, |_| None)
+        pool.try_prepare_preview::<String>(101, 1, peer_a, 10, |_| None)
             .is_none()
     );
     assert_eq!(pool.failed_summaries().len(), 1);
 
-    // Wrong vault_gen or conversation_gen cannot steal the entry.
+    // Wrong vault_gen or conversation_gen cannot access the entry.
     assert!(
-        pool.try_take_prepared(101, 2, peer_a, 10, |_| Some("blob:ok"))
+        pool.try_prepare_preview(101, 2, peer_a, 10, |_| Some("blob:ok"))
             .is_none()
     );
     assert!(
-        pool.try_take_prepared(101, 1, peer_a, 11, |_| Some("blob:ok"))
+        pool.try_prepare_preview(101, 1, peer_a, 11, |_| Some("blob:ok"))
             .is_none()
     );
 
-    // Succeeding preparation consumes and returns `(recorded, blob_url)`.
+    // Succeeding preview preparation returns `(recorded, blob_url)` WHILE RETAINING the backup in
+    // the pool so navigating away before explicit discard/send preserves it!
     assert_eq!(
-        pool.try_take_prepared(101, 1, peer_a, 10, |_| Some("blob:ok")),
+        pool.try_prepare_preview(101, 1, peer_a, 10, |_| Some("blob:ok")),
         Some(("audio-a1", "blob:ok"))
     );
-    assert!(pool.failed_summaries().is_empty());
+    assert_eq!(pool.failed_summaries().len(), 1);
 
-    // Global cap (`MAX_TOTAL_VOICE_COMMITS`) bounds memory across chats, and peer deletion /
-    // conversation-gen change / vault lock clear affected entries.
-    for i in 0..MAX_TOTAL_VOICE_COMMITS {
+    // Global cap (`MAX_TOTAL_VOICE_COMMITS`) reports `GlobalFull`, yet re-arming an existing
+    // failed entry in place STILL succeeds without needing an extra slot!
+    for i in 1..MAX_TOTAL_VOICE_COMMITS {
         let p = AccountId::from_bytes([0x10 + (i as u8); 32]);
         pool.reserve(1, p, 1, 200 + i as u64, 1_000, "clip")
             .unwrap();
+        assert!(pool.mark_failed(200 + i as u64, true, "disk full".into()));
     }
+    assert_eq!(
+        pool.capacity_status(1, peer_b, 1),
+        VoiceCapacityStatus::GlobalFull
+    );
     assert_eq!(
         pool.reserve(1, peer_b, 1, 999, 1_000, "overflow"),
         Err("overflow")
     );
-    assert!(pool.clear_peer(AccountId::from_bytes([0x10; 32])));
+    assert!(pool.rearm_failed_as_pending(101, 1, peer_a, 10));
+    assert_eq!(pool.failed_summaries().len(), MAX_TOTAL_VOICE_COMMITS - 1);
+
+    // Dismissing failed entries in other chats frees global capacity while preserving peer_a's
+    // pending entry in the current chat!
+    assert_eq!(
+        pool.dismiss_failed_other_chats(1, peer_a, 10),
+        MAX_TOTAL_VOICE_COMMITS - 1
+    );
+    assert_eq!(
+        pool.capacity_status(1, peer_b, 1),
+        VoiceCapacityStatus::Available
+    );
+    assert!(pool.take(101).is_some());
+
     pool.reserve(1, peer_b, 5, 300, 1_500, "b-clip").unwrap();
     assert!(pool.prune_peer_except_gen(1, peer_b, 6));
     assert!(pool.take(300).is_none());
     pool.clear_all();
     assert!(pool.failed_summaries().is_empty());
 
-    // 3. M5: VoicePlaybackPhase treats Preparing, PreparingFallback, Streaming, and Buffering as
-    //    loading (busy), and only Playing as actively playing.
+    // 3. M5 + diff P2/P3: VoicePlaybackPhase loading states, cancel-loading stream detachment,
+    //    and stalled/timeupdate buffering guards prevent permanent buffering spinners.
     assert!(VoicePlaybackPhase::Preparing.is_loading());
     assert!(VoicePlaybackPhase::PreparingFallback.is_loading());
     assert!(VoicePlaybackPhase::Streaming.is_loading());
@@ -4819,4 +4925,54 @@ fn round8d2_voice_finalizing_recovery_pool_and_buffering_invariants() {
     assert!(VoicePlaybackPhase::Playing.is_playing());
     assert!(!VoicePlaybackPhase::Buffering.is_playing());
     assert!(!VoicePlaybackPhase::Streaming.is_playing());
+
+    assert!(should_enter_buffering(0, false));
+    assert!(should_enter_buffering(2, false));
+    assert!(!should_enter_buffering(3, false));
+    assert!(!should_enter_buffering(4, false));
+    assert!(!should_enter_buffering(2, true));
+
+    assert!(should_clear_buffering_on_timeupdate(
+        VoicePlaybackPhase::Buffering,
+        false,
+        1.0,
+        1.25
+    ));
+    assert!(!should_clear_buffering_on_timeupdate(
+        VoicePlaybackPhase::Buffering,
+        false,
+        1.0,
+        1.0
+    ));
+    assert!(!should_clear_buffering_on_timeupdate(
+        VoicePlaybackPhase::Buffering,
+        true,
+        1.0,
+        1.25
+    ));
+
+    // 4. Diff P2: SignInDialog non-cancelable native close reopens when busy, and scoped
+    //    `begin_sign_in_busy`/`end_sign_in_busy` tokens prevent stale submissions from clearing a
+    //    newer dialog's busy flag.
+    let dialogs_src = include_str!("dialogs.rs");
+    assert!(
+        dialogs_src.contains("matches!(current, Some(Dialog::SignIn))")
+            && dialogs_src.contains("ui.sign_in_busy.get_untracked()"),
+        "dialogs.rs on_close must reopen busy SignInDialog on non-cancelable close"
+    );
+    use leptos::prelude::{GetUntracked, Owner};
+    let owner = Owner::new();
+    owner.with(|| {
+        let ui = crate::state::Ui::new();
+        let tok1 = ui.begin_sign_in_busy();
+        assert!(ui.sign_in_busy.get_untracked());
+        let tok2 = ui.begin_sign_in_busy();
+        assert_ne!(tok1, tok2);
+        // Stale token from previous dialog cannot clear newer dialog's busy flag.
+        ui.end_sign_in_busy(tok1);
+        assert!(ui.sign_in_busy.get_untracked());
+        // Active token clears it cleanly.
+        ui.end_sign_in_busy(tok2);
+        assert!(!ui.sign_in_busy.get_untracked());
+    });
 }

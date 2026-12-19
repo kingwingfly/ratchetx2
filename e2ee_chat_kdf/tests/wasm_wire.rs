@@ -137,12 +137,71 @@ fn wire_kdf_kat_buffers_shared_views_and_delivery_cleanup() {
         assert!(salt_ok.to_vec().iter().all(|&b| b == 0));
     }
 
-    // 5. Failed transfer + failed fallback delivery wipes derived KEK and returns terminal Err.
+    // 5a. First transfer fails, second fallback succeeds: prior output is wiped and the fallback
+    //     error frame preserves the exact request ID, sanitized message, and absent transfer list.
+    {
+        let pass_fb = Uint8Array::from(b"correct horse battery".as_slice());
+        let salt_fb = Uint8Array::from([0x11u8; ARGON2_SALT_MIN].as_slice());
+        let req_fb = Array::new();
+        req_fb.push(&JsValue::from(10u32));
+        req_fb.push(&pass_fb);
+        req_fb.push(&salt_fb);
+        req_fb.push(&JsValue::from(ARGON2_MEMORY_MIN));
+        req_fb.push(&JsValue::from(1u32));
+        req_fb.push(&JsValue::from(1u32));
+        let reply = wire::process_request(req_fb.into());
+
+        let captured = Rc::new(RefCell::new(None::<Uint8Array>));
+        let captured_ref = captured.clone();
+        let fallback_seen = Rc::new(RefCell::new(None::<(Array, JsValue)>));
+        let fallback_ref = fallback_seen.clone();
+        let calls = Rc::new(RefCell::new(0u32));
+        let calls_ref = calls.clone();
+        let mock = Closure::<dyn FnMut(JsValue, JsValue) -> Result<(), JsValue>>::new(
+            move |f: JsValue, t: JsValue| {
+                let n = {
+                    let mut c = calls_ref.borrow_mut();
+                    *c += 1;
+                    *c
+                };
+                if n == 1 {
+                    if let Some(arr) = f.dyn_ref::<Array>()
+                        && let Ok(out) = arr.get(2).dyn_into::<Uint8Array>()
+                    {
+                        *captured_ref.borrow_mut() = Some(out);
+                    }
+                    Err(JsValue::from_str("transfer failed"))
+                } else {
+                    let arr = f.dyn_into::<Array>().expect("fallback error array");
+                    *fallback_ref.borrow_mut() = Some((arr, t));
+                    Ok(())
+                }
+            },
+        );
+        let scope_obj = Object::new();
+        let _ = Reflect::set(&scope_obj, &"postMessage".into(), mock.as_ref());
+        let scope: web_sys::DedicatedWorkerGlobalScope = scope_obj.unchecked_into();
+        let fallback_msg = "failed to transfer derived KEK";
+        assert!(wire::deliver_reply(&scope, reply, fallback_msg).is_ok());
+        assert_eq!(*calls.borrow(), 2);
+        let out_view = captured.borrow_mut().take().expect("captured KEK view");
+        assert!(out_view.to_vec().iter().all(|&b| b == 0));
+        let (fb_frame, fb_transfer) = fallback_seen
+            .borrow_mut()
+            .take()
+            .expect("captured fallback frame");
+        assert_eq!(fb_frame.get(0).as_f64(), Some(10.0));
+        assert_eq!(fb_frame.get(1).as_bool(), Some(false));
+        assert_eq!(fb_frame.get(2).as_string().as_deref(), Some(fallback_msg));
+        assert!(fb_transfer.is_undefined());
+    }
+
+    // 5b. Failed transfer + failed fallback delivery wipes derived KEK and returns terminal Err.
     {
         let pass2 = Uint8Array::from(b"correct horse battery".as_slice());
         let salt2 = Uint8Array::from([0x11u8; ARGON2_SALT_MIN].as_slice());
         let req2 = Array::new();
-        req2.push(&JsValue::from(10u32));
+        req2.push(&JsValue::from(11u32));
         req2.push(&pass2);
         req2.push(&salt2);
         req2.push(&JsValue::from(ARGON2_MEMORY_MIN));

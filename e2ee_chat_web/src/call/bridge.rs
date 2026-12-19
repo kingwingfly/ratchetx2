@@ -6400,6 +6400,13 @@ export function js_voice_is_paused() {
   );
 }
 
+export function js_voice_is_finalizing() {
+  const rec = activeVoiceRec;
+  return Boolean(
+    rec && !rec.cancelled && (rec.stopRequested || rec.unexpectedStop || rec.stopPromise !== null),
+  );
+}
+
 export function js_voice_pause() {
   const rec = activeVoiceRec;
   if (
@@ -7098,6 +7105,7 @@ extern "C" {
     pub(crate) fn js_voice_pause() -> bool;
     pub(crate) fn js_voice_resume() -> bool;
     pub(crate) fn js_voice_is_paused() -> bool;
+    pub(crate) fn js_voice_is_finalizing() -> bool;
     pub(crate) fn js_voice_start(
         candidates: &js_sys::Array,
         on_tick: &Function,

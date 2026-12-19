@@ -1344,9 +1344,8 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       //     focus transfer, aria-describedby hint, overlapping preview focus z-index boost, and
       //     zero inline styles.
       await wakeCallChrome(alice.page);
-      const aliceMuteBtnForKbd = alice.page.getByTestId('call-toggle-mute');
-      await aliceMuteBtnForKbd.click();
-      await expect(aliceMuteBtnForKbd).toHaveAttribute('aria-pressed', 'true');
+      await aliceMuteBtn.click();
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'true');
 
       const preview0Swap = alicePreview0.locator('.call-pip-swap-hit');
       await preview0Swap.focus();
@@ -1361,7 +1360,7 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'local-camera');
       await expect(alicePreview0).toHaveAttribute('data-video-source', 'remote-screen');
       await expect(preview0Swap).toBeFocused();
-      await expect(aliceMuteBtnForKbd).toHaveAttribute('aria-pressed', 'true');
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'true');
       await preview0Swap.evaluate((el) => {
         for (let i = 0; i < 3; i += 1) {
           el.dispatchEvent(
@@ -1372,7 +1371,7 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await alice.page.keyboard.up('Space');
       await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'local-camera');
       await expect(alicePreview0).toHaveAttribute('data-video-source', 'remote-screen');
-      await expect(aliceMuteBtnForKbd).toHaveAttribute('aria-pressed', 'true');
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'true');
 
       // Swap back to default main stage via Space before geometry assertions.
       await alice.page.keyboard.press('Space');
@@ -1434,13 +1433,12 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
 
       // Keyboard Hide -> focus transfers to Show button; Keyboard Show -> focus returns to preview;
       // Keyboard Reset layout -> restores defaults cleanly with zero inline styles.
-      const hide0Btn = alicePreview0.getByTestId('call-preview-hide-0');
+      const hide0Btn = alicePreview0.getByTestId('call-preview-hide-btn-0');
       await hide0Btn.focus();
       await alice.page.keyboard.press('Enter');
       await expect(alicePreview0).toBeHidden();
-      const show0Btn = alice.page.getByTestId('call-preview-show-0');
-      await expect(show0Btn).toBeVisible();
-      await expect(show0Btn).toBeFocused();
+      await expect(restoreBtn0).toBeVisible();
+      await expect(restoreBtn0).toBeFocused();
 
       await alice.page.keyboard.press('Enter');
       await expect(alicePreview0).toBeVisible();
@@ -1451,12 +1449,15 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await alice.page.keyboard.press('Enter');
       await expect(aliceResetLayoutBtn).toHaveCount(0);
       await expect(alicePreview0).toHaveAttribute('data-pip-w', '7');
-      await expectZeroInlineStyles(aliceOverlay, 'alice overlay after kbd preview suite');
+      await expectZeroInlineStyles(
+        alice.page.getByTestId('call-overlay'),
+        'alice overlay after kbd preview suite',
+      );
 
       // Unmute Alice again before continuing camera/share teardown.
       await wakeCallChrome(alice.page);
-      await aliceMuteBtnForKbd.click();
-      await expect(aliceMuteBtnForKbd).toHaveAttribute('aria-pressed', 'false');
+      await aliceMuteBtn.click();
+      await expect(aliceMuteBtn).toHaveAttribute('aria-pressed', 'false');
 
       // Stop screen sharing on BOTH peers cleanly -> cameras stay ON and both return to 1-Main + 1-Preview!
       await wakeCallChrome(bob.page);

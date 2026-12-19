@@ -25,7 +25,10 @@ pub(super) use coordinator::{
     should_block_voice_playback, voice_play_rejection_message, voice_time_label,
 };
 #[cfg(test)]
-pub(super) use player::{VoicePlaybackPhase, is_voice_callback_current, resolve_resume_position};
+pub(super) use player::{
+    VoicePlaybackPhase, is_voice_callback_current, resolve_resume_position,
+    should_clear_buffering_on_timeupdate, should_enter_buffering,
+};
 #[cfg(test)]
 pub(super) use pointer::{
     TOUCH_SCRUB_THRESHOLD_PX, VoiceWaveformKeyAction, WaveformPointerAction, WaveformPointerState,

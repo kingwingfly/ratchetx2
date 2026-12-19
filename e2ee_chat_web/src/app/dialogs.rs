@@ -390,6 +390,14 @@ pub(super) fn VaultDialog() -> impl IntoView {
                 let _ = d.show_modal();
                 return;
             }
+            if ui
+                .dialog
+                .with_untracked(|current| matches!(current, Some(Dialog::SignIn)))
+                && ui.sign_in_busy.get_untracked()
+            {
+                let _ = d.show_modal();
+                return;
+            }
             if reopen_restored_new_chat
                 && ui
                     .dialog

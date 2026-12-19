@@ -305,7 +305,7 @@ pub(in crate::app) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                 on:play=move |_| core.on_play()
                 on:playing=move |_| core.on_playing()
                 on:waiting=move |_| core.on_waiting()
-                on:stalled=move |_| core.on_waiting()
+                on:stalled=move |_| core.on_stalled()
                 on:pause=move |_| core.on_pause()
                 on:ended=on_ended
                 on:error=on_audio_error
