@@ -2954,7 +2954,7 @@ impl From<KdfError> for Error {
         match error {
             KdfError::Cancelled => Self::Cancelled,
             KdfError::InvalidParams(msg) => Self::Corrupt(msg),
-            KdfError::Timeout => Self::Kdf(error.to_string()),
+            KdfError::StartupTimeout | KdfError::Timeout => Self::Kdf(error.to_string()),
             KdfError::Worker(msg) => Self::Kdf(msg),
         }
     }

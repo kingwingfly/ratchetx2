@@ -65,6 +65,9 @@ fn claim_latest_search_slot() -> (u64, CancelSignal) {
 
 enum TypedCallError {
     Superseded,
+    /// Worker stopped or failed before this request was ever posted (`Round 8f L4`), eligible for
+    /// a single bounded retry on a fresh worker for stateless `find_latest` calls.
+    WorkerStoppedBeforeDispatch(String),
     Failed(String),
 }
 /// CSS selector for the build-injected worker script manifest `<meta>` tag.
@@ -420,7 +423,15 @@ fn running(kind: Worker, captured_gen: u64) -> Result<Rc<Running>, String> {
                     Ok(value) => calls.settle(id, true, &value),
                     Err(error) => calls.settle(id, false, &error),
                 },
-                _ => {}
+                // Round 8f L6: Malformed worker replies that passed structured cloning must fail
+                // and restart the worker immediately instead of waiting out the full watchdog.
+                Ok(WorkerEvent::Reply { .. }) | Err(_) => {
+                    calls.fail_all("malformed reply from preview worker");
+                    let calls = calls.clone();
+                    spawn_local(async move {
+                        stop(kind, &calls, "malformed reply from preview worker")
+                    });
+                }
             }
         })
     };
@@ -539,7 +550,7 @@ async fn call_typed<'a, C: RpcCall<'a>>(
         .await
         .map_err(|err| match err {
             TypedCallError::Superseded => "preview call superseded".to_string(),
-            TypedCallError::Failed(msg) => msg,
+            TypedCallError::WorkerStoppedBeforeDispatch(msg) | TypedCallError::Failed(msg) => msg,
         })
 }
 
@@ -574,6 +585,13 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
             TypedCallError::Superseded
         } else {
             TypedCallError::Failed(msg)
+        }
+    };
+    let stopped_before_dispatch = |msg: String| {
+        if is_superseded() {
+            TypedCallError::Superseded
+        } else {
+            TypedCallError::WorkerStoppedBeforeDispatch(msg)
         }
     };
     if is_superseded() {
@@ -611,7 +629,7 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
         return Err(TypedCallError::Failed("page is closing".to_string()));
     }
     if let Some(reason) = running.calls.stopped.borrow().clone() {
-        return Err(fail_or_superseded(reason));
+        return Err(stopped_before_dispatch(reason));
     }
     if has_wake {
         let cancel_fut = std::pin::pin!(wait_either_cancelled(cancel, superseded));
@@ -619,13 +637,13 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
         match select(cancel_fut, ready_fut).await {
             Either::Left(_) => return Err(TypedCallError::Superseded),
             Either::Right((res, _)) => {
-                res.map_err(|err| fail_or_superseded(failure(err)))?;
+                res.map_err(|err| stopped_before_dispatch(failure(err)))?;
             }
         }
     } else {
         JsFuture::from(running.ready.clone())
             .await
-            .map_err(|err| fail_or_superseded(failure(err)))?;
+            .map_err(|err| stopped_before_dispatch(failure(err)))?;
     }
     if is_superseded() {
         return Err(TypedCallError::Superseded);
@@ -634,7 +652,7 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
         return Err(TypedCallError::Failed("page is closing".to_string()));
     }
     if let Some(reason) = running.calls.stopped.borrow().clone() {
-        return Err(fail_or_superseded(reason));
+        return Err(stopped_before_dispatch(reason));
     }
     let still_running = RUNNING.with(|all| {
         all.borrow()
@@ -642,7 +660,7 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
             .is_some_and(|current| Rc::ptr_eq(&current.calls, &running.calls))
     });
     if !still_running {
-        return Err(fail_or_superseded(
+        return Err(stopped_before_dispatch(
             "the preview restarted: open the file again".to_string(),
         ));
     }
@@ -749,7 +767,8 @@ async fn call_typed_cancellable<'a, C: RpcCall<'a>>(
     match call_typed_with_cleanup(start, call, None, None, Some(cancel), None).await {
         Ok(ok) => Ok(Some(ok)),
         Err(TypedCallError::Superseded) => Ok(None),
-        Err(TypedCallError::Failed(msg)) => Err(msg),
+        Err(TypedCallError::WorkerStoppedBeforeDispatch(msg))
+        | Err(TypedCallError::Failed(msg)) => Err(msg),
     }
 }
 
@@ -905,37 +924,50 @@ pub async fn find_latest(
     }
     let (my_seq, superseded) = claim_latest_search_slot();
     let check = || LATEST_SEARCH_SEQ.get() == my_seq && is_current();
-    match call_typed_with_cleanup(
-        None,
-        SearchFindCall {
-            text,
-            pattern,
-            case,
-            regex,
-        },
-        None,
-        Some(&check),
-        Some(cancel),
-        Some(&superseded),
-    )
-    .await
-    {
-        Ok((found, _)) => {
-            if cancel.is_cancelled() || superseded.is_cancelled() || !check() {
-                Ok(None)
-            } else {
-                Ok(Some((found.matches, found.more)))
-            }
+    // Round 8f L4: Give stateless `find_latest` a single bounded retry on a fresh worker when an
+    // earlier superseded search timed out and terminated the worker BEFORE this search was ever
+    // posted, rechecking cancellation and search generation before retrying.
+    for attempt in 0..2 {
+        if cancel.is_cancelled() || superseded.is_cancelled() || !check() {
+            return Ok(None);
         }
-        Err(TypedCallError::Superseded) => Ok(None),
-        Err(TypedCallError::Failed(err)) => {
-            if cancel.is_cancelled() || superseded.is_cancelled() || !check() {
-                Ok(None)
-            } else {
-                Err(err)
+        match call_typed_with_cleanup(
+            None,
+            SearchFindCall {
+                text,
+                pattern,
+                case,
+                regex,
+            },
+            None,
+            Some(&check),
+            Some(cancel),
+            Some(&superseded),
+        )
+        .await
+        {
+            Ok((found, _)) => {
+                return if cancel.is_cancelled() || superseded.is_cancelled() || !check() {
+                    Ok(None)
+                } else {
+                    Ok(Some((found.matches, found.more)))
+                };
+            }
+            Err(TypedCallError::Superseded) => return Ok(None),
+            Err(TypedCallError::WorkerStoppedBeforeDispatch(_)) if attempt == 0 => {
+                continue;
+            }
+            Err(TypedCallError::WorkerStoppedBeforeDispatch(err))
+            | Err(TypedCallError::Failed(err)) => {
+                return if cancel.is_cancelled() || superseded.is_cancelled() || !check() {
+                    Ok(None)
+                } else {
+                    Err(err)
+                };
             }
         }
     }
+    Ok(None)
 }
 
 /// A PDF document a worker opened.
@@ -1021,7 +1053,8 @@ pub async fn open_pdf_cancellable(
             opened.sizes,
         ))),
         Err(TypedCallError::Superseded) => Ok(None),
-        Err(TypedCallError::Failed(msg)) => Err(msg),
+        Err(TypedCallError::WorkerStoppedBeforeDispatch(msg))
+        | Err(TypedCallError::Failed(msg)) => Err(msg),
     }
 }
 

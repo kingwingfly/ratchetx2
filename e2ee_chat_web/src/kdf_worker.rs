@@ -59,7 +59,10 @@ const DEPLOY_SKEW_NOTICE: &str =
 pub enum KdfError {
     /// Cancelled explicitly by the user or synchronously on `pagehide`.
     Cancelled,
-    /// Exceeded the 30-second worker startup/derivation deadline.
+    /// Exceeded the 30-second deadline before the worker became `"ready"` (`Round 8f L6`).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    StartupTimeout,
+    /// Exceeded the 30-second deadline after the derivation request was dispatched.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     Timeout,
     /// Rejected parameter bounds before spawning or inside the KDF implementation.
@@ -73,6 +76,12 @@ impl fmt::Display for KdfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => write!(f, "key derivation was cancelled"),
+            Self::StartupTimeout => {
+                write!(
+                    f,
+                    "key derivation worker timed out before starting; reload and try again"
+                )
+            }
             Self::Timeout => write!(f, "key derivation timed out; try again"),
             Self::InvalidParams(msg) | Self::Worker(msg) => f.write_str(msg),
         }
@@ -426,6 +435,18 @@ pub(crate) mod ephemeral {
             Closure::new(|event: MessageEvent| wipe_frame(&event.data()));
     }
 
+    /// Copy a JS worker error string into WASM only if within the bounded character cap,
+    /// matching preview workers (`Round 8f L6`).
+    pub(crate) fn bounded_worker_error(slot: JsValue, fallback: &str) -> String {
+        if let Some(js_str) = slot.dyn_ref::<js_sys::JsString>() {
+            if js_str.length() as usize > e2ee_chat_preview::rpc::MAX_WORKER_ERROR_CHARS {
+                return "worker returned an oversized error".to_string();
+            }
+            return js_str.into();
+        }
+        fallback.to_string()
+    }
+
     pub(crate) struct EphemeralWorkerConfig<E> {
         pub script: String,
         pub req_id: u32,
@@ -435,6 +456,7 @@ pub(crate) mod ephemeral {
         pub worker_failed_msg: &'static str,
         pub decode_error_msg: &'static str,
         pub cancelled_err: fn() -> E,
+        pub startup_timeout_err: fn() -> E,
         pub timeout_err: fn() -> E,
         pub worker_err: fn(String) -> E,
     }
@@ -551,12 +573,20 @@ pub(crate) mod ephemeral {
             return result_rx.await.unwrap_or_else(|_| Err(cancelled_err()));
         }
 
+        let startup_timeout_err = cfg.startup_timeout_err;
         let timeout_err = cfg.timeout_err;
         let on_timeout = {
             let c = cleanup.clone();
             Closure::<dyn FnMut()>::new(move || {
                 c.timer_handle.set(None);
-                c.finish(Err(timeout_err()));
+                // Round 8f L6: Distinguish pre-ready startup timeouts from post-dispatch
+                // computation timeouts while preserving the single total deadline.
+                let err = if c.ready.get() && c.posted.get() {
+                    timeout_err()
+                } else {
+                    startup_timeout_err()
+                };
+                c.finish(Err(err));
             })
         };
         let handle = web_sys::window()
@@ -730,11 +760,8 @@ mod wasm_impl {
                 )),
             },
             Some(false) => {
-                let msg = frame
-                    .slots
-                    .get(2)
-                    .as_string()
-                    .unwrap_or_else(|| "key derivation failed".to_string());
+                let msg =
+                    ephemeral::bounded_worker_error(frame.slots.get(2), "key derivation failed");
                 Err(KdfError::Worker(msg))
             }
             _ => Err(KdfError::Worker(
@@ -762,6 +789,7 @@ mod wasm_impl {
                 worker_failed_msg: "key derivation worker failed",
                 decode_error_msg: "key derivation reply could not be decoded",
                 cancelled_err: || KdfError::Cancelled,
+                startup_timeout_err: || KdfError::StartupTimeout,
                 timeout_err: || KdfError::Timeout,
                 worker_err: KdfError::Worker,
             },

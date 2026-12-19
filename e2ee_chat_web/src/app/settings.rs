@@ -505,14 +505,20 @@ pub(super) fn Settings() -> impl IntoView {
         let vgen = engine.current_vault_gen();
         ui.settings_ops.update(|ops| ops.install_busy = true);
         spawn_local(async move {
+            // Round 8f M12: RAII guard ensures `install_busy` is cleared on every completion,
+            // cancellation, or future-drop path.
+            let _busy_guard = scopeguard::guard((), |()| {
+                if engine.current_vault_gen() == vgen {
+                    let _ = engine
+                        .ui()
+                        .settings_ops
+                        .try_update(|ops| ops.install_busy = false);
+                }
+            });
             let outcome = crate::glue::prompt_install().await;
             if engine.current_vault_gen() != vgen {
                 return;
             }
-            let _ = engine
-                .ui()
-                .settings_ops
-                .try_update(|ops| ops.install_busy = false);
             if outcome == Some(true) {
                 engine.ui().notify("Installed ratchetx2 chat.");
             }

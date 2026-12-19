@@ -1199,8 +1199,11 @@ async function decryptFrame(frame, mediaKind, controller, transformer = null) {
 
   const iv = deriveFrameIv(epochEntry.baseIv, expectedTag, epoch, counter);
 
+  let plaintextBuf = null;
+  let outputBuf = null;
+  let handedOff = false;
   try {
-    const plaintextBuf = await crypto.subtle.decrypt(
+    plaintextBuf = await crypto.subtle.decrypt(
       { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 },
       epochEntry.key,
       ciphertext,
@@ -1226,15 +1229,17 @@ async function decryptFrame(frame, mediaKind, controller, transformer = null) {
       frame.data = plaintextBuf;
     } else {
       const plaintext = new Uint8Array(plaintextBuf);
-      const output = new Uint8Array(prefixLen + plaintext.byteLength);
-      output.set(prefix, 0);
+      outputBuf = new Uint8Array(prefixLen + plaintext.byteLength);
+      outputBuf.set(prefix, 0);
       if (plaintext.byteLength > 0) {
-        output.set(plaintext, prefixLen);
+        outputBuf.set(plaintext, prefixLen);
         plaintext.fill(0);
       }
-      frame.data = output.buffer;
+      plaintextBuf = null;
+      frame.data = outputBuf.buffer;
     }
     controller.enqueue(frame);
+    handedOff = true;
     stats.decrypted += 1;
     if (isVideoTag(expectedTag) && transformer) {
       if (frame.type === 'key') {
@@ -1246,6 +1251,18 @@ async function decryptFrame(frame, mediaKind, controller, transformer = null) {
     }
   } catch {
     drop();
+  } finally {
+    // Round 8f L5: Wipe any temporary decrypted plaintext buffer that was abandoned before
+    // `controller.enqueue(frame)` succeeded (e.g. key clear during decrypt, replay rejection, or
+    // enqueue failure).
+    if (!handedOff) {
+      if (plaintextBuf) {
+        zeroBytes(new Uint8Array(plaintextBuf));
+      }
+      if (outputBuf) {
+        zeroBytes(outputBuf);
+      }
+    }
   }
 }
 
@@ -1417,9 +1434,15 @@ async function handleSetKeys(msg, clearGen) {
     zeroBytes(sendIvBytes);
     zeroBytes(recvIvBytes);
 
+    // Round 8f L5: Shorten raw AES key buffer lifetimes by wiping each raw key immediately as its
+    // own `importKey` promise settles (with the outer `finally` remaining as an extra safety net).
     const [sendCryptoKey, recvCryptoKey] = await Promise.all([
-      crypto.subtle.importKey('raw', sendKeyBytes, { name: 'AES-GCM' }, false, ['encrypt']),
-      crypto.subtle.importKey('raw', recvKeyBytes, { name: 'AES-GCM' }, false, ['decrypt']),
+      crypto.subtle
+        .importKey('raw', sendKeyBytes, { name: 'AES-GCM' }, false, ['encrypt'])
+        .finally(() => zeroBytes(sendKeyBytes)),
+      crypto.subtle
+        .importKey('raw', recvKeyBytes, { name: 'AES-GCM' }, false, ['decrypt'])
+        .finally(() => zeroBytes(recvKeyBytes)),
     ]);
 
     if (clearGen !== clearGeneration) {

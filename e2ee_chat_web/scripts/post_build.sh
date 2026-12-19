@@ -746,7 +746,17 @@ function cmdRewriteIndex(
   fs.writeFileSync(indexPath, html, 'utf8');
 }
 
-function cmdStampSw(swPath, indexPath, manifestPath, shellAssetsJson) {
+function inferAssetKind(assetUrl) {
+  if (assetUrl.endsWith('.wasm')) return 'wasm';
+  if (assetUrl.endsWith('.js') || assetUrl.endsWith('.mjs')) return 'js';
+  if (assetUrl.endsWith('.css')) return 'css';
+  if (assetUrl.endsWith('.png')) return 'png';
+  if (assetUrl.endsWith('.svg')) return 'svg';
+  if (assetUrl.endsWith('.json') || assetUrl.endsWith('.webmanifest')) return 'json';
+  return 'other';
+}
+
+function cmdStampSw(swPath, indexPath, manifestPath, shellAssetsJson, distDir) {
   const swOrig = fs.readFileSync(swPath, 'utf8');
   const indexBytes = fs.readFileSync(indexPath);
   const manifestBytes = fs.readFileSync(manifestPath);
@@ -757,6 +767,31 @@ function cmdStampSw(swPath, indexPath, manifestPath, shellAssetsJson) {
     '/manifest.webmanifest': manifestSha,
   });
 
+  // Round 8f M10: Stamp expected SHA-256 digests and resource kinds for every precached shell
+  // asset so `media-worker.js` verifies newly fetched AND reused cache entries and repairs any
+  // corrupt/SPA-fallback cached responses.
+  const shellAssets = JSON.parse(shellAssetsJson);
+  const assetMeta = {};
+  if (distDir) {
+    const resolvedDist = path.resolve(distDir);
+    for (const assetUrl of shellAssets) {
+      if (typeof assetUrl !== 'string' || !assetUrl.startsWith('/')) {
+        fail(`unexpected non-root shell asset URL: ${assetUrl}`);
+      }
+      const rel = assetUrl.slice(1);
+      const fullPath = path.resolve(resolvedDist, rel);
+      if (!fullPath.startsWith(resolvedDist + path.sep) || !fs.existsSync(fullPath)) {
+        fail(`shell asset missing from staging directory: ${assetUrl}`);
+      }
+      const assetBytes = fs.readFileSync(fullPath);
+      assetMeta[assetUrl] = {
+        sha256: crypto.createHash('sha256').update(assetBytes).digest('hex'),
+        kind: inferAssetKind(assetUrl),
+      };
+    }
+  }
+  const assetMetaJson = JSON.stringify(assetMeta);
+
   // Include the unstamped `media-worker.js` source bytes so Service-Worker-only updates ALWAYS
   // receive a fresh `APP_SHELL_VERSION` cache name and never reuse/delete an active cache.
   const versionHash = crypto
@@ -766,6 +801,8 @@ function cmdStampSw(swPath, indexPath, manifestPath, shellAssetsJson) {
     .update(manifestBytes)
     .update('\n')
     .update(shellAssetsJson, 'utf8')
+    .update('\n')
+    .update(assetMetaJson, 'utf8')
     .update('\n')
     .update(swOrig, 'utf8')
     .digest('hex')
@@ -788,6 +825,12 @@ function cmdStampSw(swPath, indexPath, manifestPath, shellAssetsJson) {
     'const APP_SHELL_ENTRYPOINT_HASHES = {};',
     `const APP_SHELL_ENTRYPOINT_HASHES = ${entrypointHashesJson};`,
     'media-worker.js APP_SHELL_ENTRYPOINT_HASHES',
+  );
+  swOut = replaceExactOnce(
+    swOut,
+    'const APP_SHELL_ASSET_META = {};',
+    `const APP_SHELL_ASSET_META = ${assetMetaJson};`,
+    'media-worker.js APP_SHELL_ASSET_META',
   );
   fs.writeFileSync(swPath, swOut, 'utf8');
   process.stdout.write(`${versionHash}\n`);
@@ -1671,7 +1714,7 @@ if (cmd === 'rewrite') {
 } else if (cmd === 'list-snippet-js') {
   cmdListSnippetJs(process.argv[3]);
 } else if (cmd === 'stamp-sw') {
-  cmdStampSw(process.argv[3], process.argv[4], process.argv[5], process.argv[6]);
+  cmdStampSw(process.argv[3], process.argv[4], process.argv[5], process.argv[6], process.argv[7]);
 } else if (cmd === 'verify') {
   cmdVerify(
     process.argv[3],
@@ -1992,7 +2035,7 @@ printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
     "$CORE_SNIPPET_URLS" > "$TMP_SHELL_URLS"
 APP_SHELL_JSON="$(node "$TMP_SNIPPET_TOOLS" build-app-shell-json "$TMP_SHELL_URLS" "$EXPECTED_APP_SHELL_COUNT")"
 
-APP_SHELL_VERSION="$(node "$TMP_SNIPPET_TOOLS" stamp-sw "$SW" "$INDEX" "$MANIFEST" "$APP_SHELL_JSON")"
+APP_SHELL_VERSION="$(node "$TMP_SNIPPET_TOOLS" stamp-sw "$SW" "$INDEX" "$MANIFEST" "$APP_SHELL_JSON" "$STAGE")"
 is_hex16 "$APP_SHELL_VERSION" || fail "failed to compute APP_SHELL_VERSION"
 
 # 5. Loud post-build verification assertions against the written staging output.

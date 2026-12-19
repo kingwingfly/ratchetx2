@@ -544,6 +544,109 @@ function ivBytes(fill) {
   ctrl.dispose();
 }
 
+// ===========================================================================
+// Round 8f L5: Abandoned decrypted plaintext buffer is wiped to all-zeroes in
+// `finally` when keys are cleared mid-decryption (and when enqueue throws).
+// ===========================================================================
+{
+  const realWorker = createRealCryptoWorker();
+  const sendKey = keyBytes(0x31);
+  const sendIv = ivBytes(0x41);
+  const recvKey = keyBytes(0x31);
+  const recvIv = ivBytes(0x41);
+  const installDone = new Promise((resolve, reject) => {
+    realWorker.onmessage = ({ data }) => {
+      if (data?.type === 'keysInstalled') resolve(data);
+      if (data?.type === 'keysError') reject(new Error(data.error));
+    };
+  });
+  realWorker.postMessage({
+    type: 'setKeys',
+    requestId: 1,
+    epoch: 0,
+    sendKey,
+    sendIv,
+    recvKey,
+    recvIv,
+    deferSendActivation: false,
+  });
+  await installDone;
+
+  // Encrypt one non-zero synthetic 48-byte audio frame.
+  const rawAudio = new Uint8Array(48);
+  rawAudio.fill(0xa5);
+  const encryptedFrames = [];
+  const encReadable = new ReadableStream({
+    start(c) {
+      c.enqueue({
+        type: 'audio',
+        data: rawAudio.slice().buffer,
+        getMetadata() {
+          return {};
+        },
+      });
+      c.close();
+    },
+  });
+  const encWritable = new WritableStream({
+    write(frame) {
+      encryptedFrames.push(frame);
+    },
+  });
+  realWorker.dispatchRtcTransform({
+    readable: encReadable,
+    writable: encWritable,
+    options: { operation: 'encrypt', mediaKind: 'audio', codecMime: 'audio/opus', transformId: 901 },
+  });
+  await waitForCondition(() => encryptedFrames.length === 1, 'L5 encrypt synthetic audio frame');
+
+  // Intercept `webcrypto.subtle.decrypt` used inside the worker VM context to capture the returned
+  // plaintext ArrayBuffer AND trigger `clearKeys` before decrypt resolves.
+  const origDecrypt = webcrypto.subtle.decrypt.bind(webcrypto.subtle);
+  let capturedPlaintext = null;
+  webcrypto.subtle.decrypt = async (...args) => {
+    const buf = await origDecrypt(...args);
+    capturedPlaintext = new Uint8Array(buf);
+    realWorker.postMessage({ type: 'clearKeys', requestId: 2 });
+    return buf;
+  };
+  try {
+    const decryptedFrames = [];
+    const decReadable = new ReadableStream({
+      start(c) {
+        c.enqueue({
+          type: 'audio',
+          data: encryptedFrames[0].data.slice(0),
+          getMetadata() {
+            return {};
+          },
+        });
+        c.close();
+      },
+    });
+    const decWritable = new WritableStream({
+      write(frame) {
+        decryptedFrames.push(frame);
+      },
+    });
+    realWorker.dispatchRtcTransform({
+      readable: decReadable,
+      writable: decWritable,
+      options: { operation: 'decrypt', mediaKind: 'audio', codecMime: 'audio/opus', transformId: 902 },
+    });
+    await waitForCondition(() => capturedPlaintext !== null, 'L5 decrypt intercepted');
+    await flushMicrotasks();
+    assert.equal(decryptedFrames.length, 0, 'L5: frame dropped after clearKeys during decrypt');
+    assert.equal(capturedPlaintext.byteLength, 48);
+    assert.ok(
+      capturedPlaintext.every((b) => b === 0),
+      'L5: abandoned plaintext buffer must be zeroed in finally',
+    );
+  } finally {
+    webcrypto.subtle.decrypt = origDecrypt;
+  }
+}
+
 await flushMicrotasks();
 
 console.log('ALL_WORKER_RPC_TESTS_PASSED');

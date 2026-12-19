@@ -57,7 +57,10 @@ const DEPLOY_SKEW_NOTICE: &str =
 pub enum SignerError {
     /// Cancelled explicitly by the user, vault-generation change, or synchronously on `pagehide`.
     Cancelled,
-    /// Exceeded the 60-second worker startup/signing deadline.
+    /// Exceeded the 60-second deadline before the worker became `"ready"` (`Round 8f L6`).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    StartupTimeout,
+    /// Exceeded the 60-second deadline after the signing request was dispatched.
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     Timeout,
     /// Rejected request parameters before spawning the worker.
@@ -70,6 +73,12 @@ impl fmt::Display for SignerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Cancelled => write!(f, "root key signing was cancelled"),
+            Self::StartupTimeout => {
+                write!(
+                    f,
+                    "root key signer worker timed out before starting; reload and try again"
+                )
+            }
             Self::Timeout => write!(f, "root key signing timed out; try again"),
             Self::InvalidRequest(msg) | Self::Worker(msg) => f.write_str(msg),
         }
@@ -351,11 +360,10 @@ mod wasm_impl {
         Some(match frame.slots.get(1).as_bool() {
             Some(true) if ready => parse_success(&frame.slots),
             Some(false) if frame.slots.length() == 3 => Err(SignerError::Worker(
-                frame
-                    .slots
-                    .get(2)
-                    .as_string()
-                    .unwrap_or_else(|| "root signer operation failed".into()),
+                crate::kdf_worker::ephemeral::bounded_worker_error(
+                    frame.slots.get(2),
+                    "root signer operation failed",
+                ),
             )),
             _ => Err(SignerError::Worker("malformed signer reply".into())),
         })
@@ -377,6 +385,7 @@ mod wasm_impl {
                 worker_failed_msg: "root signer worker failed",
                 decode_error_msg: "root signer reply could not be decoded",
                 cancelled_err: || SignerError::Cancelled,
+                startup_timeout_err: || SignerError::StartupTimeout,
                 timeout_err: || SignerError::Timeout,
                 worker_err: SignerError::Worker,
             },

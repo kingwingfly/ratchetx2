@@ -14,9 +14,11 @@
 //!     `MAX_SAFE_INTEGER` & `<= 95`-day TTL bounds, and `root_pk` matching `root_sk`) before signing
 //!     with hedged FIPS 205 `SLH-DSA-SHA2-256f` (`ctx = b"ratchetx2.delegation.v3"`).
 //!   - Success: `[id, true, sig_u8]` transferring `sig_u8.buffer()` (49,856 B).
-//! - Request `"slh_validate_root"`: `[id, "slh_validate_root", root_sk_u8, expected_root_pk_u8]`
-//!   - Verifies that `root_sk_u8` (128 B) derives `expected_root_pk_u8` (64 B) and wipes both
-//!     transferred JS input buffers before returning `[id, true]`.
+//! - Request `"slh_validate_root"`: `[id, "slh_validate_root", root_sk_u8]` with `root_sk_u8`
+//!   transferred from the caller.
+//!   - Verifies that `root_sk_u8` (128 B) is a consistent `SLH-DSA-SHA2-256f` root keypair,
+//!     wipes the transferred JS input buffer, and returns `[id, true, root_pk_u8]` transferring
+//!     `root_pk_u8.buffer()` (64 B).
 //! - On error: `[id, false, error_message]`.
 
 #![forbid(unsafe_code)]

@@ -899,13 +899,20 @@ impl<V: VaultStore> Engine<V> {
 
     /// Synchronously revoke the active vault generation and scrub all sensitive in-memory,
     /// worker, WebSocket, media-port, blob-URL, DOM, and title state. Invoked directly inside
-    /// `glue.rs`'s `pagehide` handler BEFORE releasing the exclusive Web Lock (and before manual
-    /// vault lock reloads). Idempotent.
+    /// `glue.rs`'s `teardown_and_release_lock()` BEFORE releasing the exclusive Web Lock (and
+    /// before manual vault lock reloads). Strictly idempotent (`Round 8f L7`).
     pub fn teardown_on_pagehide(&self) {
-        // 1. Bump both Engine and glue generations synchronously before anything else.
-        self.shutting_down.set(true);
+        if self.shutting_down.replace(true) {
+            return;
+        }
+        // 1. Bump the Engine vault generation synchronously before anything else. When called
+        //    outside `glue::teardown_and_release_lock()` (e.g. unit tests), also bump glue lock
+        //    generation and close any media ports without duplicating work on the pagehide path.
+        let via_glue = crate::glue::lock_released();
         self.bump_vault_generation();
-        crate::glue::bump_lock_generation();
+        if !via_glue {
+            crate::glue::bump_lock_generation();
+        }
 
         // 2. Synchronously tear down active/ringing calls, voice recording, and off-thread crypto workers.
         self.call.teardown_on_pagehide(&self.ui);
@@ -921,8 +928,10 @@ impl<V: VaultStore> Engine<V> {
             handle.close();
         }
 
-        // 4. Synchronously abort and close all active service-worker media ports.
-        crate::glue::close_all_media_ports();
+        // 4. Close service-worker media ports only if not already closed by `glue::teardown_and_release_lock()`.
+        if !via_glue {
+            crate::glue::close_all_media_ports();
+        }
 
         // 5. Synchronously cancel pending previews and revoke all live `blob:` URLs.
         crate::app::cancel_pending_previews();

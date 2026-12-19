@@ -165,6 +165,9 @@ thread_local! {
     static LAUNCH_CONSUMER_CB: RefCell<Option<LaunchConsumerCallback>> =
         const { RefCell::new(None) };
     static LAUNCH_CONSUMER_INSTALLED: Cell<bool> = const { Cell::new(false) };
+    /// Once-per-page guard ensuring [`teardown_and_release_lock`] runs at most once even when
+    /// manual Lock triggers `location.reload()` followed by browser `pagehide` (`Round 8f L7`).
+    static TEARDOWN_COMPLETED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether `pagehide` has fired for this page (releasing or forfeiting its exclusive vault lock).
@@ -252,8 +255,12 @@ pub(crate) fn abort_active_write_txs() {
 /// IndexedDB write transactions, close all media ports, invoke the registered `pagehide` teardown
 /// callback (e.g. `Engine::teardown_on_pagehide`), and release the exclusive Web Lock. Shared by
 /// both the browser `pagehide` listener and manual vault Lock so `lock_released()` is `true`
-/// BEFORE `teardown_on_pagehide()` scrubs `Ui` signals. Idempotent.
+/// BEFORE `teardown_on_pagehide()` scrubs `Ui` signals. Strictly once-per-page idempotent
+/// (`Round 8f L7`).
 pub fn teardown_and_release_lock() {
+    if TEARDOWN_COMPLETED.with(|done| done.replace(true)) {
+        return;
+    }
     // 1. Revoke lock ownership and bump monotonic generation FIRST so no in-flight IDB
     //    operation, reactive history Effect, or async continuation can act after this point.
     LOCK_RELEASED.with(|released| released.set(true));
@@ -487,6 +494,8 @@ impl Drop for TimeoutGuard {
 enum SignalWaitResult {
     Status(LockStatus),
     AbortedInactive,
+    /// Genuine Web Locks / AbortController API error distinct from lock contention (`Round 8f M11`).
+    ApiError,
 }
 
 async fn request_lock_with_signal(
@@ -494,7 +503,6 @@ async fn request_lock_with_signal(
     name: &str,
     timeout_ms: Option<i32>,
     abort_when_inactive: bool,
-    fallback_on_error: LockStatus,
 ) -> SignalWaitResult {
     if lock_released() {
         return SignalWaitResult::Status(LockStatus::HeldElsewhere);
@@ -503,7 +511,7 @@ async fn request_lock_with_signal(
         return SignalWaitResult::AbortedInactive;
     }
     let Ok(controller) = AbortController::new() else {
-        return SignalWaitResult::Status(fallback_on_error);
+        return SignalWaitResult::ApiError;
     };
     let (taken, told) = oneshot::channel();
     let taken = Rc::new(RefCell::new(Some(taken)));
@@ -622,19 +630,17 @@ async fn request_lock_with_signal(
                 } else if cancelled.get() || lock_released() {
                     tell(SignalWaitResult::Status(LockStatus::HeldElsewhere));
                 } else {
-                    tell(SignalWaitResult::Status(fallback_on_error));
+                    tell(SignalWaitResult::ApiError);
                 }
             });
         }
         Err(_) => {
             clear_timer();
             clear_lock_wait_abort(&cancelled);
-            tell(SignalWaitResult::Status(fallback_on_error));
+            tell(SignalWaitResult::ApiError);
         }
     }
-    let outcome = told
-        .await
-        .unwrap_or(SignalWaitResult::Status(fallback_on_error));
+    let outcome = told.await.unwrap_or(SignalWaitResult::ApiError);
     settled.set(true);
     drop(_timeout_guard);
     drop(_inactive_listeners);
@@ -698,17 +704,10 @@ pub async fn take_lock(name: &str) -> LockStatus {
             if !is_tab_active() {
                 return LockStatus::HeldElsewhere;
             }
-            match request_lock_with_signal(
-                &locks,
-                name,
-                Some(LOCK_RELOAD_GRACE_MS),
-                true,
-                LockStatus::HeldElsewhere,
-            )
-            .await
-            {
+            match request_lock_with_signal(&locks, name, Some(LOCK_RELOAD_GRACE_MS), true).await {
                 SignalWaitResult::Status(status) => status,
                 SignalWaitResult::AbortedInactive => LockStatus::HeldElsewhere,
+                SignalWaitResult::ApiError => unavailable,
             }
         }
         status => status,
@@ -719,13 +718,20 @@ pub async fn take_lock(name: &str) -> LockStatus {
 /// (e.g. while displaying `Open in another tab`), pausing whenever the tab moves to the background
 /// or loses focus so refreshing or locking a foreground tab never hands the vault to an idle
 /// background waiter.
+///
+/// Distinguishes genuine contention from Web Locks API failures (`Round 8f M11`): retries
+/// transiently with bounded focus-aware backoff, then surfaces `LockStatus::Unavailable` instead
+/// of stranding the tab in `Elsewhere` with no active waiter.
 pub async fn wait_for_lock_when_active(name: &str) -> LockStatus {
+    const MAX_LOCK_API_RETRIES: u8 = 3;
+    const LOCK_API_RETRY_DELAY_MS: i32 = 500;
     let insecure_context = !is_secure_context();
     let unavailable = LockStatus::Unavailable { insecure_context };
     let Ok(Some(locks)) = navigator().optional_locks() else {
         return unavailable;
     };
     install_lock_lifecycle();
+    let mut api_errors: u8 = 0;
     loop {
         if lock_released() {
             return LockStatus::HeldElsewhere;
@@ -734,8 +740,19 @@ pub async fn wait_for_lock_when_active(name: &str) -> LockStatus {
             wait_until_tab_active().await;
             continue;
         }
-        match request_lock_with_signal(&locks, name, None, true, LockStatus::HeldElsewhere).await {
-            SignalWaitResult::AbortedInactive => continue,
+        match request_lock_with_signal(&locks, name, None, true).await {
+            SignalWaitResult::AbortedInactive => {
+                api_errors = 0;
+                continue;
+            }
+            SignalWaitResult::ApiError => {
+                api_errors = api_errors.saturating_add(1);
+                if api_errors > MAX_LOCK_API_RETRIES {
+                    return unavailable;
+                }
+                crate::util::sleep(LOCK_API_RETRY_DELAY_MS).await;
+                continue;
+            }
             SignalWaitResult::Status(status) => return status,
         }
     }
@@ -1167,10 +1184,22 @@ pub fn install_pwa_listeners(on_available: impl Fn(bool) + 'static) {
 }
 
 /// Trigger Chrome's saved PWA install prompt. Returns `Some(true)` if accepted, `Some(false)` if
-/// dismissed, or `None` if no deferred prompt is available.
+/// dismissed, or `None` if no deferred prompt is available, `prompt()` rejected, or `userChoice`
+/// timed out (`Round 8f M12`).
 pub async fn prompt_install() -> Option<bool> {
     #[cfg(target_arch = "wasm32")]
     {
+        const USER_CHOICE_TIMEOUT_MS: i32 = 120_000;
+        let parse_outcome = |val: &JsValue| -> Option<bool> {
+            let outcome = Reflect::get(val, &JsValue::from_str("outcome"))
+                .ok()?
+                .as_string()?;
+            match outcome.as_str() {
+                "accepted" => Some(true),
+                "dismissed" => Some(false),
+                _ => None,
+            }
+        };
         let event = DEFERRED_INSTALL_PROMPT.with(|slot| slot.borrow_mut().take())?;
         notify_install_available(false);
         let prompt_fn = Reflect::get(&event, &JsValue::from_str("prompt"))
@@ -1179,19 +1208,25 @@ pub async fn prompt_install() -> Option<bool> {
             .ok()?;
         let prompt_res = prompt_fn.call0(&event).ok()?;
         if let Ok(prompt_promise) = prompt_res.dyn_into::<Promise>() {
-            let _ = JsFuture::from(prompt_promise).await;
+            // Round 8f M12: Handle `prompt()` rejection immediately instead of falling through
+            // into an unresolved `userChoice` promise, and consume a direct outcome object when
+            // returned by Chromium.
+            let prompt_val = JsFuture::from(prompt_promise).await.ok()?;
+            if let Some(direct) = parse_outcome(&prompt_val) {
+                return Some(direct);
+            }
+        }
+        if lock_released() {
+            return None;
         }
         let choice_promise = Reflect::get(&event, &JsValue::from_str("userChoice"))
             .ok()?
             .dyn_into::<Promise>()
             .ok()?;
-        let choice = JsFuture::from(choice_promise).await.ok()?;
-        let outcome = Reflect::get(&choice, &JsValue::from_str("outcome"))
-            .ok()?
-            .as_string()?;
-        match outcome.as_str() {
-            "accepted" => Some(true),
-            "dismissed" => Some(false),
+        let choice_fut = std::pin::pin!(JsFuture::from(choice_promise));
+        let timeout_fut = std::pin::pin!(crate::util::sleep(USER_CHOICE_TIMEOUT_MS));
+        match futures_util::future::select(choice_fut, timeout_fut).await {
+            futures_util::future::Either::Left((Ok(choice), _)) => parse_outcome(&choice),
             _ => None,
         }
     }

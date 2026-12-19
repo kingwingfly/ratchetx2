@@ -4746,6 +4746,200 @@ fn round8a2_dialogs_files_sidebar_contrast_and_sw_invariants() {
     assert!(sw_src.contains("remainingOtherWindows"));
     assert!(sw_src.contains("maybePruneDeferredShellCaches"));
     assert!(sw_src.contains("verifyCurrentShellComplete"));
+    // Round 8f M10, L1, L2, L3 invariants in `media-worker.js` and `post_build.sh`.
+    assert!(sw_src.contains("APP_SHELL_ASSET_META"));
+    assert!(sw_src.contains("unsupportedMultiRange"));
+    assert!(sw_src.contains("onmessageerror"));
+    assert!(sw_src.contains("replacesClientId"));
+}
+
+#[test]
+fn round8f3_media_worker_integrity_ranges_streaming_and_pruning_harness() {
+    use std::process::Command;
+
+    let sw_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("media-worker.js");
+    let script = r#"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const rawSw = fs.readFileSync(process.argv[1], 'utf8');
+const wasmBytes = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+const indexBytes = Buffer.from('<!doctype html><html></html>', 'utf8');
+const manifestBytes = Buffer.from('{"name":"ratchetx2"}', 'utf8');
+const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
+
+const stamped = rawSw
+  .replace("const APP_SHELL_VERSION = '__APP_SHELL_VERSION__';", "const APP_SHELL_VERSION = 'abcdef1234567890';")
+  .replace("const APP_SHELL_ASSETS = [];", 'const APP_SHELL_ASSETS = ["/assets/app-12345678_bg.wasm"];')
+  .replace("const APP_SHELL_ENTRYPOINT_HASHES = {};", `const APP_SHELL_ENTRYPOINT_HASHES = ${JSON.stringify({ '/': sha256(indexBytes), '/manifest.webmanifest': sha256(manifestBytes) })};`)
+  .replace("const APP_SHELL_ASSET_META = {};", `const APP_SHELL_ASSET_META = ${JSON.stringify({ '/assets/app-12345678_bg.wasm': { sha256: sha256(wasmBytes), kind: 'wasm' } })};`);
+
+class FakeCache {
+  constructor() { this.map = new Map(); }
+  async match(key) {
+    const k = typeof key === 'string' ? key : key.url;
+    const v = this.map.get(k);
+    return v ? v.clone() : undefined;
+  }
+  async put(key, res) {
+    const k = typeof key === 'string' ? key : key.url;
+    this.map.set(k, res.clone());
+  }
+  async delete(key) {
+    const k = typeof key === 'string' ? key : key.url;
+    return this.map.delete(k);
+  }
+}
+
+class FakeCacheStorage {
+  constructor() { this.caches = new Map(); }
+  async has(name) { return this.caches.has(name); }
+  async keys() { return Array.from(this.caches.keys()); }
+  async open(name) {
+    if (!this.caches.has(name)) this.caches.set(name, new FakeCache());
+    return this.caches.get(name);
+  }
+  async delete(name) { return this.caches.delete(name); }
+}
+
+function makeBasicResponse(body, contentType) {
+  const res = new Response(body, { status: 200, headers: { 'Content-Type': contentType } });
+  Object.defineProperty(res, 'type', { value: 'basic' });
+  Object.defineProperty(res, 'redirected', { value: false });
+  const origClone = res.clone.bind(res);
+  res.clone = () => {
+    const c = origClone();
+    Object.defineProperty(c, 'type', { value: 'basic' });
+    Object.defineProperty(c, 'redirected', { value: false });
+    return c;
+  };
+  return res;
+}
+
+(async () => {
+  const cacheStorage = new FakeCacheStorage();
+  let currentWindows = [{ id: 'tab-old' }];
+  let pageHandler = null;
+  const listeners = new Map();
+
+  class SwRequest extends Request {
+    constructor(input, init) {
+      const resolved = typeof input === 'string' && input.startsWith('/')
+        ? `https://chat.example${input}`
+        : input;
+      super(resolved, init);
+    }
+  }
+
+  const sandbox = {
+    URL, Request: SwRequest, Response, Headers, ReadableStream, AbortController, DOMException,
+    Uint8Array, ArrayBuffer, DataView, MessageChannel, Promise, Map, Set, Number, BigInt,
+    String, Object, Array, JSON, Math, Boolean, Error, setTimeout, clearTimeout,
+    crypto: globalThis.crypto,
+    fetch: async (req) => {
+      const raw = typeof req === 'string' ? req : req.url;
+      const pathname = raw.startsWith('http') ? new URL(raw).pathname : raw;
+      if (pathname === '/') return makeBasicResponse(indexBytes, 'text/html');
+      if (pathname === '/manifest.webmanifest') return makeBasicResponse(manifestBytes, 'application/manifest+json');
+      if (pathname === '/assets/app-12345678_bg.wasm') return makeBasicResponse(wasmBytes, 'application/wasm');
+      return new Response(null, { status: 404 });
+    },
+    self: {
+      location: { origin: 'https://chat.example' },
+      caches: cacheStorage,
+      registration: { active: null, installing: null, waiting: null },
+      clients: {
+        matchAll: async () => currentWindows,
+        claim: async () => {},
+        get: async () => ({
+          postMessage(msg, ports) { pageHandler(msg, ports[0]); },
+        }),
+      },
+      skipWaiting: async () => {},
+      addEventListener(type, fn) { listeners.set(type, fn); },
+    },
+  };
+  vm.runInNewContext(stamped, sandbox);
+
+  // 1. M10: Corrupt cached text/html at a WASM URL is detected and repaired.
+  const shellCache = await cacheStorage.open('e2ee-shell-abcdef1234567890');
+  await shellCache.put('/', makeBasicResponse(indexBytes, 'text/html'));
+  await shellCache.put('/manifest.webmanifest', makeBasicResponse(manifestBytes, 'application/manifest+json'));
+  await shellCache.put('/assets/app-12345678_bg.wasm', makeBasicResponse('<html>SPA fallback</html>', 'text/html'));
+  await sandbox.precacheAppShell({ isRepair: true });
+  const repaired = await shellCache.match('/assets/app-12345678_bg.wasm');
+  assert.equal(repaired.headers.get('content-type'), 'application/wasm', 'M10: corrupt text/html WASM entry repaired');
+  assert.deepEqual(Buffer.from(await repaired.arrayBuffer()), wasmBytes);
+
+  // 2. L1: Multi-range is ignored (returns unsupportedMultiRange -> 200 OK) and huge end clamps safely.
+  assert.deepEqual({ ...sandbox.parseRange('bytes=0-1,4-5') }, { unsupportedMultiRange: true });
+  assert.deepEqual({ ...sandbox.parseRange('bytes=0-99999999999999999999') }, {
+    start: 0,
+    end: Number.MAX_SAFE_INTEGER,
+  });
+  assert.deepEqual({ ...sandbox.parseRange('bytes=99999999999999999999-99999999999999999999') }, {
+    unsatisfiable: true,
+  });
+
+  // 3. L2: Inconsistent continuation chunk offset errors the stream instead of splicing corrupt bytes.
+  let calls = 0;
+  pageHandler = (msg, port) => {
+    calls += 1;
+    if (calls === 1) {
+      port.postMessage({ start: 0, size: 4, mime: 'audio/ogg', bytes: new Uint8Array([1, 2]).buffer });
+    } else {
+      // Malicious/buggy reply repeating start: 0 instead of start: 2!
+      port.postMessage({ start: 0, size: 4, mime: 'audio/ogg', bytes: new Uint8Array([1, 2]).buffer });
+    }
+  };
+  const rangeReq = new Request('https://chat.example/media/tok', {
+    method: 'GET',
+    headers: { Range: 'bytes=0-3' },
+  });
+  Object.defineProperty(rangeReq, 'destination', { value: 'audio' });
+  const resp = await sandbox.serve(rangeReq, 'client-1', 'tok');
+  assert.equal(resp.status, 206);
+  await assert.rejects(
+    async () => new Uint8Array(await resp.arrayBuffer()),
+    /inconsistent-chunk/,
+    'L2: inconsistent continuation offset must abort the stream',
+  );
+
+  // 4. L3: Deferred pruning uses `replacesClientId` and survives a genuine SW idle restart
+  //    (brand-new VM context sharing only `cacheStorage`).
+  await cacheStorage.open('e2ee-shell-0000000000000001');
+  await sandbox.pruneOldShellCaches({ preserveForOpenClients: true });
+  assert.equal(await cacheStorage.has('e2ee-shell-0000000000000001'), true, 'L3: old cache retained while client open');
+  const restartedSandbox = { ...sandbox, self: { ...sandbox.self, addEventListener() {} } };
+  vm.runInNewContext(stamped, restartedSandbox);
+  await restartedSandbox.maybePruneDeferredShellCaches({ replacesClientId: 'tab-old', clientId: '' });
+  assert.equal(
+    await cacheStorage.has('e2ee-shell-0000000000000001'),
+    false,
+    'L3: old cache pruned after SW restart using replacesClientId',
+  );
+
+  console.log('ALL_MEDIA_WORKER_TESTS_PASSED');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#;
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .arg(&sw_path)
+        .output()
+        .expect("node must be available to test media-worker.js");
+    assert!(
+        out.status.success(),
+        "media-worker.js Node harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("ALL_MEDIA_WORKER_TESTS_PASSED"),
+        "expected ALL_MEDIA_WORKER_TESTS_PASSED marker"
+    );
 }
 
 #[test]
