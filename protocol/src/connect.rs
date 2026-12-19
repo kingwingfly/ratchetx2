@@ -1078,6 +1078,9 @@ impl<P: LocalPost> LocalHandshakeV3 for ConnectClient<P> {
                         "GetManifestV3Response active cert_seq mismatch",
                     ));
                 }
+                resp.active_cert().map_err(|_| {
+                    invalid_ok_response("GetManifestV3Response active certificate malformed")
+                })?;
                 if let Some(requested) = resp.requested_cert.as_ref() {
                     if requested_cert_seq == 0 {
                         return Err(invalid_ok_response(
@@ -1097,6 +1100,9 @@ impl<P: LocalPost> LocalHandshakeV3 for ConnectClient<P> {
                         "GetManifestV3Response requested_cert superseded_at out of range",
                     )?;
                 }
+                resp.requested().map_err(|_| {
+                    invalid_ok_response("GetManifestV3Response requested certificate malformed")
+                })?;
                 Ok(())
             },
         )

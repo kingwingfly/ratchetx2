@@ -597,5 +597,321 @@ async fn persistence_parity_duplicate_replacement_sequence_and_grant_lifecycle()
     assert_eq!(bob_h.peer_session_seq(), 2);
     assert_eq!(bob_h.active_peer_session_seq(), 2);
     assert!(!bob_h.check_peer_hello(&hello_seq_2));
+
+    // 6. Restarting a responder session (via either prost or serde) MUST NOT re-open the
+    //    one-time equal-sequence exception for `check_peer_hello`, even if `check_peer_hello`
+    //    was never called before persistence!
+    let hello_seq_3 = Hello {
+        name: "Alice".into(),
+        pq_capable: true,
+        max_version: protocol::PROTOCOL_VERSION,
+        session_seq: 3,
+        offered_suites: vec![protocol::PROTOCOL_VERSION],
+        pq_ratchet_capable: true,
+    };
+    let hello3_bytes = protocol::content::Content {
+        kind: Some(protocol::content::Kind::Hello(hello_seq_3.clone())),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    let (_alice_h3, bob_h3_unchecked, _) = env
+        .establish_session(&mut alice, &mut bob, &hello3_bytes)
+        .await;
+    // Restore via prost WITHOUT calling `check_peer_hello` first: equal seq 3 MUST be rejected,
+    // while strictly newer seq 4 is accepted.
+    let pb_h3 = proto::SessionState::from(bob_h3_unchecked.state());
+    let mut bob_h3_prost = Session::restore(
+        env.mailbox.clone(),
+        session::SessionState::try_from(&pb_h3).unwrap(),
+    );
+    assert!(!bob_h3_prost.check_peer_hello(&hello_seq_3));
+    let mut hello_seq_4 = hello_seq_3.clone();
+    hello_seq_4.session_seq = 4;
+    assert!(bob_h3_prost.check_peer_hello(&hello_seq_4));
+
+    // Also restore AFTER `check_peer_hello` was called once: equal seq 3 remains rejected.
+    let mut bob_h3_checked = bob_h3_unchecked;
+    assert!(bob_h3_checked.check_peer_hello(&hello_seq_3));
+    assert!(!bob_h3_checked.check_peer_hello(&hello_seq_3));
+    let pb_h3_after = proto::SessionState::from(bob_h3_checked.state());
+    let mut bob_h3_prost_after = Session::restore(
+        env.mailbox.clone(),
+        session::SessionState::try_from(&pb_h3_after).unwrap(),
+    );
+    assert!(!bob_h3_prost_after.check_peer_hello(&hello_seq_3));
+
+    // Persisted responder with `active.peer_session_seq > peer_session_seq` MUST fail restore.
+    let mut bad_responder_pb = pb_h3_after.clone();
+    bad_responder_pb.peer_session_seq = 2;
+    assert_eq!(
+        session::SessionState::try_from(&bad_responder_pb)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MalformedState
+    );
+
+    #[cfg(feature = "serde")]
+    {
+        let pc_h3 = postcard::to_allocvec(bob_h3_checked.state()).unwrap();
+        let restored_state: session::SessionState = postcard::from_bytes(&pc_h3).unwrap();
+        let mut bob_h3_serde = Session::restore(env.mailbox.clone(), restored_state);
+        assert!(!bob_h3_serde.check_peer_hello(&hello_seq_3));
+        assert!(bob_h3_serde.check_peer_hello(&hello_seq_4));
+    }
     let _ = &mut alice_h;
+}
+
+#[cfg(feature = "prost")]
+#[tokio::test]
+async fn pending_mutation_validation_and_x3dh_persistence_errors() {
+    use session::proto;
+
+    let env = TestEnv::new();
+    let mut alice = env.client_from_root(alice_root());
+
+    // 1. Stage a pending PublishSpk (gen 1 + 2 OPKs) and verify valid prost/serde roundtrip,
+    //    then tamper local prekeys & manifest bindings and assert BOTH codecs reject restore!
+    let _prepared = alice.prepare_publish_v3(AUDIENCE, 2).unwrap();
+    assert!(alice.pending_request().unwrap().is_some());
+
+    let valid_pb = proto::ClientState::from(alice.state());
+    assert!(session::ClientState::try_from(&valid_pb).is_ok());
+
+    // 1a. Dropping the local prekey generation MUST fail prost restore with MalformedState.
+    let mut missing_spk_pb = valid_pb.clone();
+    missing_spk_pb.prekeys.as_mut().unwrap().generations.clear();
+    assert_eq!(
+        session::ClientState::try_from(&missing_spk_pb)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MalformedState
+    );
+
+    // 1b. Dropping the staged manifest binding MUST fail prost restore with MalformedState.
+    let mut missing_binding_pb = valid_pb.clone();
+    missing_binding_pb.manifest_bindings.clear();
+    assert_eq!(
+        session::ClientState::try_from(&missing_binding_pb)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MalformedState
+    );
+
+    // 1c. Dropping the staged initial OPK batch (when no OPKs were consumed) MUST fail prost restore.
+    let mut missing_batch_pb = valid_pb.clone();
+    missing_batch_pb.prekeys.as_mut().unwrap().generations[0]
+        .opk_batches
+        .clear();
+    assert_eq!(
+        session::ClientState::try_from(&missing_batch_pb)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MalformedState
+    );
+
+    // 1d. Serde restore (JSON) MUST enforce the exact same pending-mutation cross-checks!
+    #[cfg(feature = "serde")]
+    {
+        let mut json_val: serde_json::Value = serde_json::to_value(alice.state()).unwrap();
+        assert!(serde_json::from_value::<session::ClientState>(json_val.clone()).is_ok());
+
+        let mut no_bindings = json_val.clone();
+        no_bindings["manifest_bindings"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<session::ClientState>(no_bindings).is_err());
+
+        let mut no_prekeys = json_val.clone();
+        no_prekeys["prekeys"]["generations"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<session::ClientState>(no_prekeys).is_err());
+
+        json_val["prekeys"]["generations"][0]["opk_batches"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<session::ClientState>(json_val).is_err());
+    }
+
+    // 2. Malformed persisted x3dh account_id, signer key, and batch_sig lengths inside
+    //    `session::proto::ClientState` MUST map to `ErrorKind::MalformedState` (not `InvalidKeys`).
+    let mut bad_account = valid_pb.clone();
+    bad_account.prekeys.as_mut().unwrap().generations[0].account_id = vec![0x11; 5];
+    assert_eq!(
+        session::ClientState::try_from(&bad_account)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MalformedState
+    );
+
+    let mut bad_signer = valid_pb.clone();
+    bad_signer.prekeys.as_mut().unwrap().generations[0].opk_batches[0].signer = vec![0x22; 5];
+    assert_eq!(
+        session::ClientState::try_from(&bad_signer)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MalformedState
+    );
+
+    let mut bad_sig = valid_pb.clone();
+    bad_sig.prekeys.as_mut().unwrap().generations[0].opk_batches[0].batch_sig = vec![0x33; 5];
+    assert_eq!(
+        session::ClientState::try_from(&bad_sig).unwrap_err().kind(),
+        ErrorKind::MalformedState
+    );
+
+    // 3. Pending Refill cross-checks against local OPK batch inventory on restore.
+    let mut published = env.published_client(bob_root(), 2).await;
+    let _refill = published.prepare_refill_v3(AUDIENCE, 2).unwrap();
+    let refill_pb = proto::ClientState::from(published.state());
+    assert!(session::ClientState::try_from(&refill_pb).is_ok());
+
+    let mut missing_refill_batch = refill_pb.clone();
+    missing_refill_batch.prekeys.as_mut().unwrap().generations[0]
+        .opk_batches
+        .pop();
+    assert_eq!(
+        session::ClientState::try_from(&missing_refill_batch)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MalformedState
+    );
+
+    // 3b. Generation-wide `any_opk_consumed == true` (e.g. from batch 1) MUST NOT excuse a
+    //     missing newly staged refill batch 2!
+    let mut consumed_missing_batch = missing_refill_batch.clone();
+    consumed_missing_batch.prekeys.as_mut().unwrap().generations[0].any_opk_consumed = Some(true);
+    assert_eq!(
+        session::ClientState::try_from(&consumed_missing_batch)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MalformedState
+    );
+
+    // 3c. Altering a leaf inside the pending refill request while preserving leaf_count and
+    //     declared merkle_root (so `effect_digest` is unchanged) MUST fail restore.
+    let mut tampered_leaf_pb = refill_pb.clone();
+    {
+        use prost::Message as _;
+        let pending_proto = tampered_leaf_pb.pending_mutation.as_mut().unwrap();
+        let mut req = protocol::handshake_v3::RefillPrekeysV3Request::decode(
+            pending_proto.request.as_slice(),
+        )
+        .unwrap();
+        req.batch.as_mut().unwrap().leaves[0].opk_ek = bytes::Bytes::from(vec![0x77; 1568]);
+        pending_proto.request = req.encode_to_vec();
+    }
+    assert_eq!(
+        session::ClientState::try_from(&tampered_leaf_pb)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MalformedState
+    );
+
+    // 4. Foreign-account local prekey generation MUST fail ClientState restore.
+    let mut foreign_acct_pb = valid_pb.clone();
+    foreign_acct_pb.prekeys.as_mut().unwrap().generations[0].account_id =
+        bob_root().public_key().account_id().as_bytes().to_vec();
+    assert_eq!(
+        session::ClientState::try_from(&foreign_acct_pb)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MalformedState
+    );
+
+    // 5. Recovery-tombstone compatibility: a persisted expired pending Rotate whose unpublished
+    //    generation and manifest binding were already popped (with `relay_cert_seq != 0` and
+    //    `max_batch_id == None`) MUST remain readable on restore (both prost & serde), while
+    //    `pending_request()` MUST refuse retransmission!
+    let mut rot_client = env.published_client(carol_root(), 2).await;
+    let rot_prep = rot_client.prepare_cert_rotation(None).unwrap();
+    let rot_signed = rot_prep.sign_with_root(carol_root()).unwrap();
+    let _rot_staged = rot_client
+        .stage_pending_cert_with_new_generation(AUDIENCE, rot_signed, 0, true)
+        .unwrap();
+    let mut tombstone_pb = proto::ClientState::from(rot_client.state());
+    tombstone_pb.max_batch_id = None; // recovery mode (`relay_cert_seq == 1`)
+    tombstone_pb.prekeys.as_mut().unwrap().generations.pop(); // unpublished gen 2 popped
+    tombstone_pb.manifest_bindings.pop(); // staged gen 2 manifest binding popped
+    let restored_tombstone = session::ClientState::try_from(&tombstone_pb)
+        .expect("historical recovery tombstone snapshot must remain readable");
+    let tombstone_client = Client::restore(env.handshake.clone(), restored_tombstone)
+        .with_clock(env.clock.server_clock());
+    assert!(tombstone_client.has_pending_cert());
+    assert_eq!(
+        tombstone_client.pending_request().unwrap_err().kind(),
+        ErrorKind::MalformedState
+    );
+
+    // 6. Refill receipt reporting a changed `notify_key_gen` MUST be rejected as InvalidResponse.
+    let mut bad_notify_receipt = published
+        .transmit_refill_v3(&_refill.request)
+        .await
+        .unwrap();
+    bad_notify_receipt.notify_key_gen += 1;
+    assert_eq!(
+        published
+            .apply_mutation_receipt(&bad_notify_receipt)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidResponse
+    );
+
+    // 7. At the 145-entry `MAX_STORED_MANIFEST_DIGESTS` cap, inserting a newly discovered
+    //    confirmed manifest during reconciliation MUST NOT evict the active pending mutation's
+    //    staged manifest binding!
+    let mut full_pb = valid_pb.clone();
+    let live_spk_id = full_pb.manifest_bindings[0].spk_id.clone();
+    for idx in 1..session::MAX_STORED_MANIFEST_DIGESTS {
+        let mut digest = [0u8; 64];
+        digest[0] = (idx & 0xff) as u8;
+        digest[1] = ((idx >> 8) & 0xff) as u8;
+        digest[63] = 0xAA;
+        full_pb.manifest_bindings.push(proto::ManifestBinding {
+            digest: digest.to_vec(),
+            spk_id: live_spk_id.clone(),
+            confirmed: true,
+        });
+    }
+    assert_eq!(
+        full_pb.manifest_bindings.len(),
+        session::MAX_STORED_MANIFEST_DIGESTS
+    );
+    // Keep the pending binding at index 0 (oldest!) with `confirmed = false`, so an unprotected
+    // evictor would pick index 0 (`(retained=true, Staged)` priority 2) ahead of all 144 confirmed
+    // entries (priority 3). Reconciling a newly discovered confirmed manifest from a competing
+    // rotation MUST preserve the pending binding so `ClientState::validate()` and `pending_request()`
+    // remain valid.
+    let mut full_client = Client::restore(
+        env.handshake.clone(),
+        session::ClientState::try_from(&full_pb).unwrap(),
+    )
+    .with_clock(env.clock.server_clock());
+    let competing_cert = pq_identity::DelegationCert::sign_with_default_ttl(
+        alice_root(),
+        &pq_identity::OpSecretKey::from_seed(&[0x99; 32]).public_key(),
+        5,
+        env.clock.now(),
+    )
+    .unwrap();
+    let competing_op = pq_identity::OpSecretKey::from_seed(&[0x99; 32]);
+    let mut competing_manifest = protocol::handshake_v3::CapabilityManifestV3 {
+        version: protocol::PROTOCOL_VERSION,
+        audience: AUDIENCE.to_string(),
+        account_id: bytes::Bytes::copy_from_slice(alice.account_id().as_bytes()),
+        cert_seq: 5,
+        manifest_seq: 10,
+        generation: 1,
+        issued_at: env.clock.now(),
+        expires_at: env.clock.now() + session::DEFAULT_MANIFEST_TTL_MS,
+        spk_id: bytes::Bytes::copy_from_slice(&live_spk_id),
+        signature: bytes::Bytes::new(),
+    };
+    competing_manifest.sign(&competing_op).unwrap();
+    let public_resp = protocol::handshake_v3::GetManifestV3Response {
+        cert_seq: 5,
+        revoked_before_seq: 0,
+        cert: Some((&competing_cert).into()),
+        manifest: Some(competing_manifest),
+        requested_cert: None,
+    };
+    let _ = full_client
+        .reconcile_with_manifest_v3(&public_resp, AUDIENCE)
+        .unwrap();
+    assert!(full_client.state().validate().is_ok());
+    assert!(full_client.pending_request().unwrap().is_some());
 }

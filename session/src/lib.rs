@@ -463,15 +463,25 @@ impl ClientState {
         Ok(())
     }
 
+    fn pending_manifest_digest(&self) -> Option<[u8; 64]> {
+        self.pending_mutation
+            .as_ref()
+            .and_then(PendingMutation::publish)
+            .and_then(|r| r.manifest.as_ref())
+            .and_then(|m| m.digest().ok())
+    }
+
     /// Whether a publish can preserve the supplied in-flight messages' manifest references.
     pub fn has_spare_manifest_digest_slot(&self, preserve: &[[u8; 64]]) -> bool {
+        let pending = self.pending_manifest_digest();
         self.manifest_bindings
             .iter()
-            .filter(|b| preserve.contains(&b.digest))
+            .filter(|b| preserve.contains(&b.digest) || Some(b.digest) == pending)
             .count()
             < MAX_RETAINED_MANIFEST_DIGESTS
     }
     fn eviction_index(&self, preserve: &[[u8; 64]], hard: bool) -> Option<usize> {
+        let pending = self.pending_manifest_digest();
         let bindings = &self.manifest_bindings[..self.manifest_bindings.len().saturating_sub(1)];
         let unconfirmed = bindings
             .iter()
@@ -482,7 +492,7 @@ impl ClientState {
         bindings
             .iter()
             .enumerate()
-            .filter(|(_, b)| !preserve.contains(&b.digest))
+            .filter(|(_, b)| !preserve.contains(&b.digest) && Some(b.digest) != pending)
             .filter_map(|(i, b)| {
                 let retained = self.prekeys.contains_spk_id(&b.spk_id);
                 let priority = match (retained, b.status) {
@@ -516,7 +526,13 @@ impl ClientState {
             status: ManifestStatus::Staged,
         });
         if self.manifest_bindings.len() > MAX_STORED_MANIFEST_DIGESTS {
-            let i = self.eviction_index(preserve, true).unwrap_or(0);
+            let pending = self.pending_manifest_digest();
+            let i = self.eviction_index(preserve, true).unwrap_or_else(|| {
+                self.manifest_bindings
+                    .iter()
+                    .position(|b| Some(b.digest) != pending)
+                    .unwrap_or(0)
+            });
             return vec![(i, self.manifest_bindings.remove(i))];
         }
         Vec::new()
@@ -532,10 +548,11 @@ impl ClientState {
         }
     }
     fn prune_manifest_digests_preserving(&mut self, preserve: &[[u8; 64]]) {
+        let pending = self.pending_manifest_digest();
         while self
             .manifest_bindings
             .iter()
-            .filter(|b| !preserve.contains(&b.digest))
+            .filter(|b| !preserve.contains(&b.digest) && Some(b.digest) != pending)
             .count()
             > MAX_RECENT_MANIFEST_DIGESTS
             || self.manifest_bindings.len() > MAX_RETAINED_MANIFEST_DIGESTS
@@ -568,8 +585,11 @@ impl ClientState {
         if self.active_cert.op_pk_bytes() != self.active_op_key.public_key().as_bytes() {
             return Err(ErrorKind::MalformedState.into());
         }
+        if !self.prekeys.all_generations_belong_to(&account_id) {
+            return Err(ErrorKind::MalformedState.into());
+        }
         if let Some(p) = &self.pending_mutation {
-            p.validate(self)?;
+            p.validate_for_state(self, true)?;
         }
         if self.relay_cert_seq > MAX_SAFE_INTEGER
             || self.max_batch_id.is_some_and(|b| b > MAX_SAFE_INTEGER)

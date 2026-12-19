@@ -1818,6 +1818,7 @@ struct FaultHandshake {
     >,
 }
 
+#[cfg(feature = "prost")]
 impl FaultHandshake {
     fn new(inner: common::TestHandshake) -> Self {
         Self {
@@ -1831,6 +1832,7 @@ impl FaultHandshake {
     }
 }
 
+#[cfg(feature = "prost")]
 impl protocol::handshake_v3::LocalHandshakeV3 for FaultHandshake {
     async fn get_server_info_v3(
         &self,
@@ -1903,6 +1905,7 @@ impl protocol::handshake_v3::LocalHandshakeV3 for FaultHandshake {
     }
 }
 
+#[cfg(feature = "prost")]
 #[tokio::test]
 async fn round3b3_rotation_recovery_and_genesis_hardening() {
     use protocol::handshake_v3::{GetManifestV3Request, LocalHandshakeV3};
@@ -2144,6 +2147,7 @@ async fn round3b3_rotation_recovery_and_genesis_hardening() {
     );
 }
 
+#[cfg(feature = "prost")]
 #[tokio::test]
 async fn round3b3_post_rotation_refill_and_recovered_receipt_hardening() {
     use protocol::handshake_v3::{GetManifestV3Request, LocalHandshakeV3};
@@ -2291,6 +2295,7 @@ async fn round3b3_post_rotation_refill_and_recovered_receipt_hardening() {
     assert!(!lagged_stale.has_pending_post_rotation_refill());
 }
 
+#[cfg(feature = "prost")]
 #[tokio::test]
 async fn round3b3_receive_and_pin_hardening() {
     use protocol::handshake_v3::{
@@ -2591,4 +2596,511 @@ async fn round3b3_receive_and_pin_hardening() {
     assert_eq!(batch_ok.replayed_ids.len(), 1);
     assert_eq!(batch_ok.ack_ids.len(), 2);
     assert!(batch_ok.transient_errors.is_empty());
+}
+
+#[cfg(feature = "prost")]
+#[tokio::test]
+async fn round7c2_transport_errors_push_v3_resume_mailbox_pagination_and_zero_copy_cert() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering as AtomicOrd},
+    };
+
+    use bytes::Bytes;
+    use prost::Message as _;
+    use protocol::{
+        connect::{ConnectClient, LocalPost, ObservedHeader, PostResponse},
+        mailbox_v3::{
+            AckMessagesV3Request, AckMessagesV3Response, EnvelopeV3, FetchSignedV3Request,
+            FetchSignedV3Response, LocalMailboxV3, PushV3Request, PushV3Response,
+            RegisterWriteTokenV3Request, RegisterWriteTokenV3Response, RevokeWriteTokenV3Request,
+            RevokeWriteTokenV3Response, WRITE_TOKEN_HASH_LENGTH,
+        },
+    };
+    use zeroize::Zeroizing;
+
+    // -----------------------------------------------------------------------------------------
+    // 1. P1-1: Bare HTTP 401 and bare HTTP 404 on BOTH initial and follow-up `GetManifestV3`
+    //    lookups are classified as transient and EXCLUDED from `ack_ids`, whereas a structured
+    //    Connect JSON `not_found` is permanently rejected and included in `ack_ids`.
+    #[derive(Clone)]
+    struct ScriptedPost {
+        responses: Arc<Mutex<std::collections::VecDeque<PostResponse>>>,
+    }
+    impl LocalPost for ScriptedPost {
+        async fn post(&self, _path: &str, _body: Vec<u8>) -> protocol::Result<(u16, Vec<u8>)> {
+            let resp = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted HTTP response");
+            Ok((resp.status, resp.body))
+        }
+        async fn post_with_meta(
+            &self,
+            _path: &str,
+            _body: Vec<u8>,
+        ) -> protocol::Result<PostResponse> {
+            Ok(self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted HTTP response"))
+        }
+    }
+
+    let env1 = TestEnv::new();
+    let mut alice1 = env1.published_client(alice_root(), 4).await;
+    let mut bob1 = env1.published_client(bob_root(), 4).await;
+
+    // First establish one session so Bob caches Alice's cert_seq=1 in `peer_pins`.
+    let (_a1_s1, _b1_s1, _) = env1
+        .establish_session(&mut alice1, &mut bob1, b"warm-cache")
+        .await;
+    let cached_before = bob1
+        .peer_pin(&alice1.account_id())
+        .unwrap()
+        .cached_cert
+        .as_ref()
+        .unwrap();
+    let cached_sig_ptr = cached_before.signature().as_bytes().as_ptr();
+    let cached_op_ptr = cached_before.op_pk_bytes().as_ptr();
+
+    // P3-2: A second cached-cert initial (`cert_skipped_from_cache == true`) MUST reuse the exact
+    // same backing signature and operational public key heap allocations on `PeerCertPin`.
+    alice1
+        .initiate_v3(
+            AUDIENCE,
+            &bob1.root_pk(),
+            b"second-cached",
+            env1.mailbox.clone(),
+        )
+        .await
+        .unwrap();
+    let listed_cached = bob1.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+    assert_eq!(listed_cached.messages.len(), 1);
+    let batch_cached = bob1
+        .accept_listed_v3(AUDIENCE, &listed_cached, env1.mailbox.clone())
+        .await;
+    assert_eq!(batch_cached.accepted.len(), 1);
+    assert!(batch_cached.accepted[0].cert_skipped_from_cache);
+    let cached_after = bob1
+        .peer_pin(&alice1.account_id())
+        .unwrap()
+        .cached_cert
+        .as_ref()
+        .unwrap();
+    assert!(core::ptr::eq(
+        cached_sig_ptr,
+        cached_after.signature().as_bytes().as_ptr(),
+    ));
+    assert!(core::ptr::eq(
+        cached_op_ptr,
+        cached_after.op_pk_bytes().as_ptr(),
+    ));
+    bob1.ack_initial_messages_v3(AUDIENCE, batch_cached.ack_ids)
+        .await
+        .unwrap();
+
+    // Now Alice sends an initial under cert_seq=1, then gracefully rotates to cert_seq=2 so
+    // Bob (who has cert_seq=1 cached!) triggers the follow-up `GetManifestV3` lookup path.
+    alice1
+        .initiate_v3(
+            AUDIENCE,
+            &bob1.root_pk(),
+            b"in-flight-p1",
+            env1.mailbox.clone(),
+        )
+        .await
+        .unwrap();
+    let listed_p1 = bob1.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+    assert_eq!(listed_p1.messages.len(), 1);
+
+    // P3-1: Blocked inbox page preserves `required_bytes` on `ListedInitialPage` (source-compatible
+    // with `ListedInitialMessages`) so caller can retry without advancing cursor.
+    let blocked_page = bob1
+        .list_initial_messages_page_v3(AUDIENCE, 0, 32)
+        .await
+        .unwrap();
+    assert!(blocked_page.listed.messages.is_empty());
+    assert!(blocked_page.listed.malformed_ids.is_empty());
+    assert!(blocked_page.listed.next_after_id.is_none());
+    assert!(blocked_page.listed.has_more);
+    let required = blocked_page.required_budget().expect("blocked page budget");
+    assert!(required > 32);
+    let recovered_page = bob1
+        .list_initial_messages_page_v3(AUDIENCE, 0, required)
+        .await
+        .unwrap();
+    assert_eq!(recovered_page.listed.messages.len(), 1);
+    assert_eq!(
+        recovered_page.listed.messages[0].id,
+        listed_p1.messages[0].id
+    );
+    assert_eq!(recovered_page.required_bytes, 0);
+    assert!(recovered_page.required_budget().is_none());
+
+    // Rotate Alice to cert_seq=2 and capture the real first `GetManifestV3Response` (which reports
+    // `cert_seq = 2` while Bob cached `cert_seq = 1` and asked `requested_cert_seq = 0`).
+    env1.clock.advance(5 * MINUTE_MS);
+    alice1
+        .rotate_cert_with_root(AUDIENCE, alice_root(), false)
+        .await
+        .unwrap();
+    let first_manifest_resp = env1
+        .handshake
+        .get_manifest_v3(GetManifestV3Request {
+            account_id: Bytes::copy_from_slice(alice1.account_id().as_bytes()),
+            known_cert_seq: 1,
+            requested_cert_seq: 0,
+        })
+        .await
+        .unwrap();
+    assert_eq!(first_manifest_resp.cert_seq, 2);
+
+    let bare_http = |status: u16| PostResponse {
+        status,
+        body: b"<html>gateway error</html>".to_vec(),
+        content_type: ObservedHeader::Observed(Some("text/html".into())),
+        retry_after_ms: None,
+        transport_tag: 0,
+    };
+    let proto_ok = |bytes: Vec<u8>| PostResponse {
+        status: 200,
+        body: bytes,
+        content_type: ObservedHeader::Observed(Some("application/proto".into())),
+        retry_after_ms: None,
+        transport_tag: 0,
+    };
+    let connect_not_found = PostResponse {
+        status: 404,
+        body: br#"{"code":"not_found","message":"unknown account"}"#.to_vec(),
+        content_type: ObservedHeader::Observed(Some("application/json".into())),
+        retry_after_ms: None,
+        transport_tag: 0,
+    };
+
+    let mut malformed_cert_resp = first_manifest_resp.clone();
+    malformed_cert_resp.cert.as_mut().unwrap().op_pk = Bytes::from_static(&[0x11; 7]);
+    let mut malformed_followup_resp = first_manifest_resp.clone();
+    malformed_followup_resp.requested_cert = Some(protocol::handshake_v3::RequestedCertV3 {
+        cert: Some(protocol::handshake_v3::DelegationCert {
+            version: 3,
+            cert_seq: 1,
+            op_pk: Bytes::from_static(&[0x22; 5]),
+            ..Default::default()
+        }),
+        superseded_at: 1_700_000_000_000,
+    });
+
+    // Exercise bare HTTP 401 & 404 and malformed HTTP 200 certs on BOTH initial and follow-up
+    // lookups, plus genuine Connect `not_found`.
+    for (label, queue, expect_transient) in [
+        ("initial-401", vec![bare_http(401)], true),
+        ("initial-404", vec![bare_http(404)], true),
+        (
+            "initial-malformed-cert-200",
+            vec![proto_ok(malformed_cert_resp.encode_to_vec())],
+            true,
+        ),
+        (
+            "followup-401",
+            vec![
+                proto_ok(first_manifest_resp.encode_to_vec()),
+                bare_http(401),
+            ],
+            true,
+        ),
+        (
+            "followup-404",
+            vec![
+                proto_ok(first_manifest_resp.encode_to_vec()),
+                bare_http(404),
+            ],
+            true,
+        ),
+        (
+            "followup-malformed-cert-200",
+            vec![
+                proto_ok(first_manifest_resp.encode_to_vec()),
+                proto_ok(malformed_followup_resp.encode_to_vec()),
+            ],
+            true,
+        ),
+        ("connect-not-found", vec![connect_not_found], false),
+    ] {
+        let post = ScriptedPost {
+            responses: Arc::new(Mutex::new(queue.into())),
+        };
+        let connect_hs = ConnectClient::new(post);
+        let cloned_state =
+            session::ClientState::try_from(&session::proto::ClientState::from(bob1.state()))
+                .unwrap();
+        let mut bob_conn =
+            Client::restore(connect_hs, cloned_state).with_clock(env1.clock.server_clock());
+        let res = bob_conn
+            .accept_listed_v3(AUDIENCE, &listed_p1, env1.mailbox.clone())
+            .await;
+        if expect_transient {
+            assert!(res.ack_ids.is_empty(), "{label} must NOT ack inbox item");
+            assert!(
+                res.rejected.is_empty(),
+                "{label} must NOT permanently reject"
+            );
+            assert_eq!(res.transient_errors.len(), 1, "{label} must be transient");
+        } else {
+            assert_eq!(
+                res.ack_ids,
+                vec![listed_p1.messages[0].id],
+                "{label} must ack"
+            );
+            assert_eq!(res.rejected.len(), 1, "{label} must permanently reject");
+            assert!(
+                res.transient_errors.is_empty(),
+                "{label} must not be transient"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 2. P2-2: `Session::push_v3` fails with `MalformedState` on undecodable carried initial
+    //    WITHOUT invoking `LocalMailboxV3::push_v3`.
+    #[derive(Clone)]
+    struct CountingMailbox {
+        push_calls: Arc<AtomicUsize>,
+        next_fetch: Arc<Mutex<Option<FetchSignedV3Response>>>,
+    }
+    impl LocalMailboxV3 for CountingMailbox {
+        async fn push_v3(&self, _request: PushV3Request) -> protocol::Result<PushV3Response> {
+            self.push_calls.fetch_add(1, AtomicOrd::SeqCst);
+            Ok(PushV3Response { sequence: 1 })
+        }
+        async fn fetch_signed_v3(
+            &self,
+            _request: FetchSignedV3Request,
+        ) -> protocol::Result<FetchSignedV3Response> {
+            Ok(self.next_fetch.lock().unwrap().take().unwrap_or_default())
+        }
+        async fn ack_messages_v3(
+            &self,
+            _request: AckMessagesV3Request,
+        ) -> protocol::Result<AckMessagesV3Response> {
+            Ok(AckMessagesV3Response { deleted: 0 })
+        }
+        async fn register_write_token_v3(
+            &self,
+            _request: RegisterWriteTokenV3Request,
+        ) -> protocol::Result<RegisterWriteTokenV3Response> {
+            Ok(RegisterWriteTokenV3Response {})
+        }
+        async fn revoke_write_token_v3(
+            &self,
+            _request: RevokeWriteTokenV3Request,
+        ) -> protocol::Result<RevokeWriteTokenV3Response> {
+            Ok(RevokeWriteTokenV3Response { revoked: 0 })
+        }
+    }
+
+    let counting_mb = CountingMailbox {
+        push_calls: Arc::new(AtomicUsize::new(0)),
+        next_fetch: Arc::new(Mutex::new(None)),
+    };
+    let alice_state =
+        session::SessionState::try_from(&session::proto::SessionState::from(_a1_s1.state()))
+            .unwrap();
+    let alice_counting = session::Session::restore(counting_mb.clone(), alice_state);
+    let malformed_sealed = session::Sealed {
+        message: party::EncryptedMessage {
+            header: Bytes::from_static(b"hdr"),
+            content: Bytes::from_static(b"ct"),
+        },
+        write_token: Zeroizing::new([0x55; 32]),
+        initial_message: Some(Bytes::from_static(b"\xff\xff\xff\xff")),
+    };
+    assert_eq!(
+        alice_counting
+            .push_v3(&malformed_sealed)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::MalformedState
+    );
+    assert_eq!(counting_mb.push_calls.load(AtomicOrd::SeqCst), 0);
+
+    // -----------------------------------------------------------------------------------------
+    // 3. P2-4: `Client::fetch_mailbox_v3` enforces `max_bytes == 0` (1 MiB ceiling), exact
+    //    budget, oversized header/inline/carried-initial, malformed carried initial, and
+    //    piggybacked `ack_up_to_sequence` sequence floor even over raw `LocalMailboxV3`.
+    let make_env = |seq: u64| EnvelopeV3 {
+        sequence: seq,
+        enqueued_at: 1_700_000_000_000,
+        token_hash: Bytes::from_static(&[0xAA; WRITE_TOKEN_HASH_LENGTH]),
+        message: Some(party::EncryptedMessage {
+            header: Bytes::from_static(b"h"),
+            content: Bytes::from_static(b"c"),
+        }),
+        initial_message: None,
+    };
+    let exact_page = FetchSignedV3Response {
+        messages: vec![make_env(1)],
+        has_more: false,
+    };
+    let exact_len = exact_page.encoded_len() as u32;
+
+    *counting_mb.next_fetch.lock().unwrap() = Some(exact_page.clone());
+    assert!(
+        bob1.fetch_mailbox_v3(&counting_mb, AUDIENCE, 10, exact_len)
+            .await
+            .is_ok()
+    );
+    *counting_mb.next_fetch.lock().unwrap() = Some(exact_page);
+    assert_eq!(
+        bob1.fetch_mailbox_v3(&counting_mb, AUDIENCE, 10, exact_len - 1)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidResponse
+    );
+    let mut over_mib_msgs = Vec::new();
+    for seq in 1..=20u64 {
+        let mut e = make_env(seq);
+        e.message.as_mut().unwrap().content =
+            Bytes::from(vec![0x44; protocol::limits::MAX_INLINE_MESSAGE_SIZE - 1]);
+        over_mib_msgs.push(e);
+    }
+    *counting_mb.next_fetch.lock().unwrap() = Some(FetchSignedV3Response {
+        messages: over_mib_msgs,
+        has_more: false,
+    });
+    assert_eq!(
+        bob1.fetch_mailbox_v3(&counting_mb, AUDIENCE, 100, 0)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidResponse
+    );
+    let mut bad_initial_env = make_env(1);
+    bad_initial_env.initial_message = Some(protocol::handshake_v3::InitialBodyV3::default());
+    *counting_mb.next_fetch.lock().unwrap() = Some(FetchSignedV3Response {
+        messages: vec![bad_initial_env],
+        has_more: false,
+    });
+    assert_eq!(
+        bob1.fetch_mailbox_v3(&counting_mb, AUDIENCE, 10, 0)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidResponse
+    );
+    // Piggybacked ack watermark raises sequence lower bound above `mailbox_cursor`.
+    assert_eq!(
+        bob1.validate_mailbox_page_with_budget(
+            10,
+            0,
+            5,
+            FetchSignedV3Response {
+                messages: vec![make_env(5)],
+                has_more: false,
+            },
+        )
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidResponse
+    );
+
+    // -----------------------------------------------------------------------------------------
+    // 4. P2-3: `resume_mutation` validates receipt `operation_id` BEFORE `reconcile_canonical_cert`
+    //    and returns `InvalidResponse` on mismatch while retaining the pending mutation.
+    #[derive(Clone)]
+    struct WrongOpIdHandshake {
+        inner: common::TestHandshake,
+        manifest_calls: Arc<AtomicUsize>,
+    }
+    impl LocalHandshakeV3 for WrongOpIdHandshake {
+        async fn get_server_info_v3(
+            &self,
+            request: GetServerInfoV3Request,
+        ) -> protocol::Result<GetServerInfoV3Response> {
+            self.inner.get_server_info_v3(request).await
+        }
+        async fn publish_v3(
+            &self,
+            request: PublishV3Request,
+        ) -> protocol::Result<PublishV3Response> {
+            let mut resp = self.inner.publish_v3(request).await?;
+            resp.operation_id = Bytes::from_static(&[0xEE; 16]);
+            Ok(resp)
+        }
+        async fn refill_prekeys_v3(
+            &self,
+            request: RefillPrekeysV3Request,
+        ) -> protocol::Result<RefillPrekeysV3Response> {
+            let mut resp = self.inner.refill_prekeys_v3(request).await?;
+            resp.operation_id = Bytes::from_static(&[0xEE; 16]);
+            Ok(resp)
+        }
+        async fn claim_bundle_v3(
+            &self,
+            request: ClaimBundleV3Request,
+        ) -> protocol::Result<ClaimBundleV3Response> {
+            self.inner.claim_bundle_v3(request).await
+        }
+        async fn get_own_state_v3(
+            &self,
+            request: protocol::handshake_v3::GetOwnStateV3Request,
+        ) -> protocol::Result<protocol::handshake_v3::OwnerSnapshot> {
+            self.inner.get_own_state_v3(request).await
+        }
+        async fn get_manifest_v3(
+            &self,
+            request: GetManifestV3Request,
+        ) -> protocol::Result<GetManifestV3Response> {
+            self.manifest_calls.fetch_add(1, AtomicOrd::SeqCst);
+            self.inner.get_manifest_v3(request).await
+        }
+        async fn send_initial_v3(
+            &self,
+            request: SendInitialV3Request,
+        ) -> protocol::Result<SendInitialV3Response> {
+            self.inner.send_initial_v3(request).await
+        }
+        async fn list_initial_messages_v3(
+            &self,
+            request: ListInitialMessagesV3Request,
+        ) -> protocol::Result<ListInitialMessagesV3Response> {
+            self.inner.list_initial_messages_v3(request).await
+        }
+        async fn ack_initial_messages_v3(
+            &self,
+            request: AckInitialMessagesV3Request,
+        ) -> protocol::Result<AckInitialMessagesV3Response> {
+            self.inner.ack_initial_messages_v3(request).await
+        }
+    }
+
+    let env4 = TestEnv::new();
+    let wrong_hs = WrongOpIdHandshake {
+        inner: env4.handshake.clone(),
+        manifest_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let carol_base = env4.client_from_root(carol_root());
+    let mut carol = Client::restore(
+        wrong_hs.clone(),
+        session::ClientState::try_from(&session::proto::ClientState::from(carol_base.state()))
+            .unwrap(),
+    )
+    .with_clock(env4.clock.server_clock());
+    let _staged = carol.prepare_publish_v3(AUDIENCE, 2).unwrap();
+    let original_op_id = carol.pending_mutation().unwrap().operation_id;
+    assert_eq!(
+        carol.resume_mutation().await.unwrap_err().kind(),
+        ErrorKind::InvalidResponse
+    );
+    assert_eq!(wrong_hs.manifest_calls.load(AtomicOrd::SeqCst), 0);
+    assert_eq!(
+        carol.pending_mutation().unwrap().operation_id,
+        original_op_id
+    );
 }

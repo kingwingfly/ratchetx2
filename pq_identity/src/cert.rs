@@ -2,6 +2,7 @@
 //! freshness checks, and full-field anti-rollback / anti-equivocation pinning ([`CertPin`]).
 
 use core::fmt;
+use std::sync::Arc;
 
 use sha2::{Digest, Sha512};
 use subtle::ConstantTimeEq;
@@ -338,7 +339,7 @@ fn compute_body_digest(
 pub struct DelegationCert {
     version: u32,
     root_pk: RootPublicKey,
-    op_pk_bytes: Box<[u8; OP_PUBLIC_KEY_LENGTH]>,
+    op_pk_bytes: Arc<[u8; OP_PUBLIC_KEY_LENGTH]>,
     cert_seq: u64,
     issued_at: u64,
     expires_at: u64,
@@ -364,7 +365,7 @@ impl DelegationCert {
         Ok(Self {
             version: body.version,
             root_pk: body.root_pk,
-            op_pk_bytes: body.op_pk_bytes,
+            op_pk_bytes: Arc::from(body.op_pk_bytes),
             cert_seq: body.cert_seq,
             issued_at: body.issued_at,
             expires_at: body.expires_at,
@@ -407,7 +408,7 @@ impl DelegationCert {
         Ok(Self {
             version: body.version,
             root_pk: body.root_pk,
-            op_pk_bytes: body.op_pk_bytes,
+            op_pk_bytes: Arc::from(body.op_pk_bytes),
             cert_seq: body.cert_seq,
             issued_at: body.issued_at,
             expires_at: body.expires_at,
@@ -424,7 +425,7 @@ impl DelegationCert {
         Self {
             version: body.version,
             root_pk: body.root_pk,
-            op_pk_bytes: body.op_pk_bytes,
+            op_pk_bytes: Arc::from(body.op_pk_bytes),
             cert_seq: body.cert_seq,
             issued_at: body.issued_at,
             expires_at: body.expires_at,
@@ -447,7 +448,7 @@ impl DelegationCert {
         Self {
             version,
             root_pk,
-            op_pk_bytes,
+            op_pk_bytes: Arc::from(op_pk_bytes),
             cert_seq,
             issued_at,
             expires_at,
@@ -482,7 +483,7 @@ impl DelegationCert {
         Ok(Self {
             version,
             root_pk,
-            op_pk_bytes,
+            op_pk_bytes: Arc::from(op_pk_bytes),
             cert_seq,
             issued_at,
             expires_at,
@@ -936,4 +937,35 @@ pub enum CertPinOutcome {
     /// Verified pre-`superseded_at` in-flight initial using an older, non-revoked `cert_seq`;
     /// keep the existing pin unchanged (never downgrade `highest_cert_seq`).
     SupersededAccepted,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{OpSecretKey, RootSecretKey};
+
+    #[test]
+    fn delegation_cert_clone_shares_backing_signature_and_op_pk_buffers() {
+        let root_sk = RootSecretKey::from_seeds(&[0x11; 32], &[0x22; 32], &[0x33; 32]);
+        let op_sk = OpSecretKey::from_seed(&[0x44; 32]);
+        let cert = DelegationCert::sign_with_default_ttl(
+            &root_sk,
+            &op_sk.public_key(),
+            1,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let cloned = cert.clone();
+        assert_eq!(cert, cloned);
+        assert!(core::ptr::eq(
+            cert.signature().as_bytes().as_ptr(),
+            cloned.signature().as_bytes().as_ptr(),
+        ));
+        assert!(core::ptr::eq(
+            cert.op_pk_bytes().as_ptr(),
+            cloned.op_pk_bytes().as_ptr(),
+        ));
+        let boxed = cloned.signature().clone().into_boxed_bytes();
+        assert_eq!(boxed.as_slice(), cert.signature().as_slice());
+    }
 }

@@ -204,13 +204,22 @@ impl<H: LocalHandshakeV3> Client<H> {
         let Some(request) = self.pending_request()? else {
             return Ok(None);
         };
+        let expected_op_id = self
+            .pending_mutation()
+            .ok_or(ErrorKind::MalformedState)?
+            .operation_id;
         let (audience, receipt) = match request {
             OwnerRequest::Publish(r) => (r.audience.clone(), self.transmit_publish_v3(&r).await?),
             OwnerRequest::Refill(r) => (r.audience.clone(), self.transmit_refill_v3(&r).await?),
         };
+        if receipt.operation_id.as_ref() != expected_op_id {
+            return Err(ErrorKind::InvalidResponse.into());
+        }
         self.reconcile_canonical_cert(&audience, receipt.cert_seq, &receipt.cert_digest)
             .await?;
-        self.apply_mutation_receipt(&receipt)?;
+        if !self.apply_mutation_receipt(&receipt)? {
+            return Err(ErrorKind::InvalidResponse.into());
+        }
         Ok(Some(receipt))
     }
 

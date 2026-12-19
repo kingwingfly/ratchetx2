@@ -36,10 +36,13 @@ use crate::{
 pub struct Session<M> {
     pub(crate) mailbox: M,
     pub(crate) state: SessionState,
-    /// Tracks the `handshake_id` of an accepted responder session whose own initial `Hello` has
-    /// already been validated once via [`Session::check_peer_hello`], without mutating
-    /// `active.peer_session_seq` needed by [`Session::accept_replacement`].
-    checked_initial_hello_id: Option<[u8; HANDSHAKE_ID_LENGTH]>,
+    /// One-time authorization granting [`Session::check_peer_hello`] permission to accept the
+    /// equal `session_seq` carried by the initial `Hello` on a freshly established responder
+    /// session without mutating `active.peer_session_seq` needed by [`Session::accept_replacement`].
+    ///
+    /// Always `None` on [`Session::restore`] so restarting a responder session never re-opens the
+    /// equal-sequence exception.
+    allow_initial_hello_id: Option<[u8; HANDSHAKE_ID_LENGTH]>,
 }
 
 /// Persisted state of a Pure-PQC v3 [`Session`] with one peer.
@@ -305,7 +308,9 @@ impl SessionState {
                 return Err(ErrorKind::MalformedState.into());
             }
             if active.role == Role::Responder
-                && (!active.known_by_peer || !active.initial_message.is_empty())
+                && (!active.known_by_peer
+                    || !active.initial_message.is_empty()
+                    || active.peer_session_seq > self.peer_session_seq)
             {
                 return Err(ErrorKind::MalformedState.into());
             }
@@ -626,7 +631,9 @@ impl<M> Session<M> {
         } else {
             LastAction::None
         };
-        Self::restore(
+        let allow_initial_hello_id =
+            (active.role == Role::Responder && active.peer_session_seq > 0).then_some(active.id);
+        let mut session = Self::restore(
             mailbox,
             SessionState {
                 active: Some(active),
@@ -639,7 +646,9 @@ impl<M> Session<M> {
                 peer_session_seq: 0,
                 pending_register_grants: Vec::new(),
             },
-        )
+        );
+        session.allow_initial_hello_id = allow_initial_hello_id;
+        session
     }
 
     /// Restore a [`Session`] over `mailbox` from a saved [`SessionState`].
@@ -647,7 +656,7 @@ impl<M> Session<M> {
         Self {
             mailbox,
             state,
-            checked_initial_hello_id: None,
+            allow_initial_hello_id: None,
         }
     }
 
@@ -923,7 +932,7 @@ impl<M> Session<M> {
                 let ratchet = active.party.ratchet();
                 let is_fresh_responder = active.role == Role::Responder
                     && active.peer_session_seq == hello.session_seq
-                    && self.checked_initial_hello_id != Some(active.id)
+                    && self.allow_initial_hello_id == Some(active.id)
                     && ratchet.sending_message_number().is_none_or(|n| n == 0)
                     && ratchet.receiving_message_number() == Some(1)
                     && ratchet.previous_chain_length() == 0;
@@ -943,8 +952,8 @@ impl<M> Session<M> {
                 return false;
             }
         }
-        if let Some(id) = own_initial_id {
-            self.checked_initial_hello_id = Some(id);
+        if own_initial_id.is_some() || hello.session_seq > self.state.peer_session_seq {
+            self.allow_initial_hello_id = None;
         }
         if hello.session_seq > self.state.peer_session_seq {
             self.state.peer_session_seq = hello.session_seq;
@@ -956,7 +965,7 @@ impl<M> Session<M> {
     /// any pending write-token grants from `pin_active`.
     pub fn retire(&mut self) {
         self.state.retire_active();
-        self.checked_initial_hello_id = None;
+        self.allow_initial_hello_id = None;
     }
 
     /// Discard the active session without archiving it and drop any pending write-token grants
@@ -966,7 +975,7 @@ impl<M> Session<M> {
         self.state.last = LastAction::None;
         self.state.direction_changes = 0;
         self.state.reconcile_pending_grants();
-        self.checked_initial_hello_id = None;
+        self.allow_initial_hello_id = None;
     }
 
     /// Keep `older`, the chat with the same peer so far, with this newly started/accepted session.
@@ -988,10 +997,10 @@ impl<M> Session<M> {
         if same_as_active {
             return Err(ErrorKind::StaleSession.into());
         }
-        let incoming_checked = self.checked_initial_hello_id;
+        let incoming_allow = self.allow_initial_hello_id;
         let new = mem::replace(&mut self.state, older.state);
-        self.checked_initial_hello_id = older.checked_initial_hello_id;
-        self.apply_validated_merge(new, false, incoming_checked);
+        self.allow_initial_hello_id = older.allow_initial_hello_id;
+        self.apply_validated_merge(new, false, incoming_allow);
         Ok(())
     }
 
@@ -1012,7 +1021,7 @@ impl<M> Session<M> {
         Ok(self.apply_validated_merge(
             incoming.state,
             same_as_active,
-            incoming.checked_initial_hello_id,
+            incoming.allow_initial_hello_id,
         ))
     }
 
@@ -1058,7 +1067,7 @@ impl<M> Session<M> {
         &mut self,
         mut new: SessionState,
         same_as_active: bool,
-        incoming_checked_hello_id: Option<[u8; HANDSHAKE_ID_LENGTH]>,
+        incoming_allow_hello_id: Option<[u8; HANDSHAKE_ID_LENGTH]>,
     ) -> bool {
         let state = &mut self.state;
         state.next_session_seq = state.next_session_seq.max(new.next_session_seq);
@@ -1097,8 +1106,8 @@ impl<M> Session<M> {
                     LastAction::ReceivedActive
                 };
                 state.direction_changes = 0;
-                self.checked_initial_hello_id =
-                    incoming_checked_hello_id.filter(|&id| id == new_active_id);
+                self.allow_initial_hello_id =
+                    incoming_allow_hello_id.filter(|&id| id == new_active_id);
                 true
             } else {
                 state.archive(active.into());
@@ -1141,6 +1150,7 @@ impl<M> Session<M> {
                     active.initial_message = Bytes::new();
                     state.last = LastAction::ReceivedActive;
                     state.direction_changes = 0;
+                    self.allow_initial_hello_id = None;
                     return Ok(DecryptedMessage {
                         content,
                         earlier: false,
@@ -1222,6 +1232,7 @@ impl<M> Session<M> {
             state.direction_changes = state.direction_changes.saturating_add(1);
         }
         state.last = LastAction::Sent;
+        self.allow_initial_hello_id = None;
         Ok(Sealed {
             message,
             write_token,

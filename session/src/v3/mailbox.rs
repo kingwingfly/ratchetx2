@@ -79,33 +79,40 @@ impl<H> Client<H> {
         )?)
     }
 
-    /// Validate a [`FetchSignedV3Response`] against `req_limit`, `self.mailbox_cursor()`, and
-    /// `piggybacked_ack`.
+    /// Validate a [`FetchSignedV3Response`] against `req_limit`, the default 1 MiB
+    /// `MAX_FETCH_BYTES` ceiling, `self.mailbox_cursor()`, `piggybacked_ack`, and per-envelope
+    /// wire limits.
     pub fn validate_mailbox_page(
         &self,
         req_limit: u32,
         piggybacked_ack: u64,
         response: FetchSignedV3Response,
     ) -> Result<MailboxPage> {
-        let max_items = if req_limit == 0 {
-            MAX_RECEIVE_PAGE as usize
+        self.validate_mailbox_page_with_budget(req_limit, 0, piggybacked_ack, response)
+    }
+
+    /// Validate a [`FetchSignedV3Response`] against `req_limit`, `req_max_bytes` (`0` enforces the
+    /// default 1 MiB `MAX_FETCH_BYTES` ceiling), `self.mailbox_cursor()`, `piggybacked_ack`, and
+    /// per-envelope header/inline/carried-initial limits.
+    pub fn validate_mailbox_page_with_budget(
+        &self,
+        req_limit: u32,
+        req_max_bytes: u32,
+        piggybacked_ack: u64,
+        response: FetchSignedV3Response,
+    ) -> Result<MailboxPage> {
+        let effective_limit = if req_limit == 0 {
+            MAX_RECEIVE_PAGE
         } else {
-            req_limit as usize
+            req_limit
         };
-        if response.messages.len() > max_items {
-            return Err(ErrorKind::Protocol.into());
-        }
-        let mut prev = self.state.mailbox_cursor;
-        for env in &response.messages {
-            if env.sequence <= prev
-                || env.sequence > MAX_SAFE_INTEGER
-                || env.token_hash.len() != WRITE_TOKEN_HASH_LENGTH
-                || env.message.is_none()
-            {
-                return Err(ErrorKind::Protocol.into());
-            }
-            prev = env.sequence;
-        }
+        protocol::mailbox_v3::validate_fetch_signed_v3_response(
+            self.state.mailbox_cursor,
+            piggybacked_ack,
+            effective_limit,
+            req_max_bytes,
+            &response,
+        )?;
         Ok(MailboxPage {
             messages: response.messages,
             has_more: response.has_more,
@@ -254,12 +261,13 @@ impl<H: LocalHandshakeV3> Client<H> {
     ) -> Result<MailboxPage> {
         let request = self.sign_fetch_mailbox_v3(audience, limit, max_bytes)?;
         let req_limit = request.limit;
+        let req_max_bytes = request.max_bytes;
         let piggybacked_ack = request.ack_up_to_sequence;
         let response =
             retry_once_on_stale_cert!(self, audience, request, resign_fetch_mailbox_v3, |req| {
                 mailbox.fetch_signed_v3(req)
             })?;
-        self.validate_mailbox_page(req_limit, piggybacked_ack, response)
+        self.validate_mailbox_page_with_budget(req_limit, req_max_bytes, piggybacked_ack, response)
     }
 
     /// Explicitly acknowledge and delete unified mailbox messages up to
@@ -351,15 +359,19 @@ impl<M> Session<M> {
     ) -> PushV3Request {
         sealed.push_v3_request_with_id(&self.peer_account_id(), client_message_id)
     }
+    /// Fallible counterpart to [`Self::push_v3_request`] that validates size limits and returns
+    /// [`ErrorKind::MalformedState`] if `sealed` carries an undecodable initial message.
+    pub fn try_push_v3_request(&self, sealed: &Sealed) -> Result<PushV3Request> {
+        sealed.try_push_v3_request(&self.peer_account_id())
+    }
 }
 
 impl<M: LocalMailboxV3> Session<M> {
-    /// Validate size limits (`header + content <= 64 KiB`, carried initial `<= 24 KiB`) and push
-    /// `sealed` idempotently to the peer's unified v3 mailbox, returning the relay-assigned
-    /// monotonic sequence number.
+    /// Validate size limits (`header + content <= 64 KiB`, carried initial `<= 24 KiB`) and
+    /// carried-initial integrity, then push `sealed` idempotently to the peer's unified v3
+    /// mailbox, returning the relay-assigned monotonic sequence number.
     pub async fn push_v3(&self, sealed: &Sealed) -> Result<u64> {
-        sealed.validate_push_v3_limits()?;
-        let request = self.push_v3_request(sealed);
+        let request = self.try_push_v3_request(sealed)?;
         Ok(self.mailbox.push_v3(request).await?.sequence)
     }
 }

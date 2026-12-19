@@ -443,7 +443,9 @@ pub async fn fetch_and_verify_sender_cert_v3(
 
     // Run ONLY cheap structural & pin checks on any returned `active_cert` here; defer expensive
     // `SLH-DSA-SHA2-256f` verification until AFTER `cert_a`'s cheap Checks 1, 2, 4, and 5 pass.
-    let active_cert_opt = resp.active_cert()?;
+    let active_cert_opt = resp
+        .active_cert()
+        .map_err(|e| Error::new(ErrorKind::InvalidResponse, e))?;
     if let Some(ref active_cert) = active_cert_opt {
         if active_cert.cert_seq() != resp.cert_seq {
             return Err(ErrorKind::InvalidResponse.into());
@@ -469,7 +471,10 @@ pub async fn fetch_and_verify_sender_cert_v3(
         cert_skipped_from_cache,
     ) = if resp.cert_seq == cert_seq_a {
         if let Some(active_cert) = active_cert_opt {
-            if let Some((_, Some(_))) = resp.requested()? {
+            if let Some((_, Some(_))) = resp
+                .requested()
+                .map_err(|e| Error::new(ErrorKind::InvalidResponse, e))?
+            {
                 return Err(ErrorKind::InvalidResponse.into());
             }
             (
@@ -480,7 +485,10 @@ pub async fn fetch_and_verify_sender_cert_v3(
                 false,
             )
         } else if resp.cert.is_none() && cache_matches_seq {
-            if let Some((_, Some(_))) = resp.requested()? {
+            if let Some((_, Some(_))) = resp
+                .requested()
+                .map_err(|e| Error::new(ErrorKind::InvalidResponse, e))?
+            {
                 return Err(ErrorKind::InvalidResponse.into());
             }
             let cached = existing_pin
@@ -494,7 +502,10 @@ pub async fn fetch_and_verify_sender_cert_v3(
                 None,
                 true,
             )
-        } else if let Some((req_cert, sup_at)) = resp.requested()? {
+        } else if let Some((req_cert, sup_at)) = resp
+            .requested()
+            .map_err(|e| Error::new(ErrorKind::InvalidResponse, e))?
+        {
             if sup_at.is_some() {
                 return Err(ErrorKind::InvalidResponse.into());
             }
@@ -512,7 +523,10 @@ pub async fn fetch_and_verify_sender_cert_v3(
         // `cert_seq_a < resp.cert_seq`: Alice rotated since sending this initial!
         let mut effective_revoked = resp.revoked_before_seq;
         let mut latest_active_cert = active_cert_opt;
-        let requested = if let Some(found) = resp.requested()? {
+        let requested = if let Some(found) = resp
+            .requested()
+            .map_err(|e| Error::new(ErrorKind::InvalidResponse, e))?
+        {
             Some(found)
         } else if cache_matches_seq {
             // We passed `requested_cert_seq = 0` on the first call assuming no rotation;
@@ -541,7 +555,10 @@ pub async fn fetch_and_verify_sender_cert_v3(
             if cert_seq_a < effective_revoked {
                 return Err(Error::revoked_initial(effective_revoked));
             }
-            if let Some(follow_active) = follow_up.active_cert()? {
+            if let Some(follow_active) = follow_up
+                .active_cert()
+                .map_err(|e| Error::new(ErrorKind::InvalidResponse, e))?
+            {
                 if follow_active.cert_seq() != follow_up.cert_seq {
                     return Err(ErrorKind::InvalidResponse.into());
                 }
@@ -575,7 +592,9 @@ pub async fn fetch_and_verify_sender_cert_v3(
             } else if follow_up.cert_seq > resp.cert_seq {
                 return Err(ErrorKind::InvalidResponse.into());
             }
-            follow_up.requested()?
+            follow_up
+                .requested()
+                .map_err(|e| Error::new(ErrorKind::InvalidResponse, e))?
         } else {
             None
         };

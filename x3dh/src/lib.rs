@@ -339,6 +339,82 @@ impl LocalPrekeys {
         self.generations.iter().any(|g| g.generation == generation)
     }
 
+    /// Whether every retained generation belongs to `account_id` (always `true` when empty).
+    #[must_use]
+    pub fn all_generations_belong_to(&self, account_id: &AccountId) -> bool {
+        self.generations.iter().all(|g| g.account_id == *account_id)
+    }
+
+    /// Whether `self` retains a local SPK owned by `account_id` matching `(generation, spk_id,
+    /// spk_ek)`.
+    #[must_use]
+    pub fn contains_spk_record(
+        &self,
+        account_id: &AccountId,
+        generation: u64,
+        spk_id: &PrekeyId,
+        spk_ek: &[u8],
+    ) -> bool {
+        self.generations.iter().any(|g| {
+            g.account_id == *account_id
+                && g.generation == generation
+                && g.signed_prekey.id == *spk_id
+                && g.signed_prekey.ek.as_slice() == spk_ek
+        })
+    }
+
+    /// Whether `self` retains an OPK batch descriptor owned by `account_id` matching
+    /// `(generation, batch_id, leaf_count, merkle_root)`.
+    #[must_use]
+    pub fn contains_batch_descriptor(
+        &self,
+        account_id: &AccountId,
+        generation: u64,
+        batch_id: u64,
+        leaf_count: u32,
+        merkle_root: &[u8],
+    ) -> bool {
+        self.generations.iter().any(|g| {
+            g.account_id == *account_id
+                && g.generation == generation
+                && g.opk_batches.iter().any(|b| {
+                    b.descriptor.batch_id == batch_id
+                        && b.descriptor.leaf_count == leaf_count
+                        && b.descriptor.merkle_root.as_slice() == merkle_root
+                })
+        })
+    }
+
+    /// Whether `self` retains a local OPK batch owned by `account_id` matching `published`'s
+    /// descriptor AND every remaining local OPK key matches its corresponding leaf in `published`.
+    #[must_use]
+    pub fn contains_published_batch(
+        &self,
+        account_id: &AccountId,
+        published: &PublishedOpkBatch,
+    ) -> bool {
+        self.generations.iter().any(|g| {
+            g.account_id == *account_id
+                && g.generation == published.generation
+                && g.opk_batches.iter().any(|b| {
+                    b.descriptor.batch_id == published.batch_id
+                        && b.descriptor.leaf_count == published.leaf_count
+                        && b.descriptor.merkle_root == published.merkle_root
+                        && b.leaf_hashes == published.leaf_hashes
+                        && b.remaining_opks.iter().all(|(id, (leaf_index, secret))| {
+                            published
+                                .opks
+                                .get(*leaf_index as usize)
+                                .is_some_and(|leaf| {
+                                    leaf.leaf_index == *leaf_index
+                                        && leaf.opk_id == *id
+                                        && leaf.opk_ek.as_slice() == secret.ek.as_slice()
+                                })
+                        })
+                })
+        })
+    }
+
     /// Number of remaining unused OPKs in the active (latest) generation.
     #[must_use]
     pub fn current_opk_count(&self) -> usize {

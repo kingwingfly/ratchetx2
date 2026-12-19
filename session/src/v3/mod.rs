@@ -39,7 +39,10 @@ mod mailbox;
 mod peer;
 mod receive;
 
-pub use inbox::{AcceptedInboxBatch, ListedInitialMessages, parse_listed_initial_messages_v3};
+pub use inbox::{
+    AcceptedInboxBatch, ListedInitialMessages, ListedInitialPage, parse_listed_initial_messages_v3,
+    parse_listed_initial_page_v3,
+};
 pub use initiate::{
     ClaimTicket, ClaimedPeerBundle, PreparedInitiateV3, claim_peer_bundle_v3, send_initial_v3_with,
 };

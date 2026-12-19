@@ -12,6 +12,7 @@ pub struct Error {
     source: Option<Box<dyn StdError + Send + Sync>>,
     server_refusal: bool,
     connect_error: bool,
+    ambiguous_transport: bool,
     initial_revocation_floor: Option<u64>,
     retry_after_ms: Option<u64>,
 }
@@ -95,22 +96,29 @@ impl Error {
 
     /// Whether this error is a transient transport/server/clock failure during inbox processing
     /// (meaning the inbox item MUST NOT be acknowledged/deleted yet and should be retried later).
+    ///
+    /// Includes ambiguous non-Connect HTTP statuses (such as a proxy/gateway bare HTTP 401 or 404
+    /// without a decodable Connect JSON error body) and transport/response-decoding failures so
+    /// transient infrastructure errors during `GetManifestV3` never permanently discard valid
+    /// inbox items.
     pub fn is_transient_inbox_error(&self) -> bool {
-        matches!(
-            self.kind,
-            ErrorKind::Server
-                | ErrorKind::InvalidResponse
-                | ErrorKind::SignInRequired
-                | ErrorKind::ClockSkew
-                | ErrorKind::LimitExceeded
-                | ErrorKind::StaleVersion
-        )
+        self.ambiguous_transport
+            || matches!(
+                self.kind,
+                ErrorKind::Server
+                    | ErrorKind::InvalidResponse
+                    | ErrorKind::SignInRequired
+                    | ErrorKind::ClockSkew
+                    | ErrorKind::LimitExceeded
+                    | ErrorKind::StaleVersion
+            )
     }
 
     pub(crate) fn from_protocol_with_kind(kind: ErrorKind, error: protocol::Error) -> Self {
         Self {
             server_refusal: error.is_server_refusal(),
             connect_error: error.is_connect_error(),
+            ambiguous_transport: !error.is_connect_error(),
             retry_after_ms: error.retry_after_ms(),
             ..Self::new(kind, error)
         }
@@ -124,6 +132,7 @@ impl From<ErrorKind> for Error {
             source: None,
             server_refusal: false,
             connect_error: false,
+            ambiguous_transport: false,
             initial_revocation_floor: None,
             retry_after_ms: None,
         }

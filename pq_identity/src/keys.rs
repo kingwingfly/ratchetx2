@@ -3,6 +3,7 @@
 
 use core::convert::Infallible;
 use core::fmt;
+use std::sync::Arc;
 
 use getrandom::rand_core::{TryCryptoRng, TryRng};
 use hkdf::Hkdf;
@@ -275,19 +276,20 @@ impl fmt::Debug for RootPublicKey {
     }
 }
 
-/// Heap-boxed 49,856-byte FIPS 205 `SLH-DSA-SHA2-256f` signature.
+/// Heap-shared 49,856-byte FIPS 205 `SLH-DSA-SHA2-256f` signature.
 ///
-/// Storing the signature in a `Box<[u8; 49_856]>` keeps moves and [`crate::DelegationCert`] values
-/// small on the stack (critical on `wasm32-unknown-unknown`'s 1 MiB default stack) while retaining
-/// exact compile-time length guarantees.
+/// Storing the signature in an `Arc<[u8; 49_856]>` keeps moves and [`crate::DelegationCert`]
+/// values small on the stack (critical on `wasm32-unknown-unknown`'s 1 MiB default stack), makes
+/// [`Clone`] O(1) with zero 49,856-byte heap copies on certificate cache hits, and retains exact
+/// compile-time length guarantees.
 #[derive(Clone, PartialEq, Eq)]
-pub struct RootSignature(Box<[u8; ROOT_SIGNATURE_LENGTH]>);
+pub struct RootSignature(Arc<[u8; ROOT_SIGNATURE_LENGTH]>);
 
 impl RootSignature {
     /// Construct a [`RootSignature`] from an already heap-boxed 49,856-byte array.
     #[must_use]
     pub fn from_boxed(bytes: Box<[u8; ROOT_SIGNATURE_LENGTH]>) -> Self {
-        Self(bytes)
+        Self(Arc::from(bytes))
     }
 
     /// Construct a [`RootSignature`] from a byte slice without placing 49,856 bytes on the stack.
@@ -300,7 +302,7 @@ impl RootSignature {
             .into_boxed_slice()
             .try_into()
             .map_err(|_| Error::InvalidSignature)?;
-        Ok(Self(boxed))
+        Ok(Self(Arc::from(boxed)))
     }
 
     /// Construct a [`RootSignature`] from a heap `Vec<u8>`, requiring exact length
@@ -313,7 +315,7 @@ impl RootSignature {
             .into_boxed_slice()
             .try_into()
             .map_err(|_| Error::InvalidSignature)?;
-        Ok(Self(boxed))
+        Ok(Self(Arc::from(boxed)))
     }
 
     /// Borrow the raw 49,856-byte signature array.
@@ -328,10 +330,16 @@ impl RootSignature {
         self.0.as_slice()
     }
 
-    /// Consume the signature and return its heap-boxed 49,856-byte array.
+    /// Return an owned heap-boxed copy of the 49,856-byte signature array without touching the
+    /// stack.
     #[must_use]
     pub fn into_boxed_bytes(self) -> Box<[u8; ROOT_SIGNATURE_LENGTH]> {
         self.0
+            .as_slice()
+            .to_vec()
+            .into_boxed_slice()
+            .try_into()
+            .expect("RootSignature is always ROOT_SIGNATURE_LENGTH bytes")
     }
 
     /// Copy the signature bytes into a newly allocated `Vec<u8>`.

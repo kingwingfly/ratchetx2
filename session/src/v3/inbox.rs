@@ -35,6 +35,32 @@ pub struct ListedInitialMessages {
     pub has_more: bool,
 }
 
+/// Source-compatible extended inbox page returned by [`Client::list_initial_messages_page_v3`] or
+/// [`parse_listed_initial_page_v3`], preserving the server's `required_bytes` hint when the first
+/// pending entry exceeded the requested `max_bytes` budget.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ListedInitialPage {
+    /// Validated page contents and cursor metadata.
+    pub listed: ListedInitialMessages,
+    /// When `listed.messages` and `listed.malformed_ids` are empty while `listed.has_more` is
+    /// `true`, the exact wire byte budget needed to fit the next blocked entry (`0` otherwise).
+    pub required_bytes: u32,
+}
+
+impl ListedInitialPage {
+    /// Returns `Some(required_bytes)` when this page is blocked on an entry larger than the
+    /// requested `max_bytes` budget so the caller can retry without advancing `after_id`.
+    #[must_use]
+    pub fn required_budget(&self) -> Option<u32> {
+        (self.listed.messages.is_empty()
+            && self.listed.malformed_ids.is_empty()
+            && self.listed.has_more
+            && self.required_bytes > 0)
+            .then_some(self.required_bytes)
+    }
+}
+
 /// Batch result from [`Client::accept_listed_v3`].
 ///
 /// Persist [`Client::state`] and every session in `accepted` durably BEFORE acknowledging
@@ -87,6 +113,15 @@ pub fn parse_listed_initial_messages_v3(
         malformed_ids,
         next_after_id,
         has_more: response.has_more,
+    }
+}
+
+/// Decode a wire [`ListInitialMessagesV3Response`] into a [`ListedInitialPage`] retaining
+/// `required_bytes` for blocked-page recovery without breaking [`ListedInitialMessages`] layout.
+pub fn parse_listed_initial_page_v3(response: &ListInitialMessagesV3Response) -> ListedInitialPage {
+    ListedInitialPage {
+        listed: parse_listed_initial_messages_v3(response),
+        required_bytes: response.required_bytes,
     }
 }
 
@@ -180,6 +215,25 @@ impl<H: LocalHandshakeV3> Client<H> {
             |req| self.handshake.list_initial_messages_v3(req)
         )?;
         Ok(parse_listed_initial_messages_v3(&response))
+    }
+
+    /// Like [`Client::list_initial_messages_v3`], also preserving the relay's `required_bytes`
+    /// hint on [`ListedInitialPage`] when the first pending entry exceeds `max_bytes`.
+    pub async fn list_initial_messages_page_v3(
+        &mut self,
+        audience: &str,
+        after_id: u64,
+        max_bytes: u32,
+    ) -> Result<ListedInitialPage> {
+        let request = self.sign_list_initial_messages_v3(audience, after_id, max_bytes)?;
+        let response = retry_once_on_stale_cert!(
+            self,
+            audience,
+            request,
+            resign_list_initial_messages_v3,
+            |req| self.handshake.list_initial_messages_v3(req)
+        )?;
+        Ok(parse_listed_initial_page_v3(&response))
     }
 
     /// Explicitly acknowledge and delete pending inbox initial messages by their stable server

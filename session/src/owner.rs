@@ -115,17 +115,44 @@ impl PendingMutation {
             _ => None,
         }
     }
-    pub(crate) fn validate(&self, state: &ClientState) -> Result<()> {
+    pub(crate) fn validate_for_state(
+        &self,
+        state: &ClientState,
+        allow_recovery_tombstone: bool,
+    ) -> Result<()> {
         let bad = ErrorKind::MalformedState;
         let account = state.root_pk.account_id();
+        // When an expired candidate rotation transitioned into recovery mode (`relay_cert_seq != 0`
+        // and `max_batch_id == None`), its unlanded local generation and staged manifest binding
+        // may already have been popped to protect the live published generation. Keep such
+        // snapshots readable on restore (`allow_recovery_tombstone = true`) to preserve the
+        // expired candidate's `cert_seq` high-water mark and compromise-revocation policy, while
+        // still refusing retransmission (`allow_recovery_tombstone = false` in `pending_request`).
+        let is_recovery_tombstone = allow_recovery_tombstone
+            && state.relay_cert_seq != 0
+            && state.max_batch_id.is_none()
+            && matches!(self.operation, OwnerMutation::Rotate { .. });
         let (id, base, digest, owner, seq) = match &self.operation {
-            OwnerMutation::Refill(r) => (
-                r.operation_id.as_ref(),
-                r.expected_base,
-                r.effect_digest()?,
-                &r.account_id,
-                r.cert_seq,
-            ),
+            OwnerMutation::Refill(r) => {
+                let batch = r.batch.as_ref().ok_or(bad)?;
+                let published = x3dh::PublishedOpkBatch::try_from(batch).map_err(|_| bad)?;
+                published
+                    .verify(&state.active_cert.op_public_key(), &account)
+                    .map_err(|_| bad)?;
+                if batch.batch_id == 0
+                    || batch.batch_id >= state.prekeys.next_batch_id()
+                    || !state.prekeys.contains_published_batch(&account, &published)
+                {
+                    return Err(bad.into());
+                }
+                (
+                    r.operation_id.as_ref(),
+                    r.expected_base,
+                    r.effect_digest()?,
+                    &r.account_id,
+                    r.cert_seq,
+                )
+            }
             OwnerMutation::PublishSpk(r) | OwnerMutation::Rotate { update: r, .. } => {
                 let candidate = self.candidate();
                 let cert = candidate.map_or(&state.active_cert, |c| &c.cert);
@@ -150,6 +177,85 @@ impl PendingMutation {
                         )
                 {
                     return Err(bad.into());
+                }
+                let manifest = r.manifest.as_ref().ok_or(bad)?;
+                if manifest.cert_seq != r.cert_seq {
+                    return Err(bad.into());
+                }
+                let spk_id: x3dh::PrekeyId = protocol::fixed(&manifest.spk_id).map_err(|_| bad)?;
+                let manifest_digest = manifest.digest().map_err(|_| bad)?;
+                if !is_recovery_tombstone
+                    && !state
+                        .manifest_bindings
+                        .iter()
+                        .any(|b| b.digest == manifest_digest && b.spk_id == spk_id)
+                {
+                    return Err(bad.into());
+                }
+                match r.spk_update.as_ref() {
+                    Some(protocol::handshake_v3::SpkUpdate::Install(install)) => {
+                        let spk = install.spk.as_ref().ok_or(bad)?;
+                        if spk.generation != manifest.generation
+                            || spk.spk_id.as_ref() != spk_id.as_slice()
+                        {
+                            return Err(bad.into());
+                        }
+                        if !is_recovery_tombstone
+                            && !state.prekeys.contains_spk_record(
+                                &account,
+                                manifest.generation,
+                                &spk_id,
+                                &spk.spk_ek,
+                            )
+                        {
+                            return Err(bad.into());
+                        }
+                        if let Some(batch) = install.initial_opk_batch.as_ref() {
+                            let published =
+                                x3dh::PublishedOpkBatch::try_from(batch).map_err(|_| bad)?;
+                            published
+                                .verify(&cert.op_public_key(), &account)
+                                .map_err(|_| bad)?;
+                            if batch.generation != manifest.generation
+                                || batch.batch_id == 0
+                                || batch.batch_id >= state.prekeys.next_batch_id()
+                                || (!is_recovery_tombstone
+                                    && !state
+                                        .prekeys
+                                        .contains_published_batch(&account, &published))
+                            {
+                                return Err(bad.into());
+                            }
+                        }
+                    }
+                    Some(protocol::handshake_v3::SpkUpdate::Resign(resign)) => {
+                        if !is_recovery_tombstone
+                            && !state.prekeys.contains_spk_record(
+                                &account,
+                                manifest.generation,
+                                &spk_id,
+                                &resign.spk_ek,
+                            )
+                        {
+                            return Err(bad.into());
+                        }
+                        for batch in &resign.batch_resignatures {
+                            if batch.batch_id == 0
+                                || batch.batch_id >= state.prekeys.next_batch_id()
+                                || (!is_recovery_tombstone
+                                    && !state.prekeys.contains_batch_descriptor(
+                                        &account,
+                                        manifest.generation,
+                                        batch.batch_id,
+                                        batch.leaf_count,
+                                        &batch.merkle_root,
+                                    ))
+                            {
+                                return Err(bad.into());
+                            }
+                        }
+                    }
+                    None => return Err(bad.into()),
                 }
                 (
                     r.operation_id.as_ref(),
@@ -242,6 +348,7 @@ impl<H> Client<H> {
         let Some(p) = self.pending_mutation() else {
             return Ok(None);
         };
+        p.validate_for_state(&self.state, false)?;
         let timestamp = self.current_timestamp()?;
         if let Some(original) = p.publish() {
             let key = p
@@ -416,6 +523,8 @@ impl<H> Client<H> {
                 if r.cert_seq != req.cert_seq
                     || r.manifest_seq != p.base.manifest_seq
                     || r.max_batch_id != batch.batch_id
+                    || (self.state.notify_key_gen > 0
+                        && r.notify_key_gen != self.state.notify_key_gen)
                     || r.cert_digest.as_ref() != self.active_cert().cert_digest()
                     || descriptor.batch_id != batch.batch_id
                     || descriptor.generation != batch.generation
@@ -852,6 +961,8 @@ impl<H> Client<H> {
                     if error.kind() == ErrorKind::CertExpired {
                         // Restore the displaced candidate BEFORE computing `next_cert_seq_for_server`
                         // so `highest_local_cert_seq()` accounts for the expired candidate's seq.
+                        // Keep any popped unpublished generation removed so recovery installation
+                        // does not evict the last live published generation during pruning.
                         self.state.pending_mutation = displaced.take();
                         let next_cert_seq = match self.next_cert_seq_for_server(view.cert_seq) {
                             Ok(seq) => seq,
