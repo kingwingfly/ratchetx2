@@ -58,19 +58,20 @@ impl MailboxStoreV3 for MemoryStore {
         };
 
         // 2. Deduplication lookup scoped to `(recipient, token_hash, client_message_id)`.
+        //    Check for a live duplicate BEFORE mutating dedup state so a subsequent `MailboxFull`
+        //    or `LimitExceeded` leaves dedup untouched (matching SQLite transaction rollback).
         let dedup_enabled =
             self.dedup.ttl_ms > 0 && self.dedup.max_per_token > 0 && self.dedup.max_buckets > 0;
         let dedup_key = (*recipient, *token_hash);
-        if dedup_enabled {
-            inner.sweep_dedup(now_ms);
+        if dedup_enabled
+            && let Some(cid) = client_message_id
+            && let Some(bucket) = inner.mailbox_dedup.get(&dedup_key)
+            && let Some(&(seq, expires_at_ms)) = bucket.index.get(&cid)
+            && now_ms < expires_at_ms
+        {
             inner.prune_dedup(&dedup_key, now_ms);
-            if let Some(cid) = client_message_id
-                && let Some(bucket) = inner.mailbox_dedup.get(&dedup_key)
-                && let Some(&(seq, expires_at_ms)) = bucket.index.get(&cid)
-                && now_ms < expires_at_ms
-            {
-                return Ok(seq);
-            }
+            inner.sweep_dedup_for_recipient(recipient, now_ms);
+            return Ok(seq);
         }
 
         // 3. Enforce per-peer and recipient-wide quotas (both row counts and full
@@ -122,9 +123,14 @@ impl MailboxStoreV3 for MemoryStore {
             next
         };
 
-        // 4. Record expiry-ordered dedup tombstone. Because ACKs delete monotonic prefixes, the
-        //    smallest-sequence entry is always an ACKed victim whenever any entry has been ACKed,
-        //    so O(log N) smallest-sequence eviction avoids scanning the mailbox.
+        // 4. Commit dedup pruning & record expiry-ordered dedup tombstone. Because ACKs delete
+        //    monotonic prefixes, the smallest-sequence entry is always an ACKed victim whenever
+        //    any entry has been ACKed, so O(log N) smallest-sequence eviction avoids scanning the
+        //    mailbox.
+        if dedup_enabled {
+            inner.prune_dedup(&dedup_key, now_ms);
+            inner.sweep_dedup_for_recipient(recipient, now_ms);
+        }
         if dedup_enabled && let Some(cid) = client_message_id {
             if !inner.mailbox_dedup.contains_key(&dedup_key)
                 && inner.mailbox_dedup.len() >= self.dedup.max_buckets

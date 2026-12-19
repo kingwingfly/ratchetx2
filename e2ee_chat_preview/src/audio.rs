@@ -679,11 +679,51 @@ fn discover_id3v2_spans(data: &[u8]) -> Result<Vec<Id3v2Span>, ()> {
             if (chunk_id == b"ID3 " || chunk_id == b"id3 ")
                 && data.get(payload_start..payload_start.saturating_add(3)) == Some(b"ID3")
             {
-                spans.push(Id3v2Span {
-                    start: payload_start,
-                    limit: chunk_end,
-                    validated: true,
-                });
+                // Discover every consecutive chained ID3v2 tag inside the RIFF/AIFF chunk so
+                // preflight accounts for all tags that an isolated MPEG fallback could read, and
+                // each validated span bounds only its exact preflighted tag extent.
+                let mut tag_pos = payload_start;
+                while tag_pos < chunk_end {
+                    let Some(tag_hdr) = data.get(tag_pos..tag_pos.saturating_add(10)) else {
+                        break;
+                    };
+                    if tag_pos.saturating_add(10) > chunk_end || &tag_hdr[0..3] != b"ID3" {
+                        break;
+                    }
+                    if spans.len() >= MAX_CHAINED_TAGS {
+                        return Err(());
+                    }
+                    let major = tag_hdr[3];
+                    let flags = tag_hdr[5];
+                    let tag_size = unsynch_u32(&tag_hdr[6..10]) as usize;
+                    let footer = if major == 4 && (flags & 0x10) != 0 {
+                        10usize
+                    } else {
+                        0usize
+                    };
+                    let Some(raw_body_end) = tag_pos
+                        .checked_add(10)
+                        .and_then(|v| v.checked_add(tag_size))
+                    else {
+                        return Err(());
+                    };
+                    let span_limit = raw_body_end.min(chunk_end);
+                    spans.push(Id3v2Span {
+                        start: tag_pos,
+                        limit: span_limit,
+                        validated: true,
+                    });
+                    if raw_body_end >= chunk_end {
+                        break;
+                    }
+                    let Some(next_tag) = raw_body_end.checked_add(footer) else {
+                        return Err(());
+                    };
+                    if next_tag <= tag_pos || next_tag >= chunk_end {
+                        break;
+                    }
+                    tag_pos = next_tag;
+                }
             }
             let Some(padded) = chunk_size.checked_add(chunk_size & 1) else {
                 return Err(());
@@ -3654,5 +3694,22 @@ mod tests {
         let mut split = build_id3v2_3_txxx_tag(half, 0);
         split.extend_from_slice(&build_id3v2_3_txxx_tag(ID3V2_MAX_FRAMES - half + 1, half));
         assert!(preflight_id3v2(&split).unsafe_tag);
+
+        // Chained ID3v2 tags inside a RIFF `ID3 ` chunk (including oversized >8 MiB chunks) also
+        // share the cumulative frame budget so the oversized-chunk MPEG fallback cannot see an
+        // unpreflighted second tag.
+        let mut riff_payload = build_id3v2_3_txxx_tag(half, 0);
+        riff_payload.extend_from_slice(&build_id3v2_3_txxx_tag(ID3V2_MAX_FRAMES - half + 1, half));
+        let mut wav_chained = b"RIFF\x00\x00\x00\x00WAVE".to_vec();
+        wav_chained.extend_from_slice(b"ID3 ");
+        wav_chained.extend_from_slice(&(riff_payload.len() as u32).to_le_bytes());
+        wav_chained.extend_from_slice(&riff_payload);
+        if riff_payload.len() & 1 == 1 {
+            wav_chained.push(0);
+        }
+        let riff_len = (wav_chained.len() - 8) as u32;
+        wav_chained[4..8].copy_from_slice(&riff_len.to_le_bytes());
+        assert!(preflight_id3v2(&wav_chained).unsafe_tag);
+        assert_eq!(tags(&wav_chained), None);
     }
 }

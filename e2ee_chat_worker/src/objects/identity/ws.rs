@@ -63,11 +63,28 @@ extern "C" {
     #[wasm_bindgen(extends = worker::worker_sys::DurableObjectState, js_name = DurableObjectState)]
     type AutoResponseState;
 
+    #[wasm_bindgen(method, catch, js_name = setWebSocketAutoResponse)]
+    fn set_websocket_auto_response_checked(
+        this: &AutoResponseState,
+        pair: &worker::worker_sys::WebSocketRequestResponsePair,
+    ) -> std::result::Result<(), JsValue>;
+
     #[wasm_bindgen(method, catch, js_name = getWebSocketAutoResponseTimestamp)]
     fn get_websocket_auto_response_timestamp(
         this: &AutoResponseState,
         ws: &worker::web_sys::WebSocket,
     ) -> std::result::Result<Option<js_sys::Date>, JsValue>;
+}
+
+/// Fallibly configures Durable Object WebSocket auto-response (`"ping"` -> `"pong"`) without
+/// panicking if the runtime setter throws, allowing `handle_websocket_message` to act as a safe
+/// fallback (`Round 8b diff-review #7`).
+pub(super) fn try_set_websocket_auto_response(
+    state: &worker::State,
+    pair: &worker::WebSocketRequestResponsePair,
+) -> std::result::Result<(), JsValue> {
+    let raw_state: &AutoResponseState = state.as_raw().unchecked_ref();
+    raw_state.set_websocket_auto_response_checked(pair.as_ref())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -189,7 +206,13 @@ impl WsSocketOps for LiveWsSocket<'_> {
     }
 
     fn save_attachment(&self, att: &WsAttachment) -> bool {
-        self.socket.serialize_attachment(att).is_ok()
+        match self.socket.serialize_attachment(att) {
+            Ok(()) => true,
+            Err(err) => {
+                worker::console_error!("failed persisting fallback ping attachment: {err}");
+                false
+            }
+        }
     }
 
     fn has_gen_tag(&self, gen_val: u64) -> bool {
@@ -275,12 +298,16 @@ fn handle_incoming_ws_message_ops<S: WsSocketOps>(
         socket.close(WsClose::new(1008, "unexpected message"));
         return;
     }
-    if !socket.send_text(PONG) {
-        socket.close(WsClose::new(1011, "pong failed"));
+    // Persist the advanced liveness baseline BEFORE sending PONG so a serialization failure never
+    // leaves the client receiving PONGs while subsequent pruning treats the socket as stale.
+    att.record_manual_ping(now_ms as f64);
+    if !socket.save_attachment(&att) {
+        socket.close(WsClose::new(1011, "state error"));
         return;
     }
-    att.record_manual_ping(now_ms as f64);
-    let _ = socket.save_attachment(&att);
+    if !socket.send_text(PONG) {
+        socket.close(WsClose::new(1011, "pong failed"));
+    }
 }
 
 /// Delivers `encode_notification` to validated, non-stale open sockets while avoiding generation
@@ -1123,6 +1150,7 @@ mod tests {
             att: RefCell<Option<WsAttachment>>,
             matching_tag: bool,
             auto_ts: Option<f64>,
+            fail_save_attachment: Cell<bool>,
             fail_send_text: Cell<bool>,
             sent_texts: RefCell<Vec<String>>,
             sent_bytes: RefCell<Vec<Vec<u8>>>,
@@ -1140,6 +1168,7 @@ mod tests {
                     })),
                     matching_tag: true,
                     auto_ts: None,
+                    fail_save_attachment: Cell::new(false),
                     fail_send_text: Cell::new(false),
                     sent_texts: RefCell::new(Vec::new()),
                     sent_bytes: RefCell::new(Vec::new()),
@@ -1154,6 +1183,9 @@ mod tests {
             }
 
             fn save_attachment(&self, att: &WsAttachment) -> bool {
+                if self.fail_save_attachment.get() {
+                    return false;
+                }
                 *self.att.borrow_mut() = Some(att.clone());
                 true
             }
@@ -1218,6 +1250,16 @@ mod tests {
         assert_eq!(
             failing.closed.borrow().as_slice(),
             &[WsClose::new(1011, "pong failed")]
+        );
+
+        // Failed attachment persistence closes the socket with 1011 BEFORE sending PONG.
+        let save_failing = MockSocket::new(1_000.0, 2);
+        save_failing.fail_save_attachment.set(true);
+        handle_incoming_ws_message_ops(&save_failing, true, 61_000, NotifyGenState::Active(2));
+        assert!(save_failing.sent_texts.borrow().is_empty());
+        assert_eq!(
+            save_failing.closed.borrow().as_slice(),
+            &[WsClose::new(1011, "state error")]
         );
     }
 

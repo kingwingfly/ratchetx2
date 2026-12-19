@@ -574,8 +574,20 @@ impl LocalAttachmentStore for Store {
     }
 }
 
+async fn delete_confirmed_orphan<FDelete, FutDelete>(mut delete_fn: FDelete) -> Result<()>
+where
+    FDelete: FnMut() -> FutDelete,
+    FutDelete: std::future::Future<Output = Result<()>>,
+{
+    match delete_fn().await {
+        Ok(()) => Ok(()),
+        Err(_) => delete_fn().await,
+    }
+}
+
 /// Resolves the post-PUT `NoteChunk` outcome with bounded orphan cleanup:
-/// - `NotFound` / `InvalidIndex` delete the R2 object (propagating any cleanup failure).
+/// - `NotFound` / `InvalidIndex` delete the R2 object (with one bounded retry on transient R2
+///   delete failure, propagating any remaining cleanup failure).
 /// - Ambiguous `NoteChunk` errors trigger a single bounded `GetAttachment` recheck and delete the
 ///   object ONLY when definitive absence or out-of-range index is confirmed; committed or
 ///   unresolved states preserve the object.
@@ -588,20 +600,20 @@ async fn finish_put_chunk_note<FRecheck, FutRecheck, FDelete, FutDelete>(
 where
     FRecheck: FnOnce() -> FutRecheck,
     FutRecheck: std::future::Future<Output = Result<Option<StoredAttachment>>>,
-    FDelete: FnOnce() -> FutDelete,
+    FDelete: FnMut() -> FutDelete,
     FutDelete: std::future::Future<Output = Result<()>>,
 {
     match note_result {
         Ok(NoteChunkReply::Recorded) => Ok(()),
         Ok(NoteChunkReply::InvalidIndex) => {
-            delete_object().await?;
+            delete_confirmed_orphan(delete_object).await?;
             Err(Error::new(
                 ErrorKind::InvalidArgument,
                 "chunk index out of range",
             ))
         }
         Ok(NoteChunkReply::NotFound) => {
-            delete_object().await?;
+            delete_confirmed_orphan(delete_object).await?;
             Err(Error::new(
                 ErrorKind::NotFound,
                 "the attachment was deleted",
@@ -609,14 +621,14 @@ where
         }
         Err(note_err) => match recheck_meta().await {
             Ok(None) => {
-                delete_object().await?;
+                delete_confirmed_orphan(delete_object).await?;
                 Err(Error::new(
                     ErrorKind::NotFound,
                     "the attachment was deleted",
                 ))
             }
             Ok(Some(meta)) if index >= meta.chunks => {
-                delete_object().await?;
+                delete_confirmed_orphan(delete_object).await?;
                 Err(Error::new(
                     ErrorKind::InvalidArgument,
                     "chunk index out of range",
@@ -708,16 +720,45 @@ mod tests {
         assert!(deleted.get());
         assert_eq!(err.kind(), ErrorKind::NotFound);
 
-        // 2. Same definitively deleted race, but R2 cleanup fails: must report Unavailable.
+        // 2. Same definitively deleted race: first transient R2 delete failure retries once and
+        //    succeeds cleanly; persistent failure on both attempts propagates Unavailable.
+        let delete_attempts = Cell::new(0u32);
         let err = finish_put_chunk_note(
             0,
             Err(transport_err()),
             || async { Ok(None) },
-            || async { Err(Error::new(ErrorKind::Unavailable, "r2 delete failed")) },
+            || {
+                let attempt = delete_attempts.get() + 1;
+                delete_attempts.set(attempt);
+                async move {
+                    if attempt == 1 {
+                        Err(Error::new(ErrorKind::Unavailable, "transient r2 error"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            },
         )
         .now_or_never()
         .unwrap()
         .unwrap_err();
+        assert_eq!(delete_attempts.get(), 2);
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+
+        let persistent_attempts = Cell::new(0u32);
+        let err = finish_put_chunk_note(
+            0,
+            Err(transport_err()),
+            || async { Ok(None) },
+            || {
+                persistent_attempts.set(persistent_attempts.get() + 1);
+                async { Err(Error::new(ErrorKind::Unavailable, "r2 delete failed")) }
+            },
+        )
+        .now_or_never()
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(persistent_attempts.get(), 2);
         assert_eq!(err.kind(), ErrorKind::Unavailable);
 
         // 3. Ambiguous NoteChunk failure where metadata recheck confirms chunk was committed:

@@ -1617,4 +1617,52 @@ fn round8b_preflight_bounds_deep_containers_and_canonicalizes_mixed_case_footnot
     );
     // Reference numbers must align with definition order (1, 2, 3), never drifting to 4/5/6.
     assert!(!rendered.contains(">4<"), "{rendered}");
+
+    // 3. Round 8b diff-review #1: Deep blockquote markers after a footnote definition prefix
+    //    `[^a]: >>>...` are bounded by preflight in both Markdown and slides.
+    let fn_deep_quotes = format!("Ref[^a]\n\n[^a]: {}leaf", ">".repeat(200));
+    let fn_html = markdown(&fn_deep_quotes);
+    assert!(fn_html.contains("Preview truncated"), "{fn_html}");
+    assert!(!fn_html.contains("style="), "{fn_html}");
+    let fn_slides = slides(&fn_deep_quotes);
+    assert!(
+        fn_slides
+            .iter()
+            .flatten()
+            .any(|s| s.contains("Preview truncated")),
+        "{fn_slides:?}"
+    );
+
+    // 4. Round 8b diff-review #6: Heading links keep `to_lowercase()` parity with `heading_slug()`
+    //    (preserving `#straße` -> `#hd-straße`), while footnote folding handles capital `ẞ`
+    //    and keeps dotless `ı` distinct from ASCII `i`.
+    let heading_doc = "[Jump](#straße)\n\n# Straße\n";
+    let heading_html = markdown(heading_doc);
+    assert!(
+        heading_html.contains(r##"href="#hd-stra%C3%9Fe""##)
+            && heading_html.contains(r#"id="hd-straße""#),
+        "{heading_html}"
+    );
+
+    let unicode_fn_doc = concat!(
+        "Cap[^ẞ] and dotless[^ı] vs ascii[^I].\n\n",
+        "[^SS]: Sharp S body.\n",
+        "[^ı]: Dotless i body.\n",
+        "[^i]: ASCII i body.\n",
+    );
+    let unicode_fn_html = markdown(unicode_fn_doc);
+    assert!(
+        unicode_fn_html.contains(r##"href="#fn-SS""##) && unicode_fn_html.contains(r#"id="fn-SS""#),
+        "{unicode_fn_html}"
+    );
+    assert!(
+        (unicode_fn_html.contains(r##"href="#fn-ı""##)
+            || unicode_fn_html.contains(r##"href="#fn-%C4%B1""##))
+            && unicode_fn_html.contains(r#"id="fn-ı""#),
+        "{unicode_fn_html}"
+    );
+    assert!(
+        unicode_fn_html.contains(r##"href="#fn-i""##) && unicode_fn_html.contains(r#"id="fn-i""#),
+        "{unicode_fn_html}"
+    );
 }

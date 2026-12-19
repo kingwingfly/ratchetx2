@@ -191,19 +191,33 @@ const sha256Hex16 = (filePath) =>
   crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex').slice(0, 16);
 function extractTagAttrValues(tag, attrName) {
   const values = [];
-  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'gi');
+  const re = new RegExp(`(?:^|[\\s/])${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'gi');
   let m;
   while ((m = re.exec(tag)) !== null) {
     values.push(m[1] !== undefined ? m[1] : m[2]);
   }
   return values;
 }
-const match = html.match(/<meta\s+name="e2ee-worker-manifest"\s+content='([^']+)'\s*\/?>/);
-if (!match) {
-  console.error('e2e.sh: missing <meta name="e2ee-worker-manifest"> in dist/index.html');
+const workerMetaTags = (html.match(/<meta\b[^>]*>/gi) || []).filter((tag) =>
+  extractTagAttrValues(tag, 'name').includes('e2ee-worker-manifest'),
+);
+if (workerMetaTags.length !== 1) {
+  console.error(
+    `e2e.sh: expected strictly 1 <meta name="e2ee-worker-manifest"> in dist/index.html, found ${workerMetaTags.length}`,
+  );
   process.exit(1);
 }
-const manifest = JSON.parse(match[1]);
+const workerMetaContents = extractTagAttrValues(workerMetaTags[0], 'content');
+if (workerMetaContents.length !== 1) {
+  console.error(
+    `e2e.sh: expected strictly 1 content attribute on e2ee-worker-manifest meta tag, found ${workerMetaContents.length}`,
+  );
+  process.exit(1);
+}
+const manifest = JSON.parse(workerMetaContents[0]);
+const expectedCoreShellUrls = new Set();
+const exactLoaderRe =
+  /^importScripts\("([^"]+)"\);wasm_bindgen\(\{module_or_path:"([^"]+)"\}\)\.catch\(function\(e\)\{setTimeout\(function\(\)\{throw e;\},0\);\}\);\r?\n?$/;
 const expectedKeys = [
   'vault_kdf',
   'slh_signer',
@@ -251,36 +265,46 @@ for (const key of expectedKeys) {
     );
     process.exit(1);
   }
-  if (key !== 'call-crypto') {
+  if (key === 'call-crypto') {
+    expectedCoreShellUrls.add(url);
+  } else {
     const expectedPrefix = key === 'vault_kdf' || key === 'slh_signer' ? key : `preview_${key}`;
     const loaderSrc = fs.readFileSync(diskPath, 'utf8');
-    const jsRef = loaderSrc.match(/importScripts\("([^"]+)"\)/);
-    const wasmRef = loaderSrc.match(/module_or_path:"([^"]+)"/);
-    if (!jsRef || !wasmRef) {
-      console.error(`e2e.sh: could not parse worker loader JS/WASM URLs in ${url}`);
+    const loaderStruct = loaderSrc.match(exactLoaderRe);
+    if (!loaderStruct) {
+      console.error(
+        `e2e.sh: worker loader does not match expected single-importScripts/wasm_bindgen structure: ${url}`,
+      );
       process.exit(1);
     }
-    const jsMatch = jsRef[1].match(new RegExp(`^/assets/${expectedPrefix}-([0-9a-f]{16})\\.js$`));
-    const wasmMatch = wasmRef[1].match(new RegExp(`^/assets/${expectedPrefix}-([0-9a-f]{16})_bg\\.wasm$`));
+    const jsUrl = loaderStruct[1];
+    const wasmUrl = loaderStruct[2];
+    const jsMatch = jsUrl.match(new RegExp(`^/assets/${expectedPrefix}-([0-9a-f]{16})\\.js$`));
+    const wasmMatch = wasmUrl.match(new RegExp(`^/assets/${expectedPrefix}-([0-9a-f]{16})_bg\\.wasm$`));
     if (!jsMatch || !wasmMatch) {
-      console.error(`e2e.sh: invalid worker asset URLs inside ${url}: ${jsRef[1]}, ${wasmRef[1]}`);
+      console.error(`e2e.sh: invalid worker asset URLs inside ${url}: ${jsUrl}, ${wasmUrl}`);
       process.exit(1);
     }
-    const jsDiskPath = path.join(distDir, jsRef[1].slice(1));
-    const wasmDiskPath = path.join(distDir, wasmRef[1].slice(1));
+    const jsDiskPath = path.join(distDir, jsUrl.slice(1));
+    const wasmDiskPath = path.join(distDir, wasmUrl.slice(1));
     if (!fs.existsSync(jsDiskPath) || !fs.existsSync(wasmDiskPath)) {
       console.error(`e2e.sh: missing worker JS/WASM referenced by ${url}`);
       process.exit(1);
     }
     const actualJsHash = sha256Hex16(jsDiskPath);
     if (jsMatch[1] !== actualJsHash) {
-      console.error(`e2e.sh: worker JS hash mismatch for "${key}": ${jsRef[1]} (expected ${actualJsHash})`);
+      console.error(`e2e.sh: worker JS hash mismatch for "${key}": ${jsUrl} (expected ${actualJsHash})`);
       process.exit(1);
     }
     const actualWasmHash = sha256Hex16(wasmDiskPath);
     if (wasmMatch[1] !== actualWasmHash) {
-      console.error(`e2e.sh: worker WASM hash mismatch for "${key}": ${wasmRef[1]} (expected ${actualWasmHash})`);
+      console.error(`e2e.sh: worker WASM hash mismatch for "${key}": ${wasmUrl} (expected ${actualWasmHash})`);
       process.exit(1);
+    }
+    if (key === 'vault_kdf' || key === 'slh_signer') {
+      expectedCoreShellUrls.add(url);
+      expectedCoreShellUrls.add(jsUrl);
+      expectedCoreShellUrls.add(wasmUrl);
     }
   }
 }
@@ -313,6 +337,7 @@ for (const icon of webManifest.icons) {
     console.error(`e2e.sh: manifest icon hash mismatch for ${icon.src} (expected ${actualIconHash})`);
     process.exit(1);
   }
+  expectedCoreShellUrls.add(icon.src);
 }
 const linkTags = html.match(/<link\b[^>]*>/gi) || [];
 const appleLinks = linkTags.filter((tag) =>
@@ -340,6 +365,7 @@ if (appleHrefMatch[1] !== actualAppleHash) {
   console.error(`e2e.sh: apple-touch-icon hash mismatch for ${appleHrefs[0]} (expected ${actualAppleHash})`);
   process.exit(1);
 }
+expectedCoreShellUrls.add(appleHrefs[0]);
 
 // Assert `media-worker.js` has stamped core app-shell cache manifest excluding `preview_*`.
 const swSrc = fs.readFileSync(path.join(distDir, 'media-worker.js'), 'utf8');
@@ -672,12 +698,32 @@ if (mainJsFiles.length !== 1) {
 }
 const mainWasmFiles = fs
   .readdirSync(assetsDir)
-  .filter((name) => /^e2ee_chat_web-[0-9a-f]{8,}_bg\.wasm$/.test(name));
+  .filter((name) => /^e2ee_chat_web-([0-9a-f]{16})_bg\.wasm$/.test(name));
 if (mainWasmFiles.length !== 1) {
-  console.error(`e2e.sh: expected 1 hashed e2ee_chat_web-*_bg.wasm, found ${mainWasmFiles.length}`);
+  console.error(`e2e.sh: expected 1 hashed e2ee_chat_web-<16hex>_bg.wasm, found ${mainWasmFiles.length}`);
+  process.exit(1);
+}
+const mainWasmDiskPath = path.join(assetsDir, mainWasmFiles[0]);
+const expectedMainWasmHash = sha256Hex16(mainWasmDiskPath);
+if (mainWasmFiles[0] !== `e2ee_chat_web-${expectedMainWasmHash}_bg.wasm`) {
+  console.error(
+    `e2e.sh: main WASM bundle hash mismatch: ${mainWasmFiles[0]} (expected e2ee_chat_web-${expectedMainWasmHash}_bg.wasm)`,
+  );
+  process.exit(1);
+}
+const mainCssFiles = fs
+  .readdirSync(assetsDir)
+  .filter((name) => /^style-[0-9a-f]{8,}\.css$/.test(name));
+if (mainCssFiles.length !== 1) {
+  console.error(`e2e.sh: expected 1 hashed style-*.css, found ${mainCssFiles.length}`);
   process.exit(1);
 }
 const mainJsUrl = `/assets/${mainJsFiles[0]}`;
+const mainWasmUrl = `/assets/${mainWasmFiles[0]}`;
+const mainCssUrl = `/assets/${mainCssFiles[0]}`;
+expectedCoreShellUrls.add(mainJsUrl);
+expectedCoreShellUrls.add(mainWasmUrl);
+expectedCoreShellUrls.add(mainCssUrl);
 const mainJsRaw = fs.readFileSync(path.join(assetsDir, mainJsFiles[0]));
 const mainJsSrc = mainJsRaw.toString('utf8');
 if (snippetDirCount > 0) {
@@ -841,9 +887,9 @@ if (!initJsSrc.includes(`"${mainJsUrl}"`) && !initJsSrc.includes(`'${mainJsUrl}'
   console.error(`e2e.sh: ${initScriptMatch[1]} does not import ${mainJsUrl}`);
   process.exit(1);
 }
-if (!shellAssets.includes(mainJsUrl)) {
-  console.error(`e2e.sh: APP_SHELL_ASSETS missing main JS bundle ${mainJsUrl}`);
-  process.exit(1);
+expectedCoreShellUrls.add(initScriptMatch[1]);
+for (const snippetUrl of expectedSnippets) {
+  expectedCoreShellUrls.add(snippetUrl);
 }
 const expectedShellCount = 16 + expectedSnippets.length;
 if (!Array.isArray(shellAssets) || shellAssets.length !== expectedShellCount) {
@@ -852,23 +898,31 @@ if (!Array.isArray(shellAssets) || shellAssets.length !== expectedShellCount) {
   );
   process.exit(1);
 }
-if (!shellAssets.some((u) => /^\/assets\/call-crypto-worker-[0-9a-f]{8,}\.js$/.test(u))) {
-  console.error('e2e.sh: missing hashed call-crypto-worker entry in APP_SHELL_ASSETS');
-  process.exit(1);
-}
-for (const snippetUrl of expectedSnippets) {
-  if (!shellAssets.includes(snippetUrl)) {
-    console.error(`e2e.sh: missing wasm-bindgen inline snippet in APP_SHELL_ASSETS: ${snippetUrl}`);
-    process.exit(1);
-  }
-}
+const actualShellSet = new Set();
 for (const assetUrl of shellAssets) {
   if (typeof assetUrl !== 'string' || assetUrl.includes('preview_')) {
     console.error(`e2e.sh: unexpected preview or non-string entry in APP_SHELL_ASSETS: ${String(assetUrl)}`);
     process.exit(1);
   }
+  if (actualShellSet.has(assetUrl)) {
+    console.error(`e2e.sh: duplicate entry in APP_SHELL_ASSETS: ${assetUrl}`);
+    process.exit(1);
+  }
   if (!/^\/assets\/.+-[0-9a-f]{8,}/.test(assetUrl) || !fs.existsSync(path.join(distDir, assetUrl.slice(1)))) {
     console.error(`e2e.sh: missing or unhashed APP_SHELL_ASSETS entry: ${assetUrl}`);
+    process.exit(1);
+  }
+  actualShellSet.add(assetUrl);
+}
+for (const expectedUrl of expectedCoreShellUrls) {
+  if (!actualShellSet.has(expectedUrl)) {
+    console.error(`e2e.sh: required core asset missing from APP_SHELL_ASSETS: ${expectedUrl}`);
+    process.exit(1);
+  }
+}
+for (const actualUrl of actualShellSet) {
+  if (!expectedCoreShellUrls.has(actualUrl)) {
+    console.error(`e2e.sh: unexpected extra asset in APP_SHELL_ASSETS: ${actualUrl}`);
     process.exit(1);
   }
 }

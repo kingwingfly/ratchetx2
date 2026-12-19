@@ -322,6 +322,42 @@ fn preflight_markdown_source(source: &str) -> (&str, bool) {
                     continue;
                 }
             }
+            if b == b'[' && bytes.get(i + 1) == Some(&b'^') {
+                // Recognize footnote definition prefixes (`[^label]: ...`) because
+                // `pulldown-cmark` consumes the definition marker and resumes scanning block
+                // containers (`>`, `-`, `1.`, etc.) on the remainder of the same line.
+                let mut j = i + 2;
+                let mut valid_label = false;
+                while j < bytes.len() {
+                    let lb = bytes[j];
+                    if lb == b']' {
+                        valid_label = j > i + 2 && bytes.get(j + 1) == Some(&b':');
+                        break;
+                    }
+                    if lb == b'\n' || lb == b'\r' || lb == b'[' || lb == b' ' || lb == b'\t' {
+                        break;
+                    }
+                    j += 1;
+                }
+                if valid_label {
+                    brackets += 2;
+                    line_containers += 1;
+                    total_containers += 1;
+                    if brackets > MARKDOWN_PREFLIGHT_BRACKETS_MAX
+                        || line_containers > MARKDOWN_PREFLIGHT_CONTAINER_DEPTH_MAX
+                        || total_containers > MARKDOWN_PREFLIGHT_CONTAINERS_MAX
+                    {
+                        let cut = if last_line_end > 0 {
+                            last_line_end
+                        } else {
+                            source.floor_char_boundary(i)
+                        };
+                        return (&source[..cut], true);
+                    }
+                    i = j + 2;
+                    continue;
+                }
+            }
             at_line_prefix = false;
         }
         if b == b'[' || b == b']' {
@@ -462,10 +498,26 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 /// Case-fold a footnote label consistently with `pulldown-cmark`'s Unicode case-insensitive
-/// resolution (`to_uppercase().to_lowercase()` folds ASCII case as well as `ß`/`SS` and Greek
-/// final sigma) so mixed-case references and definitions emit identical `fn-` IDs (`Round 8b #15`).
+/// resolution (`UniCase` / Unicode full case folding: folds ASCII case, `ß`/`ẞ` -> `"ss"`,
+/// final sigma `ς` -> `σ`, etc., without spuriously folding dotless `ı` into `i`) so mixed-case
+/// references and definitions emit identical `fn-` IDs (`Round 8b #15`).
 fn fold_footnote_key(label: &str) -> String {
-    label.to_uppercase().to_lowercase()
+    let mut out = String::with_capacity(label.len());
+    for ch in label.chars() {
+        match ch {
+            'ß' | 'ẞ' => out.push_str("ss"),
+            'ς' => out.push('σ'),
+            'µ' => out.push('μ'),
+            'ſ' => out.push('s'),
+            'ẛ' => out.push('ṡ'),
+            _ => {
+                for lower in ch.to_lowercase() {
+                    out.push(lower);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Resolved internal `#fragment` and footnote targets for a Markdown document.
@@ -533,7 +585,7 @@ fn collect_internal_targets(source: &str) -> InternalTargets {
                 if let Some(frag) = dest_url.strip_prefix('#')
                     && !frag.is_empty()
                 {
-                    let lower = fold_footnote_key(&percent_decode_fragment(frag));
+                    let lower = percent_decode_fragment(frag).to_lowercase();
                     if is_safe_footnote_id(&lower) {
                         fragment_links.insert(lower);
                     }
@@ -554,7 +606,7 @@ fn collect_internal_targets(source: &str) -> InternalTargets {
     let heading_slugs = heading_slugs.into_used();
     let headings = heading_slugs
         .intersection(&fragment_links)
-        .filter(|slug| !footnotes.contains_key(*slug))
+        .filter(|slug| !footnotes.contains_key(&fold_footnote_key(slug)))
         .cloned()
         .collect();
     InternalTargets {
@@ -1044,12 +1096,14 @@ fn safe_link<'a>(
     if let Some(frag) = url.strip_prefix('#')
         && !frag.is_empty()
     {
-        let lower = fold_footnote_key(&percent_decode_fragment(frag));
-        if let Some(emitted_fn) = targets.footnotes.get(&lower) {
+        let decoded = percent_decode_fragment(frag);
+        let folded = fold_footnote_key(&decoded);
+        if let Some(emitted_fn) = targets.footnotes.get(&folded) {
             return (link_type, format!("#{emitted_fn}").into());
         }
-        if targets.headings.contains(&lower) {
-            return (link_type, format!("#hd-{lower}").into());
+        let heading_lower = decoded.to_lowercase();
+        if targets.headings.contains(&heading_lower) {
+            return (link_type, format!("#hd-{heading_lower}").into());
         }
     }
     (

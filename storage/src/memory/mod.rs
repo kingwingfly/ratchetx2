@@ -464,15 +464,28 @@ impl Inner {
         true
     }
 
-    fn sweep_dedup(&mut self, now_ms: u64) {
-        for _ in 0..DEDUP_SWEEP_BUDGET.min(self.dedup_keys.len()) {
-            if self.dedup_sweep_cursor >= self.dedup_keys.len() {
-                self.dedup_sweep_cursor = 0;
-            }
-            let key = self.dedup_keys[self.dedup_sweep_cursor];
-            if !self.prune_dedup(&key, now_ms) {
-                self.dedup_sweep_cursor += 1;
-            }
+    fn sweep_dedup_for_recipient(&mut self, recipient: &AccountId, now_ms: u64) {
+        let mut expired_buckets: Vec<(u64, WriteTokenHash)> = self
+            .mailbox_dedup
+            .iter()
+            .filter_map(|((acct, token_hash), bucket)| {
+                if acct != recipient {
+                    return None;
+                }
+                let (&(earliest_exp, _), _) = bucket.by_expiry.first_key_value()?;
+                if earliest_exp <= now_ms {
+                    Some((earliest_exp, *token_hash))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if expired_buckets.is_empty() {
+            return;
+        }
+        expired_buckets.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, token_hash) in expired_buckets.into_iter().take(DEDUP_SWEEP_BUDGET) {
+            self.prune_dedup(&(*recipient, token_hash), now_ms);
         }
     }
 

@@ -19,6 +19,10 @@ pub struct WirePayload {
     pub transfer: Option<Array>,
 }
 
+/// Maximum UTF-16 code unit length accepted for a worker error string before replacing with a
+/// bounded diagnostic so malformed/oversized worker errors cannot force large host copies.
+pub const MAX_WORKER_ERROR_CHARS: usize = 4 * 1024;
+
 impl WirePayload {
     pub fn new(value: impl Into<JsValue>) -> Self {
         Self {
@@ -350,8 +354,12 @@ impl WorkerEvent {
         let id = number(id)?;
         let result = if boolean(ok)? {
             Ok(value)
-        } else if value.is_string() {
-            Err(value)
+        } else if let Some(js_str) = value.dyn_ref::<JsString>() {
+            if js_str.length() as usize > MAX_WORKER_ERROR_CHARS {
+                Err(JsValue::from_str("worker returned an oversized error"))
+            } else {
+                Err(value)
+            }
         } else {
             return Err("expected a worker error string".into());
         };

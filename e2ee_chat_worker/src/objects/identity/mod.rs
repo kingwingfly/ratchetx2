@@ -404,7 +404,11 @@ pub struct IdentityV3 {
 impl DurableObject for IdentityV3 {
     fn new(state: State, env: Env) -> Self {
         match WebSocketRequestResponsePair::new(ws::PING, ws::PONG) {
-            Ok(pair) => state.set_websocket_auto_response(&pair),
+            Ok(pair) => {
+                if let Err(e) = ws::try_set_websocket_auto_response(&state, &pair) {
+                    console_error!("cannot enable websocket auto-response: {e:?}");
+                }
+            }
             Err(e) => console_error!("cannot answer pings: {e:?}"),
         }
         Self {
@@ -863,8 +867,8 @@ impl IdentityV3 {
         mailbox::check_positive_safe_int(now_ms)?;
         storage::rules::validate_mailbox_push_payload(header, content, carried_initial)?;
         if !self
-            .with_store(|store| store.has_write_token(token_hash))
-            .map_err(sql_err)?
+            .with_store(|store| Ok(store.has_write_token(token_hash)))
+            .map_err(sql_err)??
         {
             return Err(StorageErrorKind::WriteTokenRejected.into());
         }

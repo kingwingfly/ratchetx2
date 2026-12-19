@@ -385,10 +385,39 @@ pub(super) struct RevokedFloorRow {
 
 #[derive(Deserialize)]
 pub(super) struct RecipientStatsRow {
+    pub(super) last_sequence: i64,
+    pub(super) message_count: i64,
+    pub(super) total_bytes: i64,
+    pub(super) authorized_peer_count: i64,
+}
+
+pub(super) struct ValidRecipientStats {
     pub(super) last_sequence: u64,
     pub(super) message_count: u64,
     pub(super) total_bytes: u64,
     pub(super) authorized_peer_count: u64,
+}
+
+impl RecipientStatsRow {
+    pub(super) fn try_into_valid(self) -> std::result::Result<ValidRecipientStats, storage::Error> {
+        let (Ok(last_sequence), Ok(message_count), Ok(total_bytes), Ok(authorized_peer_count)) = (
+            u64::try_from(self.last_sequence),
+            u64::try_from(self.message_count),
+            u64::try_from(self.total_bytes),
+            u64::try_from(self.authorized_peer_count),
+        ) else {
+            return Err(storage::Error::new(
+                storage::ErrorKind::Corrupt,
+                "negative recipient_stats mailbox counters",
+            ));
+        };
+        Ok(ValidRecipientStats {
+            last_sequence,
+            message_count,
+            total_bytes,
+            authorized_peer_count,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -398,11 +427,42 @@ pub(super) struct LastSequenceRow {
 
 #[derive(Deserialize)]
 pub(super) struct PeerGrantRow {
+    pub(super) max_version: i64,
+    pub(super) revoked_below_version: i64,
+    pub(super) active_token_hash: Option<Blob>,
+    pub(super) message_count: i64,
+    pub(super) total_bytes: i64,
+}
+
+pub(super) struct ValidPeerGrant {
     pub(super) max_version: u64,
     pub(super) revoked_below_version: u64,
     pub(super) active_token_hash: Option<Blob>,
     pub(super) message_count: u64,
     pub(super) total_bytes: u64,
+}
+
+impl PeerGrantRow {
+    pub(super) fn try_into_valid(self) -> std::result::Result<ValidPeerGrant, storage::Error> {
+        let (Ok(max_version), Ok(revoked_below_version), Ok(message_count), Ok(total_bytes)) = (
+            u64::try_from(self.max_version),
+            u64::try_from(self.revoked_below_version),
+            u64::try_from(self.message_count),
+            u64::try_from(self.total_bytes),
+        ) else {
+            return Err(storage::Error::new(
+                storage::ErrorKind::Corrupt,
+                "negative peer_grants mailbox counters",
+            ));
+        };
+        Ok(ValidPeerGrant {
+            max_version,
+            revoked_below_version,
+            active_token_hash: self.active_token_hash,
+            message_count,
+            total_bytes,
+        })
+    }
 }
 
 #[derive(Deserialize)]

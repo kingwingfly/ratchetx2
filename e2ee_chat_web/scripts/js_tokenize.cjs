@@ -4,9 +4,9 @@
  * Lightweight ES module JavaScript tokenizer shared by `post_build.sh` and `.github/scripts/e2e.sh`
  * for ESM specifier rewriting and WebAssembly import verification.
  *
- * Tracks brace kinds, template literal nesting, control-statement parens, and contextual `for...of`
- * headers so `/` after an identifier named `of` outside `for (<lhs> of <rhs>)` is tokenized as
- * division rather than an unterminated regular-expression literal.
+ * Tracks brace kinds (including function/class expressions), template literal nesting, control
+ * statement parens, ECMAScript whitespace/line terminators (`U+2028`/`U+2029`/`U+00A0` etc.), and
+ * contextual `for...of` header phases so `/` is accurately classified between regex and division.
  */
 function tokenizeJs(src, label, onError) {
   const fail =
@@ -22,6 +22,7 @@ function tokenizeJs(src, label, onError) {
   const braceKindStack = [];
   const templateBraceStack = [];
   const parenControlStack = [];
+  const pendingExprBodyStack = [];
   const controlParenKeywords = new Set(['if', 'while', 'for', 'with']);
   const regexAllowedKeywords = new Set([
     'return', 'throw', 'case', 'default', 'delete', 'void', 'typeof',
@@ -46,14 +47,51 @@ function tokenizeJs(src, label, onError) {
   ]);
 
   const lastToken = () => (tokens.length > 0 ? tokens[tokens.length - 1] : null);
+  const isLineTerminator = (ch) =>
+    ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029';
+  const isWhitespace = (ch, code) =>
+    ch === ' ' ||
+    ch === '\t' ||
+    ch === '\f' ||
+    ch === '\v' ||
+    ch === '\u00a0' ||
+    ch === '\ufeff' ||
+    isLineTerminator(ch) ||
+    (code >= 0x2000 && code <= 0x200a) ||
+    code === 0x1680 ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000;
   const isIdentStart = (ch, code) =>
-    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '$' || code >= 0x80;
+    !isWhitespace(ch, code) &&
+    ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '$' || code >= 0x80);
   const isIdentPart = (ch, code) => isIdentStart(ch, code) || (ch >= '0' && ch <= '9');
 
-  function isForOfKeyword(prev, beforePrev) {
-    if (!prev || prev.type !== 'ident' || prev.value !== 'of') return false;
+  function prevStartsExpr(prevIdx) {
+    if (prevIdx < 0) return false;
+    const prev = tokens[prevIdx];
+    if (prev.type === 'template_head') return true;
+    if (prev.type === 'punct') return exprBracePunct.has(prev.value);
+    if (prev.type === 'ident') {
+      const beforePrev = prevIdx >= 1 ? tokens[prevIdx - 1] : null;
+      if (beforePrev && beforePrev.type === 'punct' && memberPunct.has(beforePrev.value)) {
+        return false;
+      }
+      return exprBraceKeywords.has(prev.value) || Boolean(prev.isForSeparator);
+    }
+    return false;
+  }
+
+  function isBindingOfSeparator(prev, beforePrev) {
+    if (!prev || prev.type !== 'ident') return false;
     const top = parenControlStack.length > 0 ? parenControlStack[parenControlStack.length - 1] : null;
-    if (!top || top.kind !== 'for' || top.hasSemicolon || top.braceDepth !== prev.braceDepth) {
+    if (
+      !top ||
+      top.kind !== 'for' ||
+      top.hasSemicolon ||
+      top.hasForSeparator ||
+      top.braceDepth !== prev.braceDepth
+    ) {
       return false;
     }
     if (!beforePrev) return false;
@@ -67,18 +105,15 @@ function tokenizeJs(src, label, onError) {
   }
 
   function opensExprBrace() {
-    const prev = lastToken();
-    if (!prev) return false;
-    if (prev.type === 'template_head') return true;
-    if (prev.type === 'punct') return exprBracePunct.has(prev.value);
-    if (prev.type === 'ident') {
-      const beforePrev = tokens.length >= 2 ? tokens[tokens.length - 2] : null;
-      if (beforePrev && beforePrev.type === 'punct' && memberPunct.has(beforePrev.value)) {
-        return false;
-      }
-      return exprBraceKeywords.has(prev.value) || isForOfKeyword(prev, beforePrev);
+    if (
+      pendingExprBodyStack.length > 0 &&
+      pendingExprBodyStack[pendingExprBodyStack.length - 1].braceDepth === braceDepth &&
+      pendingExprBodyStack[pendingExprBodyStack.length - 1].parenDepth === parenControlStack.length
+    ) {
+      const entry = pendingExprBodyStack.pop();
+      return entry.isExpr;
     }
-    return false;
+    return prevStartsExpr(tokens.length - 1);
   }
 
   function regexAllowed() {
@@ -94,7 +129,7 @@ function tokenizeJs(src, label, onError) {
       if (beforePrev && beforePrev.type === 'punct' && memberPunct.has(beforePrev.value)) {
         return false;
       }
-      return regexAllowedKeywords.has(prev.value) || isForOfKeyword(prev, beforePrev);
+      return regexAllowedKeywords.has(prev.value) || Boolean(prev.isForSeparator);
     }
     return prev.type === 'template_head';
   }
@@ -174,19 +209,20 @@ function tokenizeJs(src, label, onError) {
   }
 
   if (src.startsWith('#!')) {
-    while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
+    while (i < len && !isLineTerminator(src[i])) i++;
   }
 
   while (i < len) {
     const ch = src[i];
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v' || ch === '\ufeff') {
+    const code = src.charCodeAt(i);
+    if (isWhitespace(ch, code)) {
       i++;
       continue;
     }
     if (ch === '/') {
       if (src[i + 1] === '/') {
         i += 2;
-        while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
+        while (i < len && !isLineTerminator(src[i])) i++;
         continue;
       }
       if (src[i + 1] === '*') {
@@ -213,7 +249,7 @@ function tokenizeJs(src, label, onError) {
             while (i < len && /[a-zA-Z]/.test(src[i])) i++;
             closed = true;
             break;
-          } else if (rc === '\n' || rc === '\r') {
+          } else if (isLineTerminator(rc)) {
             fail(`unterminated regex literal in ${label} at offset ${start}`);
           }
           i++;
@@ -271,6 +307,12 @@ function tokenizeJs(src, label, onError) {
         continue;
       }
       braceDepth--;
+      while (
+        pendingExprBodyStack.length > 0 &&
+        pendingExprBodyStack[pendingExprBodyStack.length - 1].braceDepth > braceDepth
+      ) {
+        pendingExprBodyStack.pop();
+      }
       const kind = braceKindStack.length > 0 ? braceKindStack.pop() : 'block';
       tokens.push({ type: 'punct', value: '}', start, end: i, braceDepth, isExpr: kind === 'expr' });
       continue;
@@ -290,7 +332,7 @@ function tokenizeJs(src, label, onError) {
           kind = 'control';
         }
       }
-      parenControlStack.push({ kind, hasSemicolon: false, braceDepth });
+      parenControlStack.push({ kind, hasSemicolon: false, hasForSeparator: false, braceDepth });
       tokens.push({ type: 'punct', value: '(', start: i, end: i + 1, braceDepth });
       i++;
       continue;
@@ -313,10 +355,48 @@ function tokenizeJs(src, label, onError) {
       tokens.push({ type: 'number', start, end: i, braceDepth });
       continue;
     }
-    if (isIdentStart(ch, src.charCodeAt(i))) {
+    if (isIdentStart(ch, code)) {
       const start = i++;
       while (i < len && isIdentPart(src[i], src.charCodeAt(i))) i++;
-      tokens.push({ type: 'ident', value: src.slice(start, i), start, end: i, braceDepth });
+      const value = src.slice(start, i);
+      const prevIdx = tokens.length - 1;
+      const prev = prevIdx >= 0 ? tokens[prevIdx] : null;
+      const isMember = prev && prev.type === 'punct' && memberPunct.has(prev.value);
+      let isForSeparator = false;
+      if (!isMember && (value === 'of' || value === 'in')) {
+        const top = parenControlStack.length > 0 ? parenControlStack[parenControlStack.length - 1] : null;
+        if (
+          top &&
+          top.kind === 'for' &&
+          !top.hasSemicolon &&
+          !top.hasForSeparator &&
+          top.braceDepth === braceDepth
+        ) {
+          if (value === 'in' || isBindingOfSeparator({ type: 'ident', value, braceDepth }, prev)) {
+            top.hasForSeparator = true;
+            isForSeparator = value === 'of';
+          }
+        }
+      }
+      if (!isMember && (value === 'function' || value === 'class')) {
+        let beforeKeywordIdx = prevIdx;
+        if (
+          value === 'function' &&
+          prev &&
+          prev.type === 'ident' &&
+          prev.value === 'async' &&
+          !(prevIdx >= 1 && tokens[prevIdx - 1].type === 'punct' && memberPunct.has(tokens[prevIdx - 1].value))
+        ) {
+          beforeKeywordIdx = prevIdx - 1;
+        }
+        const isExpr = prevStartsExpr(beforeKeywordIdx);
+        pendingExprBodyStack.push({
+          braceDepth,
+          parenDepth: parenControlStack.length,
+          isExpr,
+        });
+      }
+      tokens.push({ type: 'ident', value, start, end: i, braceDepth, isForSeparator });
       continue;
     }
     const two = src.slice(i, i + 2);

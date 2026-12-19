@@ -570,15 +570,27 @@ function cmdBuildAppShellJson(urlListPath, expectedCountStr) {
     .split(/\r?\n/)
     .filter((line) => line.length > 0)
     .sort(compareUtf8);
+  const seen = new Set();
   for (const url of urls) {
     if (url.includes('preview_')) {
       fail(`preview worker must not be included in core app-shell cache: ${url}`);
     }
+    if (seen.has(url)) {
+      fail(`duplicate URL in core app-shell cache list: ${url}`);
+    }
+    seen.add(url);
   }
   if (urls.length !== expectedCount) {
     fail(`expected ${expectedCount} core app-shell assets, found ${urls.length}`);
   }
   process.stdout.write(JSON.stringify(urls));
+}
+
+function cmdListSnippetJs(assetsDir) {
+  const snippetFiles = collectSnippetJsFiles(path.join(assetsDir, 'snippets'));
+  for (const item of snippetFiles) {
+    process.stdout.write(`${item.dirName}\t${item.relInDir}\n`);
+  }
 }
 
 function escapeRegExp(s) {
@@ -595,7 +607,7 @@ function stripAttrs(attrs, names) {
 
 function extractTagAttrValues(tag, attrName) {
   const values = [];
-  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'gi');
+  const re = new RegExp(`(?:^|[\\s/])${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'gi');
   let m;
   while ((m = re.exec(tag)) !== null) {
     values.push(m[1] !== undefined ? m[1] : m[2]);
@@ -648,6 +660,15 @@ function cmdRewriteIndex(
   if (oldMainWasm && newMainWasm && oldMainWasm !== newMainWasm) {
     html = html.split(oldMainWasm).join(newMainWasm);
   }
+  // Reject any pre-existing `<meta name="e2ee-worker-manifest">` before injecting ours so a
+  // preceding tag can never shadow the generated worker manifest in `document.querySelector()`.
+  const existingWorkerMetas = (html.match(/<meta\b[^>]*>/gi) || []).filter((tag) =>
+    extractTagAttrValues(tag, 'name').includes('e2ee-worker-manifest'),
+  );
+  if (existingWorkerMetas.length > 0) {
+    fail(`index.html already contains ${existingWorkerMetas.length} e2ee-worker-manifest meta tag(s)`);
+  }
+
   // Update apple-touch-icon independently of attribute order/whitespace/quote style.
   const appleMatches = [];
   html = html.replace(/<link\b[^>]*>/gi, (tag) => {
@@ -656,8 +677,8 @@ function cmdRewriteIndex(
     if (rels.includes('apple-touch-icon') && hrefs.includes('/icons/apple-touch-icon.png')) {
       appleMatches.push(tag);
       const rewritten = tag.replace(
-        /\bhref\s*=\s*(?:"\/icons\/apple-touch-icon\.png"|'\/icons\/apple-touch-icon\.png')/i,
-        `href="${appleIconUrl}"`,
+        /(^|[\s/])href\s*=\s*(?:"\/icons\/apple-touch-icon\.png"|'\/icons\/apple-touch-icon\.png')/i,
+        `$1href="${appleIconUrl}"`,
       );
       if (rewritten === tag) {
         fail(`index.html apple-touch-icon href rewrite did not modify matched tag: ${tag}`);
@@ -993,6 +1014,7 @@ function cmdVerify(
   oldMainWasm,
   expectedLoaderCountStr,
   expectedAppShellCountStr,
+  oldMainJs,
 ) {
   const assetsDir = path.join(stageDir, 'assets');
   const snippetsRoot = path.join(assetsDir, 'snippets');
@@ -1118,9 +1140,13 @@ function cmdVerify(
     );
   }
   const assetPrefix = `${publicUrl}assets/`;
+  const shellAssets = new Set();
   for (const shellUrl of shellAssetsList) {
     if (typeof shellUrl !== 'string' || !shellUrl.startsWith(assetPrefix)) {
       fail(`invalid URL in media-worker APP_SHELL_ASSETS: ${String(shellUrl)}`);
+    }
+    if (shellAssets.has(shellUrl)) {
+      fail(`duplicate URL in media-worker APP_SHELL_ASSETS: ${shellUrl}`);
     }
     if (shellUrl.includes('preview_')) {
       fail(`preview worker leaked into media-worker APP_SHELL_ASSETS: ${shellUrl}`);
@@ -1138,8 +1164,20 @@ function cmdVerify(
     } else if (!/-[0-9a-f]{8,}/.test(seg)) {
       fail(`unhashed URL in media-worker APP_SHELL_ASSETS: ${shellUrl}`);
     }
+    shellAssets.add(shellUrl);
   }
-  const shellAssets = new Set(shellAssetsList);
+
+  // Independently construct the exact expected core app-shell URL set and require exact equality
+  // so duplicates or swapped entries can never mask a missing required core asset.
+  const expectedCoreShellUrls = new Set([
+    `${assetPrefix}${mainCssFile}`,
+    `${assetPrefix}${initFile}`,
+    `${assetPrefix}${mainJsFile}`,
+    `${assetPrefix}${mainWasmFile}`,
+  ]);
+  for (const snip of collectSnippetJsFiles(snippetsRoot)) {
+    expectedCoreShellUrls.add(`${assetPrefix}snippets/${snip.dirName}/${snip.relInDir}`);
+  }
 
   // Verify apple-touch-icon link directly in rewritten index.html and match its SHA-256 digest.
   const appleLinks = linkTags.filter((tag) =>
@@ -1164,6 +1202,7 @@ function cmdVerify(
   if (appleHrefMatch[1] !== expectedAppleHash) {
     fail(`apple-touch-icon hash mismatch: ${appleHrefs[0]} (expected ${expectedAppleHash})`);
   }
+  expectedCoreShellUrls.add(appleHrefs[0]);
 
   // Verify manifest.webmanifest via JSON.parse and verify each hashed icon's SHA-256 digest.
   const webManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
@@ -1191,16 +1230,26 @@ function cmdVerify(
     if (iconMatch[1] !== expectedIconHash) {
       fail(`manifest icon hash mismatch: ${src} (expected ${expectedIconHash})`);
     }
+    expectedCoreShellUrls.add(src);
   }
 
-  // Verify <meta name="e2ee-worker-manifest"> via JSON.parse and verify every worker loader,
-  // worker JS, worker WASM, and standalone call-crypto-worker filename matches its SHA-256 digest.
-  const workerMetaMatch = html.match(/<meta\s+name="e2ee-worker-manifest"\s+content='([^']+)'\s*\/?>/);
-  if (!workerMetaMatch) {
-    fail('failed to extract <meta name="e2ee-worker-manifest"> from index.html');
+  // Verify strictly 1 `<meta name="e2ee-worker-manifest">` regardless of attribute order/quoting,
+  // and verify every worker loader (exact generated structure), JS, WASM, and call-crypto-worker
+  // filename matches its actual SHA-256 digest.
+  const workerMetaTags = (html.match(/<meta\b[^>]*>/gi) || []).filter((tag) =>
+    extractTagAttrValues(tag, 'name').includes('e2ee-worker-manifest'),
+  );
+  if (workerMetaTags.length !== 1) {
+    fail(`expected strictly 1 <meta name="e2ee-worker-manifest"> in index.html, found ${workerMetaTags.length}`);
   }
-  const workerManifest = JSON.parse(workerMetaMatch[1]);
+  const workerMetaContents = extractTagAttrValues(workerMetaTags[0], 'content');
+  if (workerMetaContents.length !== 1) {
+    fail(`expected strictly 1 content attribute on e2ee-worker-manifest meta tag, found ${workerMetaContents.length}`);
+  }
+  const workerManifest = JSON.parse(workerMetaContents[0]);
   const expectedLoaderCount = Number(expectedLoaderCountStr);
+  const exactLoaderRe =
+    /^importScripts\("([^"]+)"\);wasm_bindgen\(\{module_or_path:"([^"]+)"\}\)\.catch\(function\(e\)\{setTimeout\(function\(\)\{throw e;\},0\);\}\);\r?\n?$/;
   let verifiedWasmLoaders = 0;
   let verifiedJsWorkers = 0;
   for (const [key, entryUrl] of Object.entries(workerManifest)) {
@@ -1221,6 +1270,7 @@ function cmdVerify(
       if (m[1] !== actualHash) {
         fail(`call-crypto-worker hash mismatch: ${entryUrl} (expected ${actualHash})`);
       }
+      expectedCoreShellUrls.add(entryUrl);
       verifiedJsWorkers += 1;
     } else {
       const expectedPrefix = key === 'vault_kdf' || key === 'slh_signer' ? key : `preview_${key}`;
@@ -1233,13 +1283,12 @@ function cmdVerify(
         fail(`worker loader hash mismatch for "${key}": ${entryUrl} (expected ${actualLoaderHash})`);
       }
       const loaderSrc = fs.readFileSync(entryDiskPath, 'utf8');
-      const jsRef = loaderSrc.match(/importScripts\("([^"]+)"\)/);
-      const wasmRef = loaderSrc.match(/module_or_path:"([^"]+)"/);
-      if (!jsRef || !wasmRef) {
-        fail(`expected JS and WASM asset URLs in ${entryUrl}`);
+      const loaderStruct = loaderSrc.match(exactLoaderRe);
+      if (!loaderStruct) {
+        fail(`worker loader does not match expected single-importScripts/wasm_bindgen structure: ${entryUrl}`);
       }
-      const jsUrl = jsRef[1];
-      const wasmUrl = wasmRef[1];
+      const jsUrl = loaderStruct[1];
+      const wasmUrl = loaderStruct[2];
       if (!jsUrl.startsWith(assetPrefix) || !wasmUrl.startsWith(assetPrefix)) {
         fail(`worker loader references non-/assets/ URLs in ${entryUrl}`);
       }
@@ -1265,6 +1314,11 @@ function cmdVerify(
       if (wasmMatch[1] !== actualWasmHash) {
         fail(`worker WASM hash mismatch for "${key}": ${wasmUrl} (expected ${actualWasmHash})`);
       }
+      if (key === 'vault_kdf' || key === 'slh_signer') {
+        expectedCoreShellUrls.add(entryUrl);
+        expectedCoreShellUrls.add(jsUrl);
+        expectedCoreShellUrls.add(wasmUrl);
+      }
       verifiedWasmLoaders += 1;
     }
   }
@@ -1273,6 +1327,16 @@ function cmdVerify(
   }
   if (verifiedJsWorkers !== 1) {
     fail(`expected 1 standalone JS worker (call-crypto) in manifest, verified ${verifiedJsWorkers}`);
+  }
+  for (const expectedUrl of expectedCoreShellUrls) {
+    if (!shellAssets.has(expectedUrl)) {
+      fail(`required core asset missing from media-worker APP_SHELL_ASSETS: ${expectedUrl}`);
+    }
+  }
+  for (const actualUrl of shellAssets) {
+    if (!expectedCoreShellUrls.has(actualUrl)) {
+      fail(`unexpected extra asset in media-worker APP_SHELL_ASSETS: ${actualUrl}`);
+    }
   }
 
   const swEntryHashMatch = swSrc.match(/^const APP_SHELL_ENTRYPOINT_HASHES = (\{.*\});$/m);
@@ -1285,6 +1349,25 @@ function cmdVerify(
     swEntryHashes['/manifest.webmanifest'] !== sha256HexFile(manifestPath)
   ) {
     fail('media-worker.js APP_SHELL_ENTRYPOINT_HASHES does not match staged index.html/manifest.webmanifest');
+  }
+
+  if (oldMainJs && oldMainJs !== mainJsFile) {
+    if (fs.existsSync(path.join(assetsDir, oldMainJs))) {
+      fail(`old main JS file still exists: ${oldMainJs}`);
+    }
+    const textExts = new Set(['.html', '.js', '.css', '.webmanifest']);
+    (function scanOldJs(cur) {
+      for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+        const full = path.join(cur, entry.name);
+        if (entry.isDirectory()) {
+          scanOldJs(full);
+        } else if (entry.isFile() && (entry.name === '_headers' || textExts.has(path.extname(entry.name)))) {
+          if (fs.readFileSync(full, 'utf8').includes(oldMainJs)) {
+            fail(`stale reference to old main JS '${oldMainJs}' left in ${full}`);
+          }
+        }
+      }
+    })(stageDir);
   }
 
   if (oldMainWasm && oldMainWasm !== mainWasmFile) {
@@ -1585,6 +1668,8 @@ if (cmd === 'rewrite') {
   );
 } else if (cmd === 'build-app-shell-json') {
   cmdBuildAppShellJson(process.argv[3], process.argv[4]);
+} else if (cmd === 'list-snippet-js') {
+  cmdListSnippetJs(process.argv[3]);
 } else if (cmd === 'stamp-sw') {
   cmdStampSw(process.argv[3], process.argv[4], process.argv[5], process.argv[6]);
 } else if (cmd === 'verify') {
@@ -1600,6 +1685,7 @@ if (cmd === 'rewrite') {
     process.argv[11],
     process.argv[12],
     process.argv[13],
+    process.argv[14],
   );
 } else {
   fail(`unknown snippet-tools subcommand: ${String(cmd)}`);
@@ -1873,24 +1959,22 @@ if [ -d "$ASSETS/snippets" ]; then
             *-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
             *) fail "unhashed or non-16-hex snippet directory under immutable /assets/snippets/: $snippet_dir_name" ;;
         esac
-        (
-            cd "$snippet_dir"
-            find . -type f -name '*.js' | sed 's|^\./||' | LC_ALL=C sort
-        ) > "$TMP_SNIPPET_FILES"
-        while IFS= read -r snippet_rel; do
-            [ -n "$snippet_rel" ] || continue
-            case "$snippet_dir_name" in
-                e2ee_chat_web-*)
-                    E2EE_CHAT_WEB_SNIPPET_COUNT=$((E2EE_CHAT_WEB_SNIPPET_COUNT + 1))
-                    [ "$snippet_rel" = "inline0.js" ] || fail "expected strictly inline0.js inside $snippet_dir_name (keep a single #[wasm_bindgen(inline_js = ...)] in call/bridge.rs), found $snippet_rel"
-                    ;;
-            esac
-            snippet_url="${PUBLIC_URL}assets/snippets/${snippet_dir_name}/${snippet_rel}"
-            CORE_SNIPPET_URLS="${CORE_SNIPPET_URLS}
-${snippet_url}"
-            CORE_SNIPPET_COUNT=$((CORE_SNIPPET_COUNT + 1))
-        done < "$TMP_SNIPPET_FILES"
     done
+    node "$TMP_SNIPPET_TOOLS" list-snippet-js "$ASSETS" > "$TMP_SNIPPET_FILES"
+    while IFS="$(printf '\t')" read -r snippet_dir_name snippet_rel; do
+        [ -n "$snippet_dir_name" ] || continue
+        [ -n "$snippet_rel" ] || continue
+        case "$snippet_dir_name" in
+            e2ee_chat_web-*)
+                E2EE_CHAT_WEB_SNIPPET_COUNT=$((E2EE_CHAT_WEB_SNIPPET_COUNT + 1))
+                [ "$snippet_rel" = "inline0.js" ] || fail "expected strictly inline0.js inside $snippet_dir_name (keep a single #[wasm_bindgen(inline_js = ...)] in call/bridge.rs), found $snippet_rel"
+                ;;
+        esac
+        snippet_url="${PUBLIC_URL}assets/snippets/${snippet_dir_name}/${snippet_rel}"
+        CORE_SNIPPET_URLS="${CORE_SNIPPET_URLS}
+${snippet_url}"
+        CORE_SNIPPET_COUNT=$((CORE_SNIPPET_COUNT + 1))
+    done < "$TMP_SNIPPET_FILES"
 fi
 [ "$E2EE_CHAT_WEB_SNIPPET_COUNT" -eq 1 ] || fail "expected strictly 1 e2ee_chat_web-*/inline0.js snippet under $ASSETS/snippets, found $E2EE_CHAT_WEB_SNIPPET_COUNT"
 
@@ -2036,7 +2120,8 @@ node "$TMP_SNIPPET_TOOLS" verify \
     "$TMP_RENAMED_SNIPPETS" \
     "$OLD_MAIN_WASM" \
     "$LOADER_COUNT" \
-    "$EXPECTED_APP_SHELL_COUNT"
+    "$EXPECTED_APP_SHELL_COUNT" \
+    "$OLD_MAIN_JS"
 
 if [ "$SNIPPET_DIR_COUNT" -ge 1 ] || [ "$WASM_REF_REWRITES" -ge 1 ]; then
     ACTUAL_MAIN_JS_HASH="${MAIN_JS#e2ee_chat_web-}"
@@ -2044,15 +2129,4 @@ if [ "$SNIPPET_DIR_COUNT" -ge 1 ] || [ "$WASM_REF_REWRITES" -ge 1 ]; then
     EXPECTED_MAIN_JS_HASH="$(hash_file "$ASSETS/$MAIN_JS")"
     [ "$ACTUAL_MAIN_JS_HASH" = "$EXPECTED_MAIN_JS_HASH" ] || \
         fail "rewritten main JS hash mismatch: $MAIN_JS (expected $EXPECTED_MAIN_JS_HASH)"
-fi
-
-if [ "$OLD_MAIN_JS" != "$MAIN_JS" ]; then
-    [ ! -e "$ASSETS/$OLD_MAIN_JS" ] || fail "old main JS file still exists: $ASSETS/$OLD_MAIN_JS"
-    find "$STAGE" -type f \( -name '*.html' -o -name '*.js' -o -name '*.css' -o -name '*.webmanifest' -o -name '_headers' \) | LC_ALL=C sort > "$TMP_SNIPPET_FILES"
-    while IFS= read -r text_file; do
-        [ -n "$text_file" ] || continue
-        if grep -Fq "$OLD_MAIN_JS" "$text_file"; then
-            fail "stale reference to old main JS '$OLD_MAIN_JS' left in $text_file"
-        fi
-    done < "$TMP_SNIPPET_FILES"
 fi

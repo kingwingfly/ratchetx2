@@ -516,9 +516,15 @@ pub(crate) fn reset_manifest_cache() {
         *cache.borrow_mut() = None;
     });
 }
-/// What a call failed with, as text.
+/// What a call failed with, as text (bounded so oversized worker errors cannot force large copies).
 fn failure(error: JsValue) -> String {
-    error.as_string().unwrap_or_else(|| js_error(error))
+    if let Some(js_str) = error.dyn_ref::<js_sys::JsString>() {
+        if js_str.length() as usize > e2ee_chat_preview::rpc::MAX_WORKER_ERROR_CHARS {
+            return "worker returned an oversized error".into();
+        }
+        return js_str.into();
+    }
+    js_error(error)
 }
 
 /// Send a typed [`RpcCall`] to its worker, queueing strictly FIFO client-side so only the active
