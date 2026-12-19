@@ -134,6 +134,25 @@ async function boot() {
   clearBootFallback();
 }
 
+let earlyInstallPrompt = null;
+function onEarlyBeforeInstallPrompt(event) {
+  event.preventDefault();
+  earlyInstallPrompt = event;
+}
+function onEarlyAppInstalled() {
+  earlyInstallPrompt = null;
+}
+window.addEventListener("beforeinstallprompt", onEarlyBeforeInstallPrompt);
+window.addEventListener("appinstalled", onEarlyAppInstalled);
+window.__e2eeTakeDeferredInstallPrompt = () => {
+  window.removeEventListener("beforeinstallprompt", onEarlyBeforeInstallPrompt);
+  window.removeEventListener("appinstalled", onEarlyAppInstalled);
+  const captured = earlyInstallPrompt;
+  earlyInstallPrompt = null;
+  delete window.__e2eeTakeDeferredInstallPrompt;
+  return captured;
+};
+
 applyBootTheme();
 boot().catch(() => {
   showBootFailure();

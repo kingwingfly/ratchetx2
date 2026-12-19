@@ -22,6 +22,42 @@ const SLIDE_SCALE_MIN_PCT: u16 = 30;
 const SLIDE_SCALE_MAX_PCT: u16 = 250;
 const SLIDE_SCALE_STEP_PCT: u16 = 5;
 
+/// Keyboard navigation action resolved for a slide deck `keydown` event (`Round 7d #20`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum SlideKeyAction {
+    None,
+    Move(isize, isize),
+    ToggleFullScreen,
+    ExitFullScreen,
+}
+
+/// Resolve a slide-deck keyboard shortcut, ignoring already-handled events, IME composition,
+/// text inputs, modifier-chorded navigation keys (including Shift), and repeated fullscreen
+/// toggle keys (`Round 7d #20`).
+pub(in crate::app) fn slide_keydown_action(
+    key: &str,
+    default_prevented: bool,
+    is_composing: bool,
+    typing: bool,
+    modified: bool,
+    repeat: bool,
+    full_screen: bool,
+) -> SlideKeyAction {
+    if default_prevented || is_composing || typing {
+        return SlideKeyAction::None;
+    }
+    match key {
+        "ArrowRight" | "PageDown" if !modified => SlideKeyAction::Move(1, 0),
+        "ArrowLeft" | "PageUp" if !modified => SlideKeyAction::Move(-1, 0),
+        "ArrowDown" if !modified => SlideKeyAction::Move(0, 1),
+        "ArrowUp" if !modified => SlideKeyAction::Move(0, -1),
+        "f" | "F" if !modified && !repeat => SlideKeyAction::ToggleFullScreen,
+        // Leaving full screen, not the viewer, which Esc would close.
+        "Escape" if full_screen && !modified && !repeat => SlideKeyAction::ExitFullScreen,
+        _ => SlideKeyAction::None,
+    }
+}
+
 /// Compute the quantized fullscreen slide scale percentage (`30..=250`, step 5) for viewport
 /// `(width, height)` so `.slides.full` fits a 960×700 slide without any inline CSS binding
 /// (`P2-07`).
@@ -183,36 +219,36 @@ pub(super) fn Slides(
             .and_then(|target| target.dyn_into::<web_sys::HtmlElement>().ok())
             .is_some_and(|element| {
                 element.is_content_editable()
-                    || matches!(element.tag_name().as_str(), "INPUT" | "TEXTAREA")
+                    || matches!(element.tag_name().as_str(), "INPUT" | "TEXTAREA" | "SELECT")
             });
-        if typing {
-            return;
-        }
-        let modified = event.ctrl_key() || event.meta_key() || event.alt_key();
-        let (right, down) = match event.key().as_str() {
-            "ArrowRight" | "PageDown" => (1, 0),
-            "ArrowLeft" | "PageUp" => (-1, 0),
-            "ArrowDown" => (0, 1),
-            "ArrowUp" => (0, -1),
-            "f" | "F" if !modified => {
+        let modified = event.ctrl_key() || event.meta_key() || event.alt_key() || event.shift_key();
+        match slide_keydown_action(
+            &event.key(),
+            event.default_prevented(),
+            event.is_composing(),
+            typing,
+            modified,
+            event.repeat(),
+            full.get_untracked(),
+        ) {
+            SlideKeyAction::None => {}
+            SlideKeyAction::ToggleFullScreen => {
                 event.prevent_default();
                 toggle();
-                return;
             }
-            // Leaving full screen, not the viewer, which Esc would close.
-            "Escape" if full.get_untracked() => {
+            SlideKeyAction::ExitFullScreen => {
                 event.prevent_default();
                 toggle();
-                return;
             }
-            _ => return,
-        };
-        // Guard arrow-key navigation until the slide deck finishes loading.
-        if !deck.with_untracked(|state| matches!(state, Some(Ok(cols)) if !cols.is_empty())) {
-            return;
+            SlideKeyAction::Move(right, down) => {
+                // Guard arrow-key navigation until the slide deck finishes loading.
+                if deck.with_untracked(|state| matches!(state, Some(Ok(cols)) if !cols.is_empty()))
+                {
+                    event.prevent_default();
+                    go(right, down);
+                }
+            }
         }
-        event.prevent_default();
-        go(right, down);
     });
     on_cleanup(move || {
         if let Some(sig) = cancel.try_get_value() {

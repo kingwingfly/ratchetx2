@@ -13,13 +13,24 @@ pub(super) fn table_view(table: &preview::Table) -> AnyView {
     let header = rows.next();
     view! {
         <div class="table-preview">
+            {notice.map(|notice| {
+                view! {
+                    <p class="preview-note" data-search-exclude="true">{notice}</p>
+                }
+            })}
             <table>
                 <thead>
                     <tr>
                         {header
                             .into_iter()
                             .flat_map(|r| r.iter())
-                            .map(|cell| view! { <th>{cell.clone()}</th> })
+                            .map(|cell| {
+                                view! {
+                                    <th>
+                                        <div class="table-head-cell">{cell.clone()}</div>
+                                    </th>
+                                }
+                            })
                             .collect_view()}
                     </tr>
                 </thead>
@@ -35,11 +46,6 @@ pub(super) fn table_view(table: &preview::Table) -> AnyView {
                         .collect_view()}
                 </tbody>
             </table>
-            {notice.map(|notice| {
-                view! {
-                    <p class="preview-note">{notice}</p>
-                }
-            })}
         </div>
     }
     .into_any()

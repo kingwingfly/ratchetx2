@@ -7,8 +7,10 @@ use e2ee_chat_preview::{
     rpc::{DIAGRAM_SOURCE_MAX, HIGHLIGHT_MAX},
     validate_highlight_html,
 };
+use futures_util::future::{Either, join_all, select as select_future};
 use leptos::{ev, html, prelude::*, task::spawn_local};
-use wasm_bindgen::JsCast;
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::JsFuture;
 
 use crate::{
     icon::{Icon, icon},
@@ -299,82 +301,287 @@ pub(in crate::app) fn plan_enhance_block(
     Some(EnhancePlan::Highlight(language))
 }
 
-/// Highlight `pre > code[data-lang]` blocks and draw Mermaid diagrams as images sequentially via a
-/// bounded queue (up to [`MAX_ENHANCE_BLOCKS`] per document, enforcing [`HIGHLIGHT_MAX`] and
-/// [`DIAGRAM_SOURCE_MAX`]). Validated HTML is required before setting `inner_html`; blocks that
-/// fail or exceed limits stay plain text with `data-error`.
+/// Independent worker lane for bounded-concurrency Markdown block enhancement (`Round 7d #9`).
+/// Each lane executes FIFO against a single worker while distinct worker groups run concurrently
+/// so a slow Mermaid diagram never delays unrelated code highlighting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum EnhanceLane {
+    Diagram,
+    Code(language::Group),
+}
+
+pub(in crate::app) fn enhance_lane(plan: EnhancePlan) -> Option<EnhanceLane> {
+    match plan {
+        EnhancePlan::Diagram => Some(EnhanceLane::Diagram),
+        EnhancePlan::Highlight(lang) => Some(EnhanceLane::Code(lang.group)),
+        EnhancePlan::Skip(_) => None,
+    }
+}
+
+/// Derive a concise accessible alternative-text caption for a Mermaid diagram from its first
+/// non-comment declaration line (`Round 7d #14`).
+pub(in crate::app) fn mermaid_diagram_caption(source: &str) -> &'static str {
+    let first = source
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("%%"))
+        .unwrap_or("");
+    let keyword = first
+        .split(|c: char| c.is_whitespace() || c == ':' || c == '-')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match keyword.as_str() {
+        "flowchart" | "graph" => "Mermaid flowchart diagram",
+        "sequencediagram" => "Mermaid sequence diagram",
+        "classdiagram" => "Mermaid class diagram",
+        "statediagram" | "statediagramv2" => "Mermaid state diagram",
+        "erdiagram" => "Mermaid entity-relationship diagram",
+        "gantt" => "Mermaid Gantt chart",
+        "pie" => "Mermaid pie chart",
+        "mindmap" => "Mermaid mind map",
+        "timeline" => "Mermaid timeline diagram",
+        "gitgraph" => "Mermaid git graph",
+        "xychart" => "Mermaid XY chart",
+        "quadrantchart" => "Mermaid quadrant chart",
+        _ => "Mermaid diagram",
+    }
+}
+
+async fn decode_diagram_image(
+    image: &web_sys::Element,
+    cancel: &CancelSignal,
+) -> Result<bool, String> {
+    let decode_fn = js_sys::Reflect::get(image.as_ref(), &JsValue::from_str("decode"))
+        .ok()
+        .and_then(|v| v.dyn_into::<js_sys::Function>().ok());
+    if let Some(decode_fn) = decode_fn {
+        let promise = decode_fn
+            .call0(image.as_ref())
+            .map_err(js_error)?
+            .dyn_into::<js_sys::Promise>()
+            .map_err(|_| "diagram decode returned non-Promise".to_string())?;
+        let decode_fut = JsFuture::from(promise);
+        let cancel_fut = cancel.cancelled();
+        futures_util::pin_mut!(decode_fut, cancel_fut);
+        return match select_future(cancel_fut, decode_fut).await {
+            Either::Left(((), _)) => Ok(false),
+            Either::Right((res, _)) => res.map(|_| true).map_err(js_error),
+        };
+    }
+    // Fallback for engines lacking `HTMLImageElement.decode()`: wait for `load` / `error`
+    // before swapping the `<pre>` block (`Round 7d #14`).
+    let complete = js_sys::Reflect::get(image.as_ref(), &JsValue::from_str("complete"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let natural_width = js_sys::Reflect::get(image.as_ref(), &JsValue::from_str("naturalWidth"))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    if complete {
+        return if natural_width > 0.0 {
+            Ok(true)
+        } else {
+            Err("diagram image failed to load".to_string())
+        };
+    }
+    let (tx, rx) = futures_channel::oneshot::channel::<Result<(), String>>();
+    let tx = std::rc::Rc::new(std::cell::RefCell::new(Some(tx)));
+    let tx_load = std::rc::Rc::clone(&tx);
+    let _on_load = crate::util::EventListener::new(image.as_ref(), "load", move |_| {
+        if let Some(sender) = tx_load.borrow_mut().take() {
+            let _ = sender.send(Ok(()));
+        }
+    });
+    let _on_error = crate::util::EventListener::new(image.as_ref(), "error", move |_| {
+        if let Some(sender) = tx.borrow_mut().take() {
+            let _ = sender.send(Err("diagram image failed to load".to_string()));
+        }
+    });
+    let cancel_fut = cancel.cancelled();
+    futures_util::pin_mut!(rx, cancel_fut);
+    match select_future(cancel_fut, rx).await {
+        Either::Left(((), _)) => Ok(false),
+        Either::Right((Ok(res), _)) => res.map(|()| true),
+        Either::Right((Err(_), _)) => Err("diagram image failed to load".to_string()),
+    }
+}
+
+/// Highlight `pre > code[data-lang]` blocks and render Mermaid diagrams concurrently across
+/// independent worker lanes (bounded to [`MAX_ENHANCE_BLOCKS`] per document, enforcing
+/// [`HIGHLIGHT_MAX`] and [`DIAGRAM_SOURCE_MAX`]). Validated HTML is required before setting
+/// `inner_html`; diagrams decode before replacing the `<pre>` and keep source accessible and
+/// searchable inside a `<details class="diagram-source">` disclosure (`Round 7d #9`, `#14`).
+type EnhanceJob = (web_sys::Element, EnhancePlan, String);
+
 fn enhance(element: &web_sys::Element, cancel: CancelSignal) {
-    let mut queue = Vec::new();
+    let mut lanes: Vec<(EnhanceLane, Vec<EnhanceJob>)> = Vec::new();
+    let mut scheduled = 0usize;
     for code in select(element, "pre > code[data-lang]") {
         let info = code.get_attribute("data-lang").unwrap_or_default();
         let text = code.text_content().unwrap_or_default();
-        match plan_enhance_block(&info, text.len(), queue.len()) {
+        match plan_enhance_block(&info, text.len(), scheduled) {
             Some(EnhancePlan::Skip(reason)) => {
                 if let Some(block) = code.parent_element() {
                     let _ = block.set_attribute("data-error", reason);
                 }
             }
-            Some(plan) => queue.push((code, plan, text)),
+            Some(plan) => {
+                if let Some(lane) = enhance_lane(plan) {
+                    scheduled += 1;
+                    if let Some((_, queue)) = lanes.iter_mut().find(|(l, _)| *l == lane) {
+                        queue.push((code, plan, text));
+                    } else {
+                        lanes.push((lane, vec![(code, plan, text)]));
+                    }
+                }
+            }
             None => {}
         }
     }
-    if queue.is_empty() {
+    if lanes.is_empty() {
         return;
     }
     let container = element.clone();
     spawn_local(async move {
-        for (code, plan, text) in queue {
-            if cancel.is_cancelled() || !container.is_connected() {
-                break;
-            }
-            if !code.is_connected() {
-                continue;
-            }
-            let shown = match plan {
-                EnhancePlan::Diagram => workers::diagram_cancellable(&text, &cancel)
-                    .await
-                    .and_then(|svg| {
-                        let Some(svg) = svg else {
-                            return Ok(());
-                        };
-                        if cancel.is_cancelled() || !code.is_connected() {
-                            return Ok(());
-                        }
-                        // A data: URL, not a blob: one of this origin, which would open as a page.
-                        let image = document().create_element("img").map_err(js_error)?;
-                        image.set_class_name("diagram");
-                        let src =
-                            format!("data:image/svg+xml;base64,{}", BASE64_STANDARD.encode(svg));
-                        let _ = image.set_attribute("alt", "diagram");
-                        let _ = image.set_attribute("src", &src);
-                        if let Some(block) = code.parent_element() {
-                            block.replace_with_with_node_1(&image).map_err(js_error)?;
-                        }
-                        Ok(())
-                    }),
-                EnhancePlan::Highlight(language) => {
-                    workers::highlight_cancellable(language, &text, &cancel)
-                        .await
-                        .and_then(|html| {
-                            let Some(html) = html else {
-                                return Ok(());
-                            };
-                            validate_highlight_html(&html)?;
-                            if !cancel.is_cancelled() && code.is_connected() {
-                                code.set_inner_html(&html);
+        let lane_tasks = lanes.into_iter().map(|(_, queue)| {
+            let container = container.clone();
+            let cancel = cancel.clone();
+            async move {
+                for (code, plan, text) in queue {
+                    if cancel.is_cancelled() || !container.is_connected() {
+                        break;
+                    }
+                    if !code.is_connected() {
+                        continue;
+                    }
+                    let shown = match plan {
+                        EnhancePlan::Diagram => match workers::diagram_cancellable(&text, &cancel)
+                            .await
+                        {
+                            Ok(None) => Ok(()),
+                            Err(e) => Err(e),
+                            Ok(Some(svg)) => {
+                                if cancel.is_cancelled() || !code.is_connected() {
+                                    Ok(())
+                                } else {
+                                    // A data: URL, not a blob: one of this origin, which would open as a page.
+                                    let build = (|| -> Result<web_sys::Element, String> {
+                                        let image =
+                                            document().create_element("img").map_err(js_error)?;
+                                        image.set_class_name("diagram");
+                                        let src = format!(
+                                            "data:image/svg+xml;base64,{}",
+                                            BASE64_STANDARD.encode(svg)
+                                        );
+                                        let _ = image
+                                            .set_attribute("alt", mermaid_diagram_caption(&text));
+                                        let _ = image.set_attribute("src", &src);
+                                        Ok(image)
+                                    })();
+                                    match build {
+                                        Err(e) => Err(e),
+                                        Ok(image) => match decode_diagram_image(&image, &cancel)
+                                            .await
+                                        {
+                                            Ok(false) => Ok(()),
+                                            Err(e) => Err(e),
+                                            Ok(true) => {
+                                                if cancel.is_cancelled() || !code.is_connected() {
+                                                    Ok(())
+                                                } else {
+                                                    (|| -> Result<(), String> {
+                                                        let figure = document()
+                                                            .create_element("figure")
+                                                            .map_err(js_error)?;
+                                                        figure.set_class_name("diagram-figure");
+                                                        let surface = document()
+                                                            .create_element("div")
+                                                            .map_err(js_error)?;
+                                                        surface.set_class_name("diagram-surface");
+                                                        surface
+                                                            .append_child(&image)
+                                                            .map_err(js_error)?;
+                                                        figure
+                                                            .append_child(&surface)
+                                                            .map_err(js_error)?;
+
+                                                        let details = document()
+                                                            .create_element("details")
+                                                            .map_err(js_error)?;
+                                                        details.set_class_name("diagram-source");
+                                                        let summary = document()
+                                                            .create_element("summary")
+                                                            .map_err(js_error)?;
+                                                        let _ = summary.set_attribute(
+                                                            "data-search-exclude",
+                                                            "true",
+                                                        );
+                                                        summary.set_text_content(Some(
+                                                            "Diagram source",
+                                                        ));
+                                                        let pre = document()
+                                                            .create_element("pre")
+                                                            .map_err(js_error)?;
+                                                        pre.set_class_name("diagram-source-code");
+                                                        let src_code = document()
+                                                            .create_element("code")
+                                                            .map_err(js_error)?;
+                                                        src_code.set_text_content(Some(&text));
+                                                        pre.append_child(&src_code)
+                                                            .map_err(js_error)?;
+                                                        details
+                                                            .append_child(&summary)
+                                                            .map_err(js_error)?;
+                                                        details
+                                                            .append_child(&pre)
+                                                            .map_err(js_error)?;
+                                                        figure
+                                                            .append_child(&details)
+                                                            .map_err(js_error)?;
+
+                                                        if let Some(block) = code.parent_element() {
+                                                            block
+                                                                .replace_with_with_node_1(&figure)
+                                                                .map_err(js_error)?;
+                                                        }
+                                                        Ok(())
+                                                    })(
+                                                    )
+                                                }
+                                            }
+                                        },
+                                    }
+                                }
                             }
-                            Ok(())
-                        })
+                        },
+                        EnhancePlan::Highlight(language) => {
+                            workers::highlight_cancellable(language, &text, &cancel)
+                                .await
+                                .and_then(|html| {
+                                    let Some(html) = html else {
+                                        return Ok(());
+                                    };
+                                    validate_highlight_html(&html)?;
+                                    if !cancel.is_cancelled() && code.is_connected() {
+                                        code.set_inner_html(&html);
+                                    }
+                                    Ok(())
+                                })
+                        }
+                        EnhancePlan::Skip(_) => Ok(()),
+                    };
+                    if !cancel.is_cancelled()
+                        && let (Err(e), true, Some(block)) =
+                            (shown, code.is_connected(), code.parent_element())
+                    {
+                        let _ = block.set_attribute("data-error", &e);
+                    }
                 }
-                EnhancePlan::Skip(_) => Ok(()),
-            };
-            if !cancel.is_cancelled()
-                && let (Err(e), true, Some(block)) =
-                    (shown, code.is_connected(), code.parent_element())
-            {
-                let _ = block.set_attribute("data-error", &e);
             }
-        }
+        });
+        join_all(lane_tasks).await;
     });
 }
 

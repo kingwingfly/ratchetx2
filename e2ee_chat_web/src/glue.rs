@@ -1097,6 +1097,21 @@ fn notify_install_available(available: bool) {
     }
 }
 
+/// Claim any `beforeinstallprompt` event captured early by `init.js` before WASM mounted, removing
+/// `init.js`'s early listeners in the same atomic handoff (`Round 7d #17`).
+#[cfg(target_arch = "wasm32")]
+fn take_early_install_prompt(window: &web_sys::Window) -> Option<JsValue> {
+    let taker = Reflect::get(
+        window.as_ref(),
+        &JsValue::from_str("__e2eeTakeDeferredInstallPrompt"),
+    )
+    .ok()?
+    .dyn_into::<Function>()
+    .ok()?;
+    let captured = taker.call0(window.as_ref()).ok()?;
+    (!captured.is_null() && !captured.is_undefined()).then_some(captured)
+}
+
 /// Listen for Chrome's `beforeinstallprompt` and `appinstalled` lifecycle events.
 ///
 /// Calling `preventDefault()` on `beforeinstallprompt` suppresses Chrome's automatic mobile
@@ -1106,42 +1121,49 @@ pub fn install_pwa_listeners(on_available: impl Fn(bool) + 'static) {
     INSTALL_AVAILABLE_CB.with(|slot| {
         *slot.borrow_mut() = Some(cb.clone());
     });
-    let already_available = !is_standalone_display_mode()
-        && DEFERRED_INSTALL_PROMPT.with(|slot| slot.borrow().is_some());
-    cb(already_available);
 
     #[cfg(target_arch = "wasm32")]
     {
-        if PWA_LISTENERS_INSTALLED.with(|installed| installed.replace(true)) {
-            return;
-        }
-        let Some(window) = web_sys::window() else {
-            PWA_LISTENERS_INSTALLED.with(|installed| installed.set(false));
-            return;
-        };
-        let on_prompt =
-            EventListener::new_cancellable(&window, "beforeinstallprompt", move |event| {
-                event.prevent_default();
-                if is_standalone_display_mode() {
-                    DEFERRED_INSTALL_PROMPT.with(|slot| *slot.borrow_mut() = None);
-                    notify_install_available(false);
-                    return;
+        if !PWA_LISTENERS_INSTALLED.with(|installed| installed.replace(true)) {
+            if let Some(window) = web_sys::window() {
+                if let Some(early) = take_early_install_prompt(&window)
+                    && !is_standalone_display_mode()
+                {
+                    DEFERRED_INSTALL_PROMPT.with(|slot| {
+                        *slot.borrow_mut() = Some(early);
+                    });
                 }
-                let event_val: JsValue = event.into();
-                DEFERRED_INSTALL_PROMPT.with(|slot| {
-                    *slot.borrow_mut() = Some(event_val);
+                let on_prompt =
+                    EventListener::new_cancellable(&window, "beforeinstallprompt", move |event| {
+                        event.prevent_default();
+                        if is_standalone_display_mode() {
+                            DEFERRED_INSTALL_PROMPT.with(|slot| *slot.borrow_mut() = None);
+                            notify_install_available(false);
+                            return;
+                        }
+                        let event_val: JsValue = event.into();
+                        DEFERRED_INSTALL_PROMPT.with(|slot| {
+                            *slot.borrow_mut() = Some(event_val);
+                        });
+                        notify_install_available(true);
+                    });
+                let on_installed = EventListener::new(&window, "appinstalled", move |_| {
+                    DEFERRED_INSTALL_PROMPT.with(|slot| {
+                        *slot.borrow_mut() = None;
+                    });
+                    notify_install_available(false);
                 });
-                notify_install_available(true);
-            });
-        let on_installed = EventListener::new(&window, "appinstalled", move |_| {
-            DEFERRED_INSTALL_PROMPT.with(|slot| {
-                *slot.borrow_mut() = None;
-            });
-            notify_install_available(false);
-        });
-        on_prompt.forget();
-        on_installed.forget();
+                on_prompt.forget();
+                on_installed.forget();
+            } else {
+                PWA_LISTENERS_INSTALLED.with(|installed| installed.set(false));
+            }
+        }
     }
+
+    let already_available = !is_standalone_display_mode()
+        && DEFERRED_INSTALL_PROMPT.with(|slot| slot.borrow().is_some());
+    cb(already_available);
 }
 
 /// Trigger Chrome's saved PWA install prompt. Returns `Some(true)` if accepted, `Some(false)` if

@@ -268,6 +268,65 @@ fn UpdateRequiredBanner() -> impl IntoView {
     }
 }
 
+/// Concise non-color text label shown alongside the sync icon when the unlocked connection needs
+/// user attention (offline, connecting, active sync, or update required) (`Round 7d #25`).
+pub(super) fn topbar_sync_chip_label(
+    update_required: bool,
+    syncing: bool,
+    link: &Link,
+) -> Option<&'static str> {
+    if update_required {
+        Some("Update")
+    } else if matches!(link, Link::Offline(_)) {
+        Some("Offline")
+    } else if matches!(link, Link::Connecting) {
+        Some("Connecting…")
+    } else if syncing {
+        Some("Syncing…")
+    } else {
+        None
+    }
+}
+
+/// Coarse connection-health state used to emit restrained live announcements strictly on
+/// meaningful transitions (never on routine background polling ticks) (`Round 7d #25`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TopBarHealth {
+    Connecting,
+    Synced,
+    Offline,
+    UpdateRequired,
+}
+
+impl TopBarHealth {
+    pub(super) fn from_state(update_required: bool, link: &Link) -> Self {
+        if update_required {
+            Self::UpdateRequired
+        } else {
+            match link {
+                Link::Connecting => Self::Connecting,
+                Link::Synced(_) => Self::Synced,
+                Link::Offline(_) => Self::Offline,
+            }
+        }
+    }
+}
+
+pub(super) fn topbar_health_announcement(
+    prev: TopBarHealth,
+    next: TopBarHealth,
+) -> Option<&'static str> {
+    if prev == next {
+        return None;
+    }
+    match (prev, next) {
+        (_, TopBarHealth::UpdateRequired) => Some("App update required."),
+        (_, TopBarHealth::Offline) => Some("Offline, retrying."),
+        (TopBarHealth::Offline, TopBarHealth::Synced) => Some("Back online and synced."),
+        _ => None,
+    }
+}
+
 #[component]
 fn TopBar() -> impl IntoView {
     let ui = ui();
@@ -275,6 +334,28 @@ fn TopBar() -> impl IntoView {
         matches!(ui.link.get(), Link::Offline(_)) || ui.update_required.with(Option::is_some)
     };
     let unlocked = move || ui.phase.get() == Phase::Unlocked;
+    let sync_chip = move || {
+        topbar_sync_chip_label(
+            ui.update_required.with(Option::is_some),
+            ui.syncing.get(),
+            &ui.link.get(),
+        )
+    };
+    let live_health_announcement = RwSignal::new("");
+    Effect::new(move |prev: Option<Option<TopBarHealth>>| {
+        if ui.phase.get() != Phase::Unlocked {
+            live_health_announcement.set("");
+            return None;
+        }
+        let next =
+            TopBarHealth::from_state(ui.update_required.with(Option::is_some), &ui.link.get());
+        if let Some(prev) = prev.flatten()
+            && let Some(msg) = topbar_health_announcement(prev, next)
+        {
+            live_health_announcement.set(msg);
+        }
+        Some(next)
+    });
     let status = move || match ui.phase.get() {
         Phase::Loading => "loading".to_string(),
         Phase::Create => "no vault yet".to_string(),
@@ -292,11 +373,11 @@ fn TopBar() -> impl IntoView {
         Phase::Unlocked if ui.update_required.with(Option::is_some) => {
             "update required".to_string()
         }
-        Phase::Unlocked if ui.syncing.get() => "syncing…".to_string(),
         Phase::Unlocked => match ui.link.get() {
-            Link::Connecting => "connecting".to_string(),
-            Link::Synced(at) => format!("synced {}", clock(at)),
             Link::Offline(_) => "offline, retrying".to_string(),
+            Link::Connecting => "connecting".to_string(),
+            Link::Synced(_) if ui.syncing.get() => "syncing…".to_string(),
+            Link::Synced(at) => format!("synced {}", clock(at)),
         },
     };
     let detail = move || {
@@ -324,10 +405,14 @@ fn TopBar() -> impl IntoView {
                     }
                 }
             >
+                <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+                    {move || live_health_announcement.get()}
+                </span>
                 <button
                     class="btn icon quiet sync"
                     class:syncing=move || ui.syncing.get()
                     class:offline=offline
+                    class:has-label=move || sync_chip().is_some()
                     title=move || {
                         let notifications = if ui.live.get() {
                             "live"
@@ -346,6 +431,11 @@ fn TopBar() -> impl IntoView {
                     on:click=move |_| engine().sync_now()
                 >
                     {icon(Icon::Sync)}
+                    {move || {
+                        sync_chip().map(|label| {
+                            view! { <span class="sync-label" aria-hidden="true">{label}</span> }
+                        })
+                    }}
                 </button>
             </Show>
         </header>

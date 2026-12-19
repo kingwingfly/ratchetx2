@@ -28,8 +28,9 @@ pub(super) use coordinator::{
 pub(super) use player::{VoicePlaybackPhase, is_voice_callback_current, resolve_resume_position};
 #[cfg(test)]
 pub(super) use pointer::{
-    TOUCH_SCRUB_THRESHOLD_PX, WaveformPointerAction, WaveformPointerState, format_slider_secs,
-    is_touch_like_pointer_type, voice_slider_bounds, voice_slider_valuetext,
+    TOUCH_SCRUB_THRESHOLD_PX, VoiceWaveformKeyAction, WaveformPointerAction, WaveformPointerState,
+    format_slider_secs, is_touch_like_pointer_type, voice_slider_bounds, voice_slider_valuetext,
+    voice_waveform_key_action,
 };
 pub(super) use preview::VoicePreviewPlayer;
 pub(super) use waveform::{LiveWaveformMeter, push_live_level};

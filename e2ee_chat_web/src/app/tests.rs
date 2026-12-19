@@ -4002,3 +4002,171 @@ fn round7d2_drag_blur_and_voice_draft_invariants() {
     );
     assert!(tracker.failed_summaries().is_empty());
 }
+
+#[test]
+fn round7d3_preview_lanes_diagrams_keyboard_and_topbar_status_invariants() {
+    use super::{
+        TopBarHealth, topbar_health_announcement, topbar_sync_chip_label,
+        viewer::{
+            EnhanceLane, EnhancePlan, SlideKeyAction, enhance_lane, mermaid_diagram_caption,
+            slide_keydown_action,
+        },
+        voice::{VoiceWaveformKeyAction, voice_waveform_key_action},
+    };
+    use crate::state::Link;
+    use e2ee_chat_preview::language;
+
+    // 1. Round 7d #9: Diagrams and independent code language groups map to distinct worker lanes.
+    let rust_lang = language::of_block("rust").unwrap();
+    let js_lang = language::of_block("js").unwrap();
+    let py_lang = language::of_block("python").unwrap();
+    assert_eq!(
+        enhance_lane(EnhancePlan::Diagram),
+        Some(EnhanceLane::Diagram)
+    );
+    assert_eq!(
+        enhance_lane(EnhancePlan::Highlight(rust_lang)),
+        Some(EnhanceLane::Code(rust_lang.group))
+    );
+    assert_ne!(
+        enhance_lane(EnhancePlan::Diagram),
+        enhance_lane(EnhancePlan::Highlight(rust_lang))
+    );
+    assert_ne!(
+        enhance_lane(EnhancePlan::Highlight(rust_lang)),
+        enhance_lane(EnhancePlan::Highlight(js_lang))
+    );
+    assert_ne!(
+        enhance_lane(EnhancePlan::Highlight(js_lang)),
+        enhance_lane(EnhancePlan::Highlight(py_lang))
+    );
+    assert_eq!(enhance_lane(EnhancePlan::Skip("too large")), None);
+
+    // 2. Round 7d #14: Mermaid diagram captions skip comments and identify diagram kinds.
+    assert_eq!(
+        mermaid_diagram_caption("%% comment\nflowchart TD\nA --> B"),
+        "Mermaid flowchart diagram"
+    );
+    assert_eq!(
+        mermaid_diagram_caption("sequenceDiagram\nAlice->>Bob: Hi"),
+        "Mermaid sequence diagram"
+    );
+    assert_eq!(
+        mermaid_diagram_caption("stateDiagram-v2\n[*] --> Active"),
+        "Mermaid state diagram"
+    );
+    assert_eq!(mermaid_diagram_caption("unknownKind\nx"), "Mermaid diagram");
+
+    // 3. Round 7d #20: Slide keyboard navigation ignores composition, typing, modified chords
+    //    (including Shift), and repeated fullscreen toggle keys.
+    assert_eq!(
+        slide_keydown_action("ArrowRight", false, false, false, false, false, false),
+        SlideKeyAction::Move(1, 0)
+    );
+    assert_eq!(
+        slide_keydown_action("ArrowLeft", false, false, false, true, false, false),
+        SlideKeyAction::None
+    );
+    assert_eq!(
+        slide_keydown_action("PageDown", false, false, false, true, false, false),
+        SlideKeyAction::None
+    );
+    assert_eq!(
+        slide_keydown_action("ArrowRight", false, true, false, false, false, false),
+        SlideKeyAction::None
+    );
+    assert_eq!(
+        slide_keydown_action("f", false, false, false, false, false, false),
+        SlideKeyAction::ToggleFullScreen
+    );
+    assert_eq!(
+        slide_keydown_action("f", false, false, false, false, true, false),
+        SlideKeyAction::None
+    );
+    assert_eq!(
+        slide_keydown_action("Escape", false, false, false, false, false, true),
+        SlideKeyAction::ExitFullScreen
+    );
+    assert_eq!(
+        slide_keydown_action("Escape", false, false, false, false, true, true),
+        SlideKeyAction::None
+    );
+    assert_eq!(
+        slide_keydown_action("Escape", false, false, false, false, false, false),
+        SlideKeyAction::None
+    );
+
+    // 4. Round 7d #20: Voice waveform consumes repeated Space/Enter without toggling playback
+    //    (so holding Space never scrolls the page), while preserving repeated Arrow seeking.
+    assert_eq!(
+        voice_waveform_key_action(" ", false, false, false, false, false, true, true),
+        VoiceWaveformKeyAction::TogglePlay {
+            stop_propagation: false
+        }
+    );
+    assert_eq!(
+        voice_waveform_key_action(" ", false, false, false, true, false, true, true),
+        VoiceWaveformKeyAction::ConsumeOnly {
+            stop_propagation: false
+        }
+    );
+    assert_eq!(
+        voice_waveform_key_action(" ", false, false, false, true, false, true, false),
+        VoiceWaveformKeyAction::ConsumeOnly {
+            stop_propagation: true
+        }
+    );
+    assert_eq!(
+        voice_waveform_key_action("Enter", false, false, false, true, false, true, true),
+        VoiceWaveformKeyAction::ConsumeOnly {
+            stop_propagation: false
+        }
+    );
+    assert_eq!(
+        voice_waveform_key_action("ArrowRight", false, false, false, true, false, true, true),
+        VoiceWaveformKeyAction::SeekDelta(5.0)
+    );
+    assert_eq!(
+        voice_waveform_key_action("ArrowLeft", false, false, true, false, false, true, true),
+        VoiceWaveformKeyAction::None
+    );
+
+    // 5. Round 7d #25: TopBar shows concise non-color status text when connecting/syncing/offline
+    //    and emits restrained live announcements strictly on meaningful transitions.
+    assert_eq!(
+        topbar_sync_chip_label(true, false, &Link::Synced(10)),
+        Some("Update")
+    );
+    assert_eq!(
+        topbar_sync_chip_label(false, true, &Link::Offline("net".into())),
+        Some("Offline")
+    );
+    assert_eq!(
+        topbar_sync_chip_label(false, false, &Link::Connecting),
+        Some("Connecting…")
+    );
+    assert_eq!(
+        topbar_sync_chip_label(false, true, &Link::Synced(10)),
+        Some("Syncing…")
+    );
+    assert_eq!(
+        topbar_sync_chip_label(false, false, &Link::Synced(10)),
+        None
+    );
+    assert_eq!(
+        topbar_health_announcement(TopBarHealth::Synced, TopBarHealth::Offline),
+        Some("Offline, retrying.")
+    );
+    assert_eq!(
+        topbar_health_announcement(TopBarHealth::Offline, TopBarHealth::Synced),
+        Some("Back online and synced.")
+    );
+    assert_eq!(
+        topbar_health_announcement(TopBarHealth::Connecting, TopBarHealth::Synced),
+        None
+    );
+    assert_eq!(
+        topbar_health_announcement(TopBarHealth::Synced, TopBarHealth::UpdateRequired),
+        Some("App update required.")
+    );
+}

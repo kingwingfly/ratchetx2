@@ -5,6 +5,71 @@ use leptos::{ev, html, prelude::*};
 
 use super::{coordinator::voice_time_label, waveform::WaveformBar};
 
+/// Keyboard action resolved for `.voice-waveform` slider events (`Round 7d #20`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(in crate::app) enum VoiceWaveformKeyAction {
+    None,
+    /// Suppress default browser behavior (e.g. holding Space must not scroll the page) without
+    /// firing a repeated play/pause toggle.
+    ConsumeOnly {
+        stop_propagation: bool,
+    },
+    SeekDelta(f64),
+    SeekStart,
+    SeekEnd,
+    TogglePlay {
+        stop_propagation: bool,
+    },
+}
+
+/// Resolve keyboard interaction on `.voice-waveform`: ignores composition, already-handled, and
+/// modifier-chorded events (including Shift); consumes repeated Space/Enter without toggling
+/// playback while preserving intentional repeated seeking on Arrow keys (`Round 7d #20`).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::app) fn voice_waveform_key_action(
+    key: &str,
+    default_prevented: bool,
+    is_composing: bool,
+    modified: bool,
+    repeat: bool,
+    disabled: bool,
+    can_seek: bool,
+    enter_toggles_play: bool,
+) -> VoiceWaveformKeyAction {
+    if default_prevented || is_composing || modified {
+        return VoiceWaveformKeyAction::None;
+    }
+    match key {
+        "ArrowLeft" | "ArrowDown" if can_seek => VoiceWaveformKeyAction::SeekDelta(-5.0),
+        "ArrowRight" | "ArrowUp" if can_seek => VoiceWaveformKeyAction::SeekDelta(5.0),
+        "Home" if can_seek => VoiceWaveformKeyAction::SeekStart,
+        "End" if can_seek => VoiceWaveformKeyAction::SeekEnd,
+        " " if !disabled => {
+            if repeat {
+                VoiceWaveformKeyAction::ConsumeOnly {
+                    stop_propagation: !enter_toggles_play,
+                }
+            } else {
+                VoiceWaveformKeyAction::TogglePlay {
+                    stop_propagation: !enter_toggles_play,
+                }
+            }
+        }
+        "Enter" if enter_toggles_play && !disabled => {
+            if repeat {
+                VoiceWaveformKeyAction::ConsumeOnly {
+                    stop_propagation: false,
+                }
+            } else {
+                VoiceWaveformKeyAction::TogglePlay {
+                    stop_propagation: false,
+                }
+            }
+        }
+        _ => VoiceWaveformKeyAction::None,
+    }
+}
+
 /// Horizontal movement threshold (in CSS pixels) before a touch gesture on `.voice-waveform`
 /// commits to horizontal scrubbing instead of yielding to vertical chat scrolling (`pan-y`).
 pub(in crate::app) const TOUCH_SCRUB_THRESHOLD_PX: f64 = 8.0;
@@ -425,57 +490,45 @@ pub(super) fn VoiceWaveformSlider(
     };
 
     let on_keydown = move |event: ev::KeyboardEvent| {
-        let key = event.key();
-        match key.as_str() {
-            "ArrowLeft" | "ArrowDown" => {
-                if !can_seek_untracked() {
-                    return;
+        let modified = event.ctrl_key() || event.meta_key() || event.alt_key() || event.shift_key();
+        match voice_waveform_key_action(
+            &event.key(),
+            event.default_prevented(),
+            event.is_composing(),
+            modified,
+            event.repeat(),
+            disabled.try_get_untracked() == Some(true),
+            can_seek_untracked(),
+            enter_toggles_play,
+        ) {
+            VoiceWaveformKeyAction::None => {}
+            VoiceWaveformKeyAction::ConsumeOnly { stop_propagation } => {
+                event.prevent_default();
+                if stop_propagation {
+                    event.stop_propagation();
                 }
+            }
+            VoiceWaveformKeyAction::SeekDelta(delta) => {
                 event.prevent_default();
                 let cur = current_secs.try_get_untracked().unwrap_or(0.0);
-                on_seek.run(cur - 5.0);
+                on_seek.run(cur + delta);
             }
-            "ArrowRight" | "ArrowUp" => {
-                if !can_seek_untracked() {
-                    return;
-                }
-                event.prevent_default();
-                let cur = current_secs.try_get_untracked().unwrap_or(0.0);
-                on_seek.run(cur + 5.0);
-            }
-            "Home" => {
-                if !can_seek_untracked() {
-                    return;
-                }
+            VoiceWaveformKeyAction::SeekStart => {
                 event.prevent_default();
                 on_seek.run(0.0);
             }
-            "End" => {
-                if !can_seek_untracked() {
-                    return;
-                }
+            VoiceWaveformKeyAction::SeekEnd => {
                 event.prevent_default();
                 let dur = total_secs.try_get_untracked().unwrap_or(0.0);
                 on_seek.run(dur);
             }
-            " " => {
-                if disabled.try_get_untracked() == Some(true) {
-                    return;
-                }
+            VoiceWaveformKeyAction::TogglePlay { stop_propagation } => {
                 event.prevent_default();
-                if !enter_toggles_play {
+                if stop_propagation {
                     event.stop_propagation();
                 }
                 on_toggle_play.run(());
             }
-            "Enter" if enter_toggles_play => {
-                if disabled.try_get_untracked() == Some(true) {
-                    return;
-                }
-                event.prevent_default();
-                on_toggle_play.run(());
-            }
-            _ => {}
         }
     };
 

@@ -43,8 +43,11 @@ use self::{
 
 #[cfg(test)]
 pub(super) use self::{
-    markdown::{EnhancePlan, MAX_ENHANCE_BLOCKS, plan_enhance_block, preview_fragment_candidates},
-    slides::slide_scale_step,
+    markdown::{
+        EnhanceLane, EnhancePlan, MAX_ENHANCE_BLOCKS, enhance_lane, mermaid_diagram_caption,
+        plan_enhance_block, preview_fragment_candidates,
+    },
+    slides::{SlideKeyAction, slide_keydown_action, slide_scale_step},
     structured::{archive_summary_note, sanitize_archive_path},
 };
 
