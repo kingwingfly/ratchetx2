@@ -6,7 +6,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     rc::Rc,
 };
 
@@ -15,23 +15,61 @@ use e2ee_chat_preview::{
     audio::Tags,
     language::Language,
     rpc::{
-        AudioTagsCall, CodeHighlightCall, DiagramSvgCall, MarkdownCall, PdfCloseCall, PdfOpenCall,
-        PdfRenderCall, RpcCall, SearchFindCall, SlidesCall, WirePayload, WorkerEvent,
-        encode_request_frame,
+        AudioTagsCall, CodeHighlightCall, DiagramSvgCall, MarkdownCall, PATTERN_MAX_BYTES,
+        PdfCloseCall, PdfOpenCall, PdfRenderCall, RpcCall, SEARCH_TEXT_MAX_BYTES, SearchFindCall,
+        SlidesCall, WirePayload, WorkerEvent, encode_request_frame,
     },
 };
-use futures_util::lock::Mutex;
+use futures_channel::oneshot;
+use futures_util::future::{Either, select};
 use js_sys::{Function, Promise};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{ImageData, MessageEvent};
 
-use crate::util::{EventListener, Timeout, js_error};
+use crate::util::{CancelSignal, EventListener, Timeout, js_error};
 
 /// How long an active head-of-line call or worker start may take, in milliseconds.
 const TIMEOUT: i32 = 60_000;
+/// Execution watchdog for interactive search calls, in milliseconds.
+const SEARCH_CALL_TIMEOUT_MS: i32 = 5_000;
+/// Execution watchdog for browser-side Mermaid diagram layout calls, matching the native 10 s
+/// deadline in `e2ee_chat_preview::diagram`.
+const DIAGRAM_CALL_TIMEOUT_MS: i32 = 10_000;
 /// Call ID reserved for the worker's initial `READY` handshake.
 const READY_ID: u32 = 0;
+
+thread_local! {
+    /// Monotonic sequence number for [`find_latest`] so superseded search jobs queued behind an
+    /// active worker call drop immediately without posting stale work to the search worker.
+    static LATEST_SEARCH_SEQ: Cell<u64> = const { Cell::new(0) };
+    /// Wakeup signal for the currently active/queued [`find_latest`] slot (`Round 8a #17`).
+    /// Advancing `LATEST_SEARCH_SEQ` immediately cancels the superseded slot's signal so queued
+    /// searches release their waiter and borrowed inputs without waiting for the FIFO to advance.
+    static LATEST_SEARCH_SUPERSEDED: RefCell<Option<CancelSignal>> = const { RefCell::new(None) };
+}
+
+fn claim_latest_search_slot() -> (u64, CancelSignal) {
+    let seq = LATEST_SEARCH_SEQ.with(|seq| {
+        let next = seq.get().wrapping_add(1).max(1);
+        seq.set(next);
+        next
+    });
+    let superseded = CancelSignal::default();
+    let prev = LATEST_SEARCH_SUPERSEDED.with(|slot| slot.borrow_mut().replace(superseded.clone()));
+    if let Some(prev) = prev {
+        prev.cancel();
+    }
+    (seq, superseded)
+}
+
+enum TypedCallError {
+    Superseded,
+    /// Worker stopped or failed before this request was ever posted (`Round 8f L4`), eligible for
+    /// a single bounded retry on a fresh worker for stateless `find_latest` calls.
+    WorkerStoppedBeforeDispatch(String),
+    Failed(String),
+}
 /// CSS selector for the build-injected worker script manifest `<meta>` tag.
 const WORKER_MANIFEST_SELECTOR: &str = r#"meta[name="e2ee-worker-manifest"]"#;
 /// Actionable notice surfaced when a worker fails before its initial `READY` handshake while the
@@ -53,6 +91,18 @@ fn timeout_ms() -> i32 {
         return ms;
     }
     TIMEOUT
+}
+
+fn call_timeout_ms(kind: Worker) -> i32 {
+    #[cfg(all(test, target_arch = "wasm32"))]
+    if let Some(ms) = TEST_TIMEOUT_MS.with(Cell::get) {
+        return ms;
+    }
+    match kind {
+        Worker::Search => SEARCH_CALL_TIMEOUT_MS,
+        Worker::Diagram => DIAGRAM_CALL_TIMEOUT_MS,
+        _ => TIMEOUT,
+    }
 }
 
 fn is_online() -> bool {
@@ -142,8 +192,16 @@ struct TimeoutGuard {
 
 impl TimeoutGuard {
     fn arm(kind: Worker, calls: &Rc<Calls>, id: u32, reason: &'static str) -> Self {
+        Self::arm_with(kind, calls, id, timeout_ms(), reason)
+    }
+
+    fn arm_call(kind: Worker, calls: &Rc<Calls>, id: u32, reason: &'static str) -> Self {
+        Self::arm_with(kind, calls, id, call_timeout_ms(kind), reason)
+    }
+
+    fn arm_with(kind: Worker, calls: &Rc<Calls>, id: u32, ms: i32, reason: &'static str) -> Self {
         let calls = Rc::downgrade(calls);
-        let timeout = Timeout::new(timeout_ms(), move || {
+        let timeout = Timeout::new(ms, move || {
             if let Some(calls) = calls.upgrade()
                 && calls.pending.borrow().contains_key(&id)
             {
@@ -166,6 +224,84 @@ impl Drop for PendingGuard {
     }
 }
 
+/// Strict FIFO serializer ensuring queued preview calls execute in exact arrival order and
+/// cancellation of queued waiters never stalls subsequent callers.
+#[derive(Default)]
+struct FifoQueue {
+    active: Cell<bool>,
+    waiters: RefCell<VecDeque<oneshot::Sender<()>>>,
+}
+
+struct FifoPermit {
+    queue: Rc<FifoQueue>,
+}
+
+impl Drop for FifoPermit {
+    fn drop(&mut self) {
+        self.queue.release();
+    }
+}
+
+impl FifoQueue {
+    fn release(&self) {
+        let mut waiters = self.waiters.borrow_mut();
+        while let Some(tx) = waiters.pop_front() {
+            if tx.send(()).is_ok() {
+                return;
+            }
+        }
+        self.active.set(false);
+    }
+
+    /// Remove cancelled waiter senders immediately while preserving strict FIFO order for live
+    /// waiters so repeated cancellations/supersessions cannot accumulate stale entries (`Round 8a #17`).
+    fn prune_closed(&self) {
+        self.waiters.borrow_mut().retain(|tx| !tx.is_canceled());
+    }
+
+    async fn acquire(self: &Rc<Self>) -> FifoPermit {
+        if !self.active.get() {
+            self.active.set(true);
+            return FifoPermit {
+                queue: Rc::clone(self),
+            };
+        }
+        let (tx, rx) = oneshot::channel();
+        self.waiters.borrow_mut().push_back(tx);
+
+        struct WaiterGuard {
+            queue: Rc<FifoQueue>,
+            rx: Option<oneshot::Receiver<()>>,
+            acquired: bool,
+        }
+        impl Drop for WaiterGuard {
+            fn drop(&mut self) {
+                if !self.acquired
+                    && let Some(mut rx) = self.rx.take()
+                {
+                    rx.close();
+                    if rx.try_recv() == Ok(Some(())) {
+                        self.queue.release();
+                    } else {
+                        self.queue.prune_closed();
+                    }
+                }
+            }
+        }
+
+        let mut guard = WaiterGuard {
+            queue: Rc::clone(self),
+            rx: Some(rx),
+            acquired: false,
+        };
+        let _ = guard.rx.as_mut().expect("rx active").await;
+        guard.acquired = true;
+        FifoPermit {
+            queue: Rc::clone(self),
+        }
+    }
+}
+
 /// A worker, started.
 struct Running {
     worker: web_sys::Worker,
@@ -173,8 +309,8 @@ struct Running {
     start: u32,
     /// Resolved once it listens: what it is sent before goes unheard.
     ready: Promise,
-    /// Client-side FIFO serializer so queued calls wait without arming premature timeouts.
-    queue: Rc<Mutex<()>>,
+    /// Strict client-side FIFO serializer so queued calls wait without arming premature timeouts.
+    queue: Rc<FifoQueue>,
     calls: Rc<Calls>,
     // Its event listeners, detached on stop or automatically on drop.
     listeners: RefCell<Option<[EventListener; 3]>>,
@@ -188,6 +324,9 @@ struct Calls {
     next: Cell<u32>,
     ready: Cell<bool>,
     stopped: RefCell<Option<String>>,
+    /// Startup watchdog owned by the worker instance rather than any individual caller so
+    /// dropping the last caller mid-startup still terminates a wedged worker.
+    ready_timeout: RefCell<Option<TimeoutGuard>>,
 }
 
 impl Calls {
@@ -213,14 +352,16 @@ impl Calls {
         (id, promise)
     }
 
-    fn settle(&self, id: u32, ok: bool, value: &JsValue) {
+    fn settle(&self, id: u32, ok: bool, value: &JsValue) -> bool {
         let Some((resolve, reject)) = self.pending.borrow_mut().remove(&id) else {
-            return;
+            return false;
         };
         let _ = if ok { resolve } else { reject }.call1(&JsValue::NULL, value);
+        true
     }
 
     fn fail_all(&self, reason: &str) {
+        self.ready_timeout.borrow_mut().take();
         {
             let mut stopped = self.stopped.borrow_mut();
             if stopped.is_none() {
@@ -238,10 +379,26 @@ thread_local! {
     static WORKER_MANIFEST: RefCell<Option<HashMap<String, String>>> = const { RefCell::new(None) };
     static RUNNING: RefCell<HashMap<Worker, Rc<Running>>> = RefCell::new(HashMap::new());
     static STARTS: Cell<u32> = const { Cell::new(0) };
+    /// Bumped synchronously in [`terminate_all`] so late async continuations captured prior to
+    /// teardown cannot spawn replacement workers or post obsolete requests (`P2-06`).
+    static LIFECYCLE_GEN: Cell<u64> = const { Cell::new(1) };
+}
+
+fn current_lifecycle_gen() -> u64 {
+    LIFECYCLE_GEN.with(Cell::get)
+}
+
+fn worker_lifecycle_closed(captured_gen: u64) -> bool {
+    crate::glue::lock_released()
+        || crate::app::is_shutting_down()
+        || current_lifecycle_gen() != captured_gen
 }
 
 /// The worker `kind`, started if it is not running (or if its previous instance was marked stopped).
-fn running(kind: Worker) -> Result<Rc<Running>, String> {
+fn running(kind: Worker, captured_gen: u64) -> Result<Rc<Running>, String> {
+    if worker_lifecycle_closed(captured_gen) {
+        return Err("page is closing".to_string());
+    }
     if let Some(running) = RUNNING.with(|running| running.borrow().get(&kind).cloned())
         && running.calls.stopped.borrow().is_none()
     {
@@ -260,13 +417,35 @@ fn running(kind: Worker) -> Result<Rc<Running>, String> {
             match WorkerEvent::decode(event.data()) {
                 Ok(WorkerEvent::Ready) => {
                     calls.ready.set(true);
+                    calls.ready_timeout.borrow_mut().take();
                     calls.settle(READY_ID, true, &JsValue::UNDEFINED);
                 }
-                Ok(WorkerEvent::Reply { id, result }) if id != READY_ID => match result {
-                    Ok(value) => calls.settle(id, true, &value),
-                    Err(error) => calls.settle(id, false, &error),
-                },
-                _ => {}
+                Ok(WorkerEvent::Reply { id, result }) if id != READY_ID => {
+                    let matched = match result {
+                        Ok(value) => calls.settle(id, true, &value),
+                        Err(error) => calls.settle(id, false, &error),
+                    };
+                    // Round 8f P3-4: If a reply arrives with an unknown ID while an active call is
+                    // waiting (or carrying an ID never issued by this worker), fail immediately
+                    // instead of waiting for the full watchdog. Legitimate late replies after
+                    // cancellation arrive when `pending` is empty and `id < calls.next`.
+                    if !matched && (!calls.pending.borrow().is_empty() || id >= calls.next.get()) {
+                        calls.fail_all("unexpected reply id from preview worker");
+                        let calls = calls.clone();
+                        spawn_local(async move {
+                            stop(kind, &calls, "unexpected reply id from preview worker")
+                        });
+                    }
+                }
+                // Round 8f L6: Malformed worker replies that passed structured cloning must fail
+                // and restart the worker immediately instead of waiting out the full watchdog.
+                Ok(WorkerEvent::Reply { .. }) | Err(_) => {
+                    calls.fail_all("malformed reply from preview worker");
+                    let calls = calls.clone();
+                    spawn_local(async move {
+                        stop(kind, &calls, "malformed reply from preview worker")
+                    });
+                }
             }
         })
     };
@@ -303,11 +482,17 @@ fn running(kind: Worker) -> Result<Rc<Running>, String> {
         starts.set(next);
         next
     });
+    *calls.ready_timeout.borrow_mut() = Some(TimeoutGuard::arm(
+        kind,
+        &calls,
+        READY_ID,
+        "the preview took too long to start",
+    ));
     let running = Rc::new(Running {
         worker,
         start,
         ready,
-        queue: Rc::new(Mutex::new(())),
+        queue: Rc::new(FifoQueue::default()),
         calls,
         listeners: RefCell::new(Some([on_message, on_message_error, on_error])),
     });
@@ -332,6 +517,10 @@ fn stop(kind: Worker, calls: &Rc<Calls>, reason: &str) {
 /// Synchronously terminate every live preview worker, detach its event handlers, and reject all
 /// pending calls (called from `Engine::teardown_on_pagehide()`).
 pub(crate) fn terminate_all() {
+    LIFECYCLE_GEN.with(|gen_cell| {
+        let next = gen_cell.get().wrapping_add(1).max(1);
+        gen_cell.set(next);
+    });
     let all: Vec<Rc<Running>> = RUNNING.with(|running| {
         running
             .borrow_mut()
@@ -352,50 +541,132 @@ pub(crate) fn reset_manifest_cache() {
         *cache.borrow_mut() = None;
     });
 }
-/// What a call failed with, as text.
+/// What a call failed with, as text (bounded so oversized worker errors cannot force large copies).
 fn failure(error: JsValue) -> String {
-    error.as_string().unwrap_or_else(|| js_error(error))
+    if let Some(js_str) = error.dyn_ref::<js_sys::JsString>() {
+        if js_str.length() as usize > e2ee_chat_preview::rpc::MAX_WORKER_ERROR_CHARS {
+            return "worker returned an oversized error".into();
+        }
+        return js_str.into();
+    }
+    js_error(error)
 }
 
-/// Send a typed [`RpcCall`] to its worker, queueing FIFO client-side so only the active
-/// head-of-line call arms a timeout guard.
+/// Send a typed [`RpcCall`] to its worker, queueing strictly FIFO client-side so only the active
+/// head-of-line call arms a timeout guard. Once posted to the worker, a lightweight supervisor
+/// retains queue ownership and timeout supervision until the worker replies or is terminated so a
+/// dropped caller never leaves subsequent calls racing behind abandoned work.
 async fn call_typed<'a, C: RpcCall<'a>>(
     start: Option<u32>,
     call: C,
 ) -> Result<(C::Reply, u32), String> {
+    call_typed_with_cleanup(start, call, None, None, None, None)
+        .await
+        .map_err(|err| match err {
+            TypedCallError::Superseded => "preview call superseded".to_string(),
+            TypedCallError::WorkerStoppedBeforeDispatch(msg) | TypedCallError::Failed(msg) => msg,
+        })
+}
+
+async fn wait_either_cancelled(cancel: Option<&CancelSignal>, superseded: Option<&CancelSignal>) {
+    match (cancel, superseded) {
+        (Some(a), Some(b)) => {
+            let fa = std::pin::pin!(a.cancelled());
+            let fb = std::pin::pin!(b.cancelled());
+            let _ = select(fa, fb).await;
+        }
+        (Some(a), None) | (None, Some(a)) => a.cancelled().await,
+        (None, None) => std::future::pending::<()>().await,
+    }
+}
+
+async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
+    start: Option<u32>,
+    call: C,
+    on_abandoned_ok: Option<fn(u32, JsValue)>,
+    should_dispatch: Option<&dyn Fn() -> bool>,
+    cancel: Option<&CancelSignal>,
+    superseded: Option<&CancelSignal>,
+) -> Result<(C::Reply, u32), TypedCallError> {
+    let lifecycle_gen = current_lifecycle_gen();
+    let is_superseded = || {
+        cancel.is_some_and(CancelSignal::is_cancelled)
+            || superseded.is_some_and(CancelSignal::is_cancelled)
+            || should_dispatch.is_some_and(|check| !check())
+    };
+    let fail_or_superseded = |msg: String| {
+        if is_superseded() {
+            TypedCallError::Superseded
+        } else {
+            TypedCallError::Failed(msg)
+        }
+    };
+    let stopped_before_dispatch = |msg: String| {
+        if is_superseded() {
+            TypedCallError::Superseded
+        } else {
+            TypedCallError::WorkerStoppedBeforeDispatch(msg)
+        }
+    };
+    if is_superseded() {
+        return Err(TypedCallError::Superseded);
+    }
+    if worker_lifecycle_closed(lifecycle_gen) {
+        return Err(TypedCallError::Failed("page is closing".to_string()));
+    }
     let kind = call.worker();
     let running = match start {
         // What it opened went with the worker that opened it.
         Some(start) => RUNNING
             .with(|running| running.borrow().get(&kind).cloned())
             .filter(|running| running.start == start)
-            .ok_or("the preview restarted: open the file again")?,
-        None => running(kind)?,
+            .ok_or_else(|| {
+                fail_or_superseded("the preview restarted: open the file again".to_string())
+            })?,
+        None => running(kind, lifecycle_gen).map_err(fail_or_superseded)?,
     };
-    let _turn = running.queue.lock().await;
-    if let Some(reason) = running.calls.stopped.borrow().clone() {
-        return Err(reason);
+    let has_wake = cancel.is_some() || superseded.is_some();
+    let turn = if has_wake {
+        let cancel_fut = std::pin::pin!(wait_either_cancelled(cancel, superseded));
+        let acquire_fut = std::pin::pin!(running.queue.acquire());
+        match select(cancel_fut, acquire_fut).await {
+            Either::Left(_) => return Err(TypedCallError::Superseded),
+            Either::Right((permit, _)) => permit,
+        }
+    } else {
+        running.queue.acquire().await
+    };
+    if is_superseded() {
+        return Err(TypedCallError::Superseded);
     }
-    {
-        let _ready_timeout = running
-            .calls
-            .pending
-            .borrow()
-            .contains_key(&READY_ID)
-            .then(|| {
-                TimeoutGuard::arm(
-                    kind,
-                    &running.calls,
-                    READY_ID,
-                    "the preview took too long to start",
-                )
-            });
+    if worker_lifecycle_closed(lifecycle_gen) {
+        return Err(TypedCallError::Failed("page is closing".to_string()));
+    }
+    if let Some(reason) = running.calls.stopped.borrow().clone() {
+        return Err(stopped_before_dispatch(reason));
+    }
+    if has_wake {
+        let cancel_fut = std::pin::pin!(wait_either_cancelled(cancel, superseded));
+        let ready_fut = std::pin::pin!(JsFuture::from(running.ready.clone()));
+        match select(cancel_fut, ready_fut).await {
+            Either::Left(_) => return Err(TypedCallError::Superseded),
+            Either::Right((res, _)) => {
+                res.map_err(|err| stopped_before_dispatch(failure(err)))?;
+            }
+        }
+    } else {
         JsFuture::from(running.ready.clone())
             .await
-            .map_err(failure)?;
+            .map_err(|err| stopped_before_dispatch(failure(err)))?;
+    }
+    if is_superseded() {
+        return Err(TypedCallError::Superseded);
+    }
+    if worker_lifecycle_closed(lifecycle_gen) {
+        return Err(TypedCallError::Failed("page is closing".to_string()));
     }
     if let Some(reason) = running.calls.stopped.borrow().clone() {
-        return Err(reason);
+        return Err(stopped_before_dispatch(reason));
     }
     let still_running = RUNNING.with(|all| {
         all.borrow()
@@ -403,10 +674,12 @@ async fn call_typed<'a, C: RpcCall<'a>>(
             .is_some_and(|current| Rc::ptr_eq(&current.calls, &running.calls))
     });
     if !still_running {
-        return Err("the preview restarted: open the file again".to_string());
+        return Err(stopped_before_dispatch(
+            "the preview restarted: open the file again".to_string(),
+        ));
     }
     let (id, answer) = running.calls.add();
-    let _pending_guard = PendingGuard {
+    let pending_guard = PendingGuard {
         calls: running.calls.clone(),
         id,
     };
@@ -420,62 +693,214 @@ async fn call_typed<'a, C: RpcCall<'a>>(
     if let Err(e) = sent {
         running.calls.settle(id, false, &e);
     }
-    // Stuck, if it takes that long: whatever it is doing, it would not finish.
-    let _call_timeout = TimeoutGuard::arm(kind, &running.calls, id, "the preview took too long");
-    let answer = JsFuture::from(answer).await.map_err(failure);
-    drop(_call_timeout);
-    drop(_pending_guard);
-    let reply = C::decode_reply(answer?)?;
+    /// Owning guard for a reply sent through the supervisor oneshot: invokes `on_abandoned_ok`
+    /// whether the receiver dropped BEFORE `send()` or AFTER `send()` before consuming the value.
+    struct GuardedReply {
+        value: Option<JsValue>,
+        start: u32,
+        on_abandoned_ok: Option<fn(u32, JsValue)>,
+    }
+
+    impl GuardedReply {
+        fn take(mut self) -> JsValue {
+            self.value.take().expect("GuardedReply already consumed")
+        }
+    }
+
+    impl Drop for GuardedReply {
+        fn drop(&mut self) {
+            if let Some(val) = self.value.take()
+                && let Some(cleanup) = self.on_abandoned_ok
+            {
+                cleanup(self.start, val);
+            }
+        }
+    }
+
+    // Keep queue ownership, pending cleanup, and timeout supervision alive even if the caller's
+    // future is dropped while the worker is still computing.
+    let (result_tx, result_rx) = oneshot::channel::<Result<GuardedReply, String>>();
+    let running_sup = running.clone();
+    spawn_local(async move {
+        let _turn = turn;
+        let _pending_guard = pending_guard;
+        // Stuck, if it takes that long: whatever it is doing, it would not finish.
+        let _call_timeout =
+            TimeoutGuard::arm_call(kind, &running_sup.calls, id, "the preview took too long");
+        let outcome = JsFuture::from(answer).await.map_err(failure);
+        drop(_call_timeout);
+        drop(_pending_guard);
+        drop(_turn);
+        let guarded = outcome.map(|val| GuardedReply {
+            value: Some(val),
+            start: running_sup.start,
+            on_abandoned_ok,
+        });
+        let _ = result_tx.send(guarded);
+    });
+    // Race the worker reply against caller cancellation or supersession so a disposed/superseded
+    // preview stops waiting immediately without decoding or retaining large reply buffers
+    // (`P2-06`, `Round 8a #4`, `#17`). The spawned supervisor still keeps queue ownership, timeout
+    // supervision, and `GuardedReply` abandonment cleanup alive until the worker settles.
+    let guarded_reply = if has_wake {
+        if is_superseded() {
+            return Err(TypedCallError::Superseded);
+        }
+        let cancelled = std::pin::pin!(wait_either_cancelled(cancel, superseded));
+        match select(result_rx, cancelled).await {
+            Either::Left((res, _)) => res
+                .map_err(|_| fail_or_superseded("preview call supervisor cancelled".to_string()))?
+                .map_err(fail_or_superseded)?,
+            Either::Right(((), _)) => return Err(TypedCallError::Superseded),
+        }
+    } else {
+        result_rx
+            .await
+            .map_err(|_| fail_or_superseded("preview call supervisor cancelled".to_string()))?
+            .map_err(fail_or_superseded)?
+    };
+    if is_superseded() {
+        return Err(TypedCallError::Superseded);
+    }
+    if worker_lifecycle_closed(lifecycle_gen) {
+        return Err(TypedCallError::Failed("preview worker stopped".to_string()));
+    }
+    let answer = guarded_reply.take();
+    let reply = C::decode_reply(answer).map_err(fail_or_superseded)?;
+    if is_superseded() {
+        return Err(TypedCallError::Superseded);
+    }
     Ok((reply, running.start))
 }
 
-/// `text`, highlighted as `language`, as HTML: escaped text in spans.
-pub async fn highlight(language: &Language, text: &str) -> Result<String, String> {
-    let (html, _) = call_typed(
+async fn call_typed_cancellable<'a, C: RpcCall<'a>>(
+    start: Option<u32>,
+    call: C,
+    cancel: &CancelSignal,
+) -> Result<Option<(C::Reply, u32)>, String> {
+    match call_typed_with_cleanup(start, call, None, None, Some(cancel), None).await {
+        Ok(ok) => Ok(Some(ok)),
+        Err(TypedCallError::Superseded) => Ok(None),
+        Err(TypedCallError::WorkerStoppedBeforeDispatch(msg))
+        | Err(TypedCallError::Failed(msg)) => Err(msg),
+    }
+}
+
+/// Highlight `text` as `language` HTML (escaped text in spans), dropping queued requests if
+/// `cancel` fires (`P2-05`).
+pub async fn highlight_cancellable(
+    language: &Language,
+    text: &str,
+    cancel: &CancelSignal,
+) -> Result<Option<String>, String> {
+    Ok(call_typed_cancellable(
         None,
         CodeHighlightCall {
             group: language.group,
             language: language.name,
             text,
         },
+        cancel,
     )
-    .await?;
-    Ok(html)
+    .await?
+    .map(|(html, _)| html))
 }
 
-/// The Mermaid diagram `source`, as SVG.
-pub async fn diagram(source: &str) -> Result<String, String> {
-    let (svg, _) = call_typed(None, DiagramSvgCall(source)).await?;
-    Ok(svg)
+/// Render the Mermaid diagram `source` as SVG, dropping queued requests if `cancel` fires (`P2-05`).
+pub async fn diagram_cancellable(
+    source: &str,
+    cancel: &CancelSignal,
+) -> Result<Option<String>, String> {
+    Ok(call_typed_cancellable(None, DiagramSvgCall(source), cancel)
+        .await?
+        .map(|(svg, _)| svg))
 }
 
 /// Markdown `source`, rendered as sanitized HTML (including MathML) in the Markdown worker.
+#[cfg(all(test, target_arch = "wasm32"))]
 pub async fn markdown(source: &str) -> Result<String, String> {
     let (html, _) = call_typed(None, MarkdownCall(source)).await?;
     Ok(html)
 }
 
+/// Cancellable Markdown worker render (`P2-05`).
+pub async fn markdown_cancellable(
+    source: &str,
+    cancel: &CancelSignal,
+) -> Result<Option<String>, String> {
+    Ok(call_typed_cancellable(None, MarkdownCall(source), cancel)
+        .await?
+        .map(|(html, _)| html))
+}
+
 /// reveal.js Markdown `source`, rendered as columns of sanitized HTML slides in the Markdown worker.
+#[cfg(all(test, target_arch = "wasm32"))]
 pub async fn slides(source: &str) -> Result<Vec<Vec<String>>, String> {
     let (deck, _) = call_typed(None, SlidesCall(source)).await?;
     Ok(deck)
 }
 
+/// Cancellable reveal.js slides worker render (`P2-05`).
+pub async fn slides_cancellable(
+    source: &str,
+    cancel: &CancelSignal,
+) -> Result<Option<Vec<Vec<String>>>, String> {
+    Ok(call_typed_cancellable(None, SlidesCall(source), cancel)
+        .await?
+        .map(|(deck, _)| deck))
+}
+
+/// Host preflight check rejecting oversized audio buffers before allocating transferable JS memory.
+fn preflight_audio_size(len: usize) -> Result<(), String> {
+    if len > e2ee_chat_preview::audio::MAX_AUDIO_BYTES {
+        return Err("audio file is too large for tag preview".to_string());
+    }
+    Ok(())
+}
+
+/// Host preflight check rejecting oversized PDF buffers before allocating transferable JS memory.
+fn preflight_pdf_size(len: usize) -> Result<(), String> {
+    if len > e2ee_chat_preview::rpc::MAX_PDF_BYTES {
+        return Err("PDF file is too large to preview".to_string());
+    }
+    Ok(())
+}
+
 /// What the tags of the audio `data` say of it, if it has any.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn audio_tags(data: &[u8]) -> Result<Option<Tags>, String> {
+    preflight_audio_size(data.len())?;
     let (tags, _) = call_typed(None, AudioTagsCall(data)).await?;
     Ok(tags)
+}
+
+/// Cancellable variant of [`audio_tags`] (`P2-05`).
+pub async fn audio_tags_cancellable(
+    data: &[u8],
+    cancel: &CancelSignal,
+) -> Result<Option<Option<Tags>>, String> {
+    preflight_audio_size(data.len())?;
+    Ok(call_typed_cancellable(None, AudioTagsCall(data), cancel)
+        .await?
+        .map(|(tags, _)| tags))
 }
 
 /// The matches of `pattern` in `text`, a regular expression unless `regex` says otherwise,
 /// ignoring case unless `case` says otherwise: each one's start and end, in UTF-16 code units,
 /// and whether there are more than these. An invalid pattern says why.
+#[cfg(all(test, target_arch = "wasm32"))]
 pub async fn find(
     text: &str,
     pattern: &str,
     case: bool,
     regex: bool,
 ) -> Result<(Vec<(u32, u32)>, bool), String> {
+    if pattern.len() > PATTERN_MAX_BYTES {
+        return Err("the search pattern is too long".to_string());
+    }
+    if text.len() > SEARCH_TEXT_MAX_BYTES {
+        return Err("the text is too large to search".to_string());
+    }
     let (found, _) = call_typed(
         None,
         SearchFindCall {
@@ -489,6 +914,76 @@ pub async fn find(
     Ok((found.matches, found.more))
 }
 
+/// Like `find`, but only the newest search request is dispatched when multiple calls queue
+/// behind an in-flight worker search; superseded or cancelled requests immediately drop out of
+/// the queue without retaining snapshots or posting to the worker (`Round 8a #4`, `#17`).
+pub async fn find_latest(
+    text: &str,
+    pattern: &str,
+    case: bool,
+    regex: bool,
+    cancel: &CancelSignal,
+    is_current: impl Fn() -> bool,
+) -> Result<Option<(Vec<(u32, u32)>, bool)>, String> {
+    // Check cancellation and caller freshness BEFORE advancing `LATEST_SEARCH_SEQ` so an already
+    // cancelled or obsolete poll can never invalidate an active newer search (`Round 8a #4`).
+    if cancel.is_cancelled() || !is_current() {
+        return Ok(None);
+    }
+    if pattern.len() > PATTERN_MAX_BYTES {
+        return Err("the search pattern is too long".to_string());
+    }
+    if text.len() > SEARCH_TEXT_MAX_BYTES {
+        return Err("the text is too large to search".to_string());
+    }
+    let (my_seq, superseded) = claim_latest_search_slot();
+    let check = || LATEST_SEARCH_SEQ.get() == my_seq && is_current();
+    // Round 8f L4: Give stateless `find_latest` a single bounded retry on a fresh worker when an
+    // earlier superseded search timed out and terminated the worker BEFORE this search was ever
+    // posted, rechecking cancellation and search generation before retrying.
+    for attempt in 0..2 {
+        if cancel.is_cancelled() || superseded.is_cancelled() || !check() {
+            return Ok(None);
+        }
+        match call_typed_with_cleanup(
+            None,
+            SearchFindCall {
+                text,
+                pattern,
+                case,
+                regex,
+            },
+            None,
+            Some(&check),
+            Some(cancel),
+            Some(&superseded),
+        )
+        .await
+        {
+            Ok((found, _)) => {
+                return if cancel.is_cancelled() || superseded.is_cancelled() || !check() {
+                    Ok(None)
+                } else {
+                    Ok(Some((found.matches, found.more)))
+                };
+            }
+            Err(TypedCallError::Superseded) => return Ok(None),
+            Err(TypedCallError::WorkerStoppedBeforeDispatch(_)) if attempt == 0 => {
+                continue;
+            }
+            Err(TypedCallError::WorkerStoppedBeforeDispatch(err))
+            | Err(TypedCallError::Failed(err)) => {
+                return if cancel.is_cancelled() || superseded.is_cancelled() || !check() {
+                    Ok(None)
+                } else {
+                    Err(err)
+                };
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// A PDF document a worker opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pdf {
@@ -496,9 +991,41 @@ pub struct Pdf {
     id: u32,
 }
 
+/// Whether the PDF worker generation owning `pdf` is still live (`P3-10`).
+pub fn is_pdf_handle_live(pdf: Pdf) -> bool {
+    RUNNING.with(|running| {
+        running
+            .borrow()
+            .get(&Worker::Pdf)
+            .is_some_and(|w| w.start == pdf.start && w.calls.stopped.borrow().is_none())
+    })
+}
+
 /// Open the PDF `data`: the document, and its pages' sizes, in points.
+#[cfg(all(test, target_arch = "wasm32"))]
 pub async fn open_pdf(data: &[u8]) -> Result<(Pdf, Vec<(f64, f64)>), String> {
-    let (opened, start) = call_typed(None, PdfOpenCall(data)).await?;
+    preflight_pdf_size(data.len())?;
+    fn close_abandoned_pdf(start: u32, raw: JsValue) {
+        if let Ok(opened) = PdfOpenCall::decode_reply(raw) {
+            close_pdf(Pdf {
+                start,
+                id: opened.doc_id,
+            });
+        }
+    }
+    let (opened, start) = call_typed_with_cleanup(
+        None,
+        PdfOpenCall(data),
+        Some(close_abandoned_pdf),
+        None,
+        None,
+        None,
+    )
+    .await
+    .map_err(|err| match err {
+        TypedCallError::Superseded => "preview call superseded".to_string(),
+        TypedCallError::Failed(msg) => msg,
+    })?;
     Ok((
         Pdf {
             start,
@@ -508,7 +1035,45 @@ pub async fn open_pdf(data: &[u8]) -> Result<(Pdf, Vec<(f64, f64)>), String> {
     ))
 }
 
+/// Cancellable PDF open worker call (`P2-05`).
+pub async fn open_pdf_cancellable(
+    data: &[u8],
+    cancel: &CancelSignal,
+) -> Result<Option<(Pdf, Vec<(f64, f64)>)>, String> {
+    preflight_pdf_size(data.len())?;
+    fn close_abandoned_pdf(start: u32, raw: JsValue) {
+        if let Ok(opened) = PdfOpenCall::decode_reply(raw) {
+            close_pdf(Pdf {
+                start,
+                id: opened.doc_id,
+            });
+        }
+    }
+    match call_typed_with_cleanup(
+        None,
+        PdfOpenCall(data),
+        Some(close_abandoned_pdf),
+        None,
+        Some(cancel),
+        None,
+    )
+    .await
+    {
+        Ok((opened, start)) => Ok(Some((
+            Pdf {
+                start,
+                id: opened.doc_id,
+            },
+            opened.sizes,
+        ))),
+        Err(TypedCallError::Superseded) => Ok(None),
+        Err(TypedCallError::WorkerStoppedBeforeDispatch(msg))
+        | Err(TypedCallError::Failed(msg)) => Err(msg),
+    }
+}
+
 /// The page `index` of `pdf`, drawn `width` pixels wide.
+#[cfg(all(test, target_arch = "wasm32"))]
 pub async fn render_pdf(pdf: Pdf, index: usize, width: u32) -> Result<ImageData, String> {
     let page = u32::try_from(index).map_err(|_| "invalid page index")?;
     let (rendered, _) = call_typed(
@@ -528,6 +1093,36 @@ pub async fn render_pdf(pdf: Pdf, index: usize, width: u32) -> Result<ImageData,
     .map_err(js_error)
 }
 
+/// Cancellable PDF page render worker call (`P2-05`).
+pub async fn render_pdf_cancellable(
+    pdf: Pdf,
+    index: usize,
+    width: u32,
+    cancel: &CancelSignal,
+) -> Result<Option<ImageData>, String> {
+    let page = u32::try_from(index).map_err(|_| "invalid page index")?;
+    let Some((rendered, _)) = call_typed_cancellable(
+        Some(pdf.start),
+        PdfRenderCall {
+            doc_id: pdf.id,
+            page,
+            width,
+        },
+        cancel,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    ImageData::new_with_js_u8_clamped_array_and_sh(
+        &rendered.pixels,
+        rendered.width,
+        rendered.height,
+    )
+    .map(Some)
+    .map_err(js_error)
+}
+
 /// Free `pdf`, if its worker still runs.
 pub fn close_pdf(pdf: Pdf) {
     spawn_local(async move {
@@ -538,6 +1133,152 @@ pub fn close_pdf(pdf: Pdf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_call_timeouts_select_method_specific_watchdogs() {
+        assert_eq!(timeout_ms(), 60_000);
+        assert_eq!(call_timeout_ms(Worker::Search), 5_000);
+        assert_eq!(call_timeout_ms(Worker::Diagram), 10_000);
+        assert_eq!(call_timeout_ms(Worker::Pdf), 60_000);
+        assert_eq!(call_timeout_ms(Worker::Markdown), 60_000);
+    }
+
+    #[test]
+    fn fifo_queue_preserves_strict_order_across_arrivals_and_cancellations() {
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let queue = Rc::new(FifoQueue::default());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut p1 = Box::pin(queue.acquire());
+        let permit1 = match Pin::new(&mut p1).poll(&mut cx) {
+            Poll::Ready(p) => p,
+            Poll::Pending => panic!("first acquire should succeed immediately"),
+        };
+
+        let mut p2 = Box::pin(queue.acquire());
+        let mut p3 = Box::pin(queue.acquire());
+        let mut p4 = Box::pin(queue.acquire());
+        assert!(Pin::new(&mut p2).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut p3).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut p4).poll(&mut cx).is_pending());
+
+        // Drop middle waiter p3 while queued.
+        drop(p3);
+
+        // Release permit1 -> p2 MUST acquire, NOT a freshly arriving p5!
+        drop(permit1);
+        let mut p5 = Box::pin(queue.acquire());
+        assert!(
+            Pin::new(&mut p5).poll(&mut cx).is_pending(),
+            "new arrival must not jump ahead of FIFO waiter p2"
+        );
+        let permit2 = match Pin::new(&mut p2).poll(&mut cx) {
+            Poll::Ready(p) => p,
+            Poll::Pending => panic!("p2 must acquire next"),
+        };
+
+        // Release permit2 -> p4 receives token, then drop p4 BEFORE polling it!
+        // WaiterGuard::drop must immediately hand off to p5 without deadlock.
+        drop(permit2);
+        drop(p4);
+        let permit5 = match Pin::new(&mut p5).poll(&mut cx) {
+            Poll::Ready(p) => p,
+            Poll::Pending => panic!("p5 must inherit permit immediately when woken p4 drops"),
+        };
+        drop(permit5);
+        assert!(!queue.active.get());
+        assert_eq!(queue.waiters.borrow().len(), 0);
+    }
+
+    #[test]
+    fn fifo_queue_prunes_cancelled_waiters_and_search_supersession_wakes_immediately() {
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let queue = Rc::new(FifoQueue::default());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut head = Box::pin(queue.acquire());
+        let permit = match Pin::new(&mut head).poll(&mut cx) {
+            Poll::Ready(p) => p,
+            Poll::Pending => panic!("head acquire should succeed immediately"),
+        };
+
+        // Round 8a #17: Dropping many queued/superseded waiters while head holds the permit must
+        // prune closed senders immediately instead of growing `waiters` unboundedly.
+        for _ in 0..64 {
+            let mut queued = Box::pin(queue.acquire());
+            assert!(Pin::new(&mut queued).poll(&mut cx).is_pending());
+            assert_eq!(queue.waiters.borrow().len(), 1);
+            drop(queued);
+            assert_eq!(
+                queue.waiters.borrow().len(),
+                0,
+                "cancelled waiter must be pruned immediately"
+            );
+        }
+
+        // Superseding a `find_latest` slot immediately cancels the prior slot's wakeup signal.
+        let (seq_a, sup_a) = claim_latest_search_slot();
+        assert!(!sup_a.is_cancelled());
+        let mut wait_a = Box::pin(wait_either_cancelled(None, Some(&sup_a)));
+        assert!(Pin::new(&mut wait_a).poll(&mut cx).is_pending());
+
+        // Round 8a #4: An already-cancelled or stale `find_latest` call returns Ok(None) WITHOUT
+        // advancing `LATEST_SEARCH_SEQ` or cancelling `sup_a`.
+        let pre_cancelled = CancelSignal::default();
+        pre_cancelled.cancel();
+        let mut cancelled_find = Box::pin(find_latest(
+            "hello",
+            "hello",
+            false,
+            false,
+            &pre_cancelled,
+            || true,
+        ));
+        assert!(matches!(
+            Pin::new(&mut cancelled_find).poll(&mut cx),
+            Poll::Ready(Ok(None))
+        ));
+        assert_eq!(LATEST_SEARCH_SEQ.get(), seq_a);
+        assert!(!sup_a.is_cancelled());
+
+        let live_cancel = CancelSignal::default();
+        let mut stale_find = Box::pin(find_latest(
+            "hello",
+            "hello",
+            false,
+            false,
+            &live_cancel,
+            || false,
+        ));
+        assert!(matches!(
+            Pin::new(&mut stale_find).poll(&mut cx),
+            Poll::Ready(Ok(None))
+        ));
+        assert_eq!(LATEST_SEARCH_SEQ.get(), seq_a);
+        assert!(!sup_a.is_cancelled());
+
+        // Claiming a newer search slot immediately wakes and supersedes slot A.
+        let (seq_b, sup_b) = claim_latest_search_slot();
+        assert_ne!(seq_b, seq_a);
+        assert!(sup_a.is_cancelled());
+        assert!(!sup_b.is_cancelled());
+        assert!(Pin::new(&mut wait_a).poll(&mut cx).is_ready());
+
+        drop(permit);
+        assert!(!queue.active.get());
+    }
 
     #[test]
     fn call_and_start_ids_wrap_without_reusing_zero() {
@@ -580,6 +1321,28 @@ mod tests {
                 "expected rejection for {invalid:?}"
             );
         }
+    }
+
+    #[test]
+    fn worker_payload_preflight_checks_pdf_and_audio_byte_limits() {
+        assert!(preflight_pdf_size(e2ee_chat_preview::rpc::MAX_PDF_BYTES).is_ok());
+        let err = preflight_pdf_size(e2ee_chat_preview::rpc::MAX_PDF_BYTES + 1)
+            .expect_err("oversized PDF rejected");
+        assert!(err.contains("PDF"));
+
+        assert!(preflight_audio_size(e2ee_chat_preview::audio::MAX_AUDIO_BYTES).is_ok());
+        let err = preflight_audio_size(e2ee_chat_preview::audio::MAX_AUDIO_BYTES + 1)
+            .expect_err("oversized audio rejected");
+        assert!(err.contains("audio"));
+    }
+
+    #[test]
+    fn worker_lifecycle_generation_invalidates_captured_calls_on_teardown() {
+        let captured = LIFECYCLE_GEN.get();
+        assert!(!worker_lifecycle_closed(captured));
+        LIFECYCLE_GEN.set(captured.wrapping_add(1));
+        assert!(worker_lifecycle_closed(captured));
+        assert!(!worker_lifecycle_closed(LIFECYCLE_GEN.get()));
     }
 }
 

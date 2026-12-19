@@ -39,6 +39,16 @@ use x3dh::LocalPrekeys;
 
 type CertCacheKey = (u32, u32, u64, u64, u64);
 
+/// Maximum body size accepted by the conformance-only `POST /conformance/pqc` helper (2 MiB).
+const MAX_CONFORMANCE_PQC_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum `pad_content_bytes` accepted for oversized negative-test fixtures (256 KiB).
+const MAX_CONFORMANCE_PAD_CONTENT_BYTES: usize = 256 * 1024;
+/// Maximum number of OPK batch resignatures accepted in one conformance `PublishV3` call
+/// (matches `protocol::limits::MAX_BATCH_RESIGNATURES`).
+const MAX_CONFORMANCE_RESIGN_BATCHES: usize = protocol::limits::MAX_BATCH_RESIGNATURES;
+/// Maximum entries retained in each isolate-local conformance fixture cache before eviction.
+const MAX_CONFORMANCE_CACHE_ENTRIES: usize = 128;
+
 thread_local! {
     static ROOT_KEYS: RefCell<HashMap<u32, RootSecretKey>> = RefCell::new(HashMap::new());
     static OP_KEYS: RefCell<HashMap<u32, OpSecretKey>> = RefCell::new(HashMap::new());
@@ -65,7 +75,11 @@ fn root_key(seed: u32) -> RootSecretKey {
         let sk_prf = sha512_32(b"conformance/slh-sk-prf\0", seed, 1);
         let pk_seed = sha512_32(b"conformance/slh-pk-seed\0", seed, 2);
         let key = RootSecretKey::from_seeds(&sk_seed, &sk_prf, &pk_seed);
-        cache.borrow_mut().insert(seed, key.clone());
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_CONFORMANCE_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(seed, key.clone());
         key
     })
 }
@@ -78,7 +92,11 @@ fn op_key(seed: u32) -> OpSecretKey {
         let raw = sha512_32(b"conformance/mldsa-seed\0", seed, 0);
         let key = OpSecretKey::from_seed(&raw);
         let cloned = OpSecretKey::from_seed(&raw);
-        cache.borrow_mut().insert(seed, cloned);
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_CONFORMANCE_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(seed, cloned);
         key
     })
 }
@@ -99,7 +117,11 @@ fn signed_cert(
     let cert = DelegationCert::sign(&root, &op_pk, cert_seq, issued_at, expires_at)
         .map_err(|e| format!("DelegationCert::sign failed: {e}"))?;
     CERTS.with(|cache| {
-        cache.borrow_mut().insert(key, cert.clone());
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_CONFORMANCE_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(key, cert.clone());
     });
     Ok(cert)
 }
@@ -163,6 +185,9 @@ enum PqcAction {
         batches: Vec<ResignBatchInput>,
         /// Optional override to test mismatched `cert_seq` or `op_seed` signing faults.
         sign_with_op_seed: Option<u32>,
+        /// Optional explicit 16-byte operation ID (hex) for replay/conflict conformance tests.
+        #[serde(default)]
+        operation_id_hex: Option<String>,
     },
     SignRefillPrekeysV3 {
         expected_base: OwnerBase,
@@ -174,6 +199,9 @@ enum PqcAction {
         generation: u64,
         batch_id: u64,
         opk_count: usize,
+        /// Optional explicit 16-byte operation ID (hex) for replay/conflict conformance tests.
+        #[serde(default)]
+        operation_id_hex: Option<String>,
     },
     SignGetOwnStateV3 {
         root_seed: u32,
@@ -246,6 +274,9 @@ enum PqcAction {
         peer_slot_id_hex: String,
         token_hash_hex: Option<String>,
         min_grant_version: u64,
+        /// Optional version-bounded targeted revocation ceiling (`target_through_version`).
+        #[serde(default)]
+        target_through_version: Option<u64>,
     },
     BuildInitialV3 {
         sender_root_seed: u32,
@@ -274,12 +305,22 @@ enum PqcAction {
         pinned_cert_b64: Option<String>,
         audience: String,
         now_ms: u64,
+        #[serde(default)]
+        expected_account_id_hex: Option<String>,
+        #[serde(default)]
+        known_cert_seq: Option<u64>,
     },
     VerifyManifestV3 {
         response_b64: String,
         pinned_cert_b64: Option<String>,
         audience: String,
         now_ms: u64,
+        #[serde(default)]
+        expected_account_id_hex: Option<String>,
+        #[serde(default)]
+        known_cert_seq: Option<u64>,
+        #[serde(default)]
+        requested_cert_seq: Option<u64>,
     },
 }
 
@@ -353,6 +394,7 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
             spk_ek_b64,
             batches,
             sign_with_op_seed,
+            operation_id_hex,
         } => {
             let aud = NormalizedAudience::parse(&audience)
                 .map_err(|e| format!("invalid audience: {e}"))?;
@@ -407,6 +449,12 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
                 let spk_sig = signer
                     .try_sign(SPK_SIGN_CONTEXT, &spk_msg)
                     .map_err(|e| format!("sign spk: {e}"))?;
+                if batches.len() > MAX_CONFORMANCE_RESIGN_BATCHES {
+                    return Err(format!(
+                        "too many resign batches ({} > {MAX_CONFORMANCE_RESIGN_BATCHES})",
+                        batches.len()
+                    ));
+                }
                 let mut resigns = Vec::with_capacity(batches.len());
                 for batch in batches {
                     let root = decode_hex_arr::<64>(&batch.merkle_root_hex)?;
@@ -456,6 +504,10 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
                 .digest()
                 .map_err(|e| format!("manifest.digest: {e}"))?;
 
+            let op_id = match operation_id_hex.as_deref() {
+                Some(raw) => decode_hex_arr::<16>(raw)?,
+                None => new_operation_id().map_err(|e| e.to_string())?,
+            };
             let request = PublishV3Request::sign(
                 &signer,
                 &aud,
@@ -465,7 +517,7 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
                 spk_update,
                 compromise_revoke,
                 &notify_key,
-                new_operation_id().map_err(|e| e.to_string())?,
+                op_id,
                 expected_base,
             )
             .map_err(|e| format!("PublishV3Request::sign: {e}"))?;
@@ -479,6 +531,7 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
                 "spk_ek_b64": b64_encode(&spk_ek_bytes),
                 "manifest_digest_hex": crate::hex(&manifest_digest),
                 "initial_batch": initial_batch,
+                "operation_id_hex": crate::hex(&op_id),
             }))
         }
         PqcAction::SignRefillPrekeysV3 {
@@ -491,6 +544,7 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
             generation,
             batch_id,
             opk_count,
+            operation_id_hex,
         } => {
             let (account_id, auth) = make_auth(root_seed, cert_seq, &audience, timestamp)?;
             let signer = op_key(op_seed);
@@ -506,19 +560,19 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
             let batch = prekeys
                 .add_opk_batch(&account_id, &signer, opk_count)
                 .map_err(|e| format!("add_opk_batch: {e}"))?;
-            let request = RefillPrekeysV3Request::sign(
-                &signer,
-                &auth,
-                (&batch).into(),
-                new_operation_id().map_err(|e| e.to_string())?,
-                expected_base,
-            )
-            .map_err(|e| format!("RefillPrekeysV3Request::sign: {e}"))?;
+            let op_id = match operation_id_hex.as_deref() {
+                Some(raw) => decode_hex_arr::<16>(raw)?,
+                None => new_operation_id().map_err(|e| e.to_string())?,
+            };
+            let request =
+                RefillPrekeysV3Request::sign(&signer, &auth, (&batch).into(), op_id, expected_base)
+                    .map_err(|e| format!("RefillPrekeysV3Request::sign: {e}"))?;
             Ok(serde_json::json!({
                 "request_b64": b64_encode(&request.encode_to_vec()),
                 "batch_id": batch.batch_id,
                 "leaf_count": batch.leaf_count,
                 "merkle_root_hex": crate::hex(&batch.merkle_root),
+                "operation_id_hex": crate::hex(&op_id),
             }))
         }
         PqcAction::SignGetOwnStateV3 {
@@ -651,6 +705,7 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
             peer_slot_id_hex,
             token_hash_hex,
             min_grant_version,
+            target_through_version,
         } => {
             let (_, auth) = make_auth(root_seed, cert_seq, &audience, timestamp)?;
             let signer = op_key(op_seed);
@@ -659,14 +714,15 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
                 .as_deref()
                 .map(decode_hex_arr::<64>)
                 .transpose()?;
-            let request = RevokeWriteTokenV3Request::sign(
+            let request = RevokeWriteTokenV3Request::sign_with_target_floor(
                 &signer,
                 &auth,
                 &peer_slot_id,
                 token_hash.as_ref(),
                 min_grant_version,
+                target_through_version,
             )
-            .map_err(|e| format!("RevokeWriteTokenV3Request::sign: {e}"))?;
+            .map_err(|e| format!("RevokeWriteTokenV3Request::sign_with_target_floor: {e}"))?;
             Ok(serde_json::json!({
                 "request_b64": b64_encode(&request.encode_to_vec()),
             }))
@@ -709,6 +765,11 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
                 Some(raw) => b64_decode(&raw)?,
                 None => vec![seed_byte.wrapping_add(4); 128],
             };
+            if pad_content_bytes > MAX_CONFORMANCE_PAD_CONTENT_BYTES {
+                return Err(format!(
+                    "pad_content_bytes ({pad_content_bytes}) exceeds conformance ceiling ({MAX_CONFORMANCE_PAD_CONTENT_BYTES})"
+                ));
+            }
             if pad_content_bytes > first_content.len() {
                 first_content.resize(pad_content_bytes, seed_byte.wrapping_add(5));
             }
@@ -791,10 +852,24 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
             pinned_cert_b64,
             audience,
             now_ms,
+            expected_account_id_hex,
+            known_cert_seq,
         } => {
             let raw = b64_decode(&response_b64)?;
             let response = ClaimBundleV3Response::decode(raw.as_slice())
                 .map_err(|e| format!("decode ClaimBundleV3Response: {e}"))?;
+            if response.cert_seq == 0
+                || response.cert_seq > pq_identity::MAX_SAFE_INTEGER
+                || response.revoked_before_seq > response.cert_seq
+            {
+                return Err("ClaimBundleV3Response cert_seq/revoked_before_seq invalid".into());
+            }
+            if let Some(known) = known_cert_seq
+                && (known == 0 || response.cert_seq != known)
+                && response.cert.is_none()
+            {
+                return Err("ClaimBundleV3Response omitted uncached active cert".into());
+            }
             let has_cert = response.cert.is_some();
             let cert = match response
                 .active_cert()
@@ -813,12 +888,19 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
                         .map_err(|e| format!("pinned cert parse: {e}"))?
                 }
             };
+            if cert.cert_seq() != response.cert_seq {
+                return Err("ClaimBundleV3Response active cert_seq mismatch".into());
+            }
+            let expected_account = match expected_account_id_hex.as_deref() {
+                Some(hex) => AccountId::from_bytes(decode_hex_arr::<32>(hex)?),
+                None => cert.account_id(),
+            };
             let aud = NormalizedAudience::parse(&audience)
                 .map_err(|e| format!("invalid audience: {e}"))?;
             let live = pq_identity::manifest::VerifiedLiveCert::verify(
                 &cert,
                 &cert.root_pk(),
-                &cert.account_id(),
+                &expected_account,
                 None,
                 now_ms,
             )
@@ -826,6 +908,14 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
             let verified = response
                 .verify_bundle(&live, aud.as_str())
                 .map_err(|e| format!("verify_bundle failed: {e}"))?;
+            if let Some(manifest) = response.manifest.as_ref() {
+                if manifest.cert_seq != response.cert_seq {
+                    return Err("ClaimBundleV3Response manifest cert_seq mismatch".into());
+                }
+                manifest
+                    .check_window(now_ms)
+                    .map_err(|e| format!("manifest.check_window failed: {e}"))?;
+            }
             let bundle = verified.raw();
             let (has_opk, opk_batch_id, opk_leaf_index, opk_leaf_count, opk_id_hex) =
                 match &bundle.opk {
@@ -858,21 +948,31 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
             pinned_cert_b64,
             audience,
             now_ms,
+            expected_account_id_hex,
+            known_cert_seq,
+            requested_cert_seq,
         } => {
             let raw = b64_decode(&response_b64)?;
             let response = GetManifestV3Response::decode(raw.as_slice())
                 .map_err(|e| format!("decode GetManifestV3Response: {e}"))?;
+            if response.cert_seq == 0
+                || response.cert_seq > pq_identity::MAX_SAFE_INTEGER
+                || response.revoked_before_seq > response.cert_seq
+            {
+                return Err("GetManifestV3Response cert_seq/revoked_before_seq invalid".into());
+            }
+            if let Some(known) = known_cert_seq
+                && (known == 0 || response.cert_seq != known)
+                && response.cert.is_none()
+            {
+                return Err("GetManifestV3Response omitted uncached active cert".into());
+            }
             let has_cert = response.cert.is_some();
             let cert = match response
                 .active_cert()
                 .map_err(|e| format!("active_cert: {e}"))?
             {
-                Some(cert) => {
-                    let acct = cert.account_id();
-                    cert.verify_live(&acct, None, None, now_ms, pq_identity::MAX_CLOCK_SKEW_MS)
-                        .map_err(|e| format!("SLH-DSA cert verify_live failed: {e}"))?;
-                    cert
-                }
+                Some(cert) => cert,
                 None => {
                     let raw_cert = b64_decode(
                         pinned_cert_b64
@@ -885,30 +985,98 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
                         .map_err(|e| format!("pinned cert parse: {e}"))?
                 }
             };
+            if cert.cert_seq() != response.cert_seq {
+                return Err("GetManifestV3Response active cert_seq mismatch".into());
+            }
+            let expected_account = match expected_account_id_hex.as_deref() {
+                Some(hex) => AccountId::from_bytes(decode_hex_arr::<32>(hex)?),
+                None => cert.account_id(),
+            };
+            cert.verify_live(
+                &expected_account,
+                None,
+                None,
+                now_ms,
+                pq_identity::MAX_CLOCK_SKEW_MS,
+            )
+            .map_err(|e| format!("SLH-DSA cert verify_live failed: {e}"))?;
             let aud = NormalizedAudience::parse(&audience)
                 .map_err(|e| format!("invalid audience: {e}"))?;
             let manifest = response
                 .manifest
                 .as_ref()
                 .ok_or("missing manifest in GetManifestV3Response")?;
+            if manifest.cert_seq != response.cert_seq {
+                return Err("GetManifestV3Response manifest cert_seq mismatch".into());
+            }
             manifest
-                .verify(&cert.op_public_key(), aud.as_str(), &cert.account_id())
+                .verify(&cert.op_public_key(), aud.as_str(), &expected_account)
                 .map_err(|e| format!("manifest.verify failed: {e}"))?;
+            manifest
+                .check_window(now_ms)
+                .map_err(|e| format!("manifest.check_window failed: {e}"))?;
             let manifest_digest = manifest
                 .digest()
                 .map_err(|e| format!("manifest.digest: {e}"))?;
-            let (requested_cert_seq, requested_superseded_at) = match response
+            let (requested_cert_seq_out, requested_superseded_at) = match response
                 .requested()
                 .map_err(|e| format!("requested(): {e}"))?
             {
                 Some((req_cert, superseded_at)) => {
+                    let req_seq = req_cert.cert_seq();
+                    if let Some(expected_req) = requested_cert_seq
+                        && (expected_req == 0 || req_seq != expected_req)
+                    {
+                        return Err("GetManifestV3Response requested_cert cert_seq mismatch".into());
+                    }
+                    if req_seq > response.cert_seq {
+                        return Err(
+                            "GetManifestV3Response returned requested_cert newer than active cert_seq"
+                                .into(),
+                        );
+                    }
+                    if req_seq < response.revoked_before_seq {
+                        return Err("GetManifestV3Response returned revoked requested_cert".into());
+                    }
+                    if superseded_at.is_some_and(|ts| ts == 0 || ts > pq_identity::MAX_SAFE_INTEGER)
+                    {
+                        return Err("GetManifestV3Response invalid requested_superseded_at".into());
+                    }
+                    if req_seq == response.cert_seq {
+                        if superseded_at.is_some() {
+                            return Err(
+                                "GetManifestV3Response active requested_cert unexpectedly had superseded_at"
+                                    .into(),
+                            );
+                        }
+                        if req_cert.cert_body_bytes() != cert.cert_body_bytes() {
+                            return Err(
+                                "GetManifestV3Response active requested_cert body differs from active cert"
+                                    .into(),
+                            );
+                        }
+                    } else if superseded_at.is_none() {
+                        return Err(
+                            "GetManifestV3Response superseded requested_cert missing superseded_at"
+                                .into(),
+                        );
+                    }
                     req_cert
-                        .validate_cheap(Some(&cert.account_id()), Some(&cert.root_pk()))
+                        .validate_cheap(Some(&expected_account), Some(&cert.root_pk()))
                         .and_then(|()| req_cert.verify_signature())
                         .map_err(|e| format!("requested cert SLH-DSA verify failed: {e}"))?;
-                    (Some(req_cert.cert_seq()), superseded_at)
+                    (Some(req_seq), superseded_at)
                 }
-                None => (None, None),
+                None => {
+                    if let Some(expected_req) = requested_cert_seq
+                        && expected_req == response.cert_seq
+                    {
+                        return Err(
+                            "GetManifestV3Response omitted explicitly requested active cert".into(),
+                        );
+                    }
+                    (None, None)
+                }
             };
             Ok(serde_json::json!({
                 "ok": true,
@@ -919,7 +1087,7 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
                 "generation": manifest.generation,
                 "spk_id_hex": crate::hex(&manifest.spk_id),
                 "manifest_digest_hex": crate::hex(&manifest_digest),
-                "requested_cert_seq": requested_cert_seq,
+                "requested_cert_seq": requested_cert_seq_out,
                 "requested_superseded_at": requested_superseded_at,
             }))
         }
@@ -927,7 +1095,18 @@ fn dispatch_action(action: PqcAction) -> std::result::Result<serde_json::Value, 
 }
 
 pub(crate) async fn handle(mut request: Request) -> Result<Response> {
-    let body = request.bytes().await?;
+    let body = match crate::read_body(&mut request, MAX_CONFORMANCE_PQC_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(crate::BodyReadError::TooLarge) => {
+            return Response::error("conformance PQC payload too large", 413);
+        }
+        Err(crate::BodyReadError::InvalidContentLength | crate::BodyReadError::Incomplete) => {
+            return Response::error("malformed conformance PQC body", 400);
+        }
+        Err(crate::BodyReadError::Transport(err)) => {
+            return Response::error(format!("failed reading conformance PQC body: {err}"), 503);
+        }
+    };
     let action: PqcAction = match serde_json::from_slice(&body) {
         Ok(action) => action,
         Err(err) => return Response::error(format!("invalid conformance PQC payload: {err}"), 400),

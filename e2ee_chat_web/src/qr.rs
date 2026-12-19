@@ -659,9 +659,34 @@ mod tests {
             util::root_pk_to_url,
         };
 
-        let dir = std::env::temp_dir().join(format!("ratchetx2-qr-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
+        struct UniqueTempDir(std::path::PathBuf);
+
+        impl UniqueTempDir {
+            fn create(prefix: &str) -> Self {
+                let base = std::env::temp_dir();
+                for _ in 0..32 {
+                    let mut rand_bytes = [0u8; 8];
+                    getrandom::fill(&mut rand_bytes).expect("random temp suffix");
+                    let suffix = crate::util::hex(&rand_bytes);
+                    let path = base.join(format!("{prefix}-{}-{suffix}", std::process::id()));
+                    match std::fs::create_dir(&path) {
+                        Ok(()) => return Self(path),
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                        Err(e) => panic!("create unique temp dir {}: {e}", path.display()),
+                    }
+                }
+                panic!("could not create unique temp dir after 32 attempts");
+            }
+        }
+
+        impl Drop for UniqueTempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let temp_dir = UniqueTempDir::create("ratchetx2-qr-test");
+        let dir = &temp_dir.0;
 
         let mut expected: Vec<(String, u8, Ecc)> = Vec::new();
         let mut paths = Vec::new();
@@ -716,7 +741,7 @@ mod tests {
             .args(&paths)
             .output()
             .expect("zbarimg must be installed to run this ignored interop test");
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(temp_dir);
 
         assert!(
             out.status.success(),

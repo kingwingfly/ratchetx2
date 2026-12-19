@@ -238,9 +238,11 @@ pub enum Kind {
     },
     /// Text, highlighted as the language of this name in
     /// [`LANGUAGES`](e2ee_chat_preview::language::LANGUAGES), if any, unless too long.
+    /// When JSON was pretty-printed for display, `original` retains the verbatim source bytes.
     Code {
         text: String,
         language: Option<&'static str>,
+        original: Option<String>,
     },
     Table(Table),
     Archive(Listing),
@@ -262,22 +264,26 @@ pub fn kind(name: &str, mime: &str, data: &[u8]) -> Kind {
     if let Some(kind) = sniff(&lower, data).or_else(|| hinted_media(mime)) {
         return kind;
     }
+    if data.len() > TEXT_MAX || data.contains(&0) {
+        return Kind::None;
+    }
     let Ok(text) = std::str::from_utf8(data) else {
         return Kind::None;
     };
-    if text.len() > TEXT_MAX || text.contains('\0') {
-        return Kind::None;
-    }
     match extension {
         "md" | "markdown" | "mdown" | "mkd" => Kind::Markdown {
             source: text.to_string(),
         },
         "csv" => Kind::Table(structured::table(text, b',')),
         "tsv" => Kind::Table(structured::table(text, b'\t')),
-        "json" => code(
-            pretty_json_bounded(text).unwrap_or_else(|| text.to_string()),
-            language::named("json"),
-        ),
+        "json" => {
+            let (display, original) = match pretty_json_bounded(text) {
+                Some(pretty) if pretty != text => (pretty, Some(text.to_string())),
+                Some(pretty) => (pretty, None),
+                None => (text.to_string(), None),
+            };
+            code_with_original(display, language::named("json"), original)
+        }
         "diff" | "patch" => Kind::Diff(structured::diff(text)),
         "vcf" | "vcard" => Kind::Cards(structured::contacts(text)),
         "ics" | "ical" => Kind::Cards(structured::events(text)),
@@ -291,48 +297,128 @@ pub fn kind(name: &str, mime: &str, data: &[u8]) -> Kind {
 const JSON_PRETTY_INPUT_MAX: usize = 256 * 1024;
 
 /// Pretty-print `text` as JSON when small enough and when the indented output stays within
-/// [`TEXT_MAX`], preventing deeply nested JSON from amplifying memory on the UI thread.
+/// [`TEXT_MAX`], using token-aware indentation after syntactic validation so duplicate object
+/// members, key ordering, escape sequences, and exact numeric spelling are preserved verbatim.
 fn pretty_json_bounded(text: &str) -> Option<String> {
-    use std::io::Write as _;
-
-    struct BoundedVec {
-        buf: Vec<u8>,
-        max: usize,
-    }
-
-    impl std::io::Write for BoundedVec {
-        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            if self.buf.len().saturating_add(data.len()) > self.max {
-                return Err(std::io::Error::other("pretty JSON exceeds TEXT_MAX"));
-            }
-            self.buf.extend_from_slice(data);
-            Ok(data.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
     if text.len() > JSON_PRETTY_INPUT_MAX {
         return None;
     }
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    let mut writer = BoundedVec {
-        buf: Vec::with_capacity(text.len().min(64 * 1024)),
-        max: TEXT_MAX,
-    };
-    serde_json::to_writer_pretty(&mut writer, &value).ok()?;
-    writer.flush().ok()?;
-    String::from_utf8(writer.buf).ok()
+    let _validated: serde_json::Value = serde_json::from_str(text).ok()?;
+    format_json_tokens(text, TEXT_MAX)
+}
+
+fn format_json_tokens(text: &str, max_len: usize) -> Option<String> {
+    fn push_str(out: &mut String, s: &str, max_len: usize) -> Option<()> {
+        if out.len().saturating_add(s.len()) > max_len {
+            return None;
+        }
+        out.push_str(s);
+        Some(())
+    }
+
+    fn push_indent(out: &mut String, depth: usize, max_len: usize) -> Option<()> {
+        let spaces = depth.checked_mul(2)?;
+        if out.len().saturating_add(spaces) > max_len {
+            return None;
+        }
+        for _ in 0..spaces {
+            out.push(' ');
+        }
+        Some(())
+    }
+
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len().min(64 * 1024));
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                i += 1;
+            }
+            b'"' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                push_str(&mut out, &text[start..i], max_len)?;
+            }
+            b'{' | b'[' => {
+                let closer = if b == b'{' { b'}' } else { b']' };
+                let mut next = i + 1;
+                while next < bytes.len() && matches!(bytes[next], b' ' | b'\t' | b'\r' | b'\n') {
+                    next += 1;
+                }
+                if next < bytes.len() && bytes[next] == closer {
+                    push_str(&mut out, if b == b'{' { "{}" } else { "[]" }, max_len)?;
+                    i = next + 1;
+                } else {
+                    push_str(&mut out, if b == b'{' { "{\n" } else { "[\n" }, max_len)?;
+                    depth += 1;
+                    push_indent(&mut out, depth, max_len)?;
+                    i += 1;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                push_str(&mut out, "\n", max_len)?;
+                push_indent(&mut out, depth, max_len)?;
+                push_str(&mut out, if b == b'}' { "}" } else { "]" }, max_len)?;
+                i += 1;
+            }
+            b':' => {
+                push_str(&mut out, ": ", max_len)?;
+                i += 1;
+            }
+            b',' => {
+                push_str(&mut out, ",\n", max_len)?;
+                push_indent(&mut out, depth, max_len)?;
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                while i < bytes.len()
+                    && !matches!(
+                        bytes[i],
+                        b' ' | b'\t' | b'\r' | b'\n' | b'{' | b'}' | b'[' | b']' | b':' | b','
+                    )
+                {
+                    i += 1;
+                }
+                push_str(&mut out, &text[start..i], max_len)?;
+            }
+        }
+    }
+    Some(out)
 }
 
 /// `text`, highlighted as `language`, unless it is too long for that.
 fn code(text: String, language: Option<&'static Language>) -> Kind {
+    code_with_original(text, language, None)
+}
+
+fn code_with_original(
+    text: String,
+    language: Option<&'static Language>,
+    original: Option<String>,
+) -> Kind {
     let language = language
         .filter(|_| text.len() <= HIGHLIGHT_MAX)
         .map(|language| language.name);
-    Kind::Code { text, language }
+    Kind::Code {
+        text,
+        language,
+        original,
+    }
 }
 
 /// The MIME type of the image `data`, the file `name`, if the browser shows it: PNG, JPEG, GIF,

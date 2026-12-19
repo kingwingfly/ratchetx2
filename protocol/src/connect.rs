@@ -18,14 +18,15 @@
 
 use std::fmt;
 
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 use prost::Message;
 
 use crate::{
+    MAX_SAFE_INTEGER,
     attachment::{
         DeleteAttachmentRequest, DeleteAttachmentResponse, GetChunkRequest, GetChunkResponse,
-        LocalAttachments, PutChunkRequest, PutChunkResponse, StartUploadRequest,
-        StartUploadResponse,
+        ID_LENGTH, LocalAttachments, MAX_CHUNK_SIZE, MIN_CHUNK_SIZE, PutChunkRequest,
+        PutChunkResponse, StartUploadRequest, StartUploadResponse, TOKEN_LENGTH,
     },
     b64,
     error::{Error, ErrorKind, Result},
@@ -34,8 +35,9 @@ use crate::{
         ClaimBundleV3Response, ErrorDetail, ErrorReason, GetManifestV3Request,
         GetManifestV3Response, GetOwnStateV3Request, GetOwnStateV3Response, GetServerInfoV3Request,
         GetServerInfoV3Response, ListInitialMessagesV3Request, ListInitialMessagesV3Response,
-        LocalHandshakeV3, PublishV3Request, PublishV3Response, RefillPrekeysV3Request,
-        RefillPrekeysV3Response, SendInitialV3Request, SendInitialV3Response,
+        LocalHandshakeV3, MANIFEST_DIGEST_LENGTH, PublishV3Request, PublishV3Response,
+        RefillPrekeysV3Request, RefillPrekeysV3Response, SendInitialV3Request,
+        SendInitialV3Response,
     },
     limits,
     mailbox_v3::{
@@ -55,6 +57,173 @@ pub const PROTOCOL_VERSION_HEADER: &str = "connect-protocol-version";
 pub const PROTOCOL_VERSION: &str = "1";
 /// The Connect error detail type of typed v3 refusals.
 pub const ERROR_DETAIL_TYPE: &str = "handshake.v3.ErrorDetail";
+
+/// RFC 9110 §5.6.2 HTTP token character (`tchar`).
+fn is_http_token_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.'
+            | b'^' | b'_' | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+    )
+}
+
+fn is_http_token(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(is_http_token_byte)
+}
+
+/// Strictly parse a single RFC 9110 §8.3.1 `media-type` header (`type/subtype *( OWS ";" OWS [param] )`),
+/// returning its `type/subtype` essence. Rejects combined multi-value headers (e.g.,
+/// `application/proto; charset=binary, text/html`), unclosed quoted strings, and malformed parameters.
+fn parse_media_type_essence(header: &str) -> Option<&str> {
+    let (raw_essence, rest) = match header.split_once(';') {
+        Some((essence, params)) => (essence, Some(params)),
+        None => (header, None),
+    };
+    let essence = raw_essence.trim();
+    let (media_type, subtype) = essence.split_once('/')?;
+    if !is_http_token(media_type) || !is_http_token(subtype) {
+        return None;
+    }
+    if let Some(params) = rest {
+        let bytes = params.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            if i == bytes.len() {
+                break;
+            }
+            if bytes[i] == b';' {
+                i += 1;
+                continue;
+            }
+            let name_start = i;
+            while i < bytes.len() && is_http_token_byte(bytes[i]) {
+                i += 1;
+            }
+            if i == name_start || i >= bytes.len() || bytes[i] != b'=' {
+                return None;
+            }
+            i += 1; // '='
+            if i >= bytes.len() {
+                return None;
+            }
+            if bytes[i] == b'"' {
+                i += 1; // opening '"'
+                let mut closed = false;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => {
+                            i += 1;
+                            if i >= bytes.len() {
+                                return None;
+                            }
+                            let escaped = bytes[i];
+                            if escaped != b'\t'
+                                && !(0x20..=0x7e).contains(&escaped)
+                                && escaped < 0x80
+                            {
+                                return None;
+                            }
+                            i += 1;
+                        }
+                        b'"' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        b => {
+                            if b != b'\t' && !(0x20..=0x7e).contains(&b) && b < 0x80 {
+                                return None;
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            } else {
+                let val_start = i;
+                while i < bytes.len() && is_http_token_byte(bytes[i]) {
+                    i += 1;
+                }
+                if i == val_start {
+                    return None;
+                }
+            }
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+            if i < bytes.len() {
+                if bytes[i] == b';' {
+                    i += 1;
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(essence)
+}
+
+/// Extract the validated MIME type essence (`type/subtype`) from a single HTTP `Content-Type`
+/// header value, or `""` if the header is malformed or combines multiple media types.
+pub fn content_type_essence(header: &str) -> &str {
+    parse_media_type_essence(header).unwrap_or("")
+}
+
+/// Whether `header` carries a single Connect binary protobuf response media type (`application/proto`).
+pub fn is_proto_content_type(header: &str) -> bool {
+    content_type_essence(header).eq_ignore_ascii_case(CONTENT_TYPE)
+}
+
+/// Whether `header` carries a single Connect JSON error response media type (`application/json`).
+pub fn is_json_content_type(header: &str) -> bool {
+    content_type_essence(header).eq_ignore_ascii_case(ERROR_CONTENT_TYPE)
+}
+
+/// Whether an HTTP transport inspected a response header (distinguishing an observed missing header
+/// from an in-process test transport that does not supply HTTP headers).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ObservedHeader {
+    /// Transport does not supply HTTP headers (e.g. an in-process test mock).
+    #[default]
+    Unavailable,
+    /// Transport inspected HTTP response headers and observed this value (`None` if absent).
+    Observed(Option<String>),
+}
+
+/// Raw HTTP response returned by [`LocalPost::post_with_meta`].
+///
+/// [`Debug`](fmt::Debug) redacts the raw `body` bytes (printing only `body_len`) so responses
+/// carrying secret tokens (such as `StartUploadResponse::upload_token`) are never formatted in logs.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct PostResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// Response payload bytes.
+    pub body: Vec<u8>,
+    /// Observed `Content-Type` header value, if supplied by the transport.
+    pub content_type: ObservedHeader,
+    /// Bounded retry delay in milliseconds parsed from HTTP `Retry-After`, if present.
+    pub retry_after_ms: Option<u64>,
+    /// Opaque per-call tag echoed back to [`LocalPost::on_connect_error`] (e.g. auth epoch).
+    pub transport_tag: u64,
+}
+
+impl fmt::Debug for PostResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PostResponse")
+            .field("status", &self.status)
+            .field("body_len", &self.body.len())
+            .field("content_type", &self.content_type)
+            .field("retry_after_ms", &self.retry_after_ms)
+            .field("transport_tag", &self.transport_tag)
+            .finish()
+    }
+}
 
 /// A Connect RPC procedure mapping a typed enum variant to its HTTP path.
 trait ConnectProcedure: Copy {
@@ -121,6 +290,18 @@ define_procedures! {
         GetChunk => "/attachment.v1.AttachmentService/GetChunk",
         /// [`LocalAttachments::delete_attachment`].
         DeleteAttachment => "/attachment.v1.AttachmentService/DeleteAttachment",
+    }
+}
+
+impl AttachmentProcedure {
+    /// The largest request body its route takes, from the single [`limits`] table.
+    pub const fn max_body(self) -> usize {
+        match self {
+            Self::StartUpload => limits::START_UPLOAD_MAX_BODY,
+            Self::PutChunk => limits::PUT_CHUNK_MAX_BODY,
+            Self::GetChunk => limits::GET_CHUNK_MAX_BODY,
+            Self::DeleteAttachment => limits::DELETE_ATTACHMENT_MAX_BODY,
+        }
     }
 }
 
@@ -197,7 +378,11 @@ impl ProcedureV3 {
 }
 
 /// The HTTP response to a call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// [`Debug`](fmt::Debug) redacts the raw body bytes (printing only `body_len`) so serialized
+/// responses carrying secret material such as `StartUploadResponse::upload_token` are never
+/// formatted in logs.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Response {
     /// The status code.
     pub status: u16,
@@ -207,11 +392,20 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
+impl fmt::Debug for Response {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("content_type", &self.content_type)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
 /// Validate the Connect request `Content-Type` header (`application/proto`), returning a
 /// `415 Unsupported Media Type` error response before buffering the body if it does not match.
 pub fn check_content_type(content_type: Option<&str>) -> Option<Response> {
-    let essence = content_type.and_then(|content_type| content_type.split(';').next());
-    if !essence.is_some_and(|essence| essence.trim().eq_ignore_ascii_case(CONTENT_TYPE)) {
+    if !content_type.is_some_and(is_proto_content_type) {
         return Some(Response {
             status: 415,
             content_type: ERROR_CONTENT_TYPE,
@@ -249,6 +443,9 @@ pub async fn handle_attachments(
 ) -> Response {
     if let Some(response) = check_content_type(content_type) {
         return response;
+    }
+    if body.remaining() > procedure.max_body() {
+        return error(ErrorKind::LimitExceeded, "request body too large");
     }
     let reply = match procedure {
         AttachmentProcedure::StartUpload => {
@@ -376,7 +573,7 @@ fn error_body(code: Code, message: &str, reason: Option<ErrorReason>) -> Vec<u8>
 }
 
 /// Posts calls: the HTTP client a [`ConnectClient`] runs on.
-#[trait_variant::make(Post: Send)]
+#[allow(async_fn_in_trait)]
 pub trait LocalPost {
     /// `POST` `body` to `path`, appended to the server's address, with the headers
     /// `Content-Type: application/proto` and `Connect-Protocol-Version: 1`. Returns the
@@ -384,6 +581,74 @@ pub trait LocalPost {
     ///
     /// Fail with [`ErrorKind::Connect`] if the server cannot be reached.
     async fn post(&self, path: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>)>;
+
+    /// `POST` `body` to `path` and return full response metadata (`Content-Type`, bounded
+    /// `Retry-After`, and per-call `transport_tag`). Defaults to [`Self::post`] with unavailable
+    /// header metadata for in-process transports.
+    async fn post_with_meta(&self, path: &str, body: Vec<u8>) -> Result<PostResponse> {
+        let (status, body) = self.post(path, body).await?;
+        Ok(PostResponse {
+            status,
+            body,
+            content_type: ObservedHeader::Unavailable,
+            retry_after_ms: None,
+            transport_tag: 0,
+        })
+    }
+
+    /// Invoked once when [`ConnectClient`] decodes an authoritative Connect JSON error response
+    /// (with `error.is_connect_error() == true`), allowing transports to drive side effects such
+    /// as sign-in prompts from the single validated decoder rather than re-parsing error bodies.
+    fn on_connect_error(&self, _error: &Error, _transport_tag: u64) {}
+}
+
+/// Thread-safe (`Send`) variant of [`LocalPost`].
+pub trait Post: Send {
+    /// `POST` `body` to `path`, appended to the server's address, with the headers
+    /// `Content-Type: application/proto` and `Connect-Protocol-Version: 1`. Returns the
+    /// response's status and body.
+    fn post(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+    ) -> impl core::future::Future<Output = Result<(u16, Vec<u8>)>> + Send;
+
+    /// `POST` `body` to `path` and return full response metadata (`Content-Type`, bounded
+    /// `Retry-After`, and per-call `transport_tag`).
+    fn post_with_meta(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+    ) -> impl core::future::Future<Output = Result<PostResponse>> + Send {
+        let fut = self.post(path, body);
+        async move {
+            let (status, body) = fut.await?;
+            Ok(PostResponse {
+                status,
+                body,
+                content_type: ObservedHeader::Unavailable,
+                retry_after_ms: None,
+                transport_tag: 0,
+            })
+        }
+    }
+
+    /// Invoked once when [`ConnectClient`] decodes an authoritative Connect JSON error response.
+    fn on_connect_error(&self, _error: &Error, _transport_tag: u64) {}
+}
+
+impl<T: Post> LocalPost for T {
+    async fn post(&self, path: &str, body: Vec<u8>) -> Result<(u16, Vec<u8>)> {
+        <Self as Post>::post(self, path, body).await
+    }
+
+    async fn post_with_meta(&self, path: &str, body: Vec<u8>) -> Result<PostResponse> {
+        <Self as Post>::post_with_meta(self, path, body).await
+    }
+
+    fn on_connect_error(&self, error: &Error, transport_tag: u64) {
+        <Self as Post>::on_connect_error(self, error, transport_tag);
+    }
 }
 
 /// A handshake, mailbox and attachment client over Connect, on the HTTP client `P`.
@@ -399,34 +664,178 @@ impl<P> ConnectClient<P> {
     }
 }
 
+fn invalid_ok_response(msg: &'static str) -> Error {
+    Error::ambiguous_response(ErrorKind::InvalidResponse, msg)
+}
+
+fn check_positive_safe(value: u64, msg: &'static str) -> Result<()> {
+    if value == 0 || value > MAX_SAFE_INTEGER {
+        return Err(invalid_ok_response(msg));
+    }
+    Ok(())
+}
+
+fn check_safe(value: u64, msg: &'static str) -> Result<()> {
+    if value > MAX_SAFE_INTEGER {
+        return Err(invalid_ok_response(msg));
+    }
+    Ok(())
+}
+
+fn validate_batch_descriptor(batch: &crate::handshake_v3::BatchDescriptor) -> Result<()> {
+    check_positive_safe(batch.generation, "batch descriptor generation out of range")?;
+    check_positive_safe(batch.batch_id, "batch descriptor batch_id out of range")?;
+    if batch.leaf_count == 0
+        || batch.leaf_count > 64
+        || batch.merkle_root.len() != pq_identity::MERKLE_HASH_LENGTH
+    {
+        return Err(invalid_ok_response(
+            "batch descriptor leaf_count or merkle_root invalid",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_mutation_receipt(receipt: &crate::handshake_v3::MutationReceipt) -> Result<()> {
+    if receipt.operation_id.len() != 16
+        || receipt.effect_digest.len() != 64
+        || receipt.cert_digest.len() != pq_identity::CERT_DIGEST_LENGTH
+        || receipt.manifest_digest.len() != MANIFEST_DIGEST_LENGTH
+    {
+        return Err(invalid_ok_response(
+            "mutation receipt missing required digests",
+        ));
+    }
+    check_positive_safe(receipt.cert_seq, "mutation receipt cert_seq out of range")?;
+    check_positive_safe(
+        receipt.manifest_seq,
+        "mutation receipt manifest_seq out of range",
+    )?;
+    check_safe(
+        receipt.max_batch_id,
+        "mutation receipt max_batch_id out of range",
+    )?;
+    check_safe(
+        receipt.revoked_before_seq,
+        "mutation receipt revoked_before_seq out of range",
+    )?;
+    if receipt.revoked_before_seq > receipt.cert_seq {
+        return Err(invalid_ok_response(
+            "mutation receipt revoked_before_seq exceeds cert_seq",
+        ));
+    }
+    check_positive_safe(
+        receipt.notify_key_gen,
+        "mutation receipt notify_key_gen out of range",
+    )?;
+    if let Some(batch) = receipt.batch.as_ref() {
+        validate_batch_descriptor(batch)?;
+        if batch.batch_id > receipt.max_batch_id {
+            return Err(invalid_ok_response(
+                "mutation receipt batch_id exceeds max_batch_id",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl<P: LocalPost> ConnectClient<P> {
-    /// Call `procedure` with `request`.
-    async fn call<T: Message + Default>(
+    /// Call `procedure` with `request`, dropping the typed request before awaiting the transport,
+    /// decoding the HTTP 200 payload zero-copy (and zeroizing secret-bearing response buffers),
+    /// and validating procedure-specific response invariants.
+    async fn call_validated<T: Message + Default>(
         &self,
         procedure: impl ConnectProcedure,
         request: impl Message,
+        secret_response: bool,
+        validate: impl FnOnce(&T) -> Result<()>,
     ) -> Result<T> {
-        let (status, body) = self
+        self.call_validated_with_max_body(procedure, request, secret_response, None, validate)
+            .await
+    }
+
+    /// Variant of [`Self::call_validated`] that also bounds the raw HTTP 200 wire response size
+    /// BEFORE protobuf decoding (catching unknown fields or non-canonical encodings that shrink
+    /// on re-encode).
+    async fn call_validated_with_max_body<T: Message + Default>(
+        &self,
+        procedure: impl ConnectProcedure,
+        request: impl Message,
+        secret_response: bool,
+        max_ok_body_bytes: Option<usize>,
+        validate: impl FnOnce(&T) -> Result<()>,
+    ) -> Result<T> {
+        let encoded = request.encode_to_vec();
+        drop(request);
+        let PostResponse {
+            status,
+            body,
+            content_type,
+            retry_after_ms,
+            transport_tag,
+        } = self
             .0
-            .post(procedure.path(), request.encode_to_vec())
+            .post_with_meta(procedure.path(), encoded)
             .await
             .map_err(|e| {
                 if e.kind() == ErrorKind::Connect {
                     e
                 } else {
+                    let retry = e.retry_after_ms();
                     Error::ambiguous_response(ErrorKind::InvalidResponse, e)
+                        .with_retry_after_ms(retry)
                 }
             })?;
+        // Establish zeroizing ownership immediately for secret-bearing RPC responses (such as
+        // `StartUploadResponse::upload_token`) BEFORE status, MIME, or error checks so rejected
+        // or malformed responses are wiped on every exit path.
+        let body = if secret_response {
+            crate::zeroizing_bytes(body)
+        } else {
+            Bytes::from(body)
+        };
         if status == 200 {
-            return T::decode(body.as_slice())
-                .map_err(|e| Error::ambiguous_response(ErrorKind::InvalidResponse, e));
+            if let ObservedHeader::Observed(ref header) = content_type
+                && !header.as_deref().is_some_and(is_proto_content_type)
+            {
+                return Err(Error::ambiguous_response(
+                    ErrorKind::InvalidResponse,
+                    format!(
+                        "unexpected Connect response content-type {:?}",
+                        header.as_deref().unwrap_or("")
+                    ),
+                ));
+            }
+            if let Some(limit) = max_ok_body_bytes
+                && body.len() > limit
+            {
+                return Err(Error::ambiguous_response(
+                    ErrorKind::InvalidResponse,
+                    "Connect response body exceeded requested byte budget",
+                ));
+            }
+            let decoded = T::decode(body)
+                .map_err(|e| Error::ambiguous_response(ErrorKind::InvalidResponse, e))?;
+            validate(&decoded)?;
+            return Ok(decoded);
         }
-        if let Ok(error) = serde_json::from_slice::<CallError>(&body) {
-            let kind = error.kind();
-            return Err(Error::new(kind, error));
+        let allows_connect_json = match &content_type {
+            ObservedHeader::Unavailable => true,
+            ObservedHeader::Observed(header) => header.as_deref().is_some_and(is_json_content_type),
+        };
+        if allows_connect_json && let Ok(error) = serde_json::from_slice::<CallError>(&body) {
+            return match error.resolve(status) {
+                Ok(kind) => {
+                    let err = Error::new(kind, error).with_retry_after_ms(retry_after_ms);
+                    self.0.on_connect_error(&err, transport_tag);
+                    Err(err)
+                }
+                Err(ambiguous) => Err(ambiguous.with_retry_after_ms(retry_after_ms)),
+            };
         }
-        // A proxy can generate 403 or 409 without a Connect JSON body. Only decoded Connect
-        // JSON error bodies produce SignInRequired or WriteTokenRejected.
+        // A proxy can generate 403 or 409 without a valid Connect JSON error body. Only decoded
+        // Connect JSON error bodies (with `application/json` when headers are observed) produce
+        // SignInRequired or WriteTokenRejected.
         let code = match Code::from_status(status) {
             Code::PermissionDenied => Code::Unknown,
             code => code,
@@ -438,29 +847,81 @@ impl<P: LocalPost> ConnectClient<P> {
                 message: format!("HTTP status {status}"),
                 details: Vec::new(),
             },
-        ))
+        )
+        .with_retry_after_ms(retry_after_ms))
     }
 }
 
 impl<P: LocalPost> LocalAttachments for ConnectClient<P> {
     async fn start_upload(&self, request: StartUploadRequest) -> Result<StartUploadResponse> {
-        self.call(AttachmentProcedure::StartUpload, request).await
+        let mut resp = self
+            .call_validated(
+                AttachmentProcedure::StartUpload,
+                request,
+                true,
+                |resp: &StartUploadResponse| {
+                    if resp.id.len() != ID_LENGTH || resp.upload_token.len() != TOKEN_LENGTH {
+                        return Err(invalid_ok_response(
+                            "StartUploadResponse missing valid id or upload_token",
+                        ));
+                    }
+                    check_safe(resp.expires, "StartUploadResponse expires out of range")
+                },
+            )
+            .await?;
+        // Detach the public attachment ID from the zeroizing response backing buffer so cloning or
+        // storing `resp.id` can never keep `resp.upload_token` alive after `resp` drops.
+        resp.id = Bytes::copy_from_slice(&resp.id);
+        Ok(resp)
     }
 
     async fn put_chunk(&self, request: PutChunkRequest) -> Result<PutChunkResponse> {
-        self.call(AttachmentProcedure::PutChunk, request).await
+        self.call_validated(AttachmentProcedure::PutChunk, request, false, |_| Ok(()))
+            .await
     }
 
     async fn get_chunk(&self, request: GetChunkRequest) -> Result<GetChunkResponse> {
-        self.call(AttachmentProcedure::GetChunk, request).await
+        self.call_validated(
+            AttachmentProcedure::GetChunk,
+            request,
+            false,
+            |resp: &GetChunkResponse| {
+                if resp.uploaded {
+                    if resp.data.len() < MIN_CHUNK_SIZE || resp.data.len() > MAX_CHUNK_SIZE {
+                        return Err(invalid_ok_response(
+                            "GetChunkResponse uploaded chunk size out of bounds",
+                        ));
+                    }
+                } else if !resp.data.is_empty() {
+                    return Err(invalid_ok_response(
+                        "GetChunkResponse carried data while uploaded=false",
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     async fn delete_attachment(
         &self,
         request: DeleteAttachmentRequest,
     ) -> Result<DeleteAttachmentResponse> {
-        self.call(AttachmentProcedure::DeleteAttachment, request)
-            .await
+        let unconditional = !request.only_if_incomplete;
+        self.call_validated(
+            AttachmentProcedure::DeleteAttachment,
+            request,
+            false,
+            |resp: &DeleteAttachmentResponse| {
+                if unconditional && !resp.deleted {
+                    return Err(invalid_ok_response(
+                        "unconditional DeleteAttachmentResponse reported deleted=false",
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 }
 
@@ -469,93 +930,542 @@ impl<P: LocalPost> LocalHandshakeV3 for ConnectClient<P> {
         &self,
         request: GetServerInfoV3Request,
     ) -> Result<GetServerInfoV3Response> {
-        self.call(ProcedureV3::GetServerInfoV3, request).await
+        self.call_validated(
+            ProcedureV3::GetServerInfoV3,
+            request,
+            false,
+            |resp: &GetServerInfoV3Response| {
+                if resp.server_id.is_empty() || resp.protocol_version == 0 {
+                    return Err(invalid_ok_response(
+                        "GetServerInfoV3Response missing server_id or protocol_version",
+                    ));
+                }
+                check_positive_safe(
+                    resp.server_time,
+                    "GetServerInfoV3Response server_time out of range",
+                )
+            },
+        )
+        .await
     }
 
     async fn get_own_state_v3(
         &self,
         request: GetOwnStateV3Request,
     ) -> Result<GetOwnStateV3Response> {
-        self.call(ProcedureV3::GetOwnStateV3, request).await
+        let req_cert_seq = request.cert_seq;
+        let req_op_id: Option<[u8; 16]> = request.operation_id.as_ref().try_into().ok();
+        self.call_validated(
+            ProcedureV3::GetOwnStateV3,
+            request,
+            false,
+            |resp: &GetOwnStateV3Response| {
+                if resp.cert_digest.len() != pq_identity::CERT_DIGEST_LENGTH
+                    || resp.cert_body_digest.len() != pq_identity::CERT_BODY_DIGEST_LENGTH
+                    || resp.manifest_digest.len() != MANIFEST_DIGEST_LENGTH
+                    || resp.spk_id.len() != pq_identity::PREKEY_ID_LENGTH
+                    || resp.notify_key_commitment.len() != 64
+                {
+                    return Err(invalid_ok_response(
+                        "GetOwnStateV3Response missing required digests",
+                    ));
+                }
+                check_positive_safe(resp.cert_seq, "GetOwnStateV3Response cert_seq out of range")?;
+                if req_cert_seq > 0 && resp.cert_seq != req_cert_seq {
+                    return Err(invalid_ok_response(
+                        "GetOwnStateV3Response cert_seq does not match request",
+                    ));
+                }
+                check_positive_safe(
+                    resp.manifest_seq,
+                    "GetOwnStateV3Response manifest_seq out of range",
+                )?;
+                check_positive_safe(
+                    resp.generation,
+                    "GetOwnStateV3Response generation out of range",
+                )?;
+                check_safe(
+                    resp.max_batch_id,
+                    "GetOwnStateV3Response max_batch_id out of range",
+                )?;
+                check_safe(
+                    resp.revoked_before_seq,
+                    "GetOwnStateV3Response revoked_before_seq out of range",
+                )?;
+                if resp.revoked_before_seq > resp.cert_seq {
+                    return Err(invalid_ok_response(
+                        "GetOwnStateV3Response revoked_before_seq exceeds cert_seq",
+                    ));
+                }
+                check_positive_safe(
+                    resp.notify_key_gen,
+                    "GetOwnStateV3Response notify_key_gen out of range",
+                )?;
+                for live in &resp.batches {
+                    let desc = live.descriptor.as_ref().ok_or_else(|| {
+                        invalid_ok_response("GetOwnStateV3Response live batch missing descriptor")
+                    })?;
+                    validate_batch_descriptor(desc)?;
+                    if desc.generation != resp.generation || desc.batch_id > resp.max_batch_id {
+                        return Err(invalid_ok_response(
+                            "GetOwnStateV3Response live batch inconsistent with snapshot",
+                        ));
+                    }
+                    if desc.leaf_count < 64 && (live.remaining_leaves >> desc.leaf_count) != 0 {
+                        return Err(invalid_ok_response(
+                            "GetOwnStateV3Response remaining_leaves mask exceeds leaf_count",
+                        ));
+                    }
+                }
+                if let Some(receipt) = resp.receipt.as_ref() {
+                    let Some(expected_op) = req_op_id else {
+                        return Err(invalid_ok_response(
+                            "GetOwnStateV3Response carried receipt without requested operation_id",
+                        ));
+                    };
+                    validate_mutation_receipt(receipt)?;
+                    if receipt.operation_id.as_ref() != expected_op.as_slice() {
+                        return Err(invalid_ok_response(
+                            "GetOwnStateV3Response receipt operation_id mismatch",
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await
     }
+
     async fn get_manifest_v3(
         &self,
         request: GetManifestV3Request,
     ) -> Result<GetManifestV3Response> {
-        self.call(ProcedureV3::GetManifestV3, request).await
+        let known_cert_seq = request.known_cert_seq;
+        let requested_cert_seq = request.requested_cert_seq;
+        self.call_validated(
+            ProcedureV3::GetManifestV3,
+            request,
+            false,
+            |resp: &GetManifestV3Response| {
+                let manifest = resp
+                    .manifest
+                    .as_ref()
+                    .ok_or_else(|| invalid_ok_response("GetManifestV3Response missing manifest"))?;
+                check_positive_safe(resp.cert_seq, "GetManifestV3Response cert_seq out of range")?;
+                check_safe(
+                    resp.revoked_before_seq,
+                    "GetManifestV3Response revoked_before_seq out of range",
+                )?;
+                if resp.revoked_before_seq > resp.cert_seq {
+                    return Err(invalid_ok_response(
+                        "GetManifestV3Response revoked_before_seq exceeds cert_seq",
+                    ));
+                }
+                if manifest.cert_seq != resp.cert_seq {
+                    return Err(invalid_ok_response(
+                        "GetManifestV3Response manifest cert_seq mismatch",
+                    ));
+                }
+                if (known_cert_seq == 0 || resp.cert_seq != known_cert_seq) && resp.cert.is_none() {
+                    return Err(invalid_ok_response(
+                        "GetManifestV3Response omitted uncached active certificate",
+                    ));
+                }
+                if let Some(cert) = resp.cert.as_ref()
+                    && cert.cert_seq != resp.cert_seq
+                {
+                    return Err(invalid_ok_response(
+                        "GetManifestV3Response active cert_seq mismatch",
+                    ));
+                }
+                resp.active_cert().map_err(|_| {
+                    invalid_ok_response("GetManifestV3Response active certificate malformed")
+                })?;
+                if let Some(requested) = resp.requested_cert.as_ref() {
+                    if requested_cert_seq == 0 {
+                        return Err(invalid_ok_response(
+                            "GetManifestV3Response carried unexpected requested_cert",
+                        ));
+                    }
+                    let rcert = requested.cert.as_ref().ok_or_else(|| {
+                        invalid_ok_response("GetManifestV3Response requested_cert missing cert")
+                    })?;
+                    if rcert.cert_seq != requested_cert_seq {
+                        return Err(invalid_ok_response(
+                            "GetManifestV3Response requested_cert cert_seq mismatch",
+                        ));
+                    }
+                    check_safe(
+                        requested.superseded_at,
+                        "GetManifestV3Response requested_cert superseded_at out of range",
+                    )?;
+                }
+                resp.requested().map_err(|_| {
+                    invalid_ok_response("GetManifestV3Response requested certificate malformed")
+                })?;
+                Ok(())
+            },
+        )
+        .await
     }
 
     async fn claim_bundle_v3(
         &self,
         request: ClaimBundleV3Request,
     ) -> Result<ClaimBundleV3Response> {
-        self.call(ProcedureV3::ClaimBundleV3, request).await
+        let known_cert_seq = request.known_cert_seq;
+        self.call_validated(
+            ProcedureV3::ClaimBundleV3,
+            request,
+            false,
+            |resp: &ClaimBundleV3Response| {
+                let manifest = resp
+                    .manifest
+                    .as_ref()
+                    .ok_or_else(|| invalid_ok_response("ClaimBundleV3Response missing manifest"))?;
+                let spk = resp
+                    .spk
+                    .as_ref()
+                    .ok_or_else(|| invalid_ok_response("ClaimBundleV3Response missing spk"))?;
+                check_positive_safe(resp.cert_seq, "ClaimBundleV3Response cert_seq out of range")?;
+                check_safe(
+                    resp.revoked_before_seq,
+                    "ClaimBundleV3Response revoked_before_seq out of range",
+                )?;
+                if resp.revoked_before_seq > resp.cert_seq {
+                    return Err(invalid_ok_response(
+                        "ClaimBundleV3Response revoked_before_seq exceeds cert_seq",
+                    ));
+                }
+                if manifest.cert_seq != resp.cert_seq {
+                    return Err(invalid_ok_response(
+                        "ClaimBundleV3Response manifest cert_seq mismatch",
+                    ));
+                }
+                if (known_cert_seq == 0 || resp.cert_seq != known_cert_seq) && resp.cert.is_none() {
+                    return Err(invalid_ok_response(
+                        "ClaimBundleV3Response omitted uncached active certificate",
+                    ));
+                }
+                if let Some(cert) = resp.cert.as_ref()
+                    && cert.cert_seq != resp.cert_seq
+                {
+                    return Err(invalid_ok_response(
+                        "ClaimBundleV3Response active cert_seq mismatch",
+                    ));
+                }
+                check_positive_safe(
+                    spk.generation,
+                    "ClaimBundleV3Response spk generation out of range",
+                )?;
+                if spk.generation != manifest.generation || spk.spk_id != manifest.spk_id {
+                    return Err(invalid_ok_response(
+                        "ClaimBundleV3Response spk inconsistent with manifest",
+                    ));
+                }
+                if let Some(opk) = resp.opk.as_ref() {
+                    check_positive_safe(
+                        opk.batch_id,
+                        "ClaimBundleV3Response opk batch_id out of range",
+                    )?;
+                    if opk.generation != spk.generation
+                        || opk.leaf_count == 0
+                        || opk.leaf_count > 64
+                        || opk.leaf_index >= opk.leaf_count
+                        || opk.opk_id.len() != pq_identity::PREKEY_ID_LENGTH
+                        || opk.opk_ek.len() != pq_identity::ML_KEM_1024_EK_LENGTH
+                        || opk.merkle_root.len() != pq_identity::MERKLE_HASH_LENGTH
+                    {
+                        return Err(invalid_ok_response(
+                            "ClaimBundleV3Response claimed OPK fields invalid",
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     async fn list_initial_messages_v3(
         &self,
         request: ListInitialMessagesV3Request,
     ) -> Result<ListInitialMessagesV3Response> {
-        self.call(ProcedureV3::ListInitialMessagesV3, request).await
+        let after_id = request.after_id;
+        let effective_max_bytes = if request.max_bytes == 0 {
+            limits::MAX_LIST_INITIAL_BYTES
+        } else {
+            (request.max_bytes as usize).min(limits::MAX_LIST_INITIAL_BYTES)
+        };
+        self.call_validated_with_max_body(
+            ProcedureV3::ListInitialMessagesV3,
+            request,
+            false,
+            Some(effective_max_bytes),
+            |resp: &ListInitialMessagesV3Response| {
+                if resp.encoded_len() > effective_max_bytes {
+                    return Err(invalid_ok_response(
+                        "ListInitialMessagesV3Response exceeded requested byte budget",
+                    ));
+                }
+                if resp.has_more && resp.messages.is_empty() {
+                    let req_bytes = resp.required_bytes as usize;
+                    if req_bytes == 0
+                        || req_bytes <= effective_max_bytes
+                        || req_bytes > limits::MAX_LIST_INITIAL_BYTES
+                    {
+                        return Err(invalid_ok_response(
+                            "empty ListInitialMessagesV3Response with has_more=true has contradictory required_bytes",
+                        ));
+                    }
+                } else if resp.required_bytes != 0 {
+                    return Err(invalid_ok_response(
+                        "ListInitialMessagesV3Response carried required_bytes on non-blocked page",
+                    ));
+                }
+                let mut prev_id = after_id;
+                for msg in &resp.messages {
+                    check_positive_safe(msg.id, "ListedInitialV3 id out of range")?;
+                    if msg.id <= prev_id {
+                        return Err(invalid_ok_response(
+                            "ListedInitialV3 IDs are not strictly ascending above cursor",
+                        ));
+                    }
+                    prev_id = msg.id;
+                    check_positive_safe(
+                        msg.enqueued_at,
+                        "ListedInitialV3 enqueued_at out of range",
+                    )?;
+                    let body = msg
+                        .body
+                        .as_ref()
+                        .ok_or_else(|| invalid_ok_response("ListedInitialV3 missing body"))?;
+                    let first = body.first_message.as_ref().ok_or_else(|| {
+                        invalid_ok_response("ListedInitialV3 body missing first_message")
+                    })?;
+                    if first.header.is_empty() || first.content.is_empty() {
+                        return Err(invalid_ok_response(
+                            "ListedInitialV3 first_message missing encrypted header or content",
+                        ));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     async fn ack_initial_messages_v3(
         &self,
         request: AckInitialMessagesV3Request,
     ) -> Result<AckInitialMessagesV3Response> {
-        self.call(ProcedureV3::AckInitialMessagesV3, request).await
+        let req_ids = request.ids.len();
+        self.call_validated(
+            ProcedureV3::AckInitialMessagesV3,
+            request,
+            false,
+            |resp: &AckInitialMessagesV3Response| {
+                if (resp.deleted as usize) > req_ids {
+                    return Err(invalid_ok_response(
+                        "AckInitialMessagesV3Response deleted more IDs than requested",
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     async fn send_initial_v3(
         &self,
         request: SendInitialV3Request,
     ) -> Result<SendInitialV3Response> {
-        self.call(ProcedureV3::SendInitialV3, request).await
+        self.call_validated(
+            ProcedureV3::SendInitialV3,
+            request,
+            false,
+            |resp: &SendInitialV3Response| {
+                check_positive_safe(resp.id, "SendInitialV3Response id out of range")?;
+                check_positive_safe(
+                    resp.enqueued_at,
+                    "SendInitialV3Response enqueued_at out of range",
+                )
+            },
+        )
+        .await
     }
 
     async fn publish_v3(&self, request: PublishV3Request) -> Result<PublishV3Response> {
-        self.call(ProcedureV3::PublishV3, request).await
+        let req_op_id: Option<[u8; 16]> = request.operation_id.as_ref().try_into().ok();
+        let req_cert_seq = request.cert_seq;
+        let req_manifest_seq = request.manifest.as_ref().map(|m| m.manifest_seq);
+        let req_install_batch_id = match request.spk_update.as_ref() {
+            Some(crate::handshake_v3::SpkUpdate::Install(install)) => install
+                .initial_opk_batch
+                .as_ref()
+                .map(|batch| batch.batch_id)
+                .filter(|&id| id > 0),
+            _ => None,
+        };
+        self.call_validated(
+            ProcedureV3::PublishV3,
+            request,
+            false,
+            |resp: &PublishV3Response| {
+                validate_mutation_receipt(resp)?;
+                if let Some(expected_op) = req_op_id
+                    && resp.operation_id.as_ref() != expected_op.as_slice()
+                {
+                    return Err(invalid_ok_response(
+                        "PublishV3Response operation_id mismatch",
+                    ));
+                }
+                if req_cert_seq > 0 && resp.cert_seq != req_cert_seq {
+                    return Err(invalid_ok_response("PublishV3Response cert_seq mismatch"));
+                }
+                if let Some(expected_mseq) = req_manifest_seq
+                    && expected_mseq > 0
+                    && resp.manifest_seq != expected_mseq
+                {
+                    return Err(invalid_ok_response(
+                        "PublishV3Response manifest_seq mismatch",
+                    ));
+                }
+                if let Some(expected_bid) = req_install_batch_id {
+                    let batch = resp.batch.as_ref().ok_or_else(|| {
+                        invalid_ok_response("PublishV3Response missing installed batch descriptor")
+                    })?;
+                    if batch.batch_id != expected_bid {
+                        return Err(invalid_ok_response("PublishV3Response batch_id mismatch"));
+                    }
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     async fn refill_prekeys_v3(
         &self,
         request: RefillPrekeysV3Request,
     ) -> Result<RefillPrekeysV3Response> {
-        self.call(ProcedureV3::RefillPrekeysV3, request).await
+        let req_op_id: Option<[u8; 16]> = request.operation_id.as_ref().try_into().ok();
+        let req_cert_seq = request.cert_seq;
+        let req_batch_id = request
+            .batch
+            .as_ref()
+            .map(|b| b.batch_id)
+            .filter(|&id| id > 0);
+        self.call_validated(
+            ProcedureV3::RefillPrekeysV3,
+            request,
+            false,
+            |resp: &RefillPrekeysV3Response| {
+                validate_mutation_receipt(resp)?;
+                let batch = resp
+                    .batch
+                    .as_ref()
+                    .ok_or_else(|| invalid_ok_response("RefillPrekeysV3Response missing batch"))?;
+                if let Some(expected_op) = req_op_id
+                    && resp.operation_id.as_ref() != expected_op.as_slice()
+                {
+                    return Err(invalid_ok_response(
+                        "RefillPrekeysV3Response operation_id mismatch",
+                    ));
+                }
+                if req_cert_seq > 0 && resp.cert_seq != req_cert_seq {
+                    return Err(invalid_ok_response(
+                        "RefillPrekeysV3Response cert_seq mismatch",
+                    ));
+                }
+                if let Some(expected_bid) = req_batch_id
+                    && batch.batch_id != expected_bid
+                {
+                    return Err(invalid_ok_response(
+                        "RefillPrekeysV3Response batch_id mismatch",
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 }
 
 impl<P: LocalPost> LocalMailboxV3 for ConnectClient<P> {
     async fn push_v3(&self, request: PushV3Request) -> Result<PushV3Response> {
-        self.call(ProcedureV3::PushV3, request).await
+        self.call_validated(
+            ProcedureV3::PushV3,
+            request,
+            false,
+            |resp: &PushV3Response| {
+                check_positive_safe(resp.sequence, "PushV3Response sequence out of range")
+            },
+        )
+        .await
     }
 
     async fn fetch_signed_v3(
         &self,
         request: FetchSignedV3Request,
     ) -> Result<FetchSignedV3Response> {
-        self.call(ProcedureV3::FetchSignedV3, request).await
+        let after_sequence = request.after_sequence;
+        let ack_up_to_sequence = request.ack_up_to_sequence;
+        let req_limit = request.limit;
+        let req_max_bytes = request.max_bytes;
+        let max_body = crate::mailbox_v3::effective_fetch_max_bytes(req_max_bytes);
+        self.call_validated_with_max_body(
+            ProcedureV3::FetchSignedV3,
+            request,
+            false,
+            Some(max_body),
+            |resp: &FetchSignedV3Response| {
+                crate::mailbox_v3::validate_fetch_signed_v3_response(
+                    after_sequence,
+                    ack_up_to_sequence,
+                    req_limit,
+                    req_max_bytes,
+                    resp,
+                )
+            },
+        )
+        .await
     }
 
     async fn ack_messages_v3(
         &self,
         request: AckMessagesV3Request,
     ) -> Result<AckMessagesV3Response> {
-        self.call(ProcedureV3::AckMessagesV3, request).await
+        self.call_validated(
+            ProcedureV3::AckMessagesV3,
+            request,
+            false,
+            |resp: &AckMessagesV3Response| {
+                check_safe(resp.deleted, "AckMessagesV3Response deleted out of range")
+            },
+        )
+        .await
     }
 
     async fn register_write_token_v3(
         &self,
         request: RegisterWriteTokenV3Request,
     ) -> Result<RegisterWriteTokenV3Response> {
-        self.call(ProcedureV3::RegisterWriteTokenV3, request).await
+        self.call_validated(
+            ProcedureV3::RegisterWriteTokenV3,
+            request,
+            false,
+            |_| Ok(()),
+        )
+        .await
     }
 
     async fn revoke_write_token_v3(
         &self,
         request: RevokeWriteTokenV3Request,
     ) -> Result<RevokeWriteTokenV3Response> {
-        self.call(ProcedureV3::RevokeWriteTokenV3, request).await
+        self.call_validated(ProcedureV3::RevokeWriteTokenV3, request, false, |_| Ok(()))
+            .await
     }
 }
 
@@ -579,26 +1489,81 @@ struct CallErrorDetail {
 }
 
 impl CallError {
-    /// The kind of error: a typed v3 refusal from its `handshake.v3.ErrorDetail`, if it carries
-    /// one with a known reason, else from its code.
-    fn kind(&self) -> ErrorKind {
-        let reason = self
+    /// Resolve the error kind while validating compatibility between the Connect `code`, HTTP
+    /// `status`, and any typed `handshake.v3.ErrorDetail` reasons. Contradictory combinations
+    /// (such as a 503 `unavailable` body carrying a `CertExpired` detail, or conflicting multiple
+    /// details) return an ambiguous `InvalidResponse` error rather than a definitive refusal.
+    fn resolve(&self, status: u16) -> Result<ErrorKind> {
+        let code = Code::from_name(&self.code);
+        let mut matched_kind: Option<ErrorKind> = None;
+        for detail in self
             .details
             .iter()
             .filter(|detail| detail.type_name == ERROR_DETAIL_TYPE)
-            .filter_map(|detail| b64::decode_standard(&detail.value).ok())
-            .filter_map(|value| ErrorDetail::decode(value.as_slice()).ok())
-            .find_map(|detail| ErrorReason::try_from(detail.reason).ok());
-        match reason {
-            Some(ErrorReason::CertExpired) => ErrorKind::CertExpired,
-            Some(ErrorReason::PeerCertExpired) => ErrorKind::PeerCertExpired,
-            Some(ErrorReason::PeerManifestExpired) => ErrorKind::PeerManifestExpired,
-            Some(ErrorReason::StaleCertSeq) => ErrorKind::StaleCertSeq,
-            Some(ErrorReason::CertEquivocation) => ErrorKind::CertEquivocation,
-            Some(ErrorReason::Unspecified) | None => {
-                Code::from_name(&self.code).map_or(ErrorKind::Server, ErrorKind::from)
+        {
+            let Ok(value) = b64::decode_standard(&detail.value) else {
+                continue;
+            };
+            let Ok(parsed) = ErrorDetail::decode(value.as_slice()) else {
+                continue;
+            };
+            let Ok(reason) = ErrorReason::try_from(parsed.reason) else {
+                continue;
+            };
+            let detail_kind = match reason {
+                ErrorReason::Unspecified => continue,
+                ErrorReason::CertExpired => ErrorKind::CertExpired,
+                ErrorReason::PeerCertExpired => ErrorKind::PeerCertExpired,
+                ErrorReason::PeerManifestExpired => ErrorKind::PeerManifestExpired,
+                ErrorReason::StaleCertSeq => ErrorKind::StaleCertSeq,
+                ErrorReason::CertEquivocation => ErrorKind::CertEquivocation,
+            };
+            if let Some(prev) = matched_kind {
+                if prev != detail_kind {
+                    return Err(Error::ambiguous_response(
+                        ErrorKind::InvalidResponse,
+                        format!("conflicting Connect error details ({prev} vs {detail_kind})"),
+                    ));
+                }
+            } else {
+                matched_kind = Some(detail_kind);
             }
         }
+        if let Some(code) = code {
+            if !code.accepts_status(status) {
+                return Err(Error::ambiguous_response(
+                    ErrorKind::InvalidResponse,
+                    format!(
+                        "contradictory Connect error code {:?} for HTTP {status}",
+                        self.code
+                    ),
+                ));
+            }
+            if let Some(detail_kind) = matched_kind {
+                let expected_code = Code::from(detail_kind);
+                if code != expected_code {
+                    return Err(Error::ambiguous_response(
+                        ErrorKind::InvalidResponse,
+                        format!(
+                            "contradictory Connect error code {:?} (HTTP {status}) for detail {detail_kind}",
+                            self.code
+                        ),
+                    ));
+                }
+                return Ok(detail_kind);
+            }
+            return Ok(ErrorKind::from(code));
+        }
+        if matched_kind.is_some() || status < 400 {
+            return Err(Error::ambiguous_response(
+                ErrorKind::InvalidResponse,
+                format!(
+                    "unrecognized Connect error code {:?} (HTTP {status})",
+                    self.code
+                ),
+            ));
+        }
+        Ok(ErrorKind::Server)
     }
 }
 
@@ -693,6 +1658,28 @@ impl Code {
             Self::Unimplemented => 501,
             Self::Unavailable => 503,
             Self::Internal | Self::Unknown => 500,
+        }
+    }
+
+    /// Whether `status` is a valid HTTP status for a Connect error body carrying this code.
+    ///
+    /// Preserves intentional Connect protocol exceptions: HTTP `415 Unsupported Media Type` for
+    /// `invalid_argument`, HTTP `404 Not Found` for `unimplemented`, and `502`/`503`/`504` for
+    /// `unavailable`. Contradictory combinations (such as HTTP 503 with `code: "aborted"`) are
+    /// rejected as ambiguous `InvalidResponse`.
+    fn accepts_status(self, status: u16) -> bool {
+        match self {
+            Self::InvalidArgument => matches!(status, 400 | 415),
+            Self::FailedPrecondition | Self::OutOfRange => status == 400,
+            Self::Unauthenticated => status == 401,
+            Self::PermissionDenied => status == 403,
+            Self::NotFound => status == 404,
+            Self::Aborted => status == 409,
+            Self::ResourceExhausted => status == 429,
+            Self::Unimplemented => matches!(status, 501 | 404),
+            Self::Unavailable => matches!(status, 502..=504),
+            Self::Internal => status == 500,
+            Self::Unknown => status >= 400,
         }
     }
 
@@ -1153,5 +2140,854 @@ mod test {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_200_responses_are_rejected_for_non_empty_rpcs_and_allowed_where_valid() {
+        let client = ConnectClient::new(Answering(200, b""));
+
+        // Non-empty delivery/mutation/read responses MUST reject empty HTTP 200 as ambiguous
+        // `InvalidResponse` (never `is_server_refusal`).
+        let must_reject = [
+            client.push_v3(PushV3Request::default()).await.unwrap_err(),
+            client
+                .send_initial_v3(SendInitialV3Request::default())
+                .await
+                .unwrap_err(),
+            client
+                .start_upload(StartUploadRequest::default())
+                .await
+                .unwrap_err(),
+            client
+                .delete_attachment(DeleteAttachmentRequest {
+                    id: Bytes::new(),
+                    token: Bytes::new(),
+                    only_if_incomplete: false,
+                })
+                .await
+                .unwrap_err(),
+            client
+                .publish_v3(PublishV3Request::default())
+                .await
+                .unwrap_err(),
+            client
+                .refill_prekeys_v3(RefillPrekeysV3Request::default())
+                .await
+                .unwrap_err(),
+            client
+                .get_own_state_v3(GetOwnStateV3Request::default())
+                .await
+                .unwrap_err(),
+            client
+                .get_manifest_v3(GetManifestV3Request::default())
+                .await
+                .unwrap_err(),
+            client
+                .claim_bundle_v3(ClaimBundleV3Request::default())
+                .await
+                .unwrap_err(),
+            client
+                .get_server_info_v3(GetServerInfoV3Request {})
+                .await
+                .unwrap_err(),
+        ];
+        for err in must_reject {
+            assert_eq!(err.kind(), ErrorKind::InvalidResponse);
+            assert!(!err.is_server_refusal());
+            assert!(!err.is_connect_error());
+        }
+
+        // Legitimate empty responses succeed.
+        assert!(client.put_chunk(PutChunkRequest::default()).await.is_ok());
+        assert!(
+            !client
+                .get_chunk(GetChunkRequest::default())
+                .await
+                .unwrap()
+                .uploaded
+        );
+        assert!(
+            !client
+                .delete_attachment(DeleteAttachmentRequest {
+                    id: Bytes::new(),
+                    token: Bytes::new(),
+                    only_if_incomplete: true,
+                })
+                .await
+                .unwrap()
+                .deleted
+        );
+        assert!(
+            client
+                .fetch_signed_v3(FetchSignedV3Request::default())
+                .await
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        assert!(
+            client
+                .list_initial_messages_v3(ListInitialMessagesV3Request::default())
+                .await
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+        assert_eq!(
+            client
+                .ack_initial_messages_v3(AckInitialMessagesV3Request::default())
+                .await
+                .unwrap()
+                .deleted,
+            0
+        );
+        assert_eq!(
+            client
+                .ack_messages_v3(AckMessagesV3Request::default())
+                .await
+                .unwrap()
+                .deleted,
+            0
+        );
+        assert!(
+            client
+                .register_write_token_v3(RegisterWriteTokenV3Request::default())
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            client
+                .revoke_write_token_v3(RevokeWriteTokenV3Request::default())
+                .await
+                .unwrap()
+                .revoked,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn contradictory_connect_error_details_are_ambiguous_and_response_debug_redacts_body() {
+        // HTTP 503 with `code: "unavailable"` + CertExpired detail ("CAE") is contradictory:
+        // must be treated as ambiguous `InvalidResponse`, never as a definitive CertExpired refusal.
+        let contradictory = br#"{"code":"unavailable","details":[{"type":"handshake.v3.ErrorDetail","value":"CAE"}]}"#;
+        let err = ConnectClient::new(Answering(503, contradictory))
+            .push_v3(PushV3Request::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidResponse);
+        assert!(!err.is_server_refusal());
+        assert!(!err.needs_cert_renewal());
+
+        // Multiple conflicting details (CertExpired + StaleCertSeq) are ambiguous.
+        let cert_expired_b64 = b64::encode_standard(
+            &ErrorDetail {
+                reason: ErrorReason::CertExpired.into(),
+            }
+            .encode_to_vec(),
+        );
+        let stale_seq_b64 = b64::encode_standard(
+            &ErrorDetail {
+                reason: ErrorReason::StaleCertSeq.into(),
+            }
+            .encode_to_vec(),
+        );
+        let unspecified_b64 = b64::encode_standard(
+            &ErrorDetail {
+                reason: ErrorReason::Unspecified.into(),
+            }
+            .encode_to_vec(),
+        );
+
+        let conflicting: &'static [u8] = Box::leak(
+            format!(
+                r#"{{"code":"unauthenticated","details":[{{"type":"handshake.v3.ErrorDetail","value":"{cert_expired_b64}"}},{{"type":"handshake.v3.ErrorDetail","value":"{stale_seq_b64}"}}]}}"#
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let err = ConnectClient::new(Answering(401, conflicting))
+            .fetch_signed_v3(FetchSignedV3Request::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidResponse);
+        assert!(!err.is_server_refusal());
+
+        // `Unspecified` detail followed by `CertExpired` on matching `unauthenticated` code resolves cleanly.
+        let with_unspec: &'static [u8] = Box::leak(
+            format!(
+                r#"{{"code":"unauthenticated","details":[{{"type":"handshake.v3.ErrorDetail","value":"{unspecified_b64}"}},{{"type":"handshake.v3.ErrorDetail","value":"{cert_expired_b64}"}}]}}"#
+            )
+            .into_bytes()
+            .into_boxed_slice(),
+        );
+        let err = ConnectClient::new(Answering(401, with_unspec))
+            .fetch_signed_v3(FetchSignedV3Request::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::CertExpired);
+        assert!(err.is_server_refusal());
+
+        // `Response::Debug` redacts raw body bytes (including secret upload tokens).
+        let resp = Response {
+            status: 200,
+            content_type: CONTENT_TYPE,
+            body: b"SECRET_UPLOAD_TOKEN_BYTES".to_vec(),
+        };
+        let dbg = format!("{resp:?}");
+        assert!(dbg.contains("body_len: 25"), "{dbg}");
+        assert!(!dbg.contains("SECRET_UPLOAD_TOKEN"), "{dbg}");
+
+        // HTTP 503 with `code: "aborted"` (contradictory status/code) MUST NOT produce
+        // `WriteTokenRejected` (`is_server_refusal() == true`) — must be ambiguous InvalidResponse.
+        let err = ConnectClient::new(Answering(503, br#"{"code":"aborted","message":"oops"}"#))
+            .push_v3(PushV3Request::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidResponse);
+        assert!(!err.is_server_refusal());
+
+        // Intentional HTTP 415 with `code: "invalid_argument"` remains valid.
+        let err = ConnectClient::new(Answering(
+            415,
+            br#"{"code":"invalid_argument","message":"unsupported content type"}"#,
+        ))
+        .push_v3(PushV3Request::default())
+        .await
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Malformed);
+        assert!(err.is_server_refusal());
+    }
+
+    #[tokio::test]
+    async fn connect_client_validates_request_correlation_and_detaches_start_upload_id() {
+        use crate::handshake_v3::{CapabilityManifestV3, ListedInitialV3, MutationReceipt};
+        use crate::mailbox_v3::{EnvelopeV3, WRITE_TOKEN_HASH_LENGTH};
+
+        struct AnsweringVec(u16, Vec<u8>);
+        impl LocalPost for AnsweringVec {
+            async fn post(&self, _: &str, _: Vec<u8>) -> Result<(u16, Vec<u8>)> {
+                Ok((self.0, self.1.clone()))
+            }
+        }
+
+        // 1. `start_upload` detaches `resp.id` so retaining `resp.id` does not share memory with
+        //    `resp.upload_token`.
+        let wire_start = StartUploadResponse {
+            id: Bytes::from_static(&[0x11; ID_LENGTH]),
+            upload_token: Bytes::from_static(&[0x22; TOKEN_LENGTH]),
+            expires: 1_700_000_000_000,
+        }
+        .encode_to_vec();
+        let started = ConnectClient::new(AnsweringVec(200, wire_start))
+            .start_upload(StartUploadRequest {
+                chunks: 1,
+                delete_hash: Bytes::from_static(&[0x33; 32]),
+            })
+            .await
+            .unwrap();
+        let retained_id = started.id.clone();
+        // `upload_token` is owned by `ZeroizingBuffer` while `id` was copied into its own buffer.
+        assert_ne!(
+            started.id.as_ptr() as usize / 64,
+            started.upload_token.as_ptr() as usize / 64
+        );
+        drop(started);
+        assert_eq!(retained_id.as_ref(), &[0x11; ID_LENGTH]);
+
+        // 2. Wrong `operation_id` on `publish_v3` receipt is rejected as ambiguous InvalidResponse.
+        let bad_receipt = MutationReceipt {
+            notify_key_gen: 1,
+            cert_seq: 1,
+            cert_digest: Bytes::from_static(&[0xAA; pq_identity::CERT_DIGEST_LENGTH]),
+            manifest_seq: 1,
+            manifest_digest: Bytes::from_static(&[0xBB; MANIFEST_DIGEST_LENGTH]),
+            max_batch_id: 0,
+            revoked_before_seq: 0,
+            operation_id: Bytes::from_static(&[0x99; 16]),
+            effect_digest: Bytes::from_static(&[0xCC; 64]),
+            batch: None,
+            remaining_opks: 0,
+            live_batches: 0,
+        }
+        .encode_to_vec();
+        let mut pub_req = PublishV3Request::default();
+        pub_req.cert_seq = 1;
+        pub_req.operation_id = Bytes::from_static(&[0x11; 16]);
+        let err = ConnectClient::new(AnsweringVec(200, bad_receipt))
+            .publish_v3(pub_req)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidResponse);
+        assert!(!err.is_server_refusal());
+
+        // 3. `get_manifest_v3` omitting uncached active cert is rejected.
+        let uncached_no_cert = GetManifestV3Response {
+            manifest: Some(CapabilityManifestV3 {
+                cert_seq: 2,
+                ..Default::default()
+            }),
+            cert_seq: 2,
+            revoked_before_seq: 0,
+            cert: None,
+            requested_cert: None,
+        }
+        .encode_to_vec();
+        let err = ConnectClient::new(AnsweringVec(200, uncached_no_cert))
+            .get_manifest_v3(GetManifestV3Request {
+                known_cert_seq: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidResponse);
+
+        // 4. `fetch_signed_v3` rejects non-ascending sequences and over-limit pages.
+        let make_env = |seq: u64| EnvelopeV3 {
+            sequence: seq,
+            enqueued_at: 1_700_000_000_000,
+            token_hash: Bytes::from_static(&[0xAA; WRITE_TOKEN_HASH_LENGTH]),
+            message: Some(party::EncryptedMessage {
+                header: Bytes::from_static(b"h"),
+                content: Bytes::from_static(b"c"),
+            }),
+            initial_message: None,
+        };
+        let descending = FetchSignedV3Response {
+            messages: vec![make_env(5), make_env(5)],
+            has_more: false,
+        }
+        .encode_to_vec();
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(200, descending))
+                .fetch_signed_v3(FetchSignedV3Request {
+                    after_sequence: 1,
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+        let over_limit = FetchSignedV3Response {
+            messages: vec![make_env(2), make_env(3)],
+            has_more: false,
+        }
+        .encode_to_vec();
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(200, over_limit))
+                .fetch_signed_v3(FetchSignedV3Request {
+                    after_sequence: 1,
+                    limit: 1,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+
+        // 4b. `fetch_signed_v3` enforces default 1 MiB ceiling when `max_bytes == 0`, exact
+        //     budget boundary, and per-envelope header/inline/carried-initial limits.
+        let valid_page = FetchSignedV3Response {
+            messages: vec![make_env(2)],
+            has_more: false,
+        };
+        let exact_len = valid_page.encoded_len() as u32;
+        assert!(
+            ConnectClient::new(AnsweringVec(200, valid_page.encode_to_vec()))
+                .fetch_signed_v3(FetchSignedV3Request {
+                    after_sequence: 1,
+                    limit: 10,
+                    max_bytes: exact_len,
+                    ..Default::default()
+                })
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(200, valid_page.encode_to_vec()))
+                .fetch_signed_v3(FetchSignedV3Request {
+                    after_sequence: 1,
+                    limit: 10,
+                    max_bytes: exact_len - 1,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+        // Oversized header (> 8 KiB), oversized inline (> 64 KiB), and oversized carried initial (> 24 KiB).
+        let mut bad_hdr_env = make_env(2);
+        bad_hdr_env.message.as_mut().unwrap().header =
+            Bytes::from(vec![0x11; limits::MAX_HEADER_SIZE + 1]);
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(
+                200,
+                FetchSignedV3Response {
+                    messages: vec![bad_hdr_env],
+                    has_more: false,
+                }
+                .encode_to_vec()
+            ))
+            .fetch_signed_v3(FetchSignedV3Request {
+                after_sequence: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidResponse
+        );
+        let mut bad_inline_env = make_env(2);
+        bad_inline_env.message.as_mut().unwrap().content =
+            Bytes::from(vec![0x22; limits::MAX_INLINE_MESSAGE_SIZE]);
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(
+                200,
+                FetchSignedV3Response {
+                    messages: vec![bad_inline_env],
+                    has_more: false,
+                }
+                .encode_to_vec()
+            ))
+            .fetch_signed_v3(FetchSignedV3Request {
+                after_sequence: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidResponse
+        );
+        let mut bad_carried_env = make_env(2);
+        bad_carried_env.initial_message = Some(crate::handshake_v3::InitialBodyV3 {
+            first_message: Some(party::EncryptedMessage {
+                header: Bytes::from_static(b"h"),
+                content: Bytes::from(vec![0x33; limits::MAX_INITIAL_MESSAGE_SIZE + 1]),
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(
+                200,
+                FetchSignedV3Response {
+                    messages: vec![bad_carried_env],
+                    has_more: false,
+                }
+                .encode_to_vec()
+            ))
+            .fetch_signed_v3(FetchSignedV3Request {
+                after_sequence: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidResponse
+        );
+        // `max_bytes == 0` still enforces the 1 MiB `MAX_FETCH_BYTES` ceiling.
+        let mut big_msgs = Vec::new();
+        for seq in 2..=20u64 {
+            let mut env = make_env(seq);
+            env.message.as_mut().unwrap().content =
+                Bytes::from(vec![0x44; limits::MAX_INLINE_MESSAGE_SIZE - 1]);
+            big_msgs.push(env);
+        }
+        let over_mib = FetchSignedV3Response {
+            messages: big_msgs,
+            has_more: false,
+        };
+        assert!(over_mib.encoded_len() > limits::MAX_FETCH_BYTES);
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(200, over_mib.encode_to_vec()))
+                .fetch_signed_v3(FetchSignedV3Request {
+                    after_sequence: 1,
+                    max_bytes: 0,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+        // Raw wire response inflated with unknown trailing fields exceeding `max_bytes` MUST be
+        // rejected before decoding even though re-encoded `resp.encoded_len() <= max_bytes`.
+        let mut padded_wire = valid_page.encode_to_vec();
+        prost::encoding::bytes::encode(999, &vec![0xEF; 16], &mut padded_wire);
+        assert!(padded_wire.len() > exact_len as usize);
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(200, padded_wire))
+                .fetch_signed_v3(FetchSignedV3Request {
+                    after_sequence: 1,
+                    limit: 10,
+                    max_bytes: exact_len,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+        // Piggybacked `ack_up_to_sequence` raises the effective sequence lower bound above
+        // `after_sequence`: a response containing sequence <= ack_up_to_sequence MUST be rejected.
+        let acked_seq_page = FetchSignedV3Response {
+            messages: vec![make_env(6)],
+            has_more: false,
+        }
+        .encode_to_vec();
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(200, acked_seq_page))
+                .fetch_signed_v3(FetchSignedV3Request {
+                    after_sequence: 5,
+                    ack_up_to_sequence: 7,
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+        // Structurally malformed carried initial (`InitialBodyV3::default()`) MUST be rejected.
+        let mut malformed_carried_env = make_env(2);
+        malformed_carried_env.initial_message = Some(crate::handshake_v3::InitialBodyV3::default());
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(
+                200,
+                FetchSignedV3Response {
+                    messages: vec![malformed_carried_env],
+                    has_more: false,
+                }
+                .encode_to_vec()
+            ))
+            .fetch_signed_v3(FetchSignedV3Request {
+                after_sequence: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidResponse
+        );
+
+        // 5. `list_initial_messages_v3` rejects contradictory `required_bytes` <= requested budget
+        //    and non-zero `required_bytes` on a non-blocked page.
+        let bad_req_bytes = ListInitialMessagesV3Response {
+            messages: Vec::new(),
+            has_more: true,
+            required_bytes: 50,
+        }
+        .encode_to_vec();
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(200, bad_req_bytes))
+                .list_initial_messages_v3(ListInitialMessagesV3Request {
+                    max_bytes: 100,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+        let non_blocked_req_bytes = ListInitialMessagesV3Response {
+            messages: vec![ListedInitialV3 {
+                id: 1,
+                enqueued_at: 1_700_000_000_000,
+                body: Some(crate::handshake_v3::InitialBodyV3 {
+                    first_message: Some(party::EncryptedMessage {
+                        header: Bytes::from_static(b"h"),
+                        content: Bytes::from_static(b"c"),
+                    }),
+                    ..Default::default()
+                }),
+            }],
+            has_more: false,
+            required_bytes: 99,
+        }
+        .encode_to_vec();
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(200, non_blocked_req_bytes))
+                .list_initial_messages_v3(ListInitialMessagesV3Request::default())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn handle_attachments_enforces_route_max_body_before_decode() {
+        use storage::MemoryStore;
+
+        use crate::attachment::AttachmentServer;
+
+        let server = AttachmentServer::new(MemoryStore::default());
+        for procedure in AttachmentProcedure::ALL {
+            let response = handle_attachments(
+                &server,
+                procedure,
+                Some(CONTENT_TYPE),
+                Bytes::from(vec![0; procedure.max_body() + 1]),
+            )
+            .await;
+            assert_eq!(response.status, 429, "{procedure:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_client_validates_content_type_retry_after_and_error_hook() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct MetaTransport {
+            response: PostResponse,
+            hook_calls: Arc<AtomicUsize>,
+            last_tag: Arc<std::sync::atomic::AtomicU64>,
+        }
+
+        impl LocalPost for MetaTransport {
+            async fn post(&self, _path: &str, _body: Vec<u8>) -> Result<(u16, Vec<u8>)> {
+                Ok((self.response.status, self.response.body.clone()))
+            }
+
+            async fn post_with_meta(&self, _path: &str, _body: Vec<u8>) -> Result<PostResponse> {
+                Ok(self.response.clone())
+            }
+
+            fn on_connect_error(&self, error: &Error, transport_tag: u64) {
+                assert!(error.is_connect_error());
+                self.hook_calls.fetch_add(1, Ordering::SeqCst);
+                self.last_tag.store(transport_tag, Ordering::SeqCst);
+            }
+        }
+
+        // 1. Empty HTTP 200 with wrong or missing Content-Type MUST NOT succeed PutChunkResponse.
+        for bad_ct in [
+            None,
+            Some("text/html; charset=utf-8".to_string()),
+            Some("application/json".to_string()),
+            Some("text/plain".to_string()),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let transport = MetaTransport {
+                response: PostResponse {
+                    status: 200,
+                    body: Vec::new(),
+                    content_type: ObservedHeader::Observed(bad_ct.clone()),
+                    retry_after_ms: None,
+                    transport_tag: 1,
+                },
+                hook_calls: calls.clone(),
+                last_tag: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            };
+            let err = ConnectClient::new(transport)
+                .put_chunk(PutChunkRequest::default())
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidResponse, "ct={bad_ct:?}");
+            assert!(
+                !err.is_server_refusal(),
+                "must remain ambiguous: {bad_ct:?}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 2. Empty HTTP 200 with `application/proto` (including parameters/case) succeeds.
+        for good_ct in ["application/proto", "Application/Proto; charset=binary"] {
+            let transport = MetaTransport {
+                response: PostResponse {
+                    status: 200,
+                    body: Vec::new(),
+                    content_type: ObservedHeader::Observed(Some(good_ct.to_string())),
+                    retry_after_ms: None,
+                    transport_tag: 2,
+                },
+                hook_calls: Arc::new(AtomicUsize::new(0)),
+                last_tag: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            };
+            ConnectClient::new(transport)
+                .put_chunk(PutChunkRequest::default())
+                .await
+                .expect("valid application/proto response");
+        }
+
+        // 3. HTTP 403 with `{"code":"permission_denied","details":null}` fails CallError decode
+        //    and MUST NOT produce SignInRequired or fire `on_connect_error`.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let transport = MetaTransport {
+            response: PostResponse {
+                status: 403,
+                body: br#"{"code":"permission_denied","details":null}"#.to_vec(),
+                content_type: ObservedHeader::Observed(Some("application/json".to_string())),
+                retry_after_ms: Some(15_000),
+                transport_tag: 7,
+            },
+            hook_calls: calls.clone(),
+            last_tag: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let err = ConnectClient::new(transport)
+            .put_chunk(PutChunkRequest::default())
+            .await
+            .unwrap_err();
+        assert_ne!(err.kind(), ErrorKind::SignInRequired);
+        assert!(!err.is_connect_error());
+        assert_eq!(err.retry_after_ms(), Some(15_000));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 4. HTTP 403 with non-JSON media type (e.g. proxy text/plain) ignores body JSON and does
+        //    not produce SignInRequired or fire `on_connect_error`.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let transport = MetaTransport {
+            response: PostResponse {
+                status: 403,
+                body: br#"{"code":"permission_denied","message":"sign in"}"#.to_vec(),
+                content_type: ObservedHeader::Observed(Some("text/plain".to_string())),
+                retry_after_ms: None,
+                transport_tag: 8,
+            },
+            hook_calls: calls.clone(),
+            last_tag: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let err = ConnectClient::new(transport)
+            .put_chunk(PutChunkRequest::default())
+            .await
+            .unwrap_err();
+        assert_ne!(err.kind(), ErrorKind::SignInRequired);
+        assert!(!err.is_connect_error());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 5. Valid Connect 403 `permission_denied` JSON with `application/json` produces
+        //    `SignInRequired`, fires `on_connect_error` with `transport_tag`, and preserves Retry-After.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let last_tag = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let transport = MetaTransport {
+            response: PostResponse {
+                status: 403,
+                body: br#"{"code":"permission_denied","message":"sign in"}"#.to_vec(),
+                content_type: ObservedHeader::Observed(Some(
+                    "application/json; charset=utf-8".to_string(),
+                )),
+                retry_after_ms: Some(60_000),
+                transport_tag: 42,
+            },
+            hook_calls: calls.clone(),
+            last_tag: last_tag.clone(),
+        };
+        let err = ConnectClient::new(transport)
+            .put_chunk(PutChunkRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::SignInRequired);
+        assert!(err.is_connect_error());
+        assert_eq!(err.retry_after_ms(), Some(60_000));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(last_tag.load(Ordering::SeqCst), 42);
+
+        // 6. Connect 401 `unauthenticated` stays `InvalidSignature`, distinct from `SignInRequired`.
+        let transport = MetaTransport {
+            response: PostResponse {
+                status: 401,
+                body: br#"{"code":"unauthenticated","message":"bad sig"}"#.to_vec(),
+                content_type: ObservedHeader::Observed(Some("application/json".to_string())),
+                retry_after_ms: None,
+                transport_tag: 99,
+            },
+            hook_calls: Arc::new(AtomicUsize::new(0)),
+            last_tag: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let err = ConnectClient::new(transport)
+            .put_chunk(PutChunkRequest::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidSignature);
+        assert!(err.is_connect_error());
+
+        // 7. Combined or malformed Content-Type headers are rejected strictly, while valid quoted
+        //    RFC 9110 parameters are accepted.
+        for bad_ct in [
+            "application/proto; charset=binary, text/html",
+            "application/proto, text/html",
+            "application/proto; foo=bar baz",
+            "application/proto; foo=\"unclosed",
+            "application/proto; =missing",
+        ] {
+            assert!(!is_proto_content_type(bad_ct), "should reject {bad_ct:?}");
+        }
+        assert!(!is_json_content_type(
+            "application/json; charset=utf-8, text/html"
+        ));
+        assert!(is_proto_content_type(
+            "application/proto; charset=\"binary\"; note=\"a, b\""
+        ));
+        assert!(is_json_content_type("application/json; charset=\"utf-8\""));
+
+        // 8. `PostResponse` Debug redacts raw response body bytes.
+        let secret_resp = PostResponse {
+            status: 200,
+            body: b"SECRET_UPLOAD_TOKEN_12345".to_vec(),
+            content_type: ObservedHeader::Observed(Some("application/proto".into())),
+            retry_after_ms: Some(1_000),
+            transport_tag: 7,
+        };
+        let debug_str = format!("{secret_resp:?}");
+        assert!(debug_str.contains("body_len: 25"));
+        assert!(!debug_str.contains("SECRET_UPLOAD_TOKEN_12345"));
+        assert!(!debug_str.contains("83, 69, 67"));
+
+        // 9. `ListInitialMessagesV3` enforces raw wire-body budget BEFORE protobuf decoding
+        //    (catching repeated default fields and unknown fields that shrink on re-encode).
+        for oversized_raw in [
+            // Four explicit `has_more = false` (8 bytes > 6-byte budget; decoded `encoded_len() == 0`).
+            vec![0x10, 0x00, 0x10, 0x00, 0x10, 0x00, 0x10, 0x00],
+            // Unknown field 99 carrying 5 bytes (7 bytes > 6-byte budget).
+            vec![0x9a, 0x06, 0x05, 0xaa, 0xbb, 0xcc, 0xdd, 0xee],
+        ] {
+            let transport = MetaTransport {
+                response: PostResponse {
+                    status: 200,
+                    body: oversized_raw,
+                    content_type: ObservedHeader::Observed(Some("application/proto".into())),
+                    retry_after_ms: None,
+                    transport_tag: 1,
+                },
+                hook_calls: Arc::new(AtomicUsize::new(0)),
+                last_tag: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            };
+            let err = ConnectClient::new(transport)
+                .list_initial_messages_v3(ListInitialMessagesV3Request {
+                    max_bytes: 6,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidResponse);
+        }
+
+        // Exact 6-byte wire response at the 6-byte budget succeeds.
+        let ok_transport = MetaTransport {
+            response: PostResponse {
+                status: 200,
+                body: vec![0x10, 0x00, 0x10, 0x00, 0x10, 0x00],
+                content_type: ObservedHeader::Observed(Some("application/proto".into())),
+                retry_after_ms: None,
+                transport_tag: 1,
+            },
+            hook_calls: Arc::new(AtomicUsize::new(0)),
+            last_tag: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        };
+        let resp = ConnectClient::new(ok_transport)
+            .list_initial_messages_v3(ListInitialMessagesV3Request {
+                max_bytes: 6,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(resp.messages.is_empty());
+        assert!(!resp.has_more);
     }
 }

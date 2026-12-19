@@ -5,10 +5,11 @@ use e2ee_chat_preview::{
     audio::{COVER_MAX, MAX_AUDIO_BYTES, Tags},
     language::Group,
     rpc::{
-        AudioTagsCall, CodeHighlightCall, DIAGRAM_SVG_MAX, DiagramSvgCall, MARKDOWN_HTML_MAX,
-        MARKDOWN_SOURCE_MAX, MATCHES_MAX, MAX_PAGES, MAX_PDF_BYTES, MAX_PDF_PIXELS, MAX_PDF_SIDE,
-        MarkdownCall, Method, PagePixels, PdfCloseCall, PdfOpenCall, PdfOpened, PdfRenderCall,
-        RenderedPage, Request, RequestFrame, Response, RpcCall, SLIDES_HTML_MAX, SLIDES_MAX,
+        AudioTagsCall, CodeHighlightCall, DIAGRAM_SVG_MAX, DiagramSvgCall, HIGHLIGHT_HTML_MAX,
+        LANGUAGE_NAME_MAX, MARKDOWN_HTML_MAX, MARKDOWN_SOURCE_MAX, MATCHES_MAX, MAX_PAGES,
+        MAX_PDF_BYTES, MAX_PDF_PIXELS, MAX_PDF_SIDE, MarkdownCall, Method, PATTERN_MAX_BYTES,
+        PagePixels, PdfCloseCall, PdfOpenCall, PdfOpened, PdfRenderCall, RenderedPage, Request,
+        RequestFrame, Response, RpcCall, SEARCH_TEXT_MAX_BYTES, SLIDES_HTML_MAX, SLIDES_MAX,
         SearchFindCall, SearchFound, SlidesCall, WorkerEvent, decode_audio_tags,
         decode_code_highlight, decode_diagram_svg, decode_markdown, decode_pdf_close,
         decode_pdf_open, decode_pdf_render, decode_search_find, decode_slides, encode_reply_frame,
@@ -178,7 +179,7 @@ fn request_frame_roundtrips_all_methods_and_transfer_lists() {
 
 #[wasm_bindgen_test]
 fn request_frame_rejects_malformed_unknown_and_oversized_inputs() {
-    // Non-arrays and short frames fail decode().
+    // Non-arrays and empty frames fail decode().
     for bad in [
         JsValue::NULL,
         JsValue::UNDEFINED,
@@ -186,10 +187,16 @@ fn request_frame_rejects_malformed_unknown_and_oversized_inputs() {
         JsValue::from_f64(1.0),
         Object::new().into(),
         Array::new().into(),
-        Array::of1(&1u32.into()).into(),
     ] {
         assert!(RequestFrame::decode(bad).is_err());
     }
+
+    // One-element frame with a valid u32 ID decodes its ID so the worker can reply with it.
+    let missing_method = RequestFrame::decode(Array::of1(&4u32.into()).into())
+        .expect("valid ID should survive missing method");
+    assert_eq!(missing_method.id, 4);
+    assert!(missing_method.method().is_err());
+    assert!(missing_method.request().is_err());
 
     // Invalid request IDs fail decode().
     for bad_id in [
@@ -468,7 +475,7 @@ fn response_and_worker_event_roundtrip_all_variants_and_transfers() {
     }
 
     // Highlighted (no transfer).
-    let html = "<a-k>fn</a-k> main() {}".to_string();
+    let html = r#"<span class="hl-keyword">fn</span> main() {}"#.to_string();
     let reply = encode_reply_frame(
         &18u32.into(),
         Ok(Response::Highlighted(html.clone()).encode()),
@@ -479,10 +486,9 @@ fn response_and_worker_event_roundtrip_all_variants_and_transfers() {
             id: 18,
             result: Ok(val),
         } => {
-            assert_eq!(
-                <CodeHighlightCall<'_> as RpcCall<'_>>::decode_reply(val).unwrap(),
-                html
-            );
+            let decoded = <CodeHighlightCall<'_> as RpcCall<'_>>::decode_reply(val).unwrap();
+            assert_eq!(decoded, html);
+            assert!(e2ee_chat_preview::validate_highlight_html(&decoded).is_ok());
         }
         other => panic!("unexpected event: {other:?}"),
     }
@@ -637,21 +643,57 @@ fn reply_decoders_reject_malformed_and_oversized_frames() {
     for _ in 0..3 {
         too_big_deck.push(&Array::of1(&large_slide.as_str().into()));
     }
-    assert!(SLIDES_HTML_MAX < 3 * MARKDOWN_HTML_MAX);
+    const { assert!(SLIDES_HTML_MAX < 3 * MARKDOWN_HTML_MAX) };
     assert!(decode_slides(too_big_deck.into()).is_err());
 
     assert!(decode_code_highlight(JsValue::from_f64(1.0)).is_err());
+    let huge_highlight = "x".repeat(HIGHLIGHT_HTML_MAX + 1);
+    assert!(decode_code_highlight(huge_highlight.into()).is_err());
+
+    // Request decoding rejects oversized language names and search patterns before copying payloads.
+    let huge_lang = "a".repeat(LANGUAGE_NAME_MAX + 1);
+    let bad_highlight_frame = Array::of4(
+        &JsValue::from_f64(1.0),
+        &JsValue::from_str("highlight"),
+        &JsValue::from_str(&huge_lang),
+        &JsValue::from_str("fn main() {}"),
+    );
+    let parsed_highlight = RequestFrame::decode(bad_highlight_frame.into()).unwrap();
+    assert!(parsed_highlight.request().is_err());
+
+    let huge_pattern = "a".repeat(PATTERN_MAX_BYTES + 1);
+    let bad_find_frame = Array::new();
+    bad_find_frame.push(&JsValue::from_f64(2.0));
+    bad_find_frame.push(&JsValue::from_str("find"));
+    bad_find_frame.push(&JsValue::from_str("body"));
+    bad_find_frame.push(&JsValue::from_str(&huge_pattern));
+    bad_find_frame.push(&JsValue::FALSE);
+    bad_find_frame.push(&JsValue::FALSE);
+    let parsed_find = RequestFrame::decode(bad_find_frame.into()).unwrap();
+    assert!(parsed_find.request().is_err());
+
+    let huge_text = "a".repeat(SEARCH_TEXT_MAX_BYTES + 1);
+    let bad_find_text_frame = Array::new();
+    bad_find_text_frame.push(&JsValue::from_f64(3.0));
+    bad_find_text_frame.push(&JsValue::from_str("find"));
+    bad_find_text_frame.push(&JsValue::from_str(&huge_text));
+    bad_find_text_frame.push(&JsValue::from_str("a"));
+    bad_find_text_frame.push(&JsValue::FALSE);
+    bad_find_text_frame.push(&JsValue::FALSE);
+    let parsed_find_text = RequestFrame::decode(bad_find_text_frame.into()).unwrap();
+    assert!(parsed_find_text.request().is_err());
 }
 
 #[cfg(feature = "worker")]
 mod worker_dispatch {
     use super::*;
-    use e2ee_chat_preview::worker::{WorkerService, dispatch};
+    use e2ee_chat_preview::worker::{WorkerService, dispatch, dispatch_and_post};
 
     struct MockService {
         accepted: Method,
         handled_count: usize,
         fail_with: Option<String>,
+        reply_notifications: Vec<bool>,
     }
 
     impl WorkerService for MockService {
@@ -666,9 +708,16 @@ mod worker_dispatch {
             }
             match req {
                 Request::Find { text, pattern, .. } => {
+                    let mut bytes = 0usize;
+                    let mut utf16 = 0u32;
+                    let mut advance = |to: usize| {
+                        utf16 += text[bytes..to].encode_utf16().count() as u32;
+                        bytes = to;
+                        utf16
+                    };
                     let matches = text
                         .match_indices(&pattern)
-                        .map(|(i, m)| (i as u32, (i + m.len()) as u32))
+                        .map(|(i, m)| (advance(i), advance(i + m.len())))
                         .collect();
                     Ok(Response::Found(SearchFound {
                         matches,
@@ -682,6 +731,10 @@ mod worker_dispatch {
                 other => Err(format!("unexpected request {:?}", other.method())),
             }
         }
+
+        fn on_reply_posted(&mut self, delivered: bool) {
+            self.reply_notifications.push(delivered);
+        }
     }
 
     #[wasm_bindgen_test]
@@ -690,11 +743,12 @@ mod worker_dispatch {
             accepted: Method::Find,
             handled_count: 0,
             fail_with: None,
+            reply_notifications: Vec::new(),
         };
         let req = encode_request_frame(
             101,
             Request::Find {
-                text: "alpha beta alpha",
+                text: "é世😀 alpha beta 😀alpha",
                 pattern: "alpha",
                 case: true,
                 regex: false,
@@ -709,10 +763,11 @@ mod worker_dispatch {
                 id: 101,
                 result: Ok(val),
             } => {
+                // `é`(1) + `世`(1) + `😀`(2) + ` `(1) = 5; `"alpha beta "`(11) + `😀`(2) => 18..23
                 assert_eq!(
                     SearchFindCall::decode_reply(val).unwrap(),
                     SearchFound {
-                        matches: vec![(0, 5), (11, 16)],
+                        matches: vec![(5, 10), (18, 23)],
                         more: false,
                     }
                 );
@@ -727,6 +782,7 @@ mod worker_dispatch {
             accepted: Method::Find,
             handled_count: 0,
             fail_with: None,
+            reply_notifications: Vec::new(),
         };
 
         // 1. Unaccepted method with oversized payload must short-circuit before decoding bytes or
@@ -787,6 +843,7 @@ mod worker_dispatch {
             accepted: Method::Open,
             handled_count: 0,
             fail_with: Some("corrupt PDF".into()),
+            reply_notifications: Vec::new(),
         };
         let req = encode_request_frame(204, Request::Open(b"bad"));
         let (reply_id, reply) = dispatch(&mut failing, req.value);
@@ -800,5 +857,87 @@ mod worker_dispatch {
             } => assert_eq!(err.as_string().as_deref(), Some("corrupt PDF")),
             other => panic!("unexpected reply: {other:?}"),
         }
+    }
+
+    #[wasm_bindgen_test]
+    fn dispatch_and_post_notifies_only_successful_service_responses() {
+        let mut service = MockService {
+            accepted: Method::Open,
+            handled_count: 0,
+            fail_with: None,
+            reply_notifications: Vec::new(),
+        };
+
+        // 1. Successful transferable reply -> `on_reply_posted(true)`.
+        let req_ok = encode_request_frame(301, Request::Open(b"pdf"));
+        dispatch_and_post(
+            &mut service,
+            req_ok.value,
+            |_val, transfer| {
+                assert_eq!(transfer.length(), 1);
+                Ok(())
+            },
+            |_val| panic!("unexpected plain post"),
+        )
+        .unwrap();
+        assert_eq!(service.reply_notifications, vec![true]);
+
+        // 2. Failed transferable reply -> `on_reply_posted(false)` + fallback error post.
+        let req_fail_xfer = encode_request_frame(302, Request::Open(b"pdf"));
+        let mut fallback_posted = false;
+        dispatch_and_post(
+            &mut service,
+            req_fail_xfer.value,
+            |_val, _transfer| Err(JsValue::from_str("detached")),
+            |val| {
+                fallback_posted = true;
+                match WorkerEvent::decode(val.clone()).unwrap() {
+                    WorkerEvent::Reply {
+                        id: 302,
+                        result: Err(err),
+                    } => assert_eq!(err.as_string().as_deref(), Some("reply transfer failed")),
+                    other => panic!("unexpected fallback: {other:?}"),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(fallback_posted);
+        assert_eq!(service.reply_notifications, vec![true, false]);
+
+        // 3. Rejected/unaccepted/malformed/error frames must NOT invoke `on_reply_posted`.
+        let unaccepted = encode_request_frame(
+            303,
+            Request::Find {
+                text: "a",
+                pattern: "a",
+                case: true,
+                regex: false,
+            },
+        );
+        dispatch_and_post(
+            &mut service,
+            unaccepted.value,
+            |_v, _t| panic!("unexpected transfer"),
+            |_v| Ok(()),
+        )
+        .unwrap();
+        dispatch_and_post(
+            &mut service,
+            JsValue::from_str("malformed"),
+            |_v, _t| panic!("unexpected transfer"),
+            |_v| Ok(()),
+        )
+        .unwrap();
+        service.fail_with = Some("boom".into());
+        let err_req = encode_request_frame(304, Request::Open(b"bad"));
+        dispatch_and_post(
+            &mut service,
+            err_req.value,
+            |_v, _t| panic!("unexpected transfer"),
+            |_v| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(service.reply_notifications, vec![true, false]);
     }
 }

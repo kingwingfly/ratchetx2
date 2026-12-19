@@ -23,6 +23,9 @@ const ARCHIVE_LINK_TARGET_MAX: usize = 256;
 pub struct Listing {
     pub entries: Vec<super::Entry>,
     pub complete: bool,
+    /// Whether listing stopped due to preview safety caps (entry count, path budget, or
+    /// decompression byte limit) rather than archive corruption or unexpected EOF (`P3-05`).
+    pub truncated_by_limit: bool,
 }
 
 /// A file or directory in an archive.
@@ -309,12 +312,14 @@ fn list_zip(mut archive: ::zip::ZipArchive<impl Read + Seek>) -> Option<Listing>
     let mut path_budget = PreviewBudget::new(ARCHIVE_PATH_BYTES_MAX);
     let mut entries = Vec::with_capacity(archive.len().min(1024));
     let mut complete = true;
+    let mut truncated_by_limit = false;
     for index in 0..archive.len() {
         let file = archive.by_index_raw(index).ok()?;
         let raw_path = file.name().ok()?;
         let (path, has_traversal) = sanitize_entry_path(&raw_path, ARCHIVE_SINGLE_PATH_MAX);
         if !path_budget.take(path.len()) {
             complete = false;
+            truncated_by_limit = true;
             break;
         }
         let is_symlink = file.is_symlink()
@@ -329,7 +334,11 @@ fn list_zip(mut archive: ::zip::ZipArchive<impl Read + Seek>) -> Option<Listing>
             note,
         });
     }
-    Some(Listing { entries, complete })
+    Some(Listing {
+        entries,
+        complete,
+        truncated_by_limit,
+    })
 }
 
 #[derive(Default)]
@@ -381,6 +390,7 @@ fn parse_pax_records(mut data: &[u8]) -> PaxOverrides {
 struct TarScan {
     entries: Vec<Entry>,
     complete: bool,
+    truncated_by_limit: bool,
     saw_valid_header: bool,
     max_file_end: u64,
 }
@@ -393,6 +403,7 @@ fn scan_raw_tar_entries<R: Read>(entries_iter: ::tar::Entries<'_, R>) -> TarScan
     let mut entry_budget = PreviewBudget::new(ENTRIES_MAX);
     let mut path_budget = PreviewBudget::new(ARCHIVE_PATH_BYTES_MAX);
     let mut complete = true;
+    let mut truncated_by_limit = false;
     let mut saw_valid_header = false;
     let mut max_file_end = 0u64;
 
@@ -417,6 +428,7 @@ fn scan_raw_tar_entries<R: Read>(entries_iter: ::tar::Entries<'_, R>) -> TarScan
         {
             if raw_size > TAR_EXT_HEADER_MAX {
                 complete = false;
+                truncated_by_limit = true;
                 break;
             }
             let mut buf = vec![0u8; raw_size as usize];
@@ -451,6 +463,7 @@ fn scan_raw_tar_entries<R: Read>(entries_iter: ::tar::Entries<'_, R>) -> TarScan
 
         if !entry_budget.try_push() {
             complete = false;
+            truncated_by_limit = true;
             break;
         }
 
@@ -466,6 +479,7 @@ fn scan_raw_tar_entries<R: Read>(entries_iter: ::tar::Entries<'_, R>) -> TarScan
         let (path, has_traversal) = sanitize_entry_path(&raw_path, ARCHIVE_SINGLE_PATH_MAX);
         if !path_budget.take(path.len()) {
             complete = false;
+            truncated_by_limit = true;
             break;
         }
 
@@ -505,6 +519,7 @@ fn scan_raw_tar_entries<R: Read>(entries_iter: ::tar::Entries<'_, R>) -> TarScan
     TarScan {
         entries,
         complete,
+        truncated_by_limit,
         saw_valid_header,
         max_file_end,
     }
@@ -519,12 +534,20 @@ pub(super) fn tar(reader: impl Read, limit: u64) -> Option<Listing> {
     let TarScan {
         entries,
         mut complete,
+        mut truncated_by_limit,
         saw_valid_header,
         ..
     } = scan_raw_tar_entries(archive.entries().ok()?.raw(true));
     // Read up to the limit: what came after it went unread.
-    complete &= archive.into_inner().limit() > 0;
-    (saw_valid_header && (complete || !entries.is_empty())).then_some(Listing { entries, complete })
+    if archive.into_inner().limit() == 0 {
+        complete = false;
+        truncated_by_limit = true;
+    }
+    (saw_valid_header && (complete || !entries.is_empty())).then_some(Listing {
+        entries,
+        complete,
+        truncated_by_limit,
+    })
 }
 
 /// The entries of an uncompressed in-memory tar archive, using seekable iteration so entry
@@ -534,9 +557,14 @@ pub(super) fn tar_slice(data: &[u8]) -> Option<Listing> {
     let TarScan {
         entries,
         mut complete,
+        truncated_by_limit,
         saw_valid_header,
         max_file_end,
     } = scan_raw_tar_entries(archive.entries_with_seek().ok()?.raw(true));
     complete &= max_file_end <= data.len() as u64;
-    (saw_valid_header && (complete || !entries.is_empty())).then_some(Listing { entries, complete })
+    (saw_valid_header && (complete || !entries.is_empty())).then_some(Listing {
+        entries,
+        complete,
+        truncated_by_limit,
+    })
 }

@@ -1,12 +1,15 @@
 //! The Durable Objects that keep the server's state: an [`IdentityV3`] per 32-byte `account_id`,
-//! and an [`AttachmentV2`] per attachment, each with its own SQLite database. Each call the Worker
-//! makes to one, encoded with postcard, is served whole before the next, so that it is atomic, as
-//! the storage traits require; and as each identity's data is its own object's, the server grows
-//! with its users rather than through one database.
+//! and an [`AttachmentV2`] per attachment, each with its own SQLite database. Synchronous SQLite
+//! transactions inside an object execute atomically without interleaving, whereas async operations
+//! (such as R2 bucket awaits in [`AttachmentV2`]) can interleave with incoming requests and rely
+//! on explicit state transitions (`deleting`, `ON CONFLICT DO NOTHING`) for consistency. Each
+//! identity's data lives in its own object so the server scales horizontally across accounts.
 
 mod attachment;
 mod identity;
 pub(super) mod sql;
+
+use std::fmt;
 
 use protocol::connect::{self, ProcedureV3};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -50,10 +53,27 @@ fn stub(namespace: &ObjectNamespace, key: &[u8]) -> Result<Stub> {
     namespace.id_from_name(&crate::hex(key))?.get_stub()
 }
 
-/// Typed Durable Object RPC binding each request type to its exact reply type so postcard
-/// deserialization can never silently decode the wrong reply schema.
+/// Maximum serialized postcard byte size for `AttachmentV2` internal DO RPC requests & replies.
+pub(crate) const MAX_ATTACHMENT_RPC_BYTES: usize = 4 * 1024;
+/// Maximum serialized postcard byte size for `IdentityV3` internal DO RPC requests
+/// (`PublishV3`/`RefillPrekeysV3` max body is 256 KiB plus postcard framing).
+pub(crate) const MAX_IDENTITY_RPC_REQUEST_BYTES: usize = 512 * 1024;
+/// Maximum serialized postcard byte size for `IdentityV3` internal DO RPC replies
+/// (`FetchSignedV3`/`ListInitialMessagesV3` max page is 1 MiB plus framing).
+pub(crate) const MAX_IDENTITY_RPC_REPLY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum non-200 DO RPC error body bytes read for diagnostics logging.
+const MAX_RPC_ERROR_BODY_BYTES: usize = 1024;
+/// Slab size used when coalescing multi-chunk internal DO RPC replies.
+const RPC_REPLY_SLAB_BYTES: usize = 64 * 1024;
+
+/// Typed Durable Object RPC binding each request type to its exact reply type and maximum
+/// serialized reply size so postcard deserialization can never silently decode the wrong reply
+/// schema or materialize unbounded bodies.
 pub trait RpcCall: Sized {
     type Reply: Serialize + DeserializeOwned;
+
+    /// Maximum accepted serialized reply size in bytes (including postcard framing).
+    const MAX_REPLY_BYTES: usize;
 
     fn encode(self) -> Result<Vec<u8>>;
 }
@@ -66,20 +86,37 @@ pub trait IdentityRpc: RpcCall {}
 pub trait AttachmentRpc: RpcCall {}
 
 /// Serializable subset of [`ProcedureV3`] methods routed to an [`IdentityV3`] Durable Object.
+///
+/// **Wire compatibility contract:** serialized positionally via Postcard (`0..=12`). NEVER reorder
+/// or insert variants before existing entries — strictly append new variants at the end so rolling
+/// Cloudflare Durable Object deployments never misdispatch procedures across versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectV3Method {
+    /// Tag `0`
     GetManifestV3,
+    /// Tag `1`
     ClaimBundleV3,
+    /// Tag `2`
     GetOwnStateV3,
+    /// Tag `3`
     ListInitialMessagesV3,
+    /// Tag `4`
     AckInitialMessagesV3,
+    /// Tag `5`
     SendInitialV3,
+    /// Tag `6`
     PublishV3,
+    /// Tag `7`
     RefillPrekeysV3,
+    /// Tag `8`
     FetchSignedV3,
+    /// Tag `9`
     AckMessagesV3,
+    /// Tag `10`
     RegisterWriteTokenV3,
+    /// Tag `11`
     RevokeWriteTokenV3,
+    /// Tag `12`
     PushV3,
 }
 
@@ -126,13 +163,72 @@ impl From<ConnectV3Method> for ProcedureV3 {
     }
 }
 
+/// Typed Durable Object RPC error distinguishing transient transport/HTTP failures from corrupt
+/// or schema-mismatched internal replies.
+#[derive(Debug)]
+pub enum RpcError {
+    Transport(Error),
+    MalformedReply(String),
+}
+
+impl From<RpcError> for Error {
+    fn from(err: RpcError) -> Self {
+        match err {
+            RpcError::Transport(e) => e,
+            RpcError::MalformedReply(msg) => Error::RustError(msg),
+        }
+    }
+}
+
 /// Serialized Connect HTTP reply returned by [`IdentityV3`] for a verified v3 RPC.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// [`fmt::Debug`] redacts `body` bytes (printing only `body_len`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectReply {
     pub status: u16,
     pub is_json: bool,
     #[serde(with = "serde_bytes")]
     pub body: Vec<u8>,
+}
+
+impl fmt::Debug for ConnectReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectReply")
+            .field("status", &self.status)
+            .field("is_json", &self.is_json)
+            .field("body_len", &self.body.len())
+            .finish()
+    }
+}
+
+impl Drop for ConnectReply {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.body);
+    }
+}
+
+/// Typed reply of [`rpc::AddAttachment`] distinguishing metadata validation failure from duplicate
+/// ID rejection.
+///
+/// Discriminant order (`0 = AlreadyExists`, `1 = Added`) is intentionally wire-compatible with
+/// legacy `bool` (`false = 0`, `true = 1`) during mixed-version rolling Durable Object deploys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AddAttachmentReply {
+    AlreadyExists,
+    Added,
+    InvalidArgument,
+}
+
+/// Typed reply of [`rpc::NoteChunk`] distinguishing missing/deleted attachments from out-of-range
+/// chunk indices.
+///
+/// Discriminant order (`0 = NotFound`, `1 = Recorded`) is intentionally wire-compatible with
+/// legacy `bool` (`false = 0`, `true = 1`) during mixed-version rolling Durable Object deploys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoteChunkReply {
+    NotFound,
+    Recorded,
+    InvalidIndex,
 }
 
 impl From<connect::Response> for ConnectReply {
@@ -146,7 +242,7 @@ impl From<connect::Response> for ConnectReply {
 }
 
 impl From<ConnectReply> for connect::Response {
-    fn from(reply: ConnectReply) -> Self {
+    fn from(mut reply: ConnectReply) -> Self {
         Self {
             status: reply.status,
             content_type: if reply.is_json {
@@ -154,7 +250,7 @@ impl From<ConnectReply> for connect::Response {
             } else {
                 connect::CONTENT_TYPE
             },
-            body: reply.body,
+            body: std::mem::take(&mut reply.body),
         }
     }
 }
@@ -231,6 +327,8 @@ pub type StorageReply<T> = std::result::Result<T, StorageErrorCode>;
 
 /// Typed request payloads for [`IdentityCall`] and [`AttachmentCall`].
 pub mod rpc {
+    use std::fmt;
+
     use serde::{Deserialize, Serialize};
     use storage::StoredAttachment;
     #[cfg(any(test, feature = "conformance"))]
@@ -244,7 +342,8 @@ pub mod rpc {
     use worker::{Error, Result};
 
     use super::{
-        AttachmentCall, AttachmentRpc, ConnectReply, ConnectV3Method, IdentityCall, RpcCall,
+        AddAttachmentReply, AttachmentCall, AttachmentRpc, ConnectReply, ConnectV3Method,
+        IdentityCall, NoteChunkReply, RpcCall,
     };
     #[cfg(any(test, feature = "conformance"))]
     use super::{IdentityRpc, StorageReply};
@@ -257,6 +356,7 @@ pub mod rpc {
         ($req:ident => $variant:ident, Reply = $reply:ty) => {
             impl RpcCall for $req {
                 type Reply = $reply;
+                const MAX_REPLY_BYTES: usize = super::MAX_IDENTITY_RPC_REPLY_BYTES;
 
                 fn encode(self) -> Result<Vec<u8>> {
                     encode_wire(&IdentityCall::$variant(self))
@@ -272,6 +372,7 @@ pub mod rpc {
         ($req:ident => $variant:ident, Reply = $reply:ty) => {
             impl RpcCall for $req {
                 type Reply = $reply;
+                const MAX_REPLY_BYTES: usize = super::MAX_ATTACHMENT_RPC_BYTES;
 
                 fn encode(self) -> Result<Vec<u8>> {
                     encode_wire(&AttachmentCall::$variant(self))
@@ -284,13 +385,23 @@ pub mod rpc {
 
     /// Production Connect v3 call executed (including all SLH-DSA / ML-DSA verification) inside
     /// the target account's [`IdentityV3`] Durable Object.
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     pub struct ConnectV3 {
         pub method: ConnectV3Method,
         pub server_id: protocol::NormalizedAudience,
         pub account_id: [u8; 32],
         #[serde(with = "serde_bytes")]
         pub body: Vec<u8>,
+    }
+
+    impl fmt::Debug for ConnectV3 {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("ConnectV3")
+                .field("method", &self.method)
+                .field("server_id", &self.server_id)
+                .field("body_len", &self.body.len())
+                .finish_non_exhaustive()
+        }
     }
 
     impl Drop for ConnectV3 {
@@ -302,10 +413,18 @@ pub mod rpc {
     impl_identity_rpc!(ConnectV3 => ConnectV3, Reply = ConnectReply);
 
     #[cfg(any(test, feature = "conformance"))]
-    #[derive(Debug, Serialize, Deserialize)]
+    #[derive(Serialize, Deserialize)]
     pub struct PublishV3 {
         pub record: Box<PublishV3Record>,
         pub now_ms: u64,
+    }
+    #[cfg(any(test, feature = "conformance"))]
+    impl fmt::Debug for PublishV3 {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("PublishV3")
+                .field("now_ms", &self.now_ms)
+                .finish_non_exhaustive()
+        }
     }
     #[cfg(any(test, feature = "conformance"))]
     impl_identity_rpc!(PublishV3 => PublishV3, Reply = StorageReply<PublishV3Status>);
@@ -496,7 +615,7 @@ pub mod rpc {
     pub struct AddAttachment {
         pub attachment: StoredAttachment,
     }
-    impl_attachment_rpc!(AddAttachment => Add, Reply = bool);
+    impl_attachment_rpc!(AddAttachment => Add, Reply = AddAttachmentReply);
 
     #[derive(Debug, Serialize, Deserialize)]
     pub struct GetAttachment;
@@ -506,7 +625,7 @@ pub mod rpc {
     pub struct NoteChunk {
         pub index: u32,
     }
-    impl_attachment_rpc!(NoteChunk => Note, Reply = bool);
+    impl_attachment_rpc!(NoteChunk => Note, Reply = NoteChunkReply);
 
     #[derive(Debug, Serialize, Deserialize)]
     pub struct DeleteAttachment;
@@ -577,36 +696,118 @@ pub enum AttachmentCall {
     DeleteIfIncomplete(rpc::DeleteAttachmentIfIncomplete),
 }
 
-/// Make typed `call` of the object `stub`, and decode its statically paired reply type.
-pub async fn call<R: RpcCall>(stub: &Stub, call: R) -> Result<R::Reply> {
-    let body = protocol::Zeroizing::new(call.encode()?);
+/// Decodes a postcard payload strictly, rejecting any unexpected trailing bytes.
+fn decode_exact<T: DeserializeOwned>(bytes: &[u8]) -> std::result::Result<T, String> {
+    let (value, trailing) = postcard::take_from_bytes(bytes).map_err(|e| e.to_string())?;
+    if !trailing.is_empty() {
+        return Err(format!(
+            "unexpected {} trailing bytes in postcard payload",
+            trailing.len()
+        ));
+    }
+    Ok(value)
+}
+
+/// Make typed `call` of the object `stub`, preserving the distinction between transient
+/// transport/HTTP errors and corrupt/schema-mismatched internal replies while enforcing per-RPC
+/// reply byte budgets and abort-aware stream reading.
+pub async fn call_rpc<R: RpcCall>(stub: &Stub, call: R) -> std::result::Result<R::Reply, RpcError> {
+    let body = protocol::Zeroizing::new(call.encode().map_err(RpcError::Transport)?);
     let request = Request::new_with_init(
         "https://object/call",
         RequestInit::new()
             .with_method(Method::Post)
             .with_body(Some(Uint8Array::from(body.as_slice()).into())),
-    )?;
+    )
+    .map_err(RpcError::Transport)?;
     drop(body);
-    let mut response = stub.fetch_with_request(request).await?;
-    let answer = response.bytes().await?;
+    let response = stub
+        .fetch_with_request(request)
+        .await
+        .map_err(RpcError::Transport)?;
     let status = response.status_code();
     if status != 200 {
-        let detail = String::from_utf8_lossy(&answer);
-        console_error!("durable object RPC returned HTTP {status}: {detail}");
-        return Err(Error::RustError("durable object call failed".into()));
+        let detail_trimmed = match crate::read_bounded_worker_response(
+            response,
+            MAX_RPC_ERROR_BODY_BYTES,
+            MAX_RPC_ERROR_BODY_BYTES,
+            false,
+        )
+        .await
+        {
+            Ok(bytes) => {
+                let detail = String::from_utf8_lossy(&bytes);
+                let cutoff = detail.floor_char_boundary(detail.len().min(256));
+                detail[..cutoff].to_string()
+            }
+            Err(crate::BodyReadError::TooLarge) => "<error body exceeded 1 KiB cap>".to_string(),
+            Err(_) => "<error body unreadable>".to_string(),
+        };
+        console_error!("durable object RPC returned HTTP {status}: {detail_trimmed}");
+        return Err(RpcError::Transport(Error::RustError(
+            "durable object call failed".into(),
+        )));
     }
-    postcard::from_bytes(&answer).map_err(|e| {
+    let answer = crate::read_bounded_worker_response(
+        response,
+        R::MAX_REPLY_BYTES,
+        RPC_REPLY_SLAB_BYTES,
+        true,
+    )
+    .await
+    .map_err(|err| match err {
+        crate::BodyReadError::TooLarge => RpcError::Transport(Error::RustError(
+            "durable object reply exceeded size cap".into(),
+        )),
+        crate::BodyReadError::Incomplete => RpcError::Transport(Error::RustError(
+            "durable object reply stream aborted".into(),
+        )),
+        crate::BodyReadError::InvalidContentLength => RpcError::Transport(Error::RustError(
+            "durable object reply had invalid content-length".into(),
+        )),
+        crate::BodyReadError::Transport(e) => RpcError::Transport(e),
+    })?;
+    decode_exact(&answer).map_err(|e| {
         console_error!("failed to decode durable object RPC reply: {e}");
-        Error::RustError("invalid durable object reply".into())
+        RpcError::MalformedReply("invalid durable object reply".into())
     })
 }
 
-/// The call that `request`, to an object, carries.
-async fn decode<T: DeserializeOwned>(request: &mut Request) -> Result<T> {
-    let body = protocol::Zeroizing::new(request.bytes().await?);
-    postcard::from_bytes(&body).map_err(|e| {
+/// Failure modes when reading and decoding an internal DO RPC request body.
+pub(super) enum DecodeRpcError {
+    TooLarge,
+    Aborted,
+    Malformed,
+}
+
+impl DecodeRpcError {
+    pub(super) fn into_response(self) -> Result<Response> {
+        match self {
+            Self::TooLarge => Response::error("internal request too large", 413),
+            Self::Aborted => Response::error("internal request aborted", 503),
+            Self::Malformed => Response::error("malformed internal request", 400),
+        }
+    }
+}
+
+/// Read and decode an internal DO RPC call from `request` with a strict `max_bytes` cap and
+/// abort-aware stream reading.
+async fn decode<T: DeserializeOwned>(
+    request: &mut Request,
+    max_bytes: usize,
+) -> std::result::Result<T, DecodeRpcError> {
+    let body = crate::read_body(request, max_bytes)
+        .await
+        .map_err(|err| match err {
+            crate::BodyReadError::TooLarge => DecodeRpcError::TooLarge,
+            crate::BodyReadError::Incomplete | crate::BodyReadError::Transport(_) => {
+                DecodeRpcError::Aborted
+            }
+            crate::BodyReadError::InvalidContentLength => DecodeRpcError::Malformed,
+        })?;
+    decode_exact(&body).map_err(|e| {
         console_error!("failed to decode durable object RPC request: {e}");
-        Error::RustError("invalid internal request".into())
+        DecodeRpcError::Malformed
     })
 }
 
@@ -618,9 +819,11 @@ fn answer_rpc<R: RpcCall>(value: Result<R::Reply>) -> Result<Response> {
 
 fn answer<T: Serialize>(answer: Result<T>) -> Result<Response> {
     match answer.and_then(|answer| {
-        postcard::to_allocvec(&answer).map_err(|e| Error::RustError(e.to_string()))
+        postcard::to_allocvec(&answer)
+            .map(protocol::Zeroizing::new)
+            .map_err(|e| Error::RustError(e.to_string()))
     }) {
-        Ok(body) => Response::from_bytes(body),
+        Ok(body) => crate::zeroized_bytes_response(200, "application/octet-stream", body),
         Err(e) => {
             console_error!("durable object handler failed: {e}");
             Response::error("internal storage error", 500)
@@ -680,6 +883,36 @@ mod tests {
             assert_eq!(ProcedureV3::from(method), procedure);
         }
 
+        // Golden wire-tag freeze for `ConnectV3Method` (strictly append-only across rolling DO
+        // deployments; never reorder or insert before existing variants).
+        let frozen_connect_v3_tags: &[(ConnectV3Method, u8)] = &[
+            (ConnectV3Method::GetManifestV3, 0),
+            (ConnectV3Method::ClaimBundleV3, 1),
+            (ConnectV3Method::GetOwnStateV3, 2),
+            (ConnectV3Method::ListInitialMessagesV3, 3),
+            (ConnectV3Method::AckInitialMessagesV3, 4),
+            (ConnectV3Method::SendInitialV3, 5),
+            (ConnectV3Method::PublishV3, 6),
+            (ConnectV3Method::RefillPrekeysV3, 7),
+            (ConnectV3Method::FetchSignedV3, 8),
+            (ConnectV3Method::AckMessagesV3, 9),
+            (ConnectV3Method::RegisterWriteTokenV3, 10),
+            (ConnectV3Method::RevokeWriteTokenV3, 11),
+            (ConnectV3Method::PushV3, 12),
+        ];
+        assert_eq!(frozen_connect_v3_tags.len(), ProcedureV3::ALL.len() - 1);
+        for &(method, expected_tag) in frozen_connect_v3_tags {
+            let bytes = postcard::to_allocvec(&method).expect("encode ConnectV3Method");
+            assert_eq!(bytes, vec![expected_tag], "shifted wire tag for {method:?}");
+            let decoded: ConnectV3Method =
+                decode_exact(&bytes).expect("decode golden ConnectV3Method");
+            assert_eq!(decoded, method);
+        }
+        // Unit `()` postcard reply encodes to 0 bytes and decodes strictly.
+        let empty_unit = postcard::to_allocvec(&()).expect("encode unit");
+        assert!(empty_unit.is_empty());
+        let (): () = decode_exact(&empty_unit).expect("decode empty unit reply");
+
         // AttachmentCall postcard tags stay compacted from zero.
         assert_eq!(
             rpc::AddAttachment {
@@ -699,5 +932,44 @@ mod tests {
         assert_eq!(rpc::NoteChunk { index: 0 }.encode().unwrap()[0], 2);
         assert_eq!(rpc::DeleteAttachment.encode().unwrap(), vec![3]);
         assert_eq!(rpc::DeleteAttachmentIfIncomplete.encode().unwrap(), vec![4]);
+
+        // Mixed-version rolling-deploy compatibility: `AddAttachmentReply` and `NoteChunkReply`
+        // preserve legacy `bool` postcard wire bytes (`false = [0]`, `true = [1]`).
+        assert_eq!(
+            postcard::to_allocvec(&AddAttachmentReply::AlreadyExists).unwrap(),
+            postcard::to_allocvec(&false).unwrap()
+        );
+        assert_eq!(
+            postcard::to_allocvec(&AddAttachmentReply::Added).unwrap(),
+            postcard::to_allocvec(&true).unwrap()
+        );
+        assert_eq!(
+            postcard::to_allocvec(&NoteChunkReply::NotFound).unwrap(),
+            postcard::to_allocvec(&false).unwrap()
+        );
+        assert_eq!(
+            postcard::to_allocvec(&NoteChunkReply::Recorded).unwrap(),
+            postcard::to_allocvec(&true).unwrap()
+        );
+
+        // Strict postcard decode rejects trailing garbage bytes.
+        let mut with_trailing = encoded.clone();
+        with_trailing.push(0xAA);
+        assert!(decode_exact::<IdentityCall>(&with_trailing).is_err());
+
+        // Redacted Debug never prints raw RPC request/reply bodies.
+        let req = rpc::ConnectV3 {
+            method: ConnectV3Method::PublishV3,
+            server_id: protocol::NormalizedAudience::parse("relay.example").unwrap(),
+            account_id: [0x11; 32],
+            body: b"SECRET_BODY_BYTES".to_vec(),
+        };
+        assert!(!format!("{req:?}").contains("SECRET_BODY"));
+        let rep = ConnectReply {
+            status: 200,
+            is_json: false,
+            body: b"SECRET_REPLY_TOKEN".to_vec(),
+        };
+        assert!(!format!("{rep:?}").contains("SECRET_REPLY"));
     }
 }

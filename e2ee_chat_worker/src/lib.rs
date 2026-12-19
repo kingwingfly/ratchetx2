@@ -21,9 +21,10 @@ mod objects;
 mod store;
 
 use protocol::NormalizedAudience;
-use std::{cell::Cell, time::Duration};
+use std::{cell::Cell, fmt, time::Duration};
 
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
+#[cfg(test)]
 use futures_util::{Stream, StreamExt};
 use pq_identity::{AccountId, MAX_SAFE_INTEGER};
 use prost::Message as _;
@@ -38,12 +39,14 @@ use protocol::{
         SUBSCRIBE_MAC_LENGTH, SUBSCRIBE_NONCE_LENGTH, SUBSCRIBE_PROTOCOL_PREFIX, SubscribeRequest,
     },
 };
+use wasm_bindgen::{JsCast, JsValue};
 use worker::{
-    Context, Cors, Date, Env, Headers, Method, Request, RequestInit, Response, Result, event,
+    Context, Cors, Date, Env, Headers, Method, Request, RequestInit, Response, Result,
+    console_error, event, js_sys, wasm_bindgen_futures::JsFuture, web_sys,
 };
 
 pub use crate::objects::{AttachmentV2, IdentityV3};
-use crate::objects::{ConnectV3Method, rpc};
+use crate::objects::{ConnectV3Method, RpcError, rpc};
 use crate::store::Store;
 pub(crate) use crate::store::{decode_hex_fixed, hex};
 
@@ -112,13 +115,9 @@ trait Procedure: Copy {
 }
 
 impl Procedure for AttachmentProcedure {
+    /// Single source of truth for per-route `max_body` caps from `protocol::limits`.
     fn max_body(self) -> usize {
-        match self {
-            AttachmentProcedure::StartUpload
-            | AttachmentProcedure::GetChunk
-            | AttachmentProcedure::DeleteAttachment => 4 << 10,
-            AttachmentProcedure::PutChunk => (2 << 20) + (4 << 10),
-        }
+        AttachmentProcedure::max_body(self)
     }
 
     fn requires_sign_in(self) -> bool {
@@ -268,8 +267,17 @@ impl Procedure for ProcedureV3 {
         let Some(account_id) = extract_route_account_id(method, body.as_slice()) else {
             return Ok(connect::error(ErrorKind::Malformed, "invalid account id"));
         };
-        let stub = objects::identity(env, account_id.as_bytes())?;
-        let reply = objects::call(
+        let stub = match objects::identity(env, account_id.as_bytes()) {
+            Ok(stub) => stub,
+            Err(err) => {
+                console_error!("failed resolving IdentityV3 DO stub: {err}");
+                return Ok(connect::error(
+                    ErrorKind::Storage,
+                    "service temporarily unavailable",
+                ));
+            }
+        };
+        let reply = match objects::call_rpc(
             &stub,
             rpc::ConnectV3 {
                 method,
@@ -278,7 +286,21 @@ impl Procedure for ProcedureV3 {
                 body: std::mem::take(&mut *body),
             },
         )
-        .await?;
+        .await
+        {
+            Ok(reply) => reply,
+            Err(RpcError::Transport(err)) => {
+                console_error!("IdentityV3 DO Connect RPC transport failed: {err}");
+                return Ok(connect::error(
+                    ErrorKind::Storage,
+                    "service temporarily unavailable",
+                ));
+            }
+            Err(RpcError::MalformedReply(msg)) => {
+                console_error!("IdentityV3 DO Connect RPC returned corrupt reply: {msg}");
+                return Ok(connect::error(ErrorKind::Storage, "internal storage error"));
+            }
+        };
         Ok(reply.into())
     }
 }
@@ -349,8 +371,10 @@ fn request_conformance_authorized(request: &Request, env: &Env) -> Result<bool> 
 /// Answers the Connect calls; the web client's files are served before the Worker runs.
 #[event(fetch)]
 async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response> {
+    let path = request.path();
+
     #[cfg(feature = "conformance")]
-    if request.method() == Method::Post && request.path() == "/conformance" {
+    if request.method() == Method::Post && path == "/conformance" {
         if !request_conformance_authorized(&request, &env)? {
             return with_security_headers(Response::error("unauthorized", 403)?);
         }
@@ -364,24 +388,23 @@ async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response
         return with_security_headers(Response::ok("the v3 storage conformance suites passed")?);
     }
     #[cfg(feature = "conformance")]
-    if request.method() == Method::Post && request.path() == "/conformance/pqc" {
+    if request.method() == Method::Post && path == "/conformance/pqc" {
         if !request_conformance_authorized(&request, &env)? {
             return with_security_headers(Response::error("unauthorized", 403)?);
         }
         return with_security_headers(conformance_pqc::handle(request).await?);
     }
 
-    if request.path() == NOTIFICATIONS_PATH {
+    if path == NOTIFICATIONS_PATH {
         return subscribe(request, &env).await;
     }
-    if request.path() == "/ice" {
+    if path == "/ice" {
         return with_metadata(ice::handle(request, &env).await?);
     }
-    if request.path() == "/auth" || request.path().starts_with("/auth/") {
+    if path == "/auth" || path.starts_with("/auth/") {
         return with_metadata(auth::handle(request, &env).await?);
     }
 
-    let path = request.path();
     // Answer CORS preflights before procedure lookup so cross-origin clients cleanly decode
     // Connect errors.
     if request.method() == Method::Options {
@@ -405,28 +428,92 @@ async fn fetch(request: Request, env: Env, _context: Context) -> Result<Response
     with_cors(response)
 }
 
+/// Validates optional Connect `Connect-Protocol-Version` (must be `"1"` when supplied) and
+/// `Content-Encoding` (must be absent or `"identity"` before protobuf decoding).
+fn check_connect_headers(
+    protocol_version: Option<&str>,
+    content_encoding: Option<&str>,
+) -> Option<connect::Response> {
+    if let Some(version) = protocol_version
+        && version.trim() != "1"
+    {
+        return Some(connect::error(
+            ErrorKind::Malformed,
+            "unsupported Connect-Protocol-Version",
+        ));
+    }
+    if let Some(encoding) = content_encoding
+        && !encoding.trim().is_empty()
+        && !encoding.trim().eq_ignore_ascii_case("identity")
+    {
+        return Some(connect::Response {
+            status: 415,
+            content_type: connect::ERROR_CONTENT_TYPE,
+            body: serde_json::to_vec(&serde_json::json!({
+                "code": "unimplemented",
+                "message": "unsupported content encoding",
+            }))
+            .expect("JSON serializes"),
+        });
+    }
+    None
+}
+
 async fn call_connect<P: Procedure>(
     mut request: Request,
     env: &Env,
     procedure: P,
 ) -> Result<Response> {
-    // Check sign-in BEFORE buffering the request body or invoking rate limiters / DOs.
-    let auth_info = auth::signed_in_with_tag(&request, env);
-    if procedure.requires_sign_in() && auth_info.is_none() {
-        let message = "sign in to this server to use it";
-        return respond(connect::error(ErrorKind::SignInRequired, message));
-    }
+    // Lazily verify the session cookie ONLY for procedures that require sign-in or rate-limit
+    // by cookie tag, avoiding `AUTH_KEY` extraction and SHA-256 hashing on public routes.
+    let rate_limit = procedure.rate_limit();
+    let tag_hash = if procedure.requires_sign_in() {
+        if !auth::same_origin(&request, env)? {
+            return respond(connect::error(
+                ErrorKind::SignInRequired,
+                "not from this server's page",
+            ));
+        }
+        if rate_limit.is_some() {
+            let Some((_, hash)) = auth::signed_in_with_tag(&request, env) else {
+                return respond(connect::error(
+                    ErrorKind::SignInRequired,
+                    "sign in to this server to use it",
+                ));
+            };
+            Some(hash)
+        } else {
+            if auth::signed_in(&request, env).is_none() {
+                return respond(connect::error(
+                    ErrorKind::SignInRequired,
+                    "sign in to this server to use it",
+                ));
+            }
+            None
+        }
+    } else if rate_limit.is_some() {
+        auth::signed_in_with_tag(&request, env).map(|(_, hash)| hash)
+    } else {
+        None
+    };
+
     let content_type = request.headers().get("content-type")?;
     if let Some(response) = connect::check_content_type(content_type.as_deref()) {
+        return respond(response);
+    }
+    let protocol_version = request.headers().get(PROTOCOL_VERSION_HEADER)?;
+    let content_encoding = request.headers().get("content-encoding")?;
+    if let Some(response) =
+        check_connect_headers(protocol_version.as_deref(), content_encoding.as_deref())
+    {
         return respond(response);
     }
     // Enforce Connect RPC rate limiters BEFORE buffering the body or routing to DOs.
     // Returns Connect `Code::Unavailable` (HTTP 503 JSON + `Retry-After: 60`) — NEVER
     // `Code::ResourceExhausted` (`LimitExceeded`), which clients treat as permanent refusal.
-    if let Some((binding, prefix)) = procedure.rate_limit() {
+    if let Some((binding, prefix)) = rate_limit {
         let ip_key = auth::client_ip_key(&request);
-        let tag_hash = auth_info.as_ref().map(|(_, hash)| hash);
-        if !auth::check_rate_limits(env, binding, prefix, &ip_key, tag_hash).await {
+        if !auth::check_rate_limits(env, binding, prefix, &ip_key, tag_hash.as_ref()).await {
             let mut resp = respond(connect::error(
                 ErrorKind::Storage,
                 "rate limited; retry shortly",
@@ -453,13 +540,30 @@ async fn call_connect<P: Procedure>(
         None
     };
 
-    let response = match read_body(&mut request, procedure.max_body()).await? {
-        Some(body) => {
-            procedure
-                .dispatch(env, &request, content_type.as_deref(), body)
-                .await?
+    let response = match read_body(&mut request, procedure.max_body()).await {
+        Ok(body) => match procedure
+            .dispatch(env, &request, content_type.as_deref(), body)
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                console_error!("Connect RPC dispatch failed: {err}");
+                connect::error(ErrorKind::Storage, "service temporarily unavailable")
+            }
+        },
+        Err(BodyReadError::TooLarge) => {
+            connect::error(ErrorKind::LimitExceeded, "request too large")
         }
-        None => connect::error(ErrorKind::LimitExceeded, "request too large"),
+        Err(BodyReadError::InvalidContentLength) => {
+            connect::error(ErrorKind::Malformed, "invalid content-length")
+        }
+        Err(BodyReadError::Incomplete) => {
+            connect::error(ErrorKind::Malformed, "incomplete request body")
+        }
+        Err(BodyReadError::Transport(err)) => {
+            console_error!("Connect RPC body read failed: {err}");
+            connect::error(ErrorKind::Storage, "failed reading request body")
+        }
     };
     respond(response)
 }
@@ -499,13 +603,44 @@ fn with_metadata(mut response: Response) -> Result<Response> {
     with_security_headers(response)
 }
 
-/// The HTTP response of a Connect call's `response`.
-fn respond(response: connect::Response) -> Result<Response> {
+/// Copies sensitive bytes directly into a JS `Uint8Array` and wipes the Rust `Zeroizing<Vec<u8>>`
+/// buffer immediately before returning the HTTP [`Response`].
+///
+/// Note: JavaScript runtime memory inside the returned `Response` is outside Rust's deterministic
+/// zeroization reach.
+pub(crate) fn zeroized_bytes_response(
+    status: u16,
+    content_type: &str,
+    body: protocol::Zeroizing<Vec<u8>>,
+) -> Result<Response> {
+    let array = js_sys::Uint8Array::from(body.as_slice());
+    drop(body);
+    let init = web_sys::ResponseInit::new();
+    init.set_status(status);
     let headers = Headers::new();
-    headers.set("content-type", response.content_type)?;
-    Ok(Response::from_bytes(response.body)?
-        .with_status(response.status)
-        .with_headers(headers))
+    headers.set("content-type", content_type)?;
+    let raw = web_sys::Response::new_with_opt_buffer_source_and_init(
+        Some(array.unchecked_ref::<js_sys::Object>()),
+        &init,
+    )
+    .map_err(worker::Error::from)?;
+    Ok(Response::from(raw).with_headers(headers))
+}
+
+/// The HTTP response of a Connect call's `response` (wiping Rust body memory after copying to JS
+/// so sensitive payloads such as `StartUploadResponse::upload_token` do not linger on the heap).
+fn respond(response: connect::Response) -> Result<Response> {
+    let status = response.status;
+    let mut http = zeroized_bytes_response(
+        status,
+        response.content_type,
+        protocol::Zeroizing::new(response.body),
+    )?;
+    if status == 401 {
+        http.headers_mut()
+            .set("www-authenticate", "ConnectV3 realm=\"e2ee-chat\"")?;
+    }
+    Ok(http)
 }
 
 /// The configured relay audience, falling back to the request's origin.
@@ -535,12 +670,24 @@ fn normalize_server_id(
 }
 
 /// Parsed v3 WebSocket subscription header: clean negotiated subprotocol token, decoded
-/// [`SubscribeRequest`], and canonical unpadded base64url payload for forwarding to `IdentityV3`.
-#[derive(Debug, PartialEq)]
-struct ParsedWsSubprotocol {
+/// [`SubscribeRequest`], and borrowed canonical unpadded base64url payload slice for forwarding
+/// directly to `IdentityV3` without extra heap allocations.
+///
+/// [`fmt::Debug`] redacts credential material.
+#[derive(PartialEq)]
+struct ParsedWsSubprotocol<'a> {
     selected_protocol: &'static str,
     subscription: SubscribeRequest,
-    canonical_b64: String,
+    canonical_b64: &'a str,
+}
+
+impl fmt::Debug for ParsedWsSubprotocol<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParsedWsSubprotocol")
+            .field("selected_protocol", &self.selected_protocol)
+            .field("canonical_b64_len", &self.canonical_b64.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Parses the offered `Sec-WebSocket-Protocol` header for `notify.v3`:
@@ -549,16 +696,17 @@ struct ParsedWsSubprotocol {
 /// - Total header length `<= NOTIFICATIONS_MAX_HEADER_BYTES` (2,560 bytes).
 /// - Exactly 2 non-empty comma-separated tokens: one clean protocol token (`e2ee-notify.v3` or
 ///   `notify.v3`) and one `notify.v3.<b64url_nopad>` token.
-/// - Strict canonical unpadded base64url decoding (no `=` padding, no non-canonical trailing bits).
+/// - Strict canonical unpadded base64url decoding (no `=` padding, no non-canonical trailing bits)
+///   using zeroizing stack storage with zero extra credential string copies.
 /// - Decoded protobuf length `<= NOTIFICATIONS_MAX_DECODED_BYTES` (1,536 bytes).
 ///
 /// NEVER logs or echoes the subscription credential token.
-fn parse_ws_subprotocol(header: &str) -> Option<ParsedWsSubprotocol> {
+fn parse_ws_subprotocol<'a>(header: &'a str) -> Option<ParsedWsSubprotocol<'a>> {
     if header.len() > NOTIFICATIONS_MAX_HEADER_BYTES {
         return None;
     }
     let mut selected_protocol: Option<&'static str> = None;
-    let mut sub_b64: Option<&str> = None;
+    let mut sub_b64: Option<&'a str> = None;
     let mut token_count = 0usize;
     for raw_token in header.split(',') {
         let token = raw_token.trim();
@@ -596,15 +744,20 @@ fn parse_ws_subprotocol(header: &str) -> Option<ParsedWsSubprotocol> {
     if raw.len() > NOTIFICATIONS_MAX_DECODED_BYTES {
         return None;
     }
-    // Enforce canonical unpadded base64url encoding (no non-canonical trailing bits or padding).
-    if BASE64_URL_SAFE_NO_PAD.encode(raw.as_slice()) != b64 {
+    // Enforce canonical unpadded base64url encoding using a stack-allocated zeroizing buffer so
+    // no ordinary heap `String` copy of the subscription credential is created.
+    let mut reencoded = protocol::Zeroizing::new([0u8; NOTIFICATIONS_MAX_HEADER_BYTES]);
+    let written = BASE64_URL_SAFE_NO_PAD
+        .encode_slice(raw.as_slice(), &mut *reencoded)
+        .ok()?;
+    if &reencoded[..written] != b64.as_bytes() {
         return None;
     }
     let subscription = SubscribeRequest::decode(raw.as_slice()).ok()?;
     Some(ParsedWsSubprotocol {
         selected_protocol,
         subscription,
-        canonical_b64: b64.to_owned(),
+        canonical_b64: b64,
     })
 }
 
@@ -625,6 +778,7 @@ fn is_stripped_subscribe_header(name: &str) -> bool {
 
 /// Strip incoming `Cookie`, `Sec-WebSocket-Protocol`, and all internal headers case-insensitively,
 /// then append the trusted Worker-verified routing/deployment headers for `IdentityV3` DO.
+#[cfg(test)]
 fn forwarded_subscribe_headers<'a>(
     incoming: impl IntoIterator<Item = (&'a str, &'a str)>,
     account_id: &AccountId,
@@ -684,7 +838,10 @@ async fn subscribe(request: Request, env: &Env) -> Result<Response> {
     }
     let upgrade = request.headers().get("upgrade")?;
     if !upgrade.is_some_and(|upgrade| upgrade.eq_ignore_ascii_case("websocket")) {
-        return with_security_headers(Response::error("expected a WebSocket", 426)?);
+        let mut resp = Response::error("expected a WebSocket", 426)?;
+        resp.headers_mut().set("upgrade", "websocket")?;
+        resp.headers_mut().set("connection", "Upgrade")?;
+        return with_metadata(resp);
     }
     let url = request.url()?;
     // Validate Origin on WebSocket upgrades whenever a browser sends one (CSWSH defense).
@@ -697,7 +854,7 @@ async fn subscribe(request: Request, env: &Env) -> Result<Response> {
         &url,
         configured_server_id.as_deref(),
     ) {
-        return with_security_headers(Response::error("cross-origin WebSocket refused", 403)?);
+        return with_metadata(Response::error("cross-origin WebSocket refused", 403)?);
     }
 
     // Parse sign-in cookie (for both `WS_RATE_LIMITER` cookie-tag keying and auth enforcement).
@@ -707,28 +864,28 @@ async fn subscribe(request: Request, env: &Env) -> Result<Response> {
     if !auth::check_rate_limits(env, WS_RATE_LIMITER, "ws", &ip_key, tag_hash).await {
         let mut resp = Response::error("too many WebSocket upgrade attempts", 429)?;
         resp.headers_mut().set("retry-after", "60")?;
-        return with_security_headers(resp);
+        return with_metadata(resp);
     }
     if auth_info.is_none() {
-        return with_security_headers(Response::error("sign in to this server to use it", 403)?);
+        return with_metadata(Response::error("sign in to this server to use it", 403)?);
     }
 
     // Parse and cheaply validate `SubscribeRequest` bounds/audience/timestamp at the Worker edge
-    // BEFORE waking any Durable Object. NEVER log or echo the offered header value.
+    // BEFORE waking any Durable Object. Keep the raw header guarded in `Zeroizing` until copied
+    // directly into the forwarded headers, NEVER logging or echoing it.
     let Some(protocol_header) = request
         .headers()
         .get("sec-websocket-protocol")?
         .map(protocol::Zeroizing::new)
     else {
-        return with_security_headers(Response::error("missing subscription subprotocol", 400)?);
+        return with_metadata(Response::error("missing subscription subprotocol", 400)?);
     };
     let Some(parsed) = parse_ws_subprotocol(&protocol_header) else {
-        return with_security_headers(Response::error("malformed subscription", 400)?);
+        return with_metadata(Response::error("malformed subscription", 400)?);
     };
-    drop(protocol_header);
     let sub = &parsed.subscription;
     let Ok(account_id) = sub.account() else {
-        return with_security_headers(Response::error("malformed subscription", 400)?);
+        return with_metadata(Response::error("malformed subscription", 400)?);
     };
     if sub.notify_key_gen == 0
         || sub.notify_key_gen > MAX_SAFE_INTEGER
@@ -739,42 +896,50 @@ async fn subscribe(request: Request, env: &Env) -> Result<Response> {
         || sub.audience.is_empty()
         || sub.audience.len() > MAX_AUDIENCE_LENGTH
     {
-        return with_security_headers(Response::error("malformed subscription", 400)?);
+        return with_metadata(Response::error("malformed subscription", 400)?);
     }
     let expected_authority = server_id(env, &request)?;
     if sub.audience != expected_authority.as_str() {
-        return with_security_headers(Response::error("invalid subscription", 401)?);
+        let mut resp = Response::error("invalid subscription", 401)?;
+        resp.headers_mut()
+            .set("www-authenticate", "NotifyV3 realm=\"e2ee-chat\"")?;
+        return with_metadata(resp);
     }
     let now_ms = Date::now().as_millis();
     if sub.timestamp.abs_diff(now_ms) > protocol::MAX_CLOCK_SKEW {
-        return with_security_headers(Response::error("invalid subscription", 401)?);
+        let mut resp = Response::error("invalid subscription", 401)?;
+        resp.headers_mut()
+            .set("www-authenticate", "NotifyV3 realm=\"e2ee-chat\"")?;
+        return with_metadata(resp);
     }
 
-    // Strip incoming `Cookie`, `Sec-WebSocket-Protocol`, and all internal headers BEFORE reading
-    // header values so a client can never spoof trusted headers and the raw session cookie is
-    // never re-materialized or forwarded to the Durable Object.
-    let mut incoming_headers: Vec<(String, String)> = Vec::new();
+    // Build outgoing headers directly without intermediate `Vec<(String, String)>` copies,
+    // stripping `Cookie`, `Sec-WebSocket-Protocol`, and all internal headers case-insensitively.
+    let forward_headers = Headers::new();
     for name in request.headers().keys() {
         if is_stripped_subscribe_header(&name) {
             continue;
         }
         if let Some(value) = request.headers().get(&name)? {
-            incoming_headers.push((name, value));
+            forward_headers.set(&name, &value)?;
         }
     }
-    let forward_headers = Headers::new();
-    for (name, value) in forwarded_subscribe_headers(
-        incoming_headers
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str())),
-        &account_id,
+    forward_headers.set(objects::HEADER_DEPLOYMENT_AUTH, "1")?;
+    forward_headers.set(
+        objects::HEADER_EXPECTED_ACCOUNT,
+        &hex(account_id.as_bytes()),
+    )?;
+    forward_headers.set(
+        objects::HEADER_EXPECTED_AUDIENCE,
         expected_authority.as_str(),
-        parsed.selected_protocol,
-        &parsed.canonical_b64,
-        auth_info.map(|(claims, _)| claims.expires),
-    ) {
-        forward_headers.set(&name, &value)?;
+    )?;
+    forward_headers.set(objects::HEADER_WS_SUBPROTOCOL, parsed.selected_protocol)?;
+    forward_headers.set(objects::HEADER_WS_SUBSCRIBE_B64, parsed.canonical_b64)?;
+    if let Some((claims, _)) = auth_info {
+        forward_headers.set(objects::HEADER_SESSION_EXPIRES, &claims.expires.to_string())?;
     }
+    drop(parsed);
+    drop(protocol_header);
 
     let forwarded = Request::new_with_init(
         url.as_str(),
@@ -782,17 +947,45 @@ async fn subscribe(request: Request, env: &Env) -> Result<Response> {
             .with_method(Method::Get)
             .with_headers(forward_headers),
     )?;
-    objects::identity(env, account_id.as_bytes())?
+    let response = objects::identity(env, account_id.as_bytes())?
         .fetch_with_request(forwarded)
-        .await
+        .await?;
+    // Leave successful 101 WebSocket upgrades completely untouched; for non-upgrade error
+    // responses from the DO, clone the immutable Headers into a fresh mutable Headers before
+    // adding edge metadata and RFC 9110 `WWW-Authenticate` on 401.
+    let status = response.status_code();
+    if status == 101 {
+        return Ok(response);
+    }
+    let headers = response.headers().clone();
+    if status == 401 && headers.get("www-authenticate")?.is_none() {
+        headers.set("www-authenticate", "NotifyV3 realm=\"e2ee-chat\"")?;
+    }
+    with_metadata(response.with_headers(headers))
 }
 
-fn parse_content_length(header: Option<&str>) -> Option<u64> {
-    header?.trim().parse::<u64>().ok()
+/// Outcome of reading a bounded HTTP request or upstream response body.
+#[derive(Debug)]
+pub(crate) enum BodyReadError<E = worker::Error> {
+    InvalidContentLength,
+    TooLarge,
+    Incomplete,
+    Transport(E),
 }
 
-fn content_length_exceeds_limit(header: Option<&str>, limit: usize) -> bool {
-    parse_content_length(header).is_some_and(|len| len > limit as u64)
+/// Strictly parses an optional `Content-Length` header (`Ok(None)` when absent, `Err(())` when
+/// malformed, negative, or overflowing `u64`).
+pub(crate) fn parse_strict_content_length(
+    header: Option<&str>,
+) -> std::result::Result<Option<u64>, ()> {
+    let Some(raw) = header else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    trimmed.parse::<u64>().map(Some).map_err(|_| ())
 }
 
 const BODY_SLAB_BYTES: usize = 64 << 10;
@@ -821,79 +1014,314 @@ fn push_into_slabs(
     drop(chunk);
 }
 
-async fn read_body_stream<S, E>(
+struct SlabAccumulator {
+    limit: usize,
+    slab_cap: usize,
+    first_chunk: Option<protocol::Zeroizing<Vec<u8>>>,
+    slabs: Vec<protocol::Zeroizing<Vec<u8>>>,
+    total_len: usize,
+}
+
+impl SlabAccumulator {
+    fn new(limit: usize, slab_bytes: usize) -> Self {
+        Self {
+            limit,
+            slab_cap: slab_bytes.min(limit).max(1),
+            first_chunk: None,
+            slabs: Vec::new(),
+            total_len: 0,
+        }
+    }
+
+    fn check_next_len(&self, chunk_len: usize) -> Option<usize> {
+        let next = self.total_len.checked_add(chunk_len)?;
+        (next <= self.limit).then_some(next)
+    }
+
+    fn push_checked<E>(
+        &mut self,
+        chunk: protocol::Zeroizing<Vec<u8>>,
+    ) -> std::result::Result<(), BodyReadError<E>> {
+        let Some(next_len) = self.check_next_len(chunk.len()) else {
+            return Err(BodyReadError::TooLarge);
+        };
+        self.total_len = next_len;
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if self.slabs.is_empty() && self.first_chunk.is_none() {
+            self.first_chunk = Some(chunk);
+            return Ok(());
+        }
+        if let Some(first) = self.first_chunk.take() {
+            push_into_slabs(&mut self.slabs, first, self.slab_cap);
+        }
+        push_into_slabs(&mut self.slabs, chunk, self.slab_cap);
+        Ok(())
+    }
+
+    fn finish<E>(
+        mut self,
+        expected_len: Option<u64>,
+    ) -> std::result::Result<protocol::Zeroizing<Vec<u8>>, BodyReadError<E>> {
+        if expected_len.is_some_and(|expected| self.total_len as u64 != expected) {
+            return Err(BodyReadError::Incomplete);
+        }
+        if self.total_len == 0 {
+            return Ok(protocol::Zeroizing::new(Vec::new()));
+        }
+        if let Some(only) = self.first_chunk {
+            return Ok(only);
+        }
+        if self.slabs.len() == 1 && self.slabs[0].capacity() <= self.total_len.saturating_mul(2) {
+            return Ok(self.slabs.pop().expect("single slab"));
+        }
+        let mut body = protocol::Zeroizing::new(Vec::with_capacity(self.total_len));
+        for slab in self.slabs.drain(..) {
+            body.extend_from_slice(&slab);
+            drop(slab);
+        }
+        Ok(body)
+    }
+}
+
+/// Safely manages a [`web_sys::ReadableStreamDefaultReader`] across normal completion,
+/// explicit cancellation, and asynchronous drop (for example, when an upstream request deadline
+/// fires while `reader.read()` is still pending).
+///
+/// Tracks whether a `read()` or `cancel()` promise is currently in flight because `workerd` throws
+/// `TypeError: Cannot call releaseLock() on a reader with outstanding read promises` if
+/// `releaseLock()` is invoked synchronously while a read is pending; in that case `Drop` initiates
+/// `reader.cancel()` instead of calling `releaseLock()`.
+struct StreamReaderGuard {
+    reader: Option<web_sys::ReadableStreamDefaultReader>,
+    in_flight: bool,
+}
+
+impl StreamReaderGuard {
+    fn new(reader: web_sys::ReadableStreamDefaultReader) -> Self {
+        Self {
+            reader: Some(reader),
+            in_flight: false,
+        }
+    }
+
+    async fn read_next(&mut self) -> std::result::Result<JsValue, JsValue> {
+        let read_promise = self.reader.as_ref().expect("reader active").read();
+        self.in_flight = true;
+        let result = JsFuture::from(read_promise).await;
+        self.in_flight = false;
+        result
+    }
+
+    async fn cancel_and_release(mut self) {
+        if let Some(reader) = self.reader.as_ref() {
+            let cancel_promise = reader.cancel();
+            self.in_flight = true;
+            let _ = JsFuture::from(cancel_promise).await;
+            self.in_flight = false;
+        }
+        self.release();
+    }
+
+    fn release(mut self) {
+        if let Some(reader) = self.reader.take() {
+            if self.in_flight {
+                let _ = reader.cancel();
+            } else {
+                reader.release_lock();
+            }
+        }
+    }
+}
+
+impl Drop for StreamReaderGuard {
+    fn drop(&mut self) {
+        if let Some(reader) = self.reader.take() {
+            if self.in_flight {
+                let _ = reader.cancel();
+            } else {
+                reader.release_lock();
+            }
+        }
+    }
+}
+
+/// Reads a Fetch [`web_sys::ReadableStream`] directly through [`web_sys::ReadableStreamDefaultReader`]
+/// into zeroizing memory capped at `limit` bytes:
+/// - checks `Uint8Array::byte_length()` BEFORE copying into Rust linear memory so an oversized
+///   chunk cannot spike WASM heap before rejection;
+/// - propagates stream errors (including `"Error: aborted"`, which `worker::ByteStream` silently
+///   maps to EOF) so aborted chunked bodies without `Content-Length` never dispatch partial data;
+/// - verifies `expected_len` (when supplied by `Content-Length`) on EOF.
+pub(crate) async fn read_bounded_readable_stream(
+    stream: web_sys::ReadableStream,
+    limit: usize,
+    slab_bytes: usize,
+    expected_len: Option<u64>,
+) -> std::result::Result<protocol::Zeroizing<Vec<u8>>, BodyReadError> {
+    if stream.locked() {
+        return Err(BodyReadError::Transport(worker::Error::RustError(
+            "body stream is already locked".into(),
+        )));
+    }
+    let reader: web_sys::ReadableStreamDefaultReader =
+        stream.get_reader().dyn_into().map_err(|_| {
+            BodyReadError::Transport(worker::Error::RustError(
+                "body stream did not yield a default reader".into(),
+            ))
+        })?;
+    let mut guard = StreamReaderGuard::new(reader);
+    let mut acc = SlabAccumulator::new(limit, slab_bytes);
+    let done_key = JsValue::from_str("done");
+    let value_key = JsValue::from_str("value");
+
+    loop {
+        let step = match guard.read_next().await {
+            Ok(step) => step,
+            Err(js_err) => {
+                guard.release();
+                let err = worker::Error::from(js_err);
+                if err.to_string() == "Error: aborted" {
+                    return Err(BodyReadError::Incomplete);
+                }
+                return Err(BodyReadError::Transport(err));
+            }
+        };
+        let done = js_sys::Reflect::get(&step, &done_key)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if done {
+            guard.release();
+            return acc.finish(expected_len);
+        }
+        let value = match js_sys::Reflect::get(&step, &value_key) {
+            Ok(v) => v,
+            Err(js_err) => {
+                guard.cancel_and_release().await;
+                return Err(BodyReadError::Transport(worker::Error::from(js_err)));
+            }
+        };
+        if value.is_undefined() || value.is_null() {
+            continue;
+        }
+        let chunk_u8 = match value.dyn_into::<js_sys::Uint8Array>() {
+            Ok(arr) => arr,
+            Err(other) => {
+                if let Ok(buf) = other.dyn_into::<js_sys::ArrayBuffer>() {
+                    js_sys::Uint8Array::new(&buf)
+                } else {
+                    guard.cancel_and_release().await;
+                    return Err(BodyReadError::Transport(worker::Error::RustError(
+                        "body stream yielded non-binary chunk".into(),
+                    )));
+                }
+            }
+        };
+        let chunk_len = chunk_u8.byte_length() as usize;
+        if acc.check_next_len(chunk_len).is_none() {
+            guard.cancel_and_release().await;
+            return Err(BodyReadError::TooLarge);
+        }
+        if chunk_len == 0 {
+            continue;
+        }
+        let mut buf = protocol::Zeroizing::new(vec![0u8; chunk_len]);
+        chunk_u8.copy_to(&mut buf);
+        acc.push_checked(buf)?;
+    }
+}
+
+/// Reads a Rust stream into zeroizing memory capped at `limit` bytes using [`SlabAccumulator`];
+/// exercises the shared slab coalescing, limit checking, and `expected_len` verification on host.
+#[cfg(test)]
+pub(crate) async fn read_bounded_stream<S, E>(
     stream: S,
     limit: usize,
-    _initial_capacity: usize,
-) -> std::result::Result<Option<protocol::Zeroizing<Vec<u8>>>, E>
+    slab_bytes: usize,
+    expected_len: Option<u64>,
+) -> std::result::Result<protocol::Zeroizing<Vec<u8>>, BodyReadError<E>>
 where
     S: Stream<Item = std::result::Result<Vec<u8>, E>>,
 {
     let mut stream = std::pin::pin!(stream);
-    // Hold every incoming chunk in `Zeroizing<Vec<u8>>` and coalesce multi-chunk streams into
-    // bounded 64 KiB fixed-capacity `Zeroizing<Vec<u8>>` slabs so fragmented streams cannot
-    // accumulate per-fragment heap allocations and neither growth reallocations nor stream/size
-    // errors leave plaintext copies behind on the heap.
-    let slab_cap = BODY_SLAB_BYTES.min(limit).max(1);
-    let mut first_chunk: Option<protocol::Zeroizing<Vec<u8>>> = None;
-    let mut slabs: Vec<protocol::Zeroizing<Vec<u8>>> = Vec::new();
-    let mut total_len = 0usize;
+    let mut acc = SlabAccumulator::new(limit, slab_bytes);
     while let Some(chunk) = stream.next().await {
-        let chunk = protocol::Zeroizing::new(chunk?);
-        let Some(next_len) = total_len.checked_add(chunk.len()) else {
-            return Ok(None);
-        };
-        if next_len > limit {
-            return Ok(None);
-        }
-        total_len = next_len;
-        if chunk.is_empty() {
-            continue;
-        }
-        if slabs.is_empty() && first_chunk.is_none() {
-            first_chunk = Some(chunk);
-            continue;
-        }
-        if let Some(first) = first_chunk.take() {
-            push_into_slabs(&mut slabs, first, slab_cap);
-        }
-        push_into_slabs(&mut slabs, chunk, slab_cap);
+        let chunk = protocol::Zeroizing::new(chunk.map_err(BodyReadError::Transport)?);
+        acc.push_checked(chunk)?;
     }
-    if total_len == 0 {
-        return Ok(Some(protocol::Zeroizing::new(Vec::new())));
-    }
-    if let Some(only) = first_chunk {
-        return Ok(Some(only));
-    }
-    if slabs.len() == 1 && slabs[0].capacity() <= total_len.saturating_mul(2) {
-        return Ok(slabs.pop());
-    }
-    let mut body = protocol::Zeroizing::new(Vec::with_capacity(total_len));
-    for slab in slabs.drain(..) {
-        body.extend_from_slice(&slab);
-        drop(slab);
-    }
-    Ok(Some(body))
+    acc.finish(expected_len)
 }
 
-/// The body of `request`; `None` if `Content-Length` or the streamed bytes exceed `limit`,
-/// rejecting oversized bodies before buffering them in memory.
+/// Reads the body of `request` up to `limit` bytes, validating `Content-Length` strictly and
+/// reading the underlying `ReadableStream` directly so aborted/truncated bodies never dispatch.
 pub(crate) async fn read_body(
     request: &mut Request,
     limit: usize,
-) -> Result<Option<protocol::Zeroizing<Vec<u8>>>> {
-    let content_length = request.headers().get("content-length")?;
-    if content_length_exceeds_limit(content_length.as_deref(), limit) {
-        return Ok(None);
+) -> std::result::Result<protocol::Zeroizing<Vec<u8>>, BodyReadError> {
+    let content_length = request
+        .headers()
+        .get("content-length")
+        .map_err(BodyReadError::Transport)?;
+    let expected_len = match parse_strict_content_length(content_length.as_deref()) {
+        Ok(Some(len)) if len > limit as u64 => return Err(BodyReadError::TooLarge),
+        Ok(len) => len,
+        Err(()) => return Err(BodyReadError::InvalidContentLength),
+    };
+    let Some(stream) = request.inner().body() else {
+        if expected_len.is_some_and(|len| len > 0) {
+            return Err(BodyReadError::Incomplete);
+        }
+        return Ok(protocol::Zeroizing::new(vec![]));
+    };
+    read_bounded_readable_stream(stream, limit, BODY_SLAB_BYTES, expected_len).await
+}
+
+/// Reads a Worker [`Response`] body up to `limit` bytes through [`read_bounded_readable_stream`]
+/// so internal Durable Object RPC replies and error bodies are strictly bounded and abort-aware
+/// (preserving valid zero-byte replies such as Postcard unit `()`).
+pub(crate) async fn read_bounded_worker_response(
+    response: Response,
+    limit: usize,
+    slab_bytes: usize,
+    check_content_length: bool,
+) -> std::result::Result<protocol::Zeroizing<Vec<u8>>, BodyReadError> {
+    let expected_len = if check_content_length {
+        let content_length = response
+            .headers()
+            .get("content-length")
+            .map_err(BodyReadError::Transport)?;
+        match parse_strict_content_length(content_length.as_deref()) {
+            Ok(Some(len)) if len > limit as u64 => return Err(BodyReadError::TooLarge),
+            Ok(len) => len,
+            Err(()) => return Err(BodyReadError::InvalidContentLength),
+        }
+    } else {
+        None
+    };
+    let (_init, body) = response.into_parts();
+    match body {
+        worker::ResponseBody::Empty => {
+            if expected_len.is_some_and(|n| n > 0) {
+                return Err(BodyReadError::Incomplete);
+            }
+            Ok(protocol::Zeroizing::new(Vec::new()))
+        }
+        worker::ResponseBody::Body(bytes) => {
+            let bytes = protocol::Zeroizing::new(bytes);
+            if bytes.len() > limit {
+                return Err(BodyReadError::TooLarge);
+            }
+            if expected_len.is_some_and(|n| bytes.len() as u64 != n) {
+                return Err(BodyReadError::Incomplete);
+            }
+            Ok(bytes)
+        }
+        worker::ResponseBody::Stream(stream) => {
+            read_bounded_readable_stream(stream, limit, slab_bytes, expected_len).await
+        }
     }
-    if request.inner().body().is_none() {
-        return Ok(Some(protocol::Zeroizing::new(vec![])));
-    }
-    let hint = parse_content_length(content_length.as_deref())
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(0);
-    let stream = request.stream()?;
-    read_body_stream(stream, limit, hint).await
 }
 
 fn period_from_str(raw: Option<&str>, default: u64) -> Duration {
@@ -972,7 +1400,20 @@ pub(crate) mod tests {
                 resolve_route(procedure.path()),
                 Some(Route::Attachment(procedure))
             );
+            assert_eq!(
+                <AttachmentProcedure as Procedure>::max_body(procedure),
+                procedure.max_body()
+            );
         }
+        assert!(check_connect_headers(None, None).is_none());
+        assert!(check_connect_headers(Some("1"), Some("identity")).is_none());
+        assert!(check_connect_headers(Some("2"), None).is_some());
+        assert_eq!(
+            check_connect_headers(Some("1"), Some("gzip"))
+                .unwrap()
+                .status,
+            415
+        );
         assert_eq!(ProcedureV3::ALL.len(), 14);
         for procedure in ProcedureV3::ALL {
             assert_eq!(resolve_route(procedure.path()), Some(Route::V3(procedure)));
@@ -1435,68 +1876,80 @@ pub(crate) mod tests {
 
     #[test]
     fn read_body_limits_reject_oversized_content_length_and_streams() {
-        assert!(!content_length_exceeds_limit(None, 16));
-        assert!(!content_length_exceeds_limit(Some("16"), 16));
-        assert!(!content_length_exceeds_limit(Some(" 0 "), 16));
-        assert!(!content_length_exceeds_limit(Some("not-a-number"), 16));
-        assert!(content_length_exceeds_limit(Some("17"), 16));
-        assert!(content_length_exceeds_limit(
-            Some("18446744073709551615"),
-            16
-        ));
+        assert_eq!(parse_strict_content_length(None), Ok(None));
+        assert_eq!(parse_strict_content_length(Some("16")), Ok(Some(16)));
+        assert_eq!(parse_strict_content_length(Some(" 0 ")), Ok(Some(0)));
+        assert_eq!(parse_strict_content_length(Some("not-a-number")), Err(()));
+        assert_eq!(parse_strict_content_length(Some("-1")), Err(()));
+        assert_eq!(parse_strict_content_length(Some("17")), Ok(Some(17)));
+        assert_eq!(
+            parse_strict_content_length(Some("18446744073709551615")),
+            Ok(Some(u64::MAX))
+        );
 
         block_on(async {
-            let empty = read_body_stream(
+            let empty = read_bounded_stream(
                 stream::iter(Vec::<std::result::Result<Vec<u8>, ()>>::new()),
                 8,
-                0,
+                BODY_SLAB_BYTES,
+                None,
             )
             .await
             .unwrap();
-            assert_eq!(empty.as_deref().map(Vec::as_slice), Some(&[][..]));
+            assert!(empty.is_empty());
 
-            let exact = read_body_stream(
+            let exact = read_bounded_stream(
                 stream::iter([Ok::<_, ()>(b"abcd".to_vec()), Ok(b"efgh".to_vec())]),
                 8,
-                8,
+                BODY_SLAB_BYTES,
+                Some(8),
             )
             .await
             .unwrap();
-            assert_eq!(exact.as_deref().map(Vec::as_slice), Some(&b"abcdefgh"[..]));
+            assert_eq!(exact.as_slice(), &b"abcdefgh"[..]);
 
-            let oversized = read_body_stream(
+            let incomplete = read_bounded_stream(
+                stream::iter([Ok::<_, ()>(b"abcd".to_vec())]),
+                8,
+                BODY_SLAB_BYTES,
+                Some(8),
+            )
+            .await;
+            assert!(matches!(incomplete, Err(BodyReadError::Incomplete)));
+
+            let oversized = read_bounded_stream(
                 stream::iter([
                     Ok::<_, &'static str>(b"12345".to_vec()),
                     Ok(b"6789".to_vec()),
                     Err("must not be polled after overflow"),
                 ]),
                 8,
-                0,
+                BODY_SLAB_BYTES,
+                None,
             )
-            .await
-            .unwrap();
-            assert_eq!(oversized, None);
+            .await;
+            assert!(matches!(oversized, Err(BodyReadError::TooLarge)));
 
             let frag_len = BODY_SLAB_BYTES + 4096;
             let expected: Vec<u8> = (0..frag_len).map(|i| (i % 251) as u8).collect();
-            let fragmented = read_body_stream(
+            let fragmented = read_bounded_stream(
                 stream::iter(expected.iter().copied().map(|b| Ok::<_, ()>(vec![b]))),
                 frag_len,
-                0,
+                BODY_SLAB_BYTES,
+                Some(frag_len as u64),
             )
             .await
-            .unwrap()
             .expect("within limit");
             assert_eq!(fragmented.as_slice(), expected.as_slice());
 
-            let frag_over = read_body_stream(
+            let frag_over = read_bounded_stream(
                 stream::iter((0..=frag_len).map(|i| Ok::<_, ()>(vec![(i % 251) as u8]))),
                 frag_len,
-                0,
+                BODY_SLAB_BYTES,
+                None,
             )
-            .await
-            .unwrap();
-            assert_eq!(frag_over, None);
+            .await;
+            assert!(matches!(frag_over, Err(BodyReadError::TooLarge)));
         });
     }
 
@@ -1544,5 +1997,56 @@ pub(crate) mod tests {
             Duration::from_secs(30 * 86_400)
         );
         assert_eq!(period_from_str(Some("1e300"), 30), Duration::MAX);
+    }
+
+    #[test]
+    fn cloudflare_and_wrangler_production_config_invariants() {
+        let cf_cfg = include_str!("../cloudflare.config.ts");
+        for required in [
+            "IdentityV3: exports.durableObject({ storage: \"sqlite\" })",
+            "AttachmentV2: exports.durableObject({ storage: \"sqlite\" })",
+            "IdentityV2: exports.durableObject({ state: \"deleted\" })",
+            "name: isTest ? \"e2ee-chat-test\" : \"e2ee-chat\"",
+            "exportName: \"IdentityV3\"",
+            "exportName: \"AttachmentV2\"",
+            "AUTH_RATE_LIMITER: bindings.rateLimit",
+            "namespace: \"1001\"",
+            "WS_RATE_LIMITER: bindings.rateLimit",
+            "namespace: \"1002\"",
+            "HANDSHAKE_RATE_LIMITER: bindings.rateLimit",
+            "namespace: \"1003\"",
+            "UPLOAD_RATE_LIMITER: bindings.rateLimit",
+            "namespace: \"1004\"",
+            "ICE_RATE_LIMITER: bindings.rateLimit",
+            "namespace: \"1005\"",
+            "RETENTION_DAYS: bindings.text(\"30\")",
+            "FILE_RETENTION_DAYS: bindings.text(\"90\")",
+            "SESSION_DAYS: bindings.text(\"30\")",
+            "PASSWORD: bindings.secret()",
+            "AUTH_KEY: bindings.secret()",
+            "mode === \"turn-cloudflare\"",
+            "mode === \"turn-coturn\"",
+        ] {
+            assert!(
+                cf_cfg.contains(required),
+                "cloudflare.config.ts missing production invariant: {required}"
+            );
+        }
+
+        let wrangler_cfg = include_str!("../wrangler.config.ts");
+        for required in [
+            "assetsDirectory: \"../e2ee_chat_web/dist\"",
+            "\"../e2ee_chat_signer/src\"",
+            "\"../e2ee_chat_kdf/src\"",
+            "\"../e2ee_chat_preview/src\"",
+            "\"../e2ee_chat_web/Trunk.toml\"",
+            "\"../e2ee_chat_web/init.js\"",
+            "\"../e2ee_chat_web/scripts\"",
+        ] {
+            assert!(
+                wrangler_cfg.contains(required),
+                "wrangler.config.ts missing build/watch invariant: {required}"
+            );
+        }
     }
 }

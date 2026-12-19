@@ -1,6 +1,14 @@
 //! Small helpers: keys as text, time, sizes, errors and waiting.
 
+use std::{
+    cell::{Cell, RefCell},
+    fmt,
+    ops::Deref,
+    rc::Rc,
+};
+
 use base64::prelude::*;
+use futures_channel::oneshot;
 use js_sys::Intl::{DateTimeFormatOptions, DayFormat, MonthFormat, YearFormat};
 use pq_identity::{AccountId, RootPublicKey};
 use unicode_general_category::{GeneralCategory, get_general_category};
@@ -8,8 +16,8 @@ use url::{Host, Url};
 use wasm_bindgen::JsCast;
 
 /// The most characters in this client's name. It goes in the greeting, the first message of each
-/// chat it starts, which the server takes up to 4 KiB of; at 4 bytes a character at most, this
-/// leaves the greeting far below that.
+/// chat it starts, which admits up to 8,192 application bytes (`x3dh::MAX_USER_PAYLOAD_LEN`);
+/// at 4 bytes a character at most, this leaves the greeting far below that.
 pub const NAME_MAX: usize = 64;
 
 /// Normalize a suggested contact or peer name for sharing/display: strip Unicode format (`Cf`,
@@ -221,25 +229,80 @@ pub fn validate_relay_url(raw: &str) -> Result<String, String> {
     Ok(origin)
 }
 
+/// A validated, canonical relay origin (`https://...` or loopback `http://localhost:...`, with no
+/// credentials, path, query, or fragment). Shared by both HTTP Connect and WebSocket notification
+/// transports so restored vaults cannot construct malformed endpoints from legacy noncanonical URLs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RelayOrigin(String);
+
+impl RelayOrigin {
+    /// Validate and canonicalize `raw` via [`validate_relay_url`].
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        validate_relay_url(raw).map(Self)
+    }
+
+    /// Borrow the canonical HTTP(S) origin without a trailing slash.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Convert this validated HTTP(S) origin to its canonical WebSocket origin (`ws://` or `wss://`).
+    pub fn ws_origin(&self) -> String {
+        if let Some(rest) = self.0.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else if let Some(rest) = self.0.strip_prefix("http://") {
+            format!("ws://{rest}")
+        } else {
+            self.0.clone()
+        }
+    }
+}
+
+impl Deref for RelayOrigin {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for RelayOrigin {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RelayOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// A 64-byte root public key in unpadded URL-safe base64 (exact 86 chars), matching `#chat=...`.
 pub fn root_pk_to_text(key: &RootPublicKey) -> String {
     BASE64_URL_SAFE_NO_PAD.encode(key.as_bytes())
 }
 
-/// Parse a 64-byte root public key from standard or unpadded URL-safe base64.
+/// Parse a 64-byte root public key from standard padded (88-char) or unpadded URL-safe (86-char)
+/// base64 using a fixed-size stack decode buffer after bounding the input length.
 /// Legacy hex-key parsing is deliberately NOT supported in Pure-PQC v3.
 pub fn root_pk_from_text(text: &str) -> Option<RootPublicKey> {
     let text = text.trim();
-    if text.is_empty() {
+    let mut buf = [0u8; pq_identity::ROOT_PUBLIC_KEY_LENGTH];
+    let decoded_len = match text.len() {
+        86 => BASE64_URL_SAFE_NO_PAD
+            .decode_slice(text.as_bytes(), &mut buf)
+            .ok()?,
+        88 => BASE64_STANDARD
+            .decode_slice(text.as_bytes(), &mut buf)
+            .ok()?,
+        _ => return None,
+    };
+    if decoded_len != buf.len() {
         return None;
     }
-    [
-        BASE64_URL_SAFE_NO_PAD.decode(text).ok(),
-        BASE64_STANDARD.decode(text).ok(),
-    ]
-    .into_iter()
-    .flatten()
-    .find_map(|bytes| RootPublicKey::from_slice(&bytes).ok())
+    Some(RootPublicKey::from_bytes(buf))
 }
 
 /// Decode the literal, canonical fragment value before any URL unescaping.
@@ -325,31 +388,127 @@ fn saturating_f64_to_u64(value: f64) -> u64 {
     }
 }
 
+/// Single-timeline monotonic clock state that keeps `performance.now()` and `Date.now()` fallback
+/// on the same elapsed-ms origin so a transient fallback never injects Unix-epoch timestamps into
+/// the high-water mark, and rebases recovered `performance.now()` readings so time never freezes
+/// after a forward wall-clock jump during fallback.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[derive(Debug, Default)]
+struct MonotonicClockState {
+    high_water_ms: u64,
+    /// Additive rebase offset applied to `performance.now()` after recovering from a fallback
+    /// interval whose high-water mark advanced past raw `performance.now()`.
+    perf_rebase_add: u64,
+    /// `(anchor_date_ms, anchor_mono_ms)` captured when entering `Date.now()` fallback.
+    fallback_anchor: Option<(u64, u64)>,
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+impl MonotonicClockState {
+    fn sample(&mut self, perf_ms: Option<f64>, date_ms: f64) -> u64 {
+        let valid_perf = perf_ms.filter(|ms| ms.is_finite() && *ms >= 0.0);
+        let raw = match valid_perf {
+            Some(ms) => {
+                let raw_perf = saturating_f64_to_u64(ms);
+                if self.fallback_anchor.take().is_some()
+                    && raw_perf.saturating_add(self.perf_rebase_add) < self.high_water_ms
+                {
+                    self.perf_rebase_add = self.high_water_ms.saturating_sub(raw_perf);
+                }
+                raw_perf.saturating_add(self.perf_rebase_add)
+            }
+            None => {
+                if !date_ms.is_finite() || date_ms <= 0.0 {
+                    return self.high_water_ms;
+                }
+                let date_raw = saturating_f64_to_u64(date_ms);
+                let (anchor_date, anchor_mono) = *self
+                    .fallback_anchor
+                    .get_or_insert((date_raw, self.high_water_ms));
+                anchor_mono.saturating_add(date_raw.saturating_sub(anchor_date))
+            }
+        };
+        let next = raw.max(self.high_water_ms);
+        self.high_water_ms = next;
+        next
+    }
+}
+
 /// Monotonic milliseconds for elapsed-time checks (grace windows, timeouts), immune to wall-clock
-/// rollbacks. Uses `performance.now()` on `wasm32` (falling back to a non-decreasing wall clock if
-/// unavailable) and `std::time::Instant` on native targets.
+/// rollbacks. Uses `performance.now()` on `wasm32` (rebasing any transient `Date.now()` fallback
+/// onto the same elapsed timeline) and `std::time::Instant` on native targets.
 #[cfg(target_arch = "wasm32")]
 pub fn monotonic_now_ms() -> u64 {
-    use std::cell::Cell;
-
     thread_local! {
-        static HIGH_WATER_MS: Cell<u64> = const { Cell::new(0) };
+        static CLOCK: RefCell<MonotonicClockState> = RefCell::new(MonotonicClockState::default());
     }
 
     let perf_ms = web_sys::window()
         .and_then(|w| w.performance())
-        .map(|p| p.now())
-        .filter(|ms| ms.is_finite() && *ms >= 0.0);
+        .map(|p| p.now());
 
-    let raw = match perf_ms {
-        Some(ms) => saturating_f64_to_u64(ms),
-        None => saturating_f64_to_u64(js_sys::Date::now()),
+    CLOCK.with_borrow_mut(|state| state.sample(perf_ms, js_sys::Date::now()))
+}
+
+/// Apply bounded symmetric jitter (`±20%`, clamped to `min_ms..=max_ms`) to a retry/reconnect
+/// backoff delay using CSPRNG bytes so retrying clients do not synchronize into thundering herds.
+pub fn jittered_delay_ms(base_ms: u64, min_ms: u64, max_ms: u64) -> u64 {
+    let clamped = base_ms.clamp(min_ms, max_ms);
+    let spread = clamped / 5;
+    if spread == 0 {
+        return clamped;
+    }
+    let mut rand_bytes = [0u8; 4];
+    let sample = if getrandom::fill(&mut rand_bytes).is_ok() {
+        u32::from_le_bytes(rand_bytes)
+    } else {
+        0x8000_0000
     };
-    HIGH_WATER_MS.with(|last| {
-        let next = raw.max(last.get());
-        last.set(next);
-        next
-    })
+    let span = spread.saturating_mul(2).saturating_add(1);
+    let offset = u64::from(sample) % span;
+    clamped
+        .saturating_sub(spread)
+        .saturating_add(offset)
+        .clamp(min_ms, max_ms)
+}
+
+/// Single-threaded wakeable cancellation signal for immediately aborting in-flight async work
+/// (such as active chunk upload XHRs and retry sleeps).
+#[derive(Clone, Default)]
+pub struct CancelSignal {
+    cancelled: Rc<Cell<bool>>,
+    waiters: Rc<RefCell<Vec<oneshot::Sender<()>>>>,
+}
+
+impl CancelSignal {
+    /// Mark this signal cancelled and wake every pending waiter immediately. Idempotent.
+    pub fn cancel(&self) {
+        if !self.cancelled.replace(true) {
+            for tx in self.waiters.borrow_mut().drain(..) {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    /// Whether [`Self::cancel`] has already been called.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+
+    /// Return a future that resolves immediately once cancelled.
+    pub async fn cancelled(&self) {
+        if self.cancelled.get() {
+            return;
+        }
+        let rx = {
+            let (tx, rx) = oneshot::channel();
+            let mut waiters = self.waiters.borrow_mut();
+            waiters.retain(|sender| !sender.is_canceled());
+            waiters.push(tx);
+            rx
+        };
+        let _ = rx.await;
+    }
 }
 
 /// Monotonic milliseconds for elapsed-time checks (grace windows, timeouts), immune to wall-clock
@@ -591,6 +750,33 @@ pub async fn sleep(_millis: i32) {
     YieldOnce(false).await;
 }
 
+/// Sleep until [`monotonic_now_ms`] reaches `deadline_ms` (cancels cleanly when dropped).
+///
+/// On `wasm32`, loops `sleep` until `monotonic_now_ms() >= deadline_ms` so early browser timer
+/// wakeups or durations beyond `i32::MAX` never fire prematurely. On non-`wasm32` hosts, returns
+/// immediately once `deadline_ms` has passed and otherwise stays pending so deterministic host
+/// tests using `sleep()` yields do not spuriously time out async mocks.
+#[cfg(target_arch = "wasm32")]
+pub async fn sleep_until(deadline_ms: u64) {
+    loop {
+        let now = monotonic_now_ms();
+        if now >= deadline_ms {
+            return;
+        }
+        let rem = deadline_ms.saturating_sub(now).min(i32::MAX as u64) as i32;
+        sleep(rem).await;
+    }
+}
+
+/// Host counterpart to [`sleep_until`] for native unit tests.
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn sleep_until(deadline_ms: u64) {
+    if monotonic_now_ms() >= deadline_ms {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
 /// A JavaScript error as text.
 pub fn js_error(error: wasm_bindgen::JsValue) -> String {
     match error.dyn_ref::<js_sys::Error>() {
@@ -829,5 +1015,86 @@ mod test {
         ] {
             assert!(validate_relay_url(bad).is_err(), "should reject {bad:?}");
         }
+    }
+
+    #[test]
+    fn monotonic_clock_rebases_transient_date_fallback_without_freezing_perf_timeline() {
+        let mut clock = MonotonicClockState::default();
+        assert_eq!(clock.sample(Some(100.0), 1_700_000_000_000.0), 100);
+        assert_eq!(clock.sample(Some(250.0), 1_700_000_000_150.0), 250);
+        // Invalid `Date.now()` samples during fallback do NOT poison the fallback anchor.
+        assert_eq!(clock.sample(None, f64::NAN), 250);
+        assert_eq!(clock.sample(None, 0.0), 250);
+        assert_eq!(clock.sample(None, -10.0), 250);
+        // Transient `performance.now()` outage falls back to rebased Date.now(), NOT 1.7e12.
+        assert_eq!(clock.sample(None, 1_700_000_000_500.0), 250);
+        // Substantial forward wall-clock adjustment (+500s) advances high-water mark cleanly.
+        assert_eq!(clock.sample(None, 1_700_000_500_500.0), 500_250);
+        // Wall-clock rollback during fallback stays monotonic.
+        assert_eq!(clock.sample(None, 1_699_999_999_000.0), 500_250);
+        // When `performance.now()` returns below the high-water mark, it is rebased immediately
+        // so subsequent ticks advance without freezing for 500s!
+        assert_eq!(clock.sample(Some(400.0), 1_700_000_501_000.0), 500_250);
+        assert_eq!(clock.sample(Some(600.0), 1_700_000_501_200.0), 500_450);
+        assert_eq!(clock.sample(Some(900.0), 1_700_000_501_500.0), 500_750);
+    }
+
+    #[test]
+    fn relay_origin_canonicalizes_and_converts_ws_scheme() {
+        let https = RelayOrigin::parse("HTTPS://Chat.Example.COM:443/").unwrap();
+        assert_eq!(https.as_str(), "https://chat.example.com");
+        assert_eq!(https.ws_origin(), "wss://chat.example.com");
+
+        let local = RelayOrigin::parse("http://localhost:8787/").unwrap();
+        assert_eq!(local.as_str(), "http://localhost:8787");
+        assert_eq!(local.ws_origin(), "ws://localhost:8787");
+
+        assert!(RelayOrigin::parse("https://chat.example.com/subpath").is_err());
+        assert!(RelayOrigin::parse("https://chat.example.com?q=1").is_err());
+    }
+
+    #[test]
+    fn root_pk_from_text_bounds_length_and_decodes_valid_keys() {
+        let pk = RootPublicKey::from_bytes([0xA5u8; 64]);
+        let url_86 = root_pk_to_text(&pk);
+        let std_88 = BASE64_STANDARD.encode(pk.as_bytes());
+        assert_eq!(url_86.len(), 86);
+        assert_eq!(std_88.len(), 88);
+        assert_eq!(root_pk_from_text(&url_86), Some(pk));
+        assert_eq!(root_pk_from_text(&std_88), Some(pk));
+        assert_eq!(root_pk_from_text(&format!("  {url_86}\n")), Some(pk));
+        // Oversized or wrong-length strings are rejected immediately before base64 decoding.
+        assert_eq!(root_pk_from_text(&"A".repeat(10_000)), None);
+        assert_eq!(root_pk_from_text(&format!("{url_86}A")), None);
+        assert_eq!(root_pk_from_text(&std_88[..87]), None);
+    }
+
+    #[test]
+    fn jittered_delay_stays_within_bounds() {
+        for _ in 0..64 {
+            let d = jittered_delay_ms(10_000, 1_000, 60_000);
+            assert!((8_000..=12_000).contains(&d), "unexpected jitter: {d}");
+            let low = jittered_delay_ms(500, 1_000, 60_000);
+            assert!(
+                (1_000..=1_200).contains(&low),
+                "unexpected low jitter: {low}"
+            );
+            let high = jittered_delay_ms(100_000, 1_000, 60_000);
+            assert!(
+                (48_000..=60_000).contains(&high),
+                "unexpected high jitter: {high}"
+            );
+        }
+    }
+
+    #[test]
+    fn cancel_signal_wakes_waiters_immediately_and_is_idempotent() {
+        let sig = CancelSignal::default();
+        assert!(!sig.is_cancelled());
+        let sig2 = sig.clone();
+        sig.cancel();
+        assert!(sig2.is_cancelled());
+        sig.cancel(); // idempotent
+        futures::executor::block_on(sig2.cancelled());
     }
 }

@@ -403,14 +403,17 @@ impl TestRig {
         let clock = Clock::new(move || c.load(Ordering::Relaxed));
         let store = SharedStore::new();
         let cache = Arc::new(CountingCache::default());
+        let gate = protocol::auth::AccountGate::new();
         let handshake = HandshakeV3Server::builder(store.clone())
             .server_id(audience())
             .clock(clock.clone())
             .cert_cache(cache.clone() as Arc<dyn CertVerifyCache>)
+            .gate(gate.clone())
             .build();
         let mailbox = MailboxV3Server::builder(store.clone())
             .server_id(audience())
             .clock(clock)
+            .gate(gate)
             .build();
         let client = ConnectClient::new(InProcessV3 { handshake, mailbox });
         Self {
@@ -2142,4 +2145,793 @@ async fn owner_retries_recover_receipts_across_partial_and_exhausted_batches() {
             reason
         );
     }
+}
+
+#[tokio::test]
+async fn mailbox_rejects_empty_envelopes_enforces_exact_pagination_and_surfaces_corrupt_carried_initial()
+ {
+    use protocol::mailbox_v3::FetchSignedV3Response;
+
+    let rig = TestRig::new();
+    let bob = build_account(0x61);
+    let mut keys = LocalPrekeys::new();
+    let published = keys.generate(&bob.account_id, &bob.op1, 0).unwrap();
+    let manifest = make_manifest(
+        bob.account_id,
+        &bob.op1,
+        1,
+        1,
+        published.spk.generation,
+        &published.spk.spk_id,
+        BASE_TIME,
+    );
+    rig.client
+        .publish_v3(
+            PublishV3Request::sign(
+                &bob.op1,
+                &audience(),
+                BASE_TIME,
+                &bob.cert1,
+                manifest,
+                SpkUpdate::Install((&published).into()),
+                false,
+                &[0x61; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::genesis(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let auth = AuthContext::new(&audience(), bob.account_id, 1, BASE_TIME);
+    let slot = [0xAA; 32];
+    let token = [0x55; WRITE_TOKEN_LENGTH];
+    let token_hash = hash_write_token(&token);
+    rig.client
+        .register_write_token_v3(
+            RegisterWriteTokenV3Request::sign(&bob.op1, &auth, &slot, &token_hash, 1, true)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Structurally empty EncryptedMessage (empty header or empty content) rejected with Malformed.
+    for (header, content) in [
+        (Bytes::new(), Bytes::new()),
+        (Bytes::from_static(b"hdr"), Bytes::new()),
+        (Bytes::new(), Bytes::from_static(b"body")),
+    ] {
+        let err = rig
+            .client
+            .push_v3(PushV3Request {
+                recipient_account_id: Bytes::copy_from_slice(bob.account_id.as_bytes()),
+                message: Some(EncryptedMessage { header, content }),
+                initial_message: None,
+                client_message_id: Bytes::new(),
+                write_token: Bytes::copy_from_slice(&token),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Malformed);
+    }
+
+    // 2. Push two valid envelopes and test exact-fit, 1-byte-short, first-entry-too-large, and
+    //    impossible budget (`max_bytes = 1`) rejected before piggybacked ACK runs.
+    let push1 = rig
+        .client
+        .push_v3(PushV3Request {
+            recipient_account_id: Bytes::copy_from_slice(bob.account_id.as_bytes()),
+            message: Some(EncryptedMessage {
+                header: Bytes::from_static(b"header-1"),
+                content: Bytes::from_static(b"payload-1"),
+            }),
+            initial_message: None,
+            client_message_id: Bytes::new(),
+            write_token: Bytes::copy_from_slice(&token),
+        })
+        .await
+        .unwrap();
+    let push2 = rig
+        .client
+        .push_v3(PushV3Request {
+            recipient_account_id: Bytes::copy_from_slice(bob.account_id.as_bytes()),
+            message: Some(EncryptedMessage {
+                header: Bytes::from_static(b"header-2"),
+                content: Bytes::from_static(b"payload-2"),
+            }),
+            initial_message: None,
+            client_message_id: Bytes::new(),
+            write_token: Bytes::copy_from_slice(&token),
+        })
+        .await
+        .unwrap();
+    assert_eq!((push1.sequence, push2.sequence), (1, 2));
+
+    let full = rig
+        .client
+        .fetch_signed_v3(FetchSignedV3Request::sign(&bob.op1, &auth, 0, 10, 0, 0).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(full.messages.len(), 2);
+    let one_with_has_more = FetchSignedV3Response {
+        messages: vec![full.messages[0].clone()],
+        has_more: true,
+    }
+    .encoded_len() as u32;
+
+    // Impossible budget (1 byte < MIN_FETCH_BYTES) fails BEFORE piggybacked ACK runs!
+    assert_eq!(
+        rig.client
+            .fetch_signed_v3(FetchSignedV3Request::sign(&bob.op1, &auth, 0, 10, 1, 1).unwrap())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Malformed
+    );
+    // Exact fit returns 1 message with encoded_len == budget (proving message 1 was NOT ACKed).
+    let exact = rig
+        .client
+        .fetch_signed_v3(
+            FetchSignedV3Request::sign(&bob.op1, &auth, 0, 10, one_with_has_more, 0).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exact.messages.len(), 1);
+    assert_eq!(exact.messages[0].sequence, 1);
+    assert!(exact.has_more);
+    assert_eq!(exact.encoded_len(), one_with_has_more as usize);
+
+    // 1 byte short returns empty + has_more (encoded_len == 2 <= budget, never exceeding budget).
+    let short = rig
+        .client
+        .fetch_signed_v3(
+            FetchSignedV3Request::sign(&bob.op1, &auth, 0, 10, one_with_has_more - 1, 0).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(short.messages.is_empty());
+    assert!(short.has_more);
+    assert!(short.encoded_len() <= (one_with_has_more - 1) as usize);
+
+    // 3. Corrupt row #3 does NOT invalidate a valid prefix `[1, 2]` (returned with has_more=true);
+    //    once row #3 reaches the front (`after_sequence = 2`), Storage error surfaces.
+    storage::MailboxStoreV3::push_v3(
+        &*rig.store.0,
+        &bob.account_id,
+        &token_hash,
+        Bytes::from_static(b"hdr-bad"),
+        Bytes::from_static(b"body-bad"),
+        Some(Bytes::from_static(b"not-a-valid-initial-proto")),
+        None,
+        BASE_TIME,
+    )
+    .await
+    .unwrap();
+    let valid_prefix = rig
+        .client
+        .fetch_signed_v3(FetchSignedV3Request::sign(&bob.op1, &auth, 0, 10, 0, 0).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(valid_prefix.messages.len(), 2);
+    assert_eq!(
+        (
+            valid_prefix.messages[0].sequence,
+            valid_prefix.messages[1].sequence
+        ),
+        (1, 2)
+    );
+    assert!(valid_prefix.has_more);
+    let corrupt_err = rig
+        .client
+        .fetch_signed_v3(FetchSignedV3Request::sign(&bob.op1, &auth, 2, 10, 0, 0).unwrap())
+        .await
+        .unwrap_err();
+    assert_eq!(corrupt_err.kind(), ErrorKind::Server);
+
+    // 4. Tight `max_fetch_bytes` rejects pushes whose framed envelope exceeds `max_fetch_bytes`
+    //    so a misconfigured server can never accept permanently unfetchable messages.
+    let tight_limits = protocol::mailbox_v3::MailboxV3Limits {
+        max_fetch_bytes: 64 * 1024,
+        ..Default::default()
+    };
+    assert!(tight_limits.min_fetch_bytes_for_limits() > 64 * 1024);
+    let tight_mailbox = MailboxV3Server::builder(rig.store.clone())
+        .server_id(audience())
+        .clock(Clock::new(|| BASE_TIME))
+        .limits(tight_limits)
+        .build();
+    let too_wide = tight_mailbox
+        .push_v3(PushV3Request {
+            recipient_account_id: Bytes::copy_from_slice(bob.account_id.as_bytes()),
+            message: Some(EncryptedMessage {
+                header: Bytes::from(vec![0x11; 1024]),
+                content: Bytes::from(vec![0x22; 63 * 1024]),
+            }),
+            initial_message: None,
+            client_message_id: Bytes::new(),
+            write_token: Bytes::copy_from_slice(&token),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(too_wide.kind(), ErrorKind::LimitExceeded);
+
+    // 5. `list_initial_messages_v3` exact minimum budget boundary: 5 rejected, 6 accepted
+    //    (matching prost's `encoded_len()` for `has_more` + 3-byte `required_bytes` varint).
+    let alice = build_account(0x63);
+    let big_initial = InitialBodyV3 {
+        version: PROTOCOL_VERSION,
+        sender_account_id: Bytes::copy_from_slice(alice.account_id.as_bytes()),
+        manifest_digest: Bytes::from_static(&[0x7A; 64]),
+        spk_id: Bytes::copy_from_slice(&published.spk.spk_id),
+        ct_spk: Bytes::from(vec![0xAA; pq_identity::ML_KEM_1024_EK_LENGTH]),
+        opk_id: Bytes::new(),
+        ct_opk: Bytes::new(),
+        ek_a1: Bytes::from(vec![0xBB; pq_identity::ML_KEM_1024_EK_LENGTH]),
+        first_message: Some(EncryptedMessage {
+            header: Bytes::from(vec![0xCC; 256]),
+            content: Bytes::from(vec![0xDD; 20_000]),
+        }),
+    };
+    assert!(big_initial.encoded_len() <= MAX_INITIAL_MESSAGE_SIZE);
+    rig.client
+        .send_initial_v3(SendInitialV3Request {
+            recipient_account_id: Bytes::copy_from_slice(bob.account_id.as_bytes()),
+            message: Some(big_initial),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.client
+            .list_initial_messages_v3(
+                ListInitialMessagesV3Request::sign(&bob.op1, &auth, 0, 5).unwrap()
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Malformed
+    );
+    let six_byte_page = rig
+        .client
+        .list_initial_messages_v3(
+            ListInitialMessagesV3Request::sign(&bob.op1, &auth, 0, 6).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(six_byte_page.messages.is_empty());
+    assert!(six_byte_page.has_more);
+    assert!(six_byte_page.required_bytes > 16_384);
+    assert_eq!(six_byte_page.encoded_len(), 6);
+}
+
+#[tokio::test]
+async fn account_gate_serializes_auth_through_commit_and_register_resamples_clock() {
+    use protocol::auth::AccountGate;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    #[derive(Default)]
+    struct OneShotSignal(Mutex<(bool, Option<Waker>)>);
+
+    impl OneShotSignal {
+        fn notify(&self) {
+            let waker = {
+                let mut guard = self.0.lock().unwrap();
+                guard.0 = true;
+                guard.1.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+
+        async fn wait(&self) {
+            struct Wait<'a>(&'a OneShotSignal);
+            impl Future for Wait<'_> {
+                type Output = ();
+                fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                    let mut guard = self.0.0.lock().unwrap();
+                    if guard.0 {
+                        Poll::Ready(())
+                    } else {
+                        guard.1 = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                }
+            }
+            Wait(self).await;
+        }
+    }
+
+    struct YieldingStore {
+        inner: SharedStore,
+        clock: Arc<AtomicU64>,
+        advance_on_auth_lookup: Arc<AtomicU64>,
+        pause_after_cert_lookup: Arc<OneShotSignal>,
+        resume_after_cert_lookup: Arc<OneShotSignal>,
+        arm_pause: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl storage::LocalHandshakeStoreV3 for YieldingStore {
+        async fn publish_v3(
+            &self,
+            record: storage::PublishV3Record,
+            now_ms: u64,
+        ) -> storage::Result<storage::PublishV3Status> {
+            storage::LocalHandshakeStoreV3::publish_v3(&self.inner, record, now_ms).await
+        }
+        async fn refill_prekeys_v3(
+            &self,
+            record: storage::RefillPrekeysV3Record,
+            now_ms: u64,
+        ) -> storage::Result<storage::RefillV3Status> {
+            storage::LocalHandshakeStoreV3::refill_prekeys_v3(&self.inner, record, now_ms).await
+        }
+        async fn get_own_state_v3(
+            &self,
+            account_id: &AccountId,
+            cert_seq: u64,
+            operation_id: Option<[u8; 16]>,
+        ) -> storage::Result<storage::owner::OwnerSnapshot> {
+            storage::LocalHandshakeStoreV3::get_own_state_v3(
+                &self.inner,
+                account_id,
+                cert_seq,
+                operation_id,
+            )
+            .await
+        }
+        async fn get_identity_cert(
+            &self,
+            account_id: &AccountId,
+        ) -> storage::Result<Option<storage::IdentityCertRecord>> {
+            let res =
+                storage::LocalHandshakeStoreV3::get_identity_cert(&self.inner, account_id).await?;
+            let advance = self.advance_on_auth_lookup.swap(0, Ordering::SeqCst);
+            if advance > 0 {
+                self.clock.fetch_add(advance, Ordering::SeqCst);
+            }
+            if self.arm_pause.swap(false, Ordering::SeqCst) {
+                self.pause_after_cert_lookup.notify();
+                self.resume_after_cert_lookup.wait().await;
+            }
+            Ok(res)
+        }
+        async fn get_manifest_v3(
+            &self,
+            account_id: &AccountId,
+            known_cert_seq: Option<u64>,
+            requested_cert_seq: Option<u64>,
+            now_ms: u64,
+        ) -> storage::Result<Option<storage::ManifestV3View>> {
+            storage::LocalHandshakeStoreV3::get_manifest_v3(
+                &self.inner,
+                account_id,
+                known_cert_seq,
+                requested_cert_seq,
+                now_ms,
+            )
+            .await
+        }
+        async fn claim_bundle_v3(
+            &self,
+            account_id: &AccountId,
+            known_cert_seq: Option<u64>,
+            now_ms: u64,
+        ) -> storage::Result<Option<storage::ClaimedBundleV3>> {
+            storage::LocalHandshakeStoreV3::claim_bundle_v3(
+                &self.inner,
+                account_id,
+                known_cert_seq,
+                now_ms,
+            )
+            .await
+        }
+        async fn store_initial_v3(
+            &self,
+            initial_message: storage::StoredInitialMessageV3,
+            limit: usize,
+            now_ms: u64,
+        ) -> storage::Result<storage::InitialDispositionV3> {
+            storage::LocalHandshakeStoreV3::store_initial_v3(
+                &self.inner,
+                initial_message,
+                limit,
+                now_ms,
+            )
+            .await
+        }
+        async fn list_initial_messages_v3(
+            &self,
+            account_id: &AccountId,
+            after_id: u64,
+            max_bytes: usize,
+            now_ms: u64,
+        ) -> storage::Result<storage::InitialMessagePageV3> {
+            storage::LocalHandshakeStoreV3::list_initial_messages_v3(
+                &self.inner,
+                account_id,
+                after_id,
+                max_bytes,
+                now_ms,
+            )
+            .await
+        }
+        async fn ack_initial_messages_v3(
+            &self,
+            account_id: &AccountId,
+            ids: &[u64],
+            now_ms: u64,
+        ) -> storage::Result<usize> {
+            storage::LocalHandshakeStoreV3::ack_initial_messages_v3(
+                &self.inner,
+                account_id,
+                ids,
+                now_ms,
+            )
+            .await
+        }
+        async fn handshake_snapshot_v3(
+            &self,
+            account_id: &AccountId,
+            now_ms: u64,
+        ) -> storage::Result<storage::HandshakeSnapshotV3> {
+            storage::LocalHandshakeStoreV3::handshake_snapshot_v3(&self.inner, account_id, now_ms)
+                .await
+        }
+    }
+
+    impl storage::LocalMailboxStoreV3 for YieldingStore {
+        async fn push_v3(
+            &self,
+            recipient: &AccountId,
+            token_hash: &storage::WriteTokenHash,
+            header: Bytes,
+            content: Bytes,
+            carried_initial: Option<Bytes>,
+            client_message_id: Option<[u8; 16]>,
+            now_ms: u64,
+        ) -> storage::Result<u64> {
+            storage::LocalMailboxStoreV3::push_v3(
+                &self.inner,
+                recipient,
+                token_hash,
+                header,
+                content,
+                carried_initial,
+                client_message_id,
+                now_ms,
+            )
+            .await
+        }
+        async fn fetch_signed_v3(
+            &self,
+            recipient: &AccountId,
+            after_sequence: u64,
+            limit: u32,
+            max_size: usize,
+            ack_up_to_sequence: u64,
+        ) -> storage::Result<storage::MailboxPageV3> {
+            storage::LocalMailboxStoreV3::fetch_signed_v3(
+                &self.inner,
+                recipient,
+                after_sequence,
+                limit,
+                max_size,
+                ack_up_to_sequence,
+            )
+            .await
+        }
+        async fn ack_messages_v3(
+            &self,
+            recipient: &AccountId,
+            up_to_sequence: u64,
+        ) -> storage::Result<u64> {
+            storage::LocalMailboxStoreV3::ack_messages_v3(&self.inner, recipient, up_to_sequence)
+                .await
+        }
+        async fn register_write_token_v3(
+            &self,
+            record: storage::RegisterWriteTokenV3Record,
+            now_ms: u64,
+        ) -> storage::Result<()> {
+            storage::LocalMailboxStoreV3::register_write_token_v3(&self.inner, record, now_ms).await
+        }
+        async fn revoke_write_token_v3(
+            &self,
+            record: storage::RevokeWriteTokenV3Record,
+            now_ms: u64,
+        ) -> storage::Result<u32> {
+            storage::LocalMailboxStoreV3::revoke_write_token_v3(&self.inner, record, now_ms).await
+        }
+    }
+
+    let inner = SharedStore::new();
+    let clock_val = Arc::new(AtomicU64::new(BASE_TIME));
+    let advance_on_auth = Arc::new(AtomicU64::new(0));
+    let paused = Arc::new(OneShotSignal::default());
+    let resume = Arc::new(OneShotSignal::default());
+    let arm_pause = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gate = AccountGate::new();
+
+    let mk_clock = {
+        let c = Arc::clone(&clock_val);
+        move || {
+            let c = Arc::clone(&c);
+            Clock::new(move || c.load(Ordering::SeqCst))
+        }
+    };
+    let handshake = Arc::new(
+        HandshakeV3Server::builder(YieldingStore {
+            inner: inner.clone(),
+            clock: Arc::clone(&clock_val),
+            advance_on_auth_lookup: Arc::clone(&advance_on_auth),
+            pause_after_cert_lookup: Arc::clone(&paused),
+            resume_after_cert_lookup: Arc::clone(&resume),
+            arm_pause: Arc::clone(&arm_pause),
+        })
+        .server_id(audience())
+        .clock(mk_clock())
+        .gate(gate.clone())
+        .build(),
+    );
+    let mailbox = Arc::new(
+        MailboxV3Server::builder(YieldingStore {
+            inner: inner.clone(),
+            clock: Arc::clone(&clock_val),
+            advance_on_auth_lookup: Arc::clone(&advance_on_auth),
+            pause_after_cert_lookup: Arc::clone(&paused),
+            resume_after_cert_lookup: Arc::clone(&resume),
+            arm_pause: Arc::clone(&arm_pause),
+        })
+        .server_id(audience())
+        .clock(mk_clock())
+        .gate(gate.clone())
+        .build(),
+    );
+
+    let bob = build_account(0x71);
+    let mut keys = LocalPrekeys::new();
+    let pub1 = keys.generate(&bob.account_id, &bob.op1, 0).unwrap();
+    let m1 = make_manifest(
+        bob.account_id,
+        &bob.op1,
+        1,
+        1,
+        pub1.spk.generation,
+        &pub1.spk.spk_id,
+        BASE_TIME,
+    );
+    handshake
+        .publish_v3(
+            PublishV3Request::sign(
+                &bob.op1,
+                &audience(),
+                BASE_TIME,
+                &bob.cert1,
+                m1,
+                SpkUpdate::Install((&pub1).into()),
+                false,
+                &[0x71; 32],
+                new_operation_id().unwrap(),
+                OwnerBase::genesis(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // 1. RegisterWriteTokenV3 resamples clock after auth lookup: advancing clock past skew
+    //    during `get_identity_cert` causes commit-time freshness check to reject with StaleTimestamp.
+    let stale_req = RegisterWriteTokenV3Request::sign(
+        &bob.op1,
+        &AuthContext::new(&audience(), bob.account_id, 1, BASE_TIME),
+        &[0x11; 32],
+        &hash_write_token(&[0x22; 32]),
+        1,
+        true,
+    )
+    .unwrap();
+    advance_on_auth.store(MAX_CLOCK_SKEW + 1, Ordering::SeqCst);
+    let err = mailbox
+        .register_write_token_v3(stale_req)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::StaleTimestamp);
+    clock_val.store(BASE_TIME, Ordering::SeqCst);
+
+    // 2. Shared AccountGate prevents a compromise-revocation PublishV3 from committing between
+    //    `fetch_signed_v3`'s cert lookup and its store operation.
+    arm_pause.store(true, Ordering::SeqCst);
+    let fetch_req = FetchSignedV3Request::sign(
+        &bob.op1,
+        &AuthContext::new(&audience(), bob.account_id, 1, BASE_TIME),
+        0,
+        10,
+        0,
+        0,
+    )
+    .unwrap();
+    let mb = Arc::clone(&mailbox);
+    let fetch_task = tokio::spawn(async move { mb.fetch_signed_v3(fetch_req).await });
+    paused.wait().await;
+
+    // Launch compromise-revocation PublishV3 rotating to cert2 while fetch_signed_v3 is paused
+    // mid-auth; publish MUST wait for fetch_signed_v3 to finish before committing cert2.
+    let pub2 = keys.generate(&bob.account_id, &bob.op2, 0).unwrap();
+    let m2 = make_manifest(
+        bob.account_id,
+        &bob.op2,
+        2,
+        2,
+        pub2.spk.generation,
+        &pub2.spk.spk_id,
+        BASE_TIME,
+    );
+    let pub2_req = PublishV3Request::sign(
+        &bob.op2,
+        &audience(),
+        BASE_TIME,
+        &bob.cert2,
+        m2,
+        SpkUpdate::Install((&pub2).into()),
+        true,
+        &[0x72; 32],
+        new_operation_id().unwrap(),
+        OwnerBase::active(1, 1, 0),
+    )
+    .unwrap();
+    let hs = Arc::clone(&handshake);
+    let pub_task = tokio::spawn(async move { hs.publish_v3(pub2_req).await });
+    tokio::task::yield_now().await;
+    // Publish has NOT committed cert2 yet because `fetch_signed_v3` still holds the account gate.
+    assert_eq!(
+        storage::HandshakeStoreV3::get_identity_cert(&*inner.0, &bob.account_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .cert_seq,
+        1
+    );
+    resume.notify();
+    assert!(fetch_task.await.unwrap().is_ok());
+    assert!(pub_task.await.unwrap().is_ok());
+    // Now cert2 is active, and retrying the superseded cert1 request is rejected with StaleCertSeq.
+    let stale_fetch = FetchSignedV3Request::sign(
+        &bob.op1,
+        &AuthContext::new(&audience(), bob.account_id, 1, BASE_TIME),
+        0,
+        10,
+        0,
+        0,
+    )
+    .unwrap();
+    assert_eq!(
+        mailbox
+            .fetch_signed_v3(stale_fetch)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::StaleCertSeq
+    );
+
+    // 3. `authenticate_subscription_serialized` rejects a stale key after rotation, samples the
+    //    clock *after* acquiring the AccountGate, and `authenticate_subscription` rejects a
+    //    subscription if notify_key_gen rotates between `get_notify_auth` and nonce recording.
+    let sub_req =
+        SubscribeRequest::sign(&[0x71; 32], 1, &bob.account_id, &audience(), BASE_TIME).unwrap();
+    let sub_clock = mk_clock();
+    assert_eq!(
+        protocol::notify_v3::authenticate_subscription_serialized(
+            &inner,
+            &gate,
+            &sub_req,
+            &audience(),
+            &sub_clock,
+        )
+        .await
+        .unwrap_err()
+        .kind(),
+        ErrorKind::InvalidSignature
+    );
+
+    // Hold the AccountGate while advancing the clock past MAX_CLOCK_SKEW, proving
+    // `authenticate_subscription_serialized` samples the post-wait clock (not a pre-wait timestamp).
+    let fresh_sub_req =
+        SubscribeRequest::sign(&[0x72; 32], 2, &bob.account_id, &audience(), BASE_TIME).unwrap();
+    let pause2 = Arc::new(OneShotSignal::default());
+    let resume2 = Arc::new(OneShotSignal::default());
+    let arm2 = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let blocking_mb = Arc::new(
+        MailboxV3Server::builder(YieldingStore {
+            inner: inner.clone(),
+            clock: Arc::clone(&clock_val),
+            advance_on_auth_lookup: Arc::new(AtomicU64::new(0)),
+            pause_after_cert_lookup: Arc::clone(&pause2),
+            resume_after_cert_lookup: Arc::clone(&resume2),
+            arm_pause: Arc::clone(&arm2),
+        })
+        .server_id(audience())
+        .clock(mk_clock())
+        .gate(gate.clone())
+        .build(),
+    );
+    let hold_req = FetchSignedV3Request::sign(
+        &bob.op2,
+        &AuthContext::new(&audience(), bob.account_id, 2, BASE_TIME),
+        0,
+        10,
+        0,
+        0,
+    )
+    .unwrap();
+    let holder = tokio::spawn({
+        let mb = Arc::clone(&blocking_mb);
+        async move { mb.fetch_signed_v3(hold_req).await }
+    });
+    pause2.wait().await;
+    let sub_task = tokio::spawn({
+        let st = inner.clone();
+        let g = gate.clone();
+        let c = mk_clock();
+        async move {
+            protocol::notify_v3::authenticate_subscription_serialized(
+                &st,
+                &g,
+                &fresh_sub_req,
+                &audience(),
+                &c,
+            )
+            .await
+        }
+    });
+    tokio::task::yield_now().await;
+    clock_val.store(BASE_TIME + MAX_CLOCK_SKEW + 1, Ordering::SeqCst);
+    resume2.notify();
+    assert!(holder.await.unwrap().is_ok());
+    assert_eq!(
+        sub_task.await.unwrap().unwrap_err().kind(),
+        ErrorKind::StaleTimestamp
+    );
+    clock_val.store(BASE_TIME, Ordering::SeqCst);
+
+    struct RotatingNotifyStore {
+        key_gen: AtomicU64,
+    }
+    impl storage::LocalNotifyStoreV3 for RotatingNotifyStore {
+        async fn get_notify_auth(
+            &self,
+            _account_id: &AccountId,
+        ) -> storage::Result<Option<storage::NotifyAuthRecord>> {
+            let key_gen = self.key_gen.load(Ordering::SeqCst);
+            Ok(Some(storage::NotifyAuthRecord {
+                notify_key: [0x71; 32],
+                notify_key_gen: key_gen,
+            }))
+        }
+        async fn check_and_record_ws_nonce(
+            &self,
+            _account_id: &AccountId,
+            _replay_key: &storage::WsReplayKey,
+            _timestamp: u64,
+            _skew_ms: u64,
+            _now_ms: u64,
+        ) -> storage::Result<storage::WsNonceOutcome> {
+            // Simulate concurrent rotation bumping notify_key_gen mid-handshake.
+            self.key_gen.fetch_add(1, Ordering::SeqCst);
+            Ok(storage::WsNonceOutcome::Accepted)
+        }
+    }
+    let rotating = RotatingNotifyStore {
+        key_gen: AtomicU64::new(1),
+    };
+    assert_eq!(
+        authenticate_subscription(&rotating, &sub_req, &audience(), BASE_TIME)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidSignature
+    );
 }

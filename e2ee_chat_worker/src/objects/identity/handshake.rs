@@ -1,19 +1,22 @@
 //! Pure-PQC v3 handshake, delegation certificate, RFC 9162 Merkle OPK batch, and byte-budgeted
-//! inbox storage operations over `SCHEMA_V7`.
+//! inbox storage operations over `SCHEMA_V8`.
 
 use pq_identity::{
     AccountId, DelegationCert, MAX_SAFE_INTEGER, OpSignature, OpkMerkleTree,
     SUPERSEDED_CERT_RETENTION_MS,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use storage::{
     ACKED_INITIAL_TOMBSTONE_TTL_MS, ClaimedBundleV3, ClaimedOpkV3, Error as StorageError,
     ErrorKind as StorageErrorKind, HandshakeSnapshotV3, INBOX_TTL_MS, IdentityCertRecord,
     InitialDispositionV3, InitialMessagePageV3, MAX_ACKED_INITIAL_TOMBSTONES,
-    MAX_LIST_INITIAL_BYTES, ManifestV3View, PublishV3Record, PublishV3Status,
-    RefillPrekeysV3Record, RefillV3Status, RequestedCertV3, Result as StorageResult,
-    StoredInitialMessageV3, initial_v3_payload_hash,
-    rules::{self, CertChange, PublishBase, PublishPlan, SpkPlan, ValidatedBatch},
+    MAX_LIST_INITIAL_BYTES, MAX_OPK_BATCH_SIZE, MIN_LIST_INITIAL_BYTES, ManifestV3View,
+    PublishV3Record, PublishV3Status, RefillPrekeysV3Record, RefillV3Status, RequestedCertV3,
+    Result as StorageResult, StoredInitialMessageV3, initial_v3_payload_hash,
+    rules::{
+        self, CertChange, EvictedTombstoneBucket, EvictedTombstoneRing,
+        MAX_EVICTED_TOMBSTONE_BUCKET_INSERTIONS, PublishBase, PublishPlan, SpkPlan, ValidatedBatch,
+    },
 };
 use subtle::ConstantTimeEq;
 use worker::{Error as WorkerError, Result as WorkerResult, SqlStorageValue};
@@ -34,6 +37,43 @@ const SELECT_IDENTITY_CERT: &str = "SELECT root_pk, cert_seq, op_pk, issued_at, 
      cert_blob, revoked_before_seq, notify_key, notify_key_gen, max_batch_id \
      FROM identity_cert WHERE only = 0";
 
+/// Historical v7 `initial_v3_payload_hash` digest format (`b"initial_v3/payload_hash\0"`).
+///
+/// Used solely as a backward-compatibility fallback when checking migrated v7 `acked_initial_v3`
+/// tombstones whose full message bodies were no longer stored at v7 -> v8 upgrade time.
+fn legacy_v7_initial_v3_payload_hash(msg: &StoredInitialMessageV3) -> [u8; 64] {
+    use sha2::{Digest, Sha512};
+
+    let mut h = Sha512::new();
+    h.update(b"initial_v3/payload_hash\0");
+    h.update(msg.version.to_be_bytes());
+    h.update(msg.sender_account_id.as_bytes());
+    h.update(msg.recipient_account_id.as_bytes());
+    h.update(msg.handshake_id);
+    h.update(msg.manifest_digest);
+    h.update(msg.spk_id);
+    h.update((msg.ct_spk.len() as u32).to_be_bytes());
+    h.update(&msg.ct_spk);
+    match (&msg.opk_id, &msg.ct_opk) {
+        (Some(opk_id), Some(ct_opk)) => {
+            h.update([1u8]);
+            h.update(opk_id);
+            h.update((ct_opk.len() as u32).to_be_bytes());
+            h.update(ct_opk);
+        }
+        _ => {
+            h.update([0u8]);
+        }
+    }
+    h.update((msg.ek_a1.len() as u32).to_be_bytes());
+    h.update(&msg.ek_a1);
+    h.update((msg.first_header.len() as u32).to_be_bytes());
+    h.update(&msg.first_header);
+    h.update((msg.first_content.len() as u32).to_be_bytes());
+    h.update(&msg.first_content);
+    h.finalize().into()
+}
+
 fn stored_receipt<S: SqlExec>(
     sql: &S,
     id: &[u8; 16],
@@ -47,18 +87,43 @@ fn stored_receipt<S: SqlExec>(
     .transpose()
 }
 
+fn insert_recent_receipt_encoded<S: SqlExec>(
+    sql: &S,
+    operation_id: &[u8],
+    cert_seq: u64,
+    encoded: &[u8],
+) -> WorkerResult<()> {
+    sql.exec(
+        "INSERT INTO mutation_receipts(operation_id,cert_seq,receipt) VALUES (?,?,?)",
+        params![operation_id, cert_seq, encoded]?,
+    )
+}
+
+fn save_cert_receipt_encoded<S: SqlExec>(
+    sql: &S,
+    operation_id: &[u8],
+    cert_seq: u64,
+    encoded: &[u8],
+) -> WorkerResult<()> {
+    sql.exec(
+        "INSERT INTO active_cert_receipt(only,cert_seq,operation_id,receipt) VALUES (0,?,?,?) \
+         ON CONFLICT(only) DO UPDATE SET cert_seq=excluded.cert_seq, operation_id=excluded.operation_id, \
+         receipt=excluded.receipt WHERE excluded.cert_seq > active_cert_receipt.cert_seq",
+        params![cert_seq, operation_id, encoded]?,
+    )
+}
+
 pub(super) fn insert_recent_receipt<S: SqlExec>(
     sql: &S,
     receipt: &storage::owner::MutationReceipt,
 ) -> WorkerResult<()> {
     use prost::Message;
-    sql.exec(
-        "INSERT INTO mutation_receipts(operation_id,cert_seq,receipt) VALUES (?,?,?)",
-        params![
-            receipt.operation_id.as_ref(),
-            receipt.cert_seq,
-            receipt.encode_to_vec().as_slice()
-        ]?,
+    let encoded = receipt.encode_to_vec();
+    insert_recent_receipt_encoded(
+        sql,
+        receipt.operation_id.as_ref(),
+        receipt.cert_seq,
+        &encoded,
     )
 }
 
@@ -67,11 +132,12 @@ pub(super) fn save_cert_receipt<S: SqlExec>(
     receipt: &storage::owner::MutationReceipt,
 ) -> WorkerResult<()> {
     use prost::Message;
-    sql.exec(
-        "INSERT INTO active_cert_receipt(only,cert_seq,operation_id,receipt) VALUES (0,?,?,?) \
-         ON CONFLICT(only) DO UPDATE SET cert_seq=excluded.cert_seq, operation_id=excluded.operation_id, \
-         receipt=excluded.receipt WHERE excluded.cert_seq > active_cert_receipt.cert_seq",
-        params![receipt.cert_seq, receipt.operation_id.as_ref(), receipt.encode_to_vec().as_slice()]?,
+    let encoded = receipt.encode_to_vec();
+    save_cert_receipt_encoded(
+        sql,
+        receipt.operation_id.as_ref(),
+        receipt.cert_seq,
+        &encoded,
     )
 }
 
@@ -79,8 +145,20 @@ fn save_receipt<S: SqlExec>(
     sql: &S,
     receipt: &storage::owner::MutationReceipt,
 ) -> WorkerResult<()> {
-    insert_recent_receipt(sql, receipt)?;
-    save_cert_receipt(sql, receipt)?;
+    use prost::Message;
+    let encoded = receipt.encode_to_vec();
+    insert_recent_receipt_encoded(
+        sql,
+        receipt.operation_id.as_ref(),
+        receipt.cert_seq,
+        &encoded,
+    )?;
+    save_cert_receipt_encoded(
+        sql,
+        receipt.operation_id.as_ref(),
+        receipt.cert_seq,
+        &encoded,
+    )?;
     sql.exec(
         "DELETE FROM mutation_receipts WHERE seq <= (SELECT seq FROM mutation_receipts \
          ORDER BY seq DESC LIMIT 1 OFFSET ?)",
@@ -221,6 +299,9 @@ fn apply_publish<S: SqlExec>(
         params![
             cert.root_pk().as_bytes().as_slice(), cert.cert_seq(), cert.op_pk_bytes().as_slice(),
             cert.issued_at(), cert.expires_at(), cert.cert_body_digest().as_slice(), blob.as_slice(),
+            // Note: binding `plan.notify_key` crosses `worker::SqlStorageValue::Blob(Vec<u8>)`,
+            // which copies into a JS `Uint8Array` and frees the transient Rust `Vec<u8>` without
+            // zeroizing (`worker` crate API limitation); all caller-owned copies remain zeroized.
             plan.revoked_before_seq, plan.notify_key.as_slice(), plan.notify_key_gen, plan.max_batch_id
         ]?,
     )?;
@@ -301,40 +382,198 @@ pub(super) fn prune_expired_superseded_certs_sql<S: SqlExec>(
     )
 }
 
-fn enforce_acked_initial_cap_sql<S: SqlExec>(sql: &S, now_ms: u64) -> WorkerResult<()> {
+fn load_live_evicted_ring<S: SqlExec>(
+    sql: &S,
+    now_ms: u64,
+) -> WorkerResult<StorageResult<EvictedTombstoneRing>> {
+    sql.exec(
+        "DELETE FROM evicted_initial_buckets_v3 WHERE expires_at <= ?",
+        params![now_ms]?,
+    )?;
+    let rows: Vec<EvictedBucketRow> = sql.query(
+        "SELECT bucket_id, expires_at, insertions, saturated, bits \
+         FROM evicted_initial_buckets_v3 WHERE expires_at > ?",
+        params![now_ms]?,
+    )?;
+    let mut buckets = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Ok(insertions) = usize::try_from(row.insertions) else {
+            return Ok(Err(StorageError::new(
+                StorageErrorKind::Corrupt,
+                "corrupt evicted bucket insertions",
+            )));
+        };
+        let saturated = match row.saturated {
+            0 => false,
+            1 => true,
+            _ => {
+                return Ok(Err(StorageError::new(
+                    StorageErrorKind::Corrupt,
+                    "corrupt evicted bucket saturated flag",
+                )));
+            }
+        };
+        match EvictedTombstoneBucket::from_persisted(
+            row.bucket_id,
+            row.expires_at,
+            insertions,
+            saturated,
+            row.bits.as_ref(),
+        ) {
+            Ok(bucket) => buckets.push(bucket),
+            Err(err) => return Ok(Err(err)),
+        }
+    }
+    Ok(Ok(EvictedTombstoneRing::from_buckets(buckets)))
+}
+
+fn persist_evicted_bucket<S: SqlExec>(
+    sql: &S,
+    bucket: &EvictedTombstoneBucket,
+) -> WorkerResult<()> {
+    let bits = bucket.bits_to_bytes();
+    sql.exec(
+        "INSERT INTO evicted_initial_buckets_v3 \
+         (bucket_id, expires_at, insertions, saturated, bits) \
+         VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT (bucket_id) DO UPDATE SET \
+           expires_at = excluded.expires_at, \
+           insertions = excluded.insertions, \
+           saturated = excluded.saturated, \
+           bits = excluded.bits",
+        params![
+            bucket.bucket_id(),
+            bucket.max_expires_at_ms(),
+            bucket.insertions() as u64,
+            u8::from(bucket.is_saturated()),
+            bits.as_slice()
+        ]?,
+    )
+}
+
+fn enforce_acked_initial_cap_sql<S: SqlExec>(
+    sql: &S,
+    now_ms: u64,
+) -> WorkerResult<StorageResult<()>> {
     let total: CountRow =
         sql.query_one("SELECT count(*) AS count FROM acked_initial_v3", vec![])?;
     let cap = MAX_ACKED_INITIAL_TOMBSTONES as u64;
     if total.count > cap {
         let excess = total.count - cap;
-        let evicted: Vec<ExpiresAtRow> = sql.query(
+        let evicted: Vec<EvictedAckRow> = sql.query(
             "DELETE FROM acked_initial_v3 \
              WHERE rowid IN ( \
                SELECT rowid FROM acked_initial_v3 \
                ORDER BY expires_at ASC, id ASC LIMIT ? \
              ) \
-             RETURNING expires_at",
+             RETURNING sender_account_id, handshake_id, expires_at",
             params![excess]?,
         )?;
-        if let Some(max_unexpired) = evicted
-            .into_iter()
-            .map(|row| row.expires_at)
-            .filter(|&exp| exp > now_ms)
-            .max()
-        {
-            sql.exec(
-                "INSERT INTO recipient_stats (only, acked_initial_evicted_until) \
-                 VALUES (0, ?) \
-                 ON CONFLICT (only) DO UPDATE SET \
-                  acked_initial_evicted_until = max( \
-                    recipient_stats.acked_initial_evicted_until, \
-                    excluded.acked_initial_evicted_until \
-                  )",
-                params![max_unexpired]?,
-            )?;
+        let mut live_evicted = Vec::new();
+        for row in evicted {
+            if row.expires_at > now_ms {
+                let sender =
+                    AccountId::from_bytes(fixed_blob(row.sender_account_id, "sender_account_id")?);
+                let handshake_id = fixed_blob(row.handshake_id, "handshake_id")?;
+                live_evicted.push((sender, handshake_id, row.expires_at));
+            }
+        }
+        if !live_evicted.is_empty() {
+            let mut ring = match load_live_evicted_ring(sql, now_ms)? {
+                Ok(ring) => ring,
+                Err(err) => return Ok(Err(err)),
+            };
+            let mut touched_ids = BTreeSet::new();
+            for (sender, handshake_id, expires_at) in live_evicted {
+                touched_ids.insert(EvictedTombstoneBucket::bucket_id_for_expiry(expires_at));
+                ring.insert(
+                    &sender,
+                    &handshake_id,
+                    expires_at,
+                    MAX_EVICTED_TOMBSTONE_BUCKET_INSERTIONS,
+                );
+            }
+            for bucket in ring.buckets() {
+                if touched_ids.contains(&bucket.bucket_id()) {
+                    persist_evicted_bucket(sql, bucket)?;
+                }
+            }
         }
     }
-    Ok(())
+    Ok(Ok(()))
+}
+
+fn query_live_opk_collisions<S: SqlExec>(
+    sql: &S,
+    leaves: &[storage::OpkLeafInputV3],
+) -> WorkerResult<BTreeSet<[u8; 64]>> {
+    let mut collisions = BTreeSet::new();
+    if leaves.is_empty() || leaves.len() > MAX_OPK_BATCH_SIZE {
+        return Ok(collisions);
+    }
+    let mut candidate_fps = Vec::with_capacity(leaves.len());
+    for leaf in leaves {
+        if let Ok(fp) = rules::fingerprint(&leaf.opk_ek) {
+            candidate_fps.push(fp);
+        }
+    }
+    if candidate_fps.is_empty() {
+        return Ok(collisions);
+    }
+    let placeholders = vec!["?"; candidate_fps.len()].join(",");
+    let query =
+        format!("SELECT kem_fingerprint FROM opk_leaves WHERE kem_fingerprint IN ({placeholders})");
+    let bindings: Vec<SqlStorageValue> = candidate_fps
+        .into_iter()
+        .map(|fp| SqlStorageValue::Blob(fp.as_bytes().to_vec()))
+        .collect();
+    let rows: Vec<FingerprintRow> = sql.query(&query, bindings)?;
+    for row in rows {
+        collisions.insert(fixed_blob(row.kem_fingerprint, "kem_fingerprint")?);
+    }
+    Ok(collisions)
+}
+
+fn load_live_batches_with_masks<S: SqlExec>(
+    sql: &S,
+) -> WorkerResult<Vec<storage::owner::LiveBatch>> {
+    let live: Vec<OpkBatchRootRow> = sql.query(
+        "SELECT generation, batch_id, leaf_count, merkle_root \
+         FROM opk_batches WHERE batch_sig IS NOT NULL ORDER BY batch_id",
+        vec![],
+    )?;
+    if live.is_empty() {
+        return Ok(Vec::new());
+    }
+    let all_leaves: Vec<BatchLeafIndexRow> = sql.query(
+        "SELECT batch_id, leaf_index FROM opk_leaves ORDER BY batch_id, leaf_index",
+        vec![],
+    )?;
+    let mut by_batch: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+    for leaf in all_leaves {
+        by_batch
+            .entry(leaf.batch_id)
+            .or_default()
+            .push(leaf.leaf_index);
+    }
+    let mut out = Vec::with_capacity(live.len());
+    for row in live {
+        let descriptor = row.descriptor()?;
+        let mut mask = 0u64;
+        if let Some(indices) = by_batch.remove(&descriptor.batch_id) {
+            for leaf_index in indices {
+                if leaf_index >= descriptor.leaf_count || leaf_index >= 64 {
+                    return Err(WorkerError::RustError("invalid live leaf index".into()));
+                }
+                mask |= 1u64 << leaf_index;
+            }
+        }
+        out.push(storage::owner::LiveBatch {
+            descriptor: Some(descriptor.into()),
+            remaining_leaves: mask,
+        });
+    }
+    Ok(out)
 }
 
 impl<S: SqlExec> IdentityStore<'_, S> {
@@ -420,9 +659,10 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     Ok(Err(status)) => return Ok(Ok(status)),
                     Err(err) => return Ok(Err(err)),
                 };
-                let receipt = plan
-                    .receipt(&stamp)
-                    .map_err(|e| WorkerError::RustError(e.to_string()))?;
+                let receipt = match plan.receipt(&stamp) {
+                    Ok(receipt) => receipt,
+                    Err(err) => return Ok(Err(err)),
+                };
                 if !ready {
                     super::schema::create_schema(sql)?;
                 }
@@ -466,17 +706,15 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 if let Some(r) = stored_receipt(sql, &stamp.operation_id)? {
                     return Ok(stamp.replay(r).map(RefillV3Status::Stored));
                 }
-                let rows: Vec<FingerprintRow> =
-                    sql.query("SELECT kem_fingerprint FROM opk_leaves", vec![])?;
-                let live = rows
-                    .into_iter()
-                    .map(|r| fixed_blob(r.kem_fingerprint, "kem_fingerprint"))
-                    .collect::<WorkerResult<BTreeSet<_>>>()?;
+                let live_leaf_count: CountRow =
+                    sql.query_one("SELECT count(*) AS count FROM opk_leaves", vec![])?;
+                let live_leaf_count = live_leaf_count.count as usize;
+                let collisions = query_live_opk_collisions(sql, &record.batch.leaves)?;
                 let count: CountRow = sql.query_one(
                     "SELECT count(*) AS count FROM opk_batches WHERE batch_sig IS NOT NULL",
                     vec![],
                 )?;
-                let batch = match rules::refill(
+                let batch = match rules::refill_with_live_count(
                     record,
                     &storage::owner::OwnerBase::active(
                         row.cert_seq,
@@ -486,7 +724,8 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     row.generation,
                     row.spk_ek.as_ref(),
                     count.count as usize,
-                    &live,
+                    live_leaf_count,
+                    &collisions,
                 ) {
                     Ok(batch) => batch,
                     Err(status) => return Ok(Ok(status)),
@@ -499,7 +738,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 let receipt = owner_refs(sql)?.receipt_for(
                     &stamp,
                     Some(batch.descriptor().into()),
-                    (live.len() + batch.remaining_leaves.len()) as u32,
+                    (live_leaf_count + batch.remaining_leaves.len()) as u32,
                     count.count as u32 + 1,
                 );
                 save_receipt(sql, &receipt)?;
@@ -516,23 +755,20 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         if !self.has_tables().map_err(sql_err)? {
             return Err(StorageErrorKind::NotFound.into());
         }
-        self.sql.transaction_sync_result(|sql|{
-            let mut snapshot=owner_refs(sql)?;
-            if snapshot.cert_seq!=cert_seq {return Ok(Err(StorageErrorKind::StaleCertSeq.into()));}
-            snapshot.receipt=operation_id.map(|id| stored_receipt(sql,&id)).transpose()?.flatten();
-            let live:Vec<OpkBatchRootRow>=sql.query("SELECT generation,batch_id,leaf_count,merkle_root FROM opk_batches WHERE batch_sig IS NOT NULL ORDER BY batch_id",vec![])?;
-            for row in live {
-                let d=row.descriptor()?;
-                let indices:Vec<LeafIndexRow>=sql.query("SELECT leaf_index FROM opk_leaves WHERE batch_id=? ORDER BY leaf_index",params![d.batch_id]?)?;
-                let mut mask=0u64;
-                for leaf in indices {
-                    if leaf.leaf_index>=d.leaf_count || leaf.leaf_index>=64{return Err(WorkerError::RustError("invalid live leaf index".into()));}
-                    mask|=1u64<<leaf.leaf_index;
+        self.sql
+            .transaction_sync_result(|sql| {
+                let mut snapshot = owner_refs(sql)?;
+                if snapshot.cert_seq != cert_seq {
+                    return Ok(Err(StorageErrorKind::StaleCertSeq.into()));
                 }
-                snapshot.batches.push(storage::owner::LiveBatch{descriptor:Some(d.into()), remaining_leaves:mask});
-            }
-            Ok(Ok(snapshot))
-        }).map_err(sql_err)?
+                snapshot.receipt = operation_id
+                    .map(|id| stored_receipt(sql, &id))
+                    .transpose()?
+                    .flatten();
+                snapshot.batches = load_live_batches_with_masks(sql)?;
+                Ok(Ok(snapshot))
+            })
+            .map_err(sql_err)?
     }
 
     pub(super) fn get_identity_cert(&self) -> StorageResult<Option<IdentityCertRecord>> {
@@ -570,10 +806,19 @@ impl<S: SqlExec> IdentityStore<'_, S> {
 
         let Some(cert_row) = self
             .sql
-            .query_opt::<CertHeaderRow>(
-                "SELECT cert_seq, revoked_before_seq, cert_blob, max_batch_id \
+            .query_opt::<CertManifestHeaderRow>(
+                "SELECT cert_seq, revoked_before_seq, \
+                        CASE WHEN (? IS NOT NULL AND cert_seq = ?) \
+                              AND (? IS NULL OR cert_seq != ?) \
+                             THEN NULL ELSE cert_blob END AS cert_blob \
                  FROM identity_cert WHERE only = 0",
-                vec![],
+                params![
+                    known_cert_seq,
+                    known_cert_seq,
+                    requested_cert_seq,
+                    requested_cert_seq
+                ]
+                .map_err(sql_err)?,
             )
             .map_err(sql_err)?
         else {
@@ -596,23 +841,27 @@ impl<S: SqlExec> IdentityStore<'_, S> {
             .into_manifest_and_spk()
             .map_err(|e| StorageError::new(StorageErrorKind::Corrupt, e.to_string()))?;
 
+        let decoded_active_cert = cert_row
+            .cert_blob
+            .as_deref()
+            .map(decode_cert_blob)
+            .transpose()
+            .map_err(|e| StorageError::new(StorageErrorKind::Corrupt, e.to_string()))?;
+
         let cert = if known_cert_seq == Some(cert_row.cert_seq) {
             None
         } else {
-            Some(
-                decode_cert_blob(&cert_row.cert_blob)
-                    .map_err(|e| StorageError::new(StorageErrorKind::Corrupt, e.to_string()))?,
-            )
+            Some(decoded_active_cert.clone().ok_or_else(|| {
+                StorageError::new(StorageErrorKind::Corrupt, "missing active cert_blob")
+            })?)
         };
 
         let requested_cert = match requested_cert_seq {
             None => None,
             Some(req_seq) if req_seq == cert_row.cert_seq => {
-                let active_cert = match &cert {
-                    Some(c) => c.clone(),
-                    None => decode_cert_blob(&cert_row.cert_blob)
-                        .map_err(|e| StorageError::new(StorageErrorKind::Corrupt, e.to_string()))?,
-                };
+                let active_cert = decoded_active_cert.ok_or_else(|| {
+                    StorageError::new(StorageErrorKind::Corrupt, "missing active cert_blob")
+                })?;
                 Some(RequestedCertV3 {
                     cert: active_cert,
                     superseded_at: None,
@@ -710,14 +959,102 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                          FROM opk_leaves ORDER BY batch_id ASC, leaf_index ASC LIMIT 1",
                         vec![],
                     )? {
+                        let Some(batch_row) = sql.query_opt::<OpkBatchRow>(
+                            "SELECT leaf_count, merkle_root, batch_sig, leaf_hashes \
+                             FROM opk_batches \
+                             WHERE batch_id = ? AND batch_sig IS NOT NULL AND leaf_hashes IS NOT NULL",
+                            params![leaf.batch_id]?,
+                        )?
+                        else {
+                            return Ok(Err(StorageError::new(
+                                StorageErrorKind::Corrupt,
+                                "opk leaf references missing or exhausted batch",
+                            )));
+                        };
+
+                        let leaf_hashes = match batch_row.decode_leaf_hashes() {
+                            Ok(hashes) => hashes,
+                            Err(err) => {
+                                return Ok(Err(StorageError::new(
+                                    StorageErrorKind::Corrupt,
+                                    err.to_string(),
+                                )));
+                            }
+                        };
+                        let merkle_root = match fixed_blob(batch_row.merkle_root, "merkle_root") {
+                            Ok(root) => root,
+                            Err(err) => {
+                                return Ok(Err(StorageError::new(
+                                    StorageErrorKind::Corrupt,
+                                    err.to_string(),
+                                )));
+                            }
+                        };
+                        let opk_id = match fixed_blob(leaf.opk_id, "opk_id") {
+                            Ok(id) => id,
+                            Err(err) => {
+                                return Ok(Err(StorageError::new(
+                                    StorageErrorKind::Corrupt,
+                                    err.to_string(),
+                                )));
+                            }
+                        };
+                        let batch_sig = match OpSignature::from_slice(&batch_row.batch_sig) {
+                            Ok(sig) => sig,
+                            Err(_) => {
+                                return Ok(Err(StorageError::new(
+                                    StorageErrorKind::Corrupt,
+                                    "corrupt stored batch_sig length",
+                                )));
+                            }
+                        };
+                        let (derived_opk_id, derived_leaf_hash) =
+                            match pq_identity::opk_leaf_hash_from_ek(leaf.leaf_index, &leaf.opk_ek)
+                            {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    return Ok(Err(StorageError::new(
+                                        StorageErrorKind::Corrupt,
+                                        format!("corrupt stored opk leaf ek: {err}"),
+                                    )));
+                                }
+                            };
+                        if derived_opk_id != opk_id
+                            || leaf_hashes.get(leaf.leaf_index as usize) != Some(&derived_leaf_hash)
+                        {
+                            return Ok(Err(StorageError::new(
+                                StorageErrorKind::Corrupt,
+                                "stored opk leaf does not match batch leaf hash or opk_id",
+                            )));
+                        }
+                        let tree = match OpkMerkleTree::from_leaf_hashes(leaf_hashes) {
+                            Ok(tree) => tree,
+                            Err(err) => {
+                                return Ok(Err(StorageError::new(
+                                    StorageErrorKind::Corrupt,
+                                    format!("corrupt opk_batches tree: {err}"),
+                                )));
+                            }
+                        };
+                        if tree.root() != merkle_root {
+                            return Ok(Err(StorageError::new(
+                                StorageErrorKind::Corrupt,
+                                "stored opk_batches merkle_root mismatch",
+                            )));
+                        }
+                        let merkle_proof = match tree.proof(leaf.leaf_index) {
+                            Ok(proof) => proof,
+                            Err(err) => {
+                                return Ok(Err(StorageError::new(
+                                    StorageErrorKind::Corrupt,
+                                    format!("corrupt opk leaf_index: {err}"),
+                                )));
+                            }
+                        };
+
                         sql.exec(
                             "DELETE FROM opk_leaves WHERE batch_id = ? AND leaf_index = ?",
                             params![leaf.batch_id, leaf.leaf_index]?,
-                        )?;
-                        let batch_row: OpkBatchRow = sql.query_one(
-                            "SELECT leaf_count, merkle_root, batch_sig, leaf_hashes \
-                             FROM opk_batches WHERE batch_id = ?",
-                            params![leaf.batch_id]?,
                         )?;
                         let remaining: CountRow = sql.query_one(
                             "SELECT count(*) AS count FROM opk_leaves WHERE batch_id = ?",
@@ -730,21 +1067,6 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                                 params![leaf.batch_id]?,
                             )?;
                         }
-
-                        let leaf_hashes = batch_row.decode_leaf_hashes()?;
-                        let tree = OpkMerkleTree::from_leaf_hashes(leaf_hashes).map_err(|e| {
-                            WorkerError::RustError(format!("corrupt opk_batches tree: {e}"))
-                        })?;
-                        let merkle_proof = tree.proof(leaf.leaf_index).map_err(|e| {
-                            WorkerError::RustError(format!("corrupt opk leaf_index: {e}"))
-                        })?;
-                        let merkle_root = fixed_blob(batch_row.merkle_root, "merkle_root")?;
-                        let batch_sig =
-                            OpSignature::from_slice(&batch_row.batch_sig).map_err(|_| {
-                                WorkerError::RustError("corrupt stored batch_sig length".into())
-                            })?;
-                        let opk_id = fixed_blob(leaf.opk_id, "opk_id")?;
-
                         sql.exec(
                             "INSERT INTO claim_timestamps(claimed_at) VALUES (?)",
                             params![now_ms]?,
@@ -817,123 +1139,152 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         self.sql
             .transaction_sync_result(
                 |sql| -> WorkerResult<StorageResult<(InitialDispositionV3, bool)>> {
-                let Some(retained) = sql.query_opt::<RetainedSpkRow>(
-                    "SELECT spk_id, prev_spk_id FROM manifest WHERE only = 0",
-                    vec![],
-                )?
-                else {
-                    return Ok(Err(StorageErrorKind::NotFound.into()));
-                };
+                    let Some(retained) = sql.query_opt::<RetainedSpkRow>(
+                        "SELECT spk_id, prev_spk_id FROM manifest WHERE only = 0",
+                        vec![],
+                    )?
+                    else {
+                        return Ok(Err(StorageErrorKind::NotFound.into()));
+                    };
 
-                // Prune expired rows & expired ACK tombstones BEFORE idempotency lookup.
-                sql.exec(
-                    "DELETE FROM inbox_v3 WHERE enqueued_at <= ?",
-                    params![cutoff]?,
-                )?;
-                sql.exec(
-                    "DELETE FROM acked_initial_v3 WHERE expires_at <= ?",
-                    params![now_ms]?,
-                )?;
+                    // Prune expired rows & expired ACK tombstones BEFORE idempotency lookup.
+                    sql.exec(
+                        "DELETE FROM inbox_v3 WHERE enqueued_at <= ?",
+                        params![cutoff]?,
+                    )?;
+                    sql.exec(
+                        "DELETE FROM acked_initial_v3 WHERE expires_at <= ?",
+                        params![now_ms]?,
+                    )?;
 
-                // Check `(sender_account_id, handshake_id)` idempotency against live inbox rows
-                // AND delivered ACK tombstones strictly BEFORE SPK retention & capacity checks.
-                if let Some(existing) = sql.query_opt::<InboxIdempotencyRow>(
-                    "SELECT id, enqueued_at, payload_hash FROM inbox_v3 \
+                    // Check `(sender_account_id, handshake_id)` idempotency against live inbox rows
+                    // AND delivered ACK tombstones strictly BEFORE SPK retention & capacity checks.
+                    if let Some(existing) = sql.query_opt::<InboxIdempotencyRow>(
+                        "SELECT id, enqueued_at, payload_hash FROM inbox_v3 \
                      WHERE sender_account_id = ? AND handshake_id = ? AND enqueued_at > ?",
-                    params![
-                        message.sender_account_id.as_bytes().as_slice(),
-                        message.handshake_id.as_slice(),
-                        cutoff
-                    ]?,
-                )? {
-                    if bool::from(
-                        existing
-                            .payload_hash
-                            .as_ref()
-                            .ct_eq(payload_hash.as_slice()),
-                    ) {
-                        return Ok(Ok((
-                            InitialDispositionV3::Added {
-                                id: existing.id,
-                                enqueued_at: existing.enqueued_at,
-                            },
-                            false,
-                        )));
+                        params![
+                            message.sender_account_id.as_bytes().as_slice(),
+                            message.handshake_id.as_slice(),
+                            cutoff
+                        ]?,
+                    )? {
+                        if bool::from(
+                            existing
+                                .payload_hash
+                                .as_ref()
+                                .ct_eq(payload_hash.as_slice()),
+                        ) {
+                            return Ok(Ok((
+                                InitialDispositionV3::Added {
+                                    id: existing.id,
+                                    enqueued_at: existing.enqueued_at,
+                                },
+                                false,
+                            )));
+                        }
+                        return Ok(Err(StorageErrorKind::InvalidArgument.into()));
                     }
-                    return Ok(Err(StorageErrorKind::InvalidArgument.into()));
-                }
 
-                if let Some(acked) = sql.query_opt::<InboxIdempotencyRow>(
-                    "SELECT id, enqueued_at, payload_hash FROM acked_initial_v3 \
+                    if let Some(acked) = sql.query_opt::<InboxIdempotencyRow>(
+                        "SELECT id, enqueued_at, payload_hash FROM acked_initial_v3 \
                      WHERE sender_account_id = ? AND handshake_id = ? AND expires_at > ?",
-                    params![
-                        message.sender_account_id.as_bytes().as_slice(),
-                        message.handshake_id.as_slice(),
-                        now_ms
-                    ]?,
-                )? {
-                    if bool::from(acked.payload_hash.as_ref().ct_eq(payload_hash.as_slice())) {
-                        return Ok(Ok((
-                            InitialDispositionV3::Added {
-                                id: acked.id,
-                                enqueued_at: acked.enqueued_at,
-                            },
-                            false,
-                        )));
+                        params![
+                            message.sender_account_id.as_bytes().as_slice(),
+                            message.handshake_id.as_slice(),
+                            now_ms
+                        ]?,
+                    )? {
+                        if bool::from(acked.payload_hash.as_ref().ct_eq(payload_hash.as_slice())) {
+                            return Ok(Ok((
+                                InitialDispositionV3::Added {
+                                    id: acked.id,
+                                    enqueued_at: acked.enqueued_at,
+                                },
+                                false,
+                            )));
+                        }
+                        let legacy_hash = legacy_v7_initial_v3_payload_hash(&message);
+                        if bool::from(acked.payload_hash.as_ref().ct_eq(legacy_hash.as_slice())) {
+                            sql.exec(
+                                "UPDATE acked_initial_v3 SET payload_hash = ? \
+                                 WHERE sender_account_id = ? AND handshake_id = ?",
+                                params![
+                                    payload_hash.as_slice(),
+                                    message.sender_account_id.as_bytes().as_slice(),
+                                    message.handshake_id.as_slice()
+                                ]?,
+                            )?;
+                            return Ok(Ok((
+                                InitialDispositionV3::Added {
+                                    id: acked.id,
+                                    enqueued_at: acked.enqueued_at,
+                                },
+                                false,
+                            )));
+                        }
+                        return Ok(Err(StorageErrorKind::InvalidArgument.into()));
                     }
-                    return Ok(Err(StorageErrorKind::InvalidArgument.into()));
-                }
 
-                let spk_retained = retained.spk_id.as_ref() == message.spk_id.as_slice()
-                    || retained
-                        .prev_spk_id
-                        .as_ref()
-                        .is_some_and(|prev| prev.as_ref() == message.spk_id.as_slice());
-                if !spk_retained {
-                    let evicted_until = sql
-                        .query_opt::<EvictedUntilRow>(
-                            "SELECT acked_initial_evicted_until FROM recipient_stats WHERE only = 0",
-                            vec![],
-                        )?
-                        .map_or(0, |row| row.acked_initial_evicted_until);
-                    if evicted_until > now_ms {
+                    // Check evicted unexpired ACK tombstones strictly BEFORE SPK retention & inbox
+                    // capacity checks so an evicted ACK retry targeting a current or retired SPK
+                    // receives `InboxFull` backpressure instead of being re-inserted or misclassified
+                    // as `StaleVersion`, while unrelated initials to retired SPKs still return
+                    // `StaleVersion`.
+                    let evicted_ring = match load_live_evicted_ring(sql, now_ms)? {
+                        Ok(ring) => ring,
+                        Err(err) => return Ok(Err(err)),
+                    };
+                    if evicted_ring.should_reject(&message.sender_account_id, &message.handshake_id)
+                    {
                         return Ok(Ok((InitialDispositionV3::InboxFull, false)));
                     }
-                    return Ok(Err(StorageErrorKind::StaleVersion.into()));
-                }
 
-                let count: CountRow =
-                    sql.query_one("SELECT count(*) AS count FROM inbox_v3", vec![])?;
-                if count.count >= limit {
-                    return Ok(Ok((InitialDispositionV3::InboxFull, false)));
-                }
+                    let spk_retained = retained.spk_id.as_ref() == message.spk_id.as_slice()
+                        || retained
+                            .prev_spk_id
+                            .as_ref()
+                            .is_some_and(|prev| prev.as_ref() == message.spk_id.as_slice());
+                    if !spk_retained {
+                        return Ok(Err(StorageErrorKind::StaleVersion.into()));
+                    }
 
-                let inserted: InboxIdRow = sql.query_one(
-                    "INSERT INTO inbox_v3 \
+                    let count: CountRow =
+                        sql.query_one("SELECT count(*) AS count FROM inbox_v3", vec![])?;
+                    if count.count >= limit {
+                        return Ok(Ok((InitialDispositionV3::InboxFull, false)));
+                    }
+
+                    let inserted: InboxIdRow = sql.query_one(
+                        "INSERT INTO inbox_v3 \
                      (enqueued_at, version, sender_account_id, handshake_id, manifest_digest, \
                       spk_id, ct_spk, opk_id, ct_opk, ek_a1, first_header, first_content, \
                       byte_len, payload_hash, listed) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0) \
                      RETURNING id",
-                    bindings,
-                )?;
-                sql.exec("UPDATE inbox_v3 SET byte_len=? WHERE id=?",params![message.listed_len(inserted.id,now_ms),inserted.id]?)?;
-                if inserted.id > MAX_SAFE_INTEGER {
-                    return Ok(Err(StorageErrorKind::LimitExceeded.into()));
-                }
-                Ok(Ok((
-                    InitialDispositionV3::Added {
-                        id: inserted.id,
-                        enqueued_at: now_ms,
-                    },
-                    true,
-                )))
-            })
+                        bindings,
+                    )?;
+                    if inserted.id > MAX_SAFE_INTEGER {
+                        return Ok(Err(StorageErrorKind::LimitExceeded.into()));
+                    }
+                    sql.exec(
+                        "UPDATE inbox_v3 SET byte_len=? WHERE id=?",
+                        params![message.listed_len(inserted.id, now_ms), inserted.id]?,
+                    )?;
+                    Ok(Ok((
+                        InitialDispositionV3::Added {
+                            id: inserted.id,
+                            enqueued_at: now_ms,
+                        },
+                        true,
+                    )))
+                },
+            )
             .map_err(sql_err)?
     }
 
     /// Selects pending unexpired initial messages strictly within `min(max_bytes, 1 MiB)` encoded
-    /// response bytes BEFORE materializing blobs or setting `listed = 1`.
+    /// response bytes, validating every selected row inside the transaction BEFORE committing
+    /// `listed = 1`.
     pub(super) fn list_initial_messages_v3(
         &self,
         recipient: AccountId,
@@ -943,6 +1294,9 @@ impl<S: SqlExec> IdentityStore<'_, S> {
     ) -> StorageResult<InitialMessagePageV3> {
         check_safe_int(after_id)?;
         check_positive_safe_int(now_ms)?;
+        if max_bytes < MIN_LIST_INITIAL_BYTES as u64 {
+            return Err(StorageErrorKind::InvalidArgument.into());
+        }
         if !self.has_tables().map_err(sql_err)? {
             return Ok(InitialMessagePageV3::default());
         }
@@ -950,9 +1304,8 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         let cutoff = now_ms.saturating_sub(INBOX_TTL_MS);
         let budget = max_bytes.min(MAX_LIST_INITIAL_BYTES as u64);
 
-        let (rows, has_more, required_bytes) = self
-            .sql
-            .transaction_sync(|sql| {
+        self.sql
+            .transaction_sync_result(|sql| -> WorkerResult<StorageResult<InitialMessagePageV3>> {
                 sql.exec(
                     "DELETE FROM inbox_v3 WHERE enqueued_at <= ?",
                     params![cutoff]?,
@@ -966,15 +1319,18 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     params![after_id, cutoff]?,
                 )?;
                 if metas.is_empty() {
-                    return Ok((Vec::new(), false, 0));
+                    return Ok(Ok(InitialMessagePageV3::default()));
                 }
 
                 let mut selected_count = 0usize;
                 let mut used_bytes = 0u64;
                 let mut last_selected_id = 0u64;
                 for (index, meta) in metas.iter().enumerate() {
+                    let has_more_overhead = 2 * u64::from(index + 1 < metas.len());
                     if let Some(next_bytes) = used_bytes.checked_add(meta.byte_len)
-                        && next_bytes + 2 * u64::from(index + 1 < metas.len()) <= budget
+                        && next_bytes
+                            .checked_add(has_more_overhead)
+                            .is_some_and(|total| total <= budget)
                     {
                         used_bytes = next_bytes;
                         selected_count += 1;
@@ -986,14 +1342,24 @@ impl<S: SqlExec> IdentityStore<'_, S> {
 
                 let has_more = selected_count < metas.len();
                 if selected_count == 0 {
-                    return Ok((
-                        Vec::new(),
+                    let Some(required_bytes) = u32::try_from(metas[0].byte_len)
+                        .ok()
+                        .and_then(|n| n.checked_add(2 * u32::from(metas.len() > 1)))
+                    else {
+                        return Ok(Err(StorageError::new(
+                            StorageErrorKind::Corrupt,
+                            "stored inbox byte_len overflow",
+                        )));
+                    };
+                    return Ok(Ok(InitialMessagePageV3 {
+                        messages: Vec::new(),
                         has_more,
-                        metas[0].byte_len as u32 + 2 * u32::from(metas.len() > 1),
-                    ));
+                        required_bytes,
+                    }));
                 }
 
-                // Step 2: materialize ONLY the selected prefix and mark ONLY those rows `listed = 1`.
+                // Step 2: materialize, convert, and validate ONLY the selected prefix BEFORE
+                // marking those rows `listed = 1`, so corrupt persisted rows roll back cleanly.
                 let rows: Vec<InboxRow> = sql.query(
                     "SELECT id, enqueued_at, version, sender_account_id, handshake_id, \
                      manifest_digest, spk_id, ct_spk, opk_id, ct_opk, ek_a1, first_header, \
@@ -1003,25 +1369,38 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                      ORDER BY id",
                     params![after_id, last_selected_id, cutoff]?,
                 )?;
+                let mut messages = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let stored = match row.into_stored(recipient) {
+                        Ok(msg) => msg,
+                        Err(e) => {
+                            return Ok(Err(StorageError::new(
+                                StorageErrorKind::Corrupt,
+                                e.to_string(),
+                            )));
+                        }
+                    };
+                    if let Err(err) = stored.validate_committed() {
+                        return Ok(Err(StorageError::new(
+                            StorageErrorKind::Corrupt,
+                            format!("corrupt persisted inbox row: {err}"),
+                        )));
+                    }
+                    messages.push(stored);
+                }
+
                 sql.exec(
                     "UPDATE inbox_v3 SET listed = 1 \
                      WHERE id > ? AND id <= ? AND enqueued_at > ?",
                     params![after_id, last_selected_id, cutoff]?,
                 )?;
-                Ok((rows, has_more, 0))
+                Ok(Ok(InitialMessagePageV3 {
+                    messages,
+                    has_more,
+                    required_bytes: 0,
+                }))
             })
-            .map_err(sql_err)?;
-
-        let messages = rows
-            .into_iter()
-            .map(|row| row.into_stored(recipient))
-            .collect::<WorkerResult<Vec<_>>>()
-            .map_err(|e| StorageError::new(StorageErrorKind::Corrupt, e.to_string()))?;
-        Ok(InitialMessagePageV3 {
-            messages,
-            has_more,
-            required_bytes,
-        })
+            .map_err(sql_err)?
     }
 
     pub(super) fn ack_initial_messages_v3(&self, ids: &[u64], now_ms: u64) -> StorageResult<u64> {
@@ -1034,12 +1413,20 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         }
         let ids_json = serde_json::to_string(ids)
             .map_err(|e| StorageError::new(StorageErrorKind::InvalidArgument, e.to_string()))?;
+        let inbox_cutoff = now_ms.saturating_sub(INBOX_TTL_MS);
         let expires_at = now_ms
             .saturating_add(ACKED_INITIAL_TOMBSTONE_TTL_MS)
             .min(MAX_SAFE_INTEGER);
 
         self.sql
-            .transaction_sync(|sql| {
+            .transaction_sync_result(|sql| -> WorkerResult<StorageResult<u64>> {
+                // Prune expired pending inbox rows BEFORE acknowledging so ACK behavior at or
+                // past `INBOX_TTL_MS` never depends on whether list/alarm ran first and never
+                // creates fresh tombstones for already-expired messages.
+                sql.exec(
+                    "DELETE FROM inbox_v3 WHERE enqueued_at <= ?",
+                    params![inbox_cutoff]?,
+                )?;
                 sql.exec(
                     "DELETE FROM acked_initial_v3 WHERE expires_at <= ?",
                     params![now_ms]?,
@@ -1068,12 +1455,14 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                         ]?,
                     )?;
                 }
-                if !deleted.is_empty() {
-                    enforce_acked_initial_cap_sql(sql, now_ms)?;
+                if !deleted.is_empty()
+                    && let Err(err) = enforce_acked_initial_cap_sql(sql, now_ms)?
+                {
+                    return Ok(Err(err));
                 }
-                Ok(deleted.len() as u64)
+                Ok(Ok(deleted.len() as u64))
             })
-            .map_err(sql_err)
+            .map_err(sql_err)?
     }
 
     pub(super) fn handshake_snapshot_v3(&self, now_ms: u64) -> StorageResult<HandshakeSnapshotV3> {
@@ -1083,8 +1472,8 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         }
         let Some(cert) = self
             .sql
-            .query_opt::<CertHeaderRow>(
-                "SELECT cert_seq, revoked_before_seq, cert_blob, max_batch_id \
+            .query_opt::<CertMetaRow>(
+                "SELECT cert_seq, revoked_before_seq, max_batch_id \
                  FROM identity_cert WHERE only = 0",
                 vec![],
             )
@@ -1613,5 +2002,512 @@ mod tests {
         );
         assert_eq!(store.ack_initial_messages_v3(&[id1], now + 500).unwrap(), 1);
         assert!(id2 > id1);
+    }
+
+    #[test]
+    fn list_initial_enforces_min_budget_and_rolls_back_listed_flag_on_corrupt_row() {
+        let env = TestIdentity::new(INBOX_TTL_MS);
+        let store = env.store();
+        let now = 1_750_000_000_000;
+        let alice = test_root_pk(0x01).account_id();
+        let bob_root = test_root_pk(0x02);
+        let bob = bob_root.account_id();
+        let spk1 = test_spk(1, 0x21, 0x31);
+        let cert1 = test_cert(bob_root, 0x11, 1, now, now + DEFAULT_CERT_TTL_MS);
+
+        store
+            .publish_v3(
+                PublishV3Record {
+                    mutation: storage::testing::test_mutation(0, 0, 0),
+                    cert: cert1,
+                    manifest: test_manifest(bob, 1, 1, &spk1, now, 0x41),
+                    spk_update: SpkPublishV3::Install {
+                        spk: spk1.clone(),
+                        initial_opk_batch: None,
+                    },
+                    compromise_revoke: false,
+                    notify_key: [0xA1; 32].into(),
+                    timestamp: now,
+                },
+                now,
+            )
+            .unwrap();
+
+        // Budget below MIN_LIST_INITIAL_BYTES (6) rejected cleanly.
+        for bad in 0..MIN_LIST_INITIAL_BYTES as u64 {
+            assert_eq!(
+                store
+                    .list_initial_messages_v3(bob, 0, bad, now)
+                    .unwrap_err()
+                    .kind(),
+                StorageErrorKind::InvalidArgument
+            );
+        }
+
+        let msg1 = test_initial(alice, bob, spk1.spk_id, 0x91, 64);
+        let msg2 = test_initial(alice, bob, spk1.spk_id, 0x92, 64);
+        let (InitialDispositionV3::Added { id: id1, .. }, true) =
+            store.store_initial_v3(msg1, 10, now).unwrap()
+        else {
+            panic!("msg1");
+        };
+        let (InitialDispositionV3::Added { id: id2, .. }, true) =
+            store.store_initial_v3(msg2, 10, now + 1).unwrap()
+        else {
+            panic!("msg2");
+        };
+
+        // Corrupt row 2's first_header to empty so `validate_committed()` fails inside the listing tx.
+        env.sql
+            .exec(
+                "UPDATE inbox_v3 SET first_header = x'' WHERE id = ?",
+                params![id2].unwrap(),
+            )
+            .unwrap();
+
+        assert_eq!(
+            store
+                .list_initial_messages_v3(bob, 0, MAX_LIST_INITIAL_BYTES as u64, now + 10)
+                .unwrap_err()
+                .kind(),
+            StorageErrorKind::Corrupt
+        );
+        // Row 1 MUST NOT have been marked `listed = 1`!
+        let listed_count: CountRow = env
+            .sql
+            .query_one(
+                "SELECT count(*) AS count FROM inbox_v3 WHERE id = ? AND listed = 1",
+                params![id1].unwrap(),
+            )
+            .unwrap();
+        assert_eq!(listed_count.count, 0);
+    }
+
+    #[test]
+    fn ack_initial_prunes_expired_inbox_rows_before_deleting_and_creating_tombstones() {
+        let env = TestIdentity::new(INBOX_TTL_MS);
+        let store = env.store();
+        let now = 1_750_000_000_000;
+        let alice = test_root_pk(0x01).account_id();
+        let bob_root = test_root_pk(0x02);
+        let bob = bob_root.account_id();
+        let spk1 = test_spk(1, 0x21, 0x31);
+        let cert1 = test_cert(bob_root, 0x11, 1, now, now + DEFAULT_CERT_TTL_MS);
+
+        store
+            .publish_v3(
+                PublishV3Record {
+                    mutation: storage::testing::test_mutation(0, 0, 0),
+                    cert: cert1,
+                    manifest: test_manifest(bob, 1, 1, &spk1, now, 0x41),
+                    spk_update: SpkPublishV3::Install {
+                        spk: spk1.clone(),
+                        initial_opk_batch: None,
+                    },
+                    compromise_revoke: false,
+                    notify_key: [0xA1; 32].into(),
+                    timestamp: now,
+                },
+                now,
+            )
+            .unwrap();
+
+        let msg = test_initial(alice, bob, spk1.spk_id, 0xA5, 64);
+        let (InitialDispositionV3::Added { id, .. }, true) =
+            store.store_initial_v3(msg, 10, now).unwrap()
+        else {
+            panic!("expected added");
+        };
+
+        // At exactly `now + INBOX_TTL_MS`, direct ACK (without a prior list/alarm) MUST prune
+        // the expired inbox row, return 0 deleted, and insert 0 ACK tombstones.
+        assert_eq!(
+            store
+                .ack_initial_messages_v3(&[id], now + INBOX_TTL_MS)
+                .unwrap(),
+            0
+        );
+        let tombstones: CountRow = env
+            .sql
+            .query_one("SELECT count(*) AS count FROM acked_initial_v3", vec![])
+            .unwrap();
+        assert_eq!(tombstones.count, 0);
+    }
+
+    #[test]
+    fn evicted_initial_ack_buckets_persist_across_cold_restarts_and_expire_independently() {
+        let env = TestIdentity::new(INBOX_TTL_MS);
+        let store = env.store();
+        let now = 1_750_000_000_000;
+        let alice = test_root_pk(0x01).account_id();
+        let bob_root = test_root_pk(0x02);
+        let bob = bob_root.account_id();
+        let spk1 = test_spk(1, 0x21, 0x31);
+        let cert1 = test_cert(bob_root, 0x11, 1, now, now + DEFAULT_CERT_TTL_MS);
+
+        store
+            .publish_v3(
+                PublishV3Record {
+                    mutation: storage::testing::test_mutation(0, 0, 0),
+                    cert: cert1.clone(),
+                    manifest: test_manifest(bob, 1, 1, &spk1, now, 0x41),
+                    spk_update: SpkPublishV3::Install {
+                        spk: spk1.clone(),
+                        initial_opk_batch: None,
+                    },
+                    compromise_revoke: false,
+                    notify_key: [0xA1; 32].into(),
+                    timestamp: now,
+                },
+                now,
+            )
+            .unwrap();
+
+        // Store and ACK `evicted_msg` with the earliest expiry so it will be evicted first.
+        let evicted_msg = test_initial(alice, bob, spk1.spk_id, 0x10, 64);
+        let (InitialDispositionV3::Added { id: evicted_id, .. }, true) = store
+            .store_initial_v3(evicted_msg.clone(), 10, now)
+            .unwrap()
+        else {
+            panic!("evicted_msg added");
+        };
+        assert_eq!(
+            store.ack_initial_messages_v3(&[evicted_id], now).unwrap(),
+            1
+        );
+        let evicted_expiry = now + ACKED_INITIAL_TOMBSTONE_TTL_MS;
+
+        // Seed 4,095 newer tombstones directly so ACKing 1 more pushes total to 4,097 and evicts
+        // `evicted_msg` into `evicted_initial_buckets_v3`.
+        env.sql
+            .transaction_sync(|sql| {
+                for i in 1..MAX_ACKED_INITIAL_TOMBSTONES {
+                    let mut hid = [0u8; 32];
+                    hid[..4].copy_from_slice(&(i as u32).to_be_bytes());
+                    sql.exec(
+                        "INSERT INTO acked_initial_v3 \
+                         (sender_account_id, handshake_id, id, enqueued_at, payload_hash, expires_at) \
+                         VALUES (?, ?, ?, ?, ?, ?)",
+                        params![
+                            alice.as_bytes().as_slice(),
+                            hid.as_slice(),
+                            (i + 10) as u64,
+                            now + 1000,
+                            [0x55u8; 64].as_slice(),
+                            evicted_expiry + 10_000 + i as u64
+                        ]?,
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let trigger_msg = test_initial(alice, bob, spk1.spk_id, 0x20, 64);
+        let (InitialDispositionV3::Added { id: trigger_id, .. }, true) = store
+            .store_initial_v3(trigger_msg, 10, now + 2_000)
+            .unwrap()
+        else {
+            panic!("trigger added");
+        };
+        assert_eq!(
+            store
+                .ack_initial_messages_v3(&[trigger_id], now + 2_000)
+                .unwrap(),
+            1
+        );
+
+        // Simulate a cold DO restart (`SchemaCache::default()`).
+        let cold_cache = crate::objects::identity::SchemaCache::default();
+        let cold = env.store_with_cache(&cold_cache);
+
+        // Retry of the evicted ACK targeting the STILL-ACTIVE SPK MUST return InboxFull (not Added!).
+        assert_eq!(
+            cold.store_initial_v3(evicted_msg, 10, now + 3_000).unwrap(),
+            (InitialDispositionV3::InboxFull, false)
+        );
+
+        // Unrelated initial targeting a RETIRED SPK still returns StaleVersion (no false InboxFull!).
+        let retired_spk = test_spk(99, 0x99, 0x98);
+        let unrelated_retired = test_initial(alice, bob, retired_spk.spk_id, 0x30, 64);
+        assert_eq!(
+            cold.store_initial_v3(unrelated_retired, 10, now + 3_000)
+                .unwrap_err()
+                .kind(),
+            StorageErrorKind::StaleVersion
+        );
+
+        // Earliest alarm deadline tracks the persisted evicted bucket expiry.
+        let earliest = cold.compute_earliest_deadline(None).unwrap();
+        assert_eq!(earliest, Some(evicted_expiry));
+
+        // After bucket expiry, alarm cleanup removes the bucket cleanly.
+        cold.expire_messages_and_initials(evicted_expiry).unwrap();
+        let remaining_buckets: CountRow = env
+            .sql
+            .query_one(
+                "SELECT count(*) AS count FROM evicted_initial_buckets_v3",
+                vec![],
+            )
+            .unwrap();
+        assert_eq!(remaining_buckets.count, 0);
+    }
+
+    #[test]
+    fn legacy_v7_acked_initial_retry_upgrades_digest_without_extending_expiry() {
+        let env = TestIdentity::new(INBOX_TTL_MS);
+        let store = env.store();
+        let now = 1_750_000_000_000;
+        let alice = test_root_pk(0x01).account_id();
+        let bob_root = test_root_pk(0x02);
+        let bob = bob_root.account_id();
+        let spk1 = test_spk(1, 0x21, 0x31);
+        let cert1 = test_cert(bob_root, 0x11, 1, now, now + DEFAULT_CERT_TTL_MS);
+
+        store
+            .publish_v3(
+                PublishV3Record {
+                    mutation: storage::testing::test_mutation(0, 0, 0),
+                    cert: cert1,
+                    manifest: test_manifest(bob, 1, 1, &spk1, now, 0x41),
+                    spk_update: SpkPublishV3::Install {
+                        spk: spk1.clone(),
+                        initial_opk_batch: None,
+                    },
+                    compromise_revoke: false,
+                    notify_key: [0xA1; 32].into(),
+                    timestamp: now,
+                },
+                now,
+            )
+            .unwrap();
+
+        let mut msg_with_opk = test_initial(alice, bob, spk1.spk_id, 0x61, 48);
+        let ct_opk = Bytes::from(vec![0x62; ML_KEM_1024_CT_LENGTH]);
+        msg_with_opk.handshake_id =
+            compute_handshake_id(&msg_with_opk.ct_spk, Some(&ct_opk)).unwrap();
+        msg_with_opk.opk_id = Some([0x63; 64]);
+        msg_with_opk.ct_opk = Some(ct_opk);
+
+        let msg_no_opk = test_initial(alice, bob, spk1.spk_id, 0x71, 48);
+
+        for (idx, msg) in [msg_no_opk, msg_with_opk].into_iter().enumerate() {
+            let legacy_hash = legacy_v7_initial_v3_payload_hash(&msg);
+            let canonical_hash = initial_v3_payload_hash(&msg);
+            assert_ne!(legacy_hash, canonical_hash);
+            let original_id = 100 + idx as u64;
+            let original_enqueued = now - 5_000;
+            let original_expiry = now + 500_000;
+            env.sql
+                .exec(
+                    "INSERT INTO acked_initial_v3 \
+                     (sender_account_id, handshake_id, id, enqueued_at, payload_hash, expires_at) \
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                    params![
+                        msg.sender_account_id.as_bytes().as_slice(),
+                        msg.handshake_id.as_slice(),
+                        original_id,
+                        original_enqueued,
+                        legacy_hash.as_slice(),
+                        original_expiry
+                    ]
+                    .unwrap(),
+                )
+                .unwrap();
+
+            // Mutated body with same `(sender, handshake_id)` must still be rejected.
+            let mut mutated = msg.clone();
+            mutated.first_content = Bytes::from(vec![0xFF; 48]);
+            assert_eq!(
+                store
+                    .store_initial_v3(mutated, 10, now + 10)
+                    .unwrap_err()
+                    .kind(),
+                StorageErrorKind::InvalidArgument
+            );
+
+            // Exact retry matches legacy v7 digest, upgrades stored digest in place, and preserves `expires_at`.
+            assert_eq!(
+                store.store_initial_v3(msg.clone(), 10, now + 20).unwrap(),
+                (
+                    InitialDispositionV3::Added {
+                        id: original_id,
+                        enqueued_at: original_enqueued,
+                    },
+                    false
+                )
+            );
+            #[derive(serde::Deserialize)]
+            struct AckDigestRow {
+                payload_hash: crate::objects::sql::Blob,
+                expires_at: u64,
+            }
+            let upgraded: AckDigestRow = env
+                .sql
+                .query_one(
+                    "SELECT payload_hash, expires_at FROM acked_initial_v3 \
+                     WHERE sender_account_id = ? AND handshake_id = ?",
+                    params![
+                        msg.sender_account_id.as_bytes().as_slice(),
+                        msg.handshake_id.as_slice()
+                    ]
+                    .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(upgraded.payload_hash.as_ref(), canonical_hash.as_slice());
+            assert_eq!(upgraded.expires_at, original_expiry);
+
+            // Subsequent retry hits the upgraded canonical digest.
+            assert_eq!(
+                store.store_initial_v3(msg, 10, now + 30).unwrap(),
+                (
+                    InitialDispositionV3::Added {
+                        id: original_id,
+                        enqueued_at: original_enqueued,
+                    },
+                    false
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn claim_bundle_v3_rejects_corrupt_opk_leaf_or_root_and_rolls_back_atomically() {
+        for tamper_case in ["opk_ek", "opk_id", "merkle_root"] {
+            let env = TestIdentity::new(INBOX_TTL_MS);
+            let store = env.store();
+            let now = 1_750_000_000_000;
+            let bob_root = test_root_pk(0x04);
+            let bob = bob_root.account_id();
+            let cert1 = test_cert(bob_root, 0x11, 1, now, now + DEFAULT_CERT_TTL_MS);
+            let spk1 = test_spk(1, 0x21, 0x31);
+            let batch1 = test_opk_batch(1, 1, 1, 0x51, 0x61);
+
+            store
+                .publish_v3(
+                    PublishV3Record {
+                        mutation: storage::testing::test_mutation(0, 0, 0),
+                        cert: cert1,
+                        manifest: test_manifest(bob, 1, 1, &spk1, now, 0x41),
+                        spk_update: SpkPublishV3::Install {
+                            spk: spk1,
+                            initial_opk_batch: Some(batch1.clone()),
+                        },
+                        compromise_revoke: false,
+                        notify_key: [0xA1; 32].into(),
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .unwrap();
+
+            match tamper_case {
+                "opk_ek" => {
+                    let mut bad_ek = batch1.leaves[0].opk_ek.to_vec();
+                    bad_ek[0] ^= 0xFF;
+                    env.sql
+                        .exec(
+                            "UPDATE opk_leaves SET opk_ek = ? WHERE batch_id = 1 AND leaf_index = 0",
+                            params![bad_ek.as_slice()].unwrap(),
+                        )
+                        .unwrap();
+                }
+                "opk_id" => {
+                    let mut bad_id = batch1.leaves[0].opk_id;
+                    bad_id[0] ^= 0xFF;
+                    env.sql
+                        .exec(
+                            "UPDATE opk_leaves SET opk_id = ? WHERE batch_id = 1 AND leaf_index = 0",
+                            params![bad_id.as_slice()].unwrap(),
+                        )
+                        .unwrap();
+                }
+                "merkle_root" => {
+                    let mut bad_root = batch1.merkle_root;
+                    bad_root[0] ^= 0xFF;
+                    env.sql
+                        .exec(
+                            "UPDATE opk_batches SET batch_sig = batch_sig WHERE batch_id = 1",
+                            vec![],
+                        )
+                        .unwrap();
+                    env.sql
+                        .exec_batch("DROP TRIGGER opk_batch_descriptor_immutable;")
+                        .unwrap();
+                    env.sql
+                        .exec(
+                            "UPDATE opk_batches SET merkle_root = ? WHERE batch_id = 1",
+                            params![bad_root.as_slice()].unwrap(),
+                        )
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            let err = store.claim_bundle_v3(bob, Some(1), now + 10).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                StorageErrorKind::Corrupt,
+                "tamper case {tamper_case} must return Corrupt"
+            );
+
+            // Leaf, live batch, and claim_timestamps MUST remain completely untouched.
+            let leaves: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM opk_leaves", vec![])
+                .unwrap();
+            let live_batches: CountRow = env
+                .sql
+                .query_one(
+                    "SELECT count(*) AS count FROM opk_batches WHERE batch_sig IS NOT NULL",
+                    vec![],
+                )
+                .unwrap();
+            let claims: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM claim_timestamps", vec![])
+                .unwrap();
+            assert_eq!(leaves.count, 1, "{tamper_case} must not delete leaf");
+            assert_eq!(
+                live_batches.count, 1,
+                "{tamper_case} must not exhaust batch"
+            );
+            assert_eq!(
+                claims.count, 0,
+                "{tamper_case} must not record claim timestamp"
+            );
+        }
+    }
+
+    #[test]
+    fn publish_v3_preserves_storage_error_kind_when_receipt_construction_fails() {
+        let env = TestIdentity::new(INBOX_TTL_MS);
+        let store = env.store();
+        let now = 1_750_000_000_000;
+        let bob_root = test_root_pk(0x05);
+        let bob = bob_root.account_id();
+        let cert1 = test_cert(bob_root, 0x11, 1, now, now + DEFAULT_CERT_TTL_MS);
+        let spk1 = test_spk(1, 0x21, 0x31);
+        let mut manifest = test_manifest(bob, 1, 1, &spk1, now, 0x41);
+        manifest.audience = String::new(); // Causes `ManifestBody::digest()` -> InvalidArgument.
+
+        let err = store
+            .publish_v3(
+                PublishV3Record {
+                    mutation: storage::testing::test_mutation(0, 0, 0),
+                    cert: cert1,
+                    manifest,
+                    spk_update: SpkPublishV3::Install {
+                        spk: spk1,
+                        initial_opk_batch: None,
+                    },
+                    compromise_revoke: false,
+                    notify_key: [0xA1; 32].into(),
+                    timestamp: now,
+                },
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), StorageErrorKind::InvalidArgument);
+        assert!(!store.has_tables().unwrap());
     }
 }

@@ -28,8 +28,9 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
+    rc::Rc,
 };
 
 use bytes::Bytes;
@@ -37,15 +38,20 @@ use chacha20poly1305::{
     AeadCore, KeyInit, XChaCha20Poly1305,
     aead::{Aead, Payload, array::typenum::Unsigned},
 };
+use futures_channel::oneshot;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
-use idb::{Database, DatabaseEvent, Factory, ObjectStoreParams, TransactionMode};
-use js_sys::Uint8Array;
+use idb::{Database, Factory, ObjectStoreParams, TransactionMode};
+use js_sys::{ArrayBuffer, Uint8Array};
 use pq_identity::{AccountId, ROOT_SECRET_KEY_LENGTH, RootPublicKey, SecretBytes};
 use prost::Message;
 use session::{Sealed, protocol::mailbox_v3::PushV3Request};
 use sha2::{Digest, Sha256, Sha512};
-use wasm_bindgen::JsValue;
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use web_sys::{
+    DomException, Event, IdbDatabase, IdbOpenDbRequest, IdbRequest, IdbRequestReadyState,
+    IdbTransaction, IdbVersionChangeEvent,
+};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
@@ -53,7 +59,7 @@ use crate::{
     kdf_worker::{KdfCancelToken, KdfError, derive_kek_async},
     preview::{self, Sort},
     state::{CallLogOutcome, Delivery, LastMessage, LastMessageKind},
-    util::hex,
+    util::{hex, js_error},
 };
 
 type HmacSha256 = Hmac<Sha256>;
@@ -88,6 +94,8 @@ const FILE_V4_AAD_PREFIX: &[u8] = b"file/v4\0";
 const OUTBOX_V4_AAD_PREFIX: &[u8] = b"outbox/v4\0";
 /// Prefix for `upload` per-record AAD.
 const UPLOAD_V4_AAD_PREFIX: &[u8] = b"upload/v4\0";
+/// Prefix for `upload-source` (persisted browser-generated voice recording) per-record AAD.
+const UPLOAD_SOURCE_V4_AAD_PREFIX: &[u8] = b"upload-source/v4\0";
 /// Prefix for `deferred` per-record AAD and SHA-256 digest.
 const DEFERRED_V4_PREFIX: &[u8] = b"deferred/v4\0";
 /// Prefix for authenticated SHA-256 digest binding outbox/awaiting entries to history/file content.
@@ -100,6 +108,28 @@ const HKDF_INFO_IDB_KEY: &[u8] = b"ratchetx2/vault/v4/idb-key";
 
 /// Maximum chunk bitmap byte length accepted (supports >500k chunks; `MAX_FILE_SIZE` is ~1024 chunks).
 const MAX_CHUNK_BITMAP_BYTES: usize = 65_536;
+/// Symmetric read/write upper bound on a raw `VaultHeader` record in IndexedDB (64 KiB).
+const MAX_HEADER_RECORD_BYTES: usize = 64 * 1024;
+/// Symmetric read/write upper bound on an encrypted `AppState` or `DeferredRecord` in IndexedDB
+/// (256 MiB — comfortably accommodates up to 4,096 cached SLH-DSA-SHA2-256f peer certificates).
+const MAX_STATE_RECORD_BYTES: usize = 256 * 1024 * 1024;
+/// Symmetric read/write upper bound on any individual encrypted record/file/chunk in IndexedDB
+/// (256 MiB — comfortably accommodates maximum inline files and chunks plus AEAD framing).
+const MAX_RECORD_BYTES: usize = 256 * 1024 * 1024;
+
+/// Verify that sealing a protobuf message of `encoded_len` bytes stays within `max_bytes`
+/// (including the 24-byte nonce and 16-byte Poly1305 tag) before allocating or writing.
+fn check_sealed_size(encoded_len: usize, max_bytes: usize, label: &str) -> Result<()> {
+    let total = encoded_len
+        .checked_add(NONCE_LEN + TAG_LEN)
+        .ok_or_else(|| Error::Storage(format!("{label} size overflow")))?;
+    if total > max_bytes {
+        return Err(Error::Storage(format!(
+            "{label} size {total} exceeds maximum supported vault record bound {max_bytes}"
+        )));
+    }
+    Ok(())
+}
 
 /// Allowed Argon2id parameter bounds (enforced on untrusted headers BEFORE key derivation).
 pub const ARGON2_MEMORY_MIN: u32 = 16 * 1024;
@@ -247,6 +277,12 @@ pub fn opaque_outbox_key(idb_mac_key: &[u8; 32], peer: &AccountId, index: u64) -
 
 pub fn opaque_upload_key(idb_mac_key: &[u8; 32], peer: &AccountId, id: &[u8]) -> String {
     opaque_idb_key(idb_mac_key, b"upload", &[peer.as_bytes(), id])
+}
+
+/// Opaque IndexedDB key for a persisted encrypted upload source blob (browser-generated voice
+/// recording), disjoint from `opaque_upload_key` (`Round 8e H2`).
+pub fn opaque_upload_source_key(idb_mac_key: &[u8; 32], peer: &AccountId, id: &[u8]) -> String {
+    opaque_idb_key(idb_mac_key, b"upload-source", &[peer.as_bytes(), id])
 }
 
 pub fn opaque_chunk_key(idb_mac_key: &[u8; 32], peer: &AccountId, id: &[u8], index: u32) -> String {
@@ -416,6 +452,138 @@ impl Drop for ZeroizingHistoryEntry {
     }
 }
 
+/// RAII collection of `(peer, index, HistoryEntry)` records that wipes every entry's plaintext
+/// and attachment key buffers on drop, including on save failures and early returns (`Round 8e L3`).
+#[derive(Default)]
+pub struct ZeroizingHistoryRecords(pub Vec<(AccountId, u64, HistoryEntry)>);
+
+impl ZeroizingHistoryRecords {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl std::ops::Deref for ZeroizingHistoryRecords {
+    type Target = Vec<(AccountId, u64, HistoryEntry)>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingHistoryRecords {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a ZeroizingHistoryRecords {
+    type Item = &'a (AccountId, u64, HistoryEntry);
+    type IntoIter = std::slice::Iter<'a, (AccountId, u64, HistoryEntry)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut ZeroizingHistoryRecords {
+    type Item = &'a mut (AccountId, u64, HistoryEntry);
+    type IntoIter = std::slice::IterMut<'a, (AccountId, u64, HistoryEntry)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter_mut()
+    }
+}
+
+impl IntoIterator for ZeroizingHistoryRecords {
+    type Item = (AccountId, u64, HistoryEntry);
+    type IntoIter = std::vec::IntoIter<(AccountId, u64, HistoryEntry)>;
+
+    fn into_iter(mut self) -> Self::IntoIter {
+        std::mem::take(&mut self.0).into_iter()
+    }
+}
+
+impl Drop for ZeroizingHistoryRecords {
+    fn drop(&mut self) {
+        for (_, _, entry) in &mut self.0 {
+            entry.zeroize_secrets();
+        }
+    }
+}
+
+/// RAII per-peer history batch map that wipes every remaining [`HistoryEntry`] on drop
+/// (`Round 8e L3`).
+#[derive(Default)]
+pub struct ZeroizingHistoryMap(pub BTreeMap<AccountId, Vec<(u64, HistoryEntry)>>);
+
+impl ZeroizingHistoryMap {
+    pub fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl std::ops::Deref for ZeroizingHistoryMap {
+    type Target = BTreeMap<AccountId, Vec<(u64, HistoryEntry)>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingHistoryMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingHistoryMap {
+    fn drop(&mut self) {
+        for entries in self.0.values_mut() {
+            for (_, entry) in entries {
+                entry.zeroize_secrets();
+            }
+        }
+    }
+}
+
+/// RAII per-index modified history map that wipes every remaining [`HistoryEntry`] on drop
+/// (`Round 8e L3`).
+#[derive(Default)]
+pub struct ZeroizingHistoryBTree(pub BTreeMap<u64, HistoryEntry>);
+
+impl ZeroizingHistoryBTree {
+    pub fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    pub fn into_vec(mut self) -> Vec<(u64, HistoryEntry)> {
+        std::mem::take(&mut self.0).into_iter().collect()
+    }
+}
+
+impl std::ops::Deref for ZeroizingHistoryBTree {
+    type Target = BTreeMap<u64, HistoryEntry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingHistoryBTree {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingHistoryBTree {
+    fn drop(&mut self) {
+        for entry in self.0.values_mut() {
+            entry.zeroize_secrets();
+        }
+    }
+}
+
 /// Serialize `kind` into a `Zeroizing<Vec<u8>>` temporary and compute its [`content_kind_digest`]
 /// so attachment pointer keys and plaintext are wiped immediately on drop (`R45-P3-3`).
 pub fn content_kind_digest_of(kind: &crate::content::Kind) -> Vec<u8> {
@@ -442,6 +610,23 @@ pub fn upload_aad(peer: &AccountId, id: &[u8], epoch: u64, revision: u64) -> Vec
     aad.extend_from_slice(id);
     aad.extend_from_slice(&epoch.to_be_bytes());
     aad.extend_from_slice(&revision.to_be_bytes());
+    aad
+}
+
+/// Conversation-generation-bound AAD for persisted voice upload source records:
+/// `b"upload-source/v4\0" || peer || id || epoch_be || conv_gen_be` (`Round 8e H2`).
+pub fn upload_source_aad(
+    peer: &AccountId,
+    id: &[u8],
+    epoch: u64,
+    conversation_gen: u64,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(UPLOAD_SOURCE_V4_AAD_PREFIX.len() + 32 + id.len() + 16);
+    aad.extend_from_slice(UPLOAD_SOURCE_V4_AAD_PREFIX);
+    aad.extend_from_slice(peer.as_bytes());
+    aad.extend_from_slice(id);
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad.extend_from_slice(&conversation_gen.to_be_bytes());
     aad
 }
 
@@ -508,6 +693,9 @@ impl RollbackAnchor {
             return None;
         }
         let max_revision: u64 = parts.next()?.parse().ok()?;
+        if max_revision == 0 {
+            return None;
+        }
         let vault_id_hex = parts.next()?.to_ascii_lowercase();
         if parts.next().is_some() {
             return None;
@@ -532,6 +720,11 @@ pub fn check_unlock_against_anchor(
     let Some(anchor) = anchor else {
         return Ok(());
     };
+    if anchor.max_revision == 0 {
+        return Err(Error::Corrupt(
+            "vault rollback anchor has invalid revision 0".into(),
+        ));
+    }
     let current_id = hex(&header.vault_id);
     if anchor.vault_id_hex != current_id {
         return Err(Error::Corrupt(
@@ -547,7 +740,51 @@ pub fn check_unlock_against_anchor(
     Ok(())
 }
 
-/// Advance an existing anchor monotonically for a committed v3 header.
+/// Failure modes when reading, writing, or clearing the external `localStorage` rollback anchor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub enum AnchorError {
+    /// Browser `localStorage` is unavailable or threw on read/access.
+    StorageUnavailable(String),
+    /// A stored rollback anchor entry exists but failed syntax or hex validation.
+    Malformed,
+    /// Writing the rollback anchor failed (e.g. `QuotaExceededError`).
+    WriteFailed(String),
+    /// Clearing the rollback anchor failed during vault destruction.
+    ClearFailed(String),
+}
+
+impl fmt::Display for AnchorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StorageUnavailable(msg) => {
+                write!(f, "browser rollback-anchor storage unavailable: {msg}")
+            }
+            Self::Malformed => f.write_str("stored rollback anchor is malformed"),
+            Self::WriteFailed(msg) => write!(f, "failed to persist rollback anchor: {msg}"),
+            Self::ClearFailed(msg) => write!(f, "failed to clear rollback anchor: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AnchorError {}
+
+/// Parse a raw `localStorage.getItem(ROLLBACK_ANCHOR_KEY)` value into a structured anchor result,
+/// distinguishing missing (`Ok(None)`), valid (`Ok(Some(_))`), and tampered/malformed
+/// (`Err(AnchorError::Malformed)`).
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub fn parse_anchor_storage_value(
+    raw: Option<&str>,
+) -> std::result::Result<Option<RollbackAnchor>, AnchorError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    RollbackAnchor::parse(raw)
+        .map(Some)
+        .ok_or(AnchorError::Malformed)
+}
+
+/// Advance an existing anchor monotonically for a committed v4 header.
 fn advance_anchor(existing: Option<&RollbackAnchor>, header: &VaultHeader) -> RollbackAnchor {
     let current_id = hex(&header.vault_id);
     let prev_rev = existing
@@ -559,60 +796,59 @@ fn advance_anchor(existing: Option<&RollbackAnchor>, header: &VaultHeader) -> Ro
     }
 }
 
-fn read_rollback_anchor() -> Option<RollbackAnchor> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let storage = web_sys::window()?.local_storage().ok()??;
-        let raw = storage.get_item(ROLLBACK_ANCHOR_KEY).ok()??;
-        RollbackAnchor::parse(&raw)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = ROLLBACK_ANCHOR_KEY;
-        None
-    }
+#[cfg(target_arch = "wasm32")]
+fn local_storage() -> std::result::Result<web_sys::Storage, AnchorError> {
+    let window = web_sys::window()
+        .ok_or_else(|| AnchorError::StorageUnavailable("browser window unavailable".into()))?;
+    window
+        .local_storage()
+        .map_err(|e| AnchorError::StorageUnavailable(js_error(e)))?
+        .ok_or_else(|| AnchorError::StorageUnavailable("localStorage is disabled".into()))
 }
 
-/// Whether `localStorage` currently retains any non-empty v3 rollback anchor entry (valid or
-/// tampered), indicating a vault previously existed in this browser.
-fn has_rollback_anchor_entry() -> bool {
+fn read_rollback_anchor() -> std::result::Result<Option<RollbackAnchor>, AnchorError> {
     #[cfg(target_arch = "wasm32")]
     {
-        let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
-            return false;
-        };
-        storage
+        let storage = local_storage()?;
+        let raw = storage
             .get_item(ROLLBACK_ANCHOR_KEY)
-            .ok()
-            .flatten()
-            .is_some_and(|raw| !raw.trim().is_empty())
+            .map_err(|e| AnchorError::StorageUnavailable(js_error(e)))?;
+        parse_anchor_storage_value(raw.as_deref())
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = ROLLBACK_ANCHOR_KEY;
-        false
+        Ok(None)
     }
 }
 
-fn write_rollback_anchor(anchor: &RollbackAnchor) {
+fn write_rollback_anchor(anchor: &RollbackAnchor) -> std::result::Result<(), AnchorError> {
     #[cfg(target_arch = "wasm32")]
-    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-        let _ = storage.set_item(ROLLBACK_ANCHOR_KEY, &anchor.encode());
+    {
+        let storage = local_storage()?;
+        storage
+            .set_item(ROLLBACK_ANCHOR_KEY, &anchor.encode())
+            .map_err(|e| AnchorError::WriteFailed(js_error(e)))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = anchor;
+        Ok(())
     }
 }
 
-fn clear_rollback_anchor() {
+fn clear_rollback_anchor() -> std::result::Result<(), AnchorError> {
     #[cfg(target_arch = "wasm32")]
-    if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
-        let _ = storage.remove_item(ROLLBACK_ANCHOR_KEY);
+    {
+        let storage = local_storage()?;
+        storage
+            .remove_item(ROLLBACK_ANCHOR_KEY)
+            .map_err(|e| AnchorError::ClearFailed(js_error(e)))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = ROLLBACK_ANCHOR_KEY;
+        Ok(())
     }
 }
 
@@ -692,7 +928,7 @@ impl VaultHeader {
         })
     }
 
-    /// Create a fresh v3 header with random salt, random 16B `vault_id`, and a random 32B
+    /// Create a fresh v4 header with random salt, random 16B `vault_id`, and a random 32B
     /// `root_key` wrapped under the Argon2id KEK derived via the ephemeral `vault_kdf` worker (on
     /// `wasm32`) or `e2ee_chat_kdf` (on host). Immediately drops both `kek` and `root_key`.
     async fn create_with_passphrase_async(
@@ -854,7 +1090,7 @@ impl VaultHeader {
             self.iterations,
             self.parallelism,
         )
-        .map_err(Error::Corrupt)
+        .map_err(|err| Error::Corrupt(err.to_string()))
     }
 
     /// Unwrap `wrapped_root_key` with `kek`, drop `kek` and `root_key`, and return the three
@@ -1090,9 +1326,95 @@ impl ThemeState {
 
 // Only the unlock migration reads the previous draft's field 26. AppState cannot serialize it.
 #[derive(prost::Message, Zeroize, ZeroizeOnDrop)]
+#[prost(skip_debug)]
 struct LegacyIdentityRoot {
     #[prost(bytes = "vec", tag = "26")]
     bytes: Vec<u8>,
+}
+
+impl fmt::Debug for LegacyIdentityRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LegacyIdentityRoot")
+            .field("bytes_len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Drop guard wiping sensitive fields inside an owned [`AppState`] on every exit path, including
+/// early returns and partial protobuf decode errors.
+#[derive(PartialEq)]
+pub struct GuardedAppState(Option<AppState>);
+
+impl fmt::Debug for GuardedAppState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuardedAppState")
+            .field("present", &self.0.is_some())
+            .field("contacts", &self.0.as_ref().map_or(0, |s| s.contacts.len()))
+            .finish()
+    }
+}
+
+impl GuardedAppState {
+    pub fn new(state: AppState) -> Self {
+        Self(Some(state))
+    }
+
+    /// Decode an [`AppState`] directly into an already-guarded value via [`prost::Message::merge`]
+    /// so partially decoded secrets are wiped if decoding fails midway.
+    pub fn decode(bytes: &[u8]) -> std::result::Result<Self, prost::DecodeError> {
+        let mut guard = Self(Some(AppState::default()));
+        if let Some(state) = guard.0.as_mut() {
+            state.merge(bytes)?;
+        }
+        Ok(guard)
+    }
+
+    /// Remove all `ContactState` entries matching `peer`, explicitly zeroizing their sensitive
+    /// fields before dropping them.
+    pub fn remove_contact(&mut self, peer: &AccountId) {
+        if let Some(state) = self.0.as_mut() {
+            let mut i = 0;
+            while i < state.contacts.len() {
+                if state.contacts[i].peer.as_slice() == peer.as_bytes() {
+                    let mut removed = state.contacts.remove(i);
+                    removed.zeroize_secrets();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    /// Transfer ownership of the inner [`AppState`] without running cleanup on drop.
+    pub fn into_inner(mut self) -> AppState {
+        self.0.take().expect("GuardedAppState already transferred")
+    }
+}
+
+impl std::ops::Deref for GuardedAppState {
+    type Target = AppState;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_ref()
+            .expect("GuardedAppState already transferred")
+    }
+}
+
+impl std::ops::DerefMut for GuardedAppState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+            .as_mut()
+            .expect("GuardedAppState already transferred")
+    }
+}
+
+impl Drop for GuardedAppState {
+    fn drop(&mut self) {
+        if let Some(state) = self.0.as_mut() {
+            state.zeroize_secrets();
+        }
+    }
 }
 
 /// Durable pending relay attachment deletion stored in [`AppState`].
@@ -1202,6 +1524,7 @@ impl AppState {
 
 /// Compact upload watermark and commit revision authenticated inside `STATE`.
 #[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
+#[prost(skip_debug)]
 pub struct UploadCheckpoint {
     #[prost(bytes = "vec", tag = "1")]
     pub peer: Vec<u8>,
@@ -1230,6 +1553,34 @@ pub struct UploadCheckpoint {
     #[prost(uint64, tag = "11")]
     pub conversation_gen: u64,
 }
+
+impl fmt::Debug for UploadCheckpoint {
+    /// Shows only structural metadata; omits hashes and raw identifiers.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UploadCheckpoint")
+            .field("peer_len", &self.peer.len())
+            .field("attempt_id_len", &self.attempt_id.len())
+            .field("uploaded", &self.uploaded)
+            .field("encrypted", &self.encrypted)
+            .field("has_prefix_hash", &!self.prefix_hash.is_empty())
+            .field("has_sealed_chunk_hash", &!self.sealed_chunk_hash.is_empty())
+            .field("phase", &self.phase)
+            .field("revision", &self.revision)
+            .field("history_index", &self.history_index)
+            .field("has_relay_id", &!self.relay_id.is_empty())
+            .field("conversation_gen", &self.conversation_gen)
+            .finish()
+    }
+}
+
+impl Drop for UploadCheckpoint {
+    fn drop(&mut self) {
+        self.prefix_hash.zeroize();
+        self.sealed_chunk_hash.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for UploadCheckpoint {}
 
 impl UploadCheckpoint {
     fn from_upload(peer: &AccountId, upload: &PendingUpload, revision: u64) -> Self {
@@ -1421,6 +1772,11 @@ pub fn try_seal_deferred(
     epoch: u64,
     record: &DeferredRecord,
 ) -> Result<Vec<u8>> {
+    check_sealed_size(
+        record.encoded_len(),
+        MAX_STATE_RECORD_BYTES,
+        "deferred sidecar",
+    )?;
     let plaintext = Zeroizing::new(record.encode_to_vec());
     try_seal_bytes(record_key, &deferred_aad(epoch), &plaintext)
 }
@@ -1531,6 +1887,26 @@ pub struct ContactState {
     /// Permanent 64-byte `SLH-DSA-SHA2-256f` root public key of this peer.
     #[prost(bytes = "vec", tag = "39")]
     pub root_pk: Vec<u8>,
+    /// Durable overflow download receipt intents waiting for space in `events.downloaded`
+    /// (`Round 8e DR #9`), preserving verified receipts across page reloads and teardowns.
+    #[prost(message, repeated, tag = "40")]
+    pub pending_download_receipts: Vec<PendingDownloadReceipt>,
+}
+
+/// Durable overflow download receipt intent persisted on [`ContactState`] when `events.downloaded`
+/// is at `EVENTS_KEPT` (`Round 8e DR #9`).
+#[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
+pub struct PendingDownloadReceipt {
+    #[prost(uint64, tag = "1")]
+    pub history_index: u64,
+    #[prost(uint64, tag = "2")]
+    pub clock: u64,
+    /// Optional 16-byte expected attachment ID bound at download completion.
+    #[prost(bytes = "vec", tag = "3")]
+    pub attachment_id: Vec<u8>,
+    /// Optional 32-byte SHA-256 expected attachment key hash bound at download completion.
+    #[prost(bytes = "vec", tag = "4")]
+    pub key_hash: Vec<u8>,
 }
 
 /// Tombstone for an attachment confirmed deleted or missing on the server (`R22-P3-4`).
@@ -1575,6 +1951,14 @@ impl LastMessageRecord {
         self.outgoing = false;
     }
 }
+
+impl Drop for LastMessageRecord {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
+impl ZeroizeOnDrop for LastMessageRecord {}
 
 impl ContactState {
     pub fn zeroize_secrets(&mut self) {
@@ -1731,6 +2115,82 @@ impl PendingUpload {
         self.relay_id.as_slice().try_into().ok()
     }
 
+    /// Zeroize any previous `prefix_hash` bytes before replacing the buffer (`P3-11`).
+    pub fn replace_prefix_hash(&mut self, next: Vec<u8>) {
+        self.prefix_hash.zeroize();
+        self.prefix_hash = next;
+    }
+
+    /// Zeroize any previous `sealed_chunk_hash` bytes before replacing the buffer (`P3-11`).
+    pub fn replace_sealed_chunk_hash(&mut self, next: Vec<u8>) {
+        self.sealed_chunk_hash.zeroize();
+        self.sealed_chunk_hash = next;
+    }
+
+    /// Zeroize and release `sealed_chunk_hash` once the sealed chunk is acknowledged (`P3-11`).
+    pub fn clear_sealed_chunk_hash(&mut self) {
+        self.sealed_chunk_hash.zeroize();
+        self.sealed_chunk_hash.clear();
+    }
+
+    /// Validate all structural & semantic invariants of a persisted [`PendingUpload`] (`P2-8`),
+    /// returning the validated non-zero `total_chunks` count on success.
+    pub fn validate(&self) -> std::result::Result<u32, &'static str> {
+        if self.attempt_id.len() != 16 {
+            return Err("invalid attempt_id length");
+        }
+        if self.size > crate::engine::MAX_FILE_SIZE as u64 {
+            return Err("upload size exceeds maximum");
+        }
+        let total_chunks = u32::try_from(session::attachment::chunk_count(self.size))
+            .ok()
+            .filter(|&c| c > 0)
+            .ok_or("invalid chunk count")?;
+        match self.phase {
+            UPLOAD_PHASE_WAITING => {
+                if !self.relay_id.is_empty()
+                    || !self.key.is_empty()
+                    || !self.token.is_empty()
+                    || self.uploaded != 0
+                    || self.encrypted != 0
+                    || !self.prefix_hash.is_empty()
+                    || !self.sealed_chunk_hash.is_empty()
+                {
+                    return Err("waiting upload contains unexpected uploading fields");
+                }
+                Ok(total_chunks)
+            }
+            UPLOAD_PHASE_UPLOADING => {
+                if self.relay_id.len() != 16
+                    || self.key.len() != session::attachment::KEY_LENGTH
+                    || self.token.len() != 16
+                {
+                    return Err("uploading record has invalid relay credentials");
+                }
+                if self.uploaded > self.encrypted || self.encrypted > total_chunks {
+                    return Err("upload watermarks out of bounds");
+                }
+                if self.encrypted.saturating_sub(self.uploaded) > 1 {
+                    return Err("upload has more than one unacknowledged encrypted chunk");
+                }
+                if !self.prefix_hash.is_empty() && self.prefix_hash.len() != 32 {
+                    return Err("invalid prefix_hash length");
+                }
+                if self.encrypted > 0 && self.prefix_hash.len() != 32 {
+                    return Err("missing prefix_hash for encrypted chunks");
+                }
+                if !self.sealed_chunk_hash.is_empty() && self.sealed_chunk_hash.len() != 32 {
+                    return Err("invalid sealed_chunk_hash length");
+                }
+                if self.encrypted == self.uploaded && !self.sealed_chunk_hash.is_empty() {
+                    return Err("stale sealed_chunk_hash without pending encrypted chunk");
+                }
+                Ok(total_chunks)
+            }
+            _ => Err("unsupported upload phase"),
+        }
+    }
+
     fn clear_secrets(&mut self) {
         self.token.zeroize();
         self.key.zeroize();
@@ -1751,12 +2211,14 @@ impl Drop for PendingUpload {
 impl ZeroizeOnDrop for PendingUpload {}
 
 impl fmt::Debug for PendingUpload {
-    /// Shows no key, token or hash.
+    /// Shows no filename, key, token, waveform, or hash.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingUpload")
-            .field("name", &self.name)
+            .field("name_len", &self.name.len())
             .field("size", &self.size)
             .field("uploaded", &self.uploaded)
+            .field("encrypted", &self.encrypted)
+            .field("phase", &self.phase)
             .finish_non_exhaustive()
     }
 }
@@ -1887,17 +2349,15 @@ impl OutgoingRecord {
         }
     }
 
-    /// Reconstruct a [`Sealed`] payload if this record has a valid message and 32-byte `write_token`.
+    /// Reconstruct and structurally validate a [`Sealed`] payload via
+    /// [`Sealed::from_persisted_parts`] (checking non-empty header/ciphertext, push limits,
+    /// 32-byte `write_token`, and decodability of any `carried_initial`, `B3-P2-5`).
     pub fn to_sealed(&self) -> Option<Sealed> {
         let message = self.message.clone()?;
         let write_token: [u8; 32] = self.write_token.as_slice().try_into().ok()?;
         let initial_message = (!self.carried_initial.is_empty())
             .then(|| Bytes::copy_from_slice(&self.carried_initial));
-        Some(Sealed {
-            message,
-            write_token: Zeroizing::new(write_token),
-            initial_message,
-        })
+        Sealed::from_persisted_parts(message, Zeroizing::new(write_token), initial_message).ok()
     }
 
     /// Build a wire [`PushV3Request`] for `recipient` if this record holds a valid sealed message
@@ -1955,9 +2415,19 @@ impl fmt::Debug for OutgoingRecord {
 
 /// The bytes of a file in the history.
 #[derive(Clone, PartialEq, prost::Message)]
+#[prost(skip_debug)]
 pub struct FileRecord {
     #[prost(bytes = "vec", tag = "1")]
     pub data: Vec<u8>,
+}
+
+impl fmt::Debug for FileRecord {
+    /// Shows only payload byte length; never dumps file bytes.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileRecord")
+            .field("data_len", &self.data.len())
+            .finish()
+    }
 }
 
 impl Drop for FileRecord {
@@ -2022,6 +2492,7 @@ pub struct CallLogEntry {
 
 /// A message sent or received.
 #[derive(Clone, PartialEq, prost::Message)]
+#[prost(skip_debug)]
 pub struct HistoryEntry {
     #[prost(bool, tag = "1")]
     pub outgoing: bool,
@@ -2068,7 +2539,40 @@ pub struct HistoryEntry {
     pub call_log: Option<CallLogEntry>,
 }
 
+impl fmt::Debug for HistoryEntry {
+    /// Shows only structural metadata; never prints plaintext message text, filenames, or keys.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HistoryEntry")
+            .field("outgoing", &self.outgoing)
+            .field("at", &self.at)
+            .field("has_content", &self.content.is_some())
+            .field("delivery", &self.delivery)
+            .field("place", &self.place)
+            .field("file", &self.file)
+            .field("sort", &self.sort)
+            .field("gone", &self.gone)
+            .field("evicted", &self.evicted)
+            .field("downloaded_notified", &self.downloaded_notified)
+            .field(
+                "synthetic_attachment_placeholder",
+                &self.synthetic_attachment_placeholder,
+            )
+            .field("has_call_log", &self.call_log.is_some())
+            .finish()
+    }
+}
+
 impl HistoryEntry {
+    /// Whether this entry carries inline file or image bytes that will be stored in a separate
+    /// [`FileRecord`] when persisted.
+    pub(crate) fn has_inline_file(&self) -> bool {
+        match self.content.as_ref().and_then(|c| c.kind.as_ref()) {
+            Some(Kind::File(file)) => !file.data.is_empty(),
+            Some(Kind::Image(data)) => !data.is_empty(),
+            _ => false,
+        }
+    }
+
     /// The entry without the bytes of its file, if any, which it notes, and the bytes.
     pub(crate) fn without_file(&self) -> (ZeroizingHistoryEntry, Option<Zeroizing<Vec<u8>>>) {
         let mut entry = ZeroizingHistoryEntry::new(self.clone());
@@ -2145,33 +2649,78 @@ pub enum UploadMutation<'a> {
         peer: AccountId,
         upload: &'a PendingUpload,
     },
-    /// Delete the upload record and checkpoint at `(peer, attempt_id)`.
+    /// Upsert `upload` together with an encrypted browser-generated recording source blob
+    /// (`Round 8e H2`) atomically in the same IndexedDB transaction.
+    UpsertWithSource {
+        peer: AccountId,
+        upload: &'a PendingUpload,
+        source_bytes: &'a [u8],
+    },
+    /// Delete the upload record, any persisted upload source blob, and checkpoint at
+    /// `(peer, attempt_id)`.
     Delete {
         peer: AccountId,
         attempt_id: [u8; 16],
     },
 }
 
+type UploadCheckpointMap = BTreeMap<(AccountId, [u8; 16]), UploadCheckpoint>;
+
+fn upload_checkpoints_to_proto(map: &UploadCheckpointMap) -> Vec<UploadCheckpoint> {
+    map.values().cloned().collect()
+}
+
+fn validate_upload_checkpoint(cp: &UploadCheckpoint) -> Result<(AccountId, [u8; 16])> {
+    let peer = AccountId::from_slice(cp.peer.as_slice())
+        .map_err(|_| Error::Corrupt("upload checkpoint has invalid peer identifier".into()))?;
+    let attempt_id = <[u8; 16]>::try_from(cp.attempt_id.as_slice())
+        .map_err(|_| Error::Corrupt("upload checkpoint has invalid attempt_id length".into()))?;
+    if !matches!(cp.phase, UPLOAD_PHASE_WAITING | UPLOAD_PHASE_UPLOADING) {
+        return Err(Error::Corrupt(format!(
+            "upload checkpoint has invalid phase {}",
+            cp.phase
+        )));
+    }
+    if cp.revision == 0 {
+        return Err(Error::Corrupt(
+            "upload checkpoint has invalid revision 0".into(),
+        ));
+    }
+    if cp.uploaded > cp.encrypted {
+        return Err(Error::Corrupt(
+            "upload checkpoint uploaded watermark exceeds encrypted watermark".into(),
+        ));
+    }
+    if !cp.relay_id.is_empty() && cp.relay_id.len() != 16 {
+        return Err(Error::Corrupt(
+            "upload checkpoint has invalid relay_id length".into(),
+        ));
+    }
+    Ok((peer, attempt_id))
+}
+
+fn upload_checkpoints_from_proto(list: &[UploadCheckpoint]) -> Result<UploadCheckpointMap> {
+    let mut map = BTreeMap::new();
+    for cp in list {
+        let key = validate_upload_checkpoint(cp)?;
+        if map.insert(key, cp.clone()).is_some() {
+            return Err(Error::Corrupt(
+                "duplicate upload checkpoint for same peer and attempt_id".into(),
+            ));
+        }
+    }
+    Ok(map)
+}
+
 fn upsert_upload_checkpoint(
-    checkpoints: &mut Vec<UploadCheckpoint>,
+    checkpoints: &mut UploadCheckpointMap,
     peer: &AccountId,
     upload: &PendingUpload,
     revision: u64,
 ) -> Result<()> {
-    if !matches!(upload.phase, UPLOAD_PHASE_WAITING | UPLOAD_PHASE_UPLOADING) {
-        return Err(Error::Corrupt(format!(
-            "invalid upload phase {}",
-            upload.phase
-        )));
-    }
-    if upload.attempt_id.len() != 16 {
-        return Err(Error::Corrupt("upload attempt_id must be 16 bytes".into()));
-    }
     let cp = UploadCheckpoint::from_upload(peer, upload, revision);
-    if let Some(existing) = checkpoints
-        .iter_mut()
-        .find(|c| c.peer.as_slice() == peer.as_bytes() && c.attempt_id == upload.attempt_id)
-    {
+    let key = validate_upload_checkpoint(&cp)?;
+    if let Some(existing) = checkpoints.get_mut(&key) {
         // Never allow a racing or stale save to roll back an upload's phase, encryption, or upload
         // watermark, or alter its immutable conversation_gen / relay_id once assigned.
         if upload.phase < existing.phase
@@ -2187,7 +2736,7 @@ fn upsert_upload_checkpoint(
         }
         *existing = cp;
     } else {
-        checkpoints.push(cp);
+        checkpoints.insert(key, cp);
     }
     Ok(())
 }
@@ -2243,9 +2792,10 @@ mod upload_checkpoint_monotonic_tests {
     #[test]
     fn upsert_upload_checkpoint_rejects_encrypted_or_uploaded_or_phase_rollback() {
         let peer = AccountId::from_bytes([0x11u8; 32]);
-        let mut checkpoints = Vec::new();
+        let attempt_id = [0x22u8; 16];
+        let mut checkpoints = UploadCheckpointMap::new();
         let mut upload = PendingUpload::default();
-        upload.attempt_id = vec![0x22u8; 16];
+        upload.attempt_id = attempt_id.to_vec();
         upload.relay_id = vec![0x33u8; 16];
         upload.phase = UPLOAD_PHASE_UPLOADING;
         upload.conversation_gen = 1;
@@ -2253,14 +2803,14 @@ mod upload_checkpoint_monotonic_tests {
         upload.uploaded = 2;
         upsert_upload_checkpoint(&mut checkpoints, &peer, &upload, 1).unwrap();
         assert_eq!(checkpoints.len(), 1);
-        assert_eq!(checkpoints[0].encrypted, 3);
-        assert_eq!(checkpoints[0].uploaded, 2);
+        assert_eq!(checkpoints[&(peer, attempt_id)].encrypted, 3);
+        assert_eq!(checkpoints[&(peer, attempt_id)].uploaded, 2);
 
         // Equal or advancing watermarks succeed.
         upload.uploaded = 3;
         upsert_upload_checkpoint(&mut checkpoints, &peer, &upload, 2).unwrap();
-        assert_eq!(checkpoints[0].uploaded, 3);
-        assert_eq!(checkpoints[0].revision, 2);
+        assert_eq!(checkpoints[&(peer, attempt_id)].uploaded, 3);
+        assert_eq!(checkpoints[&(peer, attempt_id)].revision, 2);
 
         // Rolling back `encrypted` MUST be rejected without mutating existing checkpoint.
         let mut stale_enc = upload.clone();
@@ -2269,8 +2819,8 @@ mod upload_checkpoint_monotonic_tests {
             upsert_upload_checkpoint(&mut checkpoints, &peer, &stale_enc, 3),
             Err(Error::Corrupt(_))
         ));
-        assert_eq!(checkpoints[0].encrypted, 3);
-        assert_eq!(checkpoints[0].revision, 2);
+        assert_eq!(checkpoints[&(peer, attempt_id)].encrypted, 3);
+        assert_eq!(checkpoints[&(peer, attempt_id)].revision, 2);
 
         // Rolling back `uploaded` MUST also be rejected.
         let mut stale_up = upload.clone();
@@ -2279,7 +2829,7 @@ mod upload_checkpoint_monotonic_tests {
             upsert_upload_checkpoint(&mut checkpoints, &peer, &stale_up, 4),
             Err(Error::Corrupt(_))
         ));
-        assert_eq!(checkpoints[0].uploaded, 3);
+        assert_eq!(checkpoints[&(peer, attempt_id)].uploaded, 3);
 
         // Rolling back `phase` (`Uploading -> Waiting`) MUST also be rejected.
         let mut stale_phase = upload.clone();
@@ -2288,28 +2838,50 @@ mod upload_checkpoint_monotonic_tests {
             upsert_upload_checkpoint(&mut checkpoints, &peer, &stale_phase, 5),
             Err(Error::Corrupt(_))
         ));
-        assert_eq!(checkpoints[0].phase, UPLOAD_PHASE_UPLOADING);
+        assert_eq!(
+            checkpoints[&(peer, attempt_id)].phase,
+            UPLOAD_PHASE_UPLOADING
+        );
     }
 }
 
 fn remove_upload_checkpoint(
-    checkpoints: &mut Vec<UploadCheckpoint>,
+    checkpoints: &mut UploadCheckpointMap,
     peer: &AccountId,
     attempt_id: &[u8],
 ) {
-    checkpoints.retain(|c| {
-        !(c.peer.as_slice() == peer.as_bytes() && c.attempt_id.as_slice() == attempt_id)
-    });
+    if let Ok(id) = <[u8; 16]>::try_from(attempt_id) {
+        checkpoints.remove(&(*peer, id));
+    }
 }
 
 fn find_upload_checkpoint<'a>(
-    checkpoints: &'a [UploadCheckpoint],
+    checkpoints: &'a UploadCheckpointMap,
     peer: &AccountId,
     attempt_id: &[u8],
 ) -> Option<&'a UploadCheckpoint> {
-    checkpoints
-        .iter()
-        .find(|c| c.peer.as_slice() == peer.as_bytes() && c.attempt_id.as_slice() == attempt_id)
+    let id = <[u8; 16]>::try_from(attempt_id).ok()?;
+    checkpoints.get(&(*peer, id))
+}
+
+/// Outcome of loading a single tracked upload record during batched recovery.
+#[derive(Debug)]
+pub enum LoadedUpload {
+    /// Upload record decrypted and matched its authenticated `STATE` checkpoint.
+    Intact(Box<PendingUpload>),
+    /// Upload record was missing, malformed, failed authentication, or mismatched its checkpoint.
+    MissingOrCorrupt,
+}
+
+/// Result of a single-transaction recovery page read over a chat's history range.
+#[derive(Debug, Default)]
+pub struct HistoryRecoveryPage {
+    /// All intact history entries in ascending index order.
+    pub entries: Vec<(u64, HistoryEntry)>,
+    /// Indices in the requested window whose records were corrupt or unreadable.
+    pub corrupt_indices: Vec<u64>,
+    /// Diagnostic reason from the first corrupt record encountered, if any.
+    pub first_corrupt_reason: Option<String>,
 }
 
 fn decode_upload_with_checkpoint(
@@ -2330,7 +2902,7 @@ fn decode_upload_with_checkpoint(
 pub enum VaultPresence {
     /// No vault exists in IndexedDB.
     None,
-    /// A compatible v3 vault exists and can be unlocked with a passphrase.
+    /// A compatible v4 vault exists and can be unlocked with a passphrase.
     Compatible,
     /// A vault with an incompatible schema version exists (detected pre-KDF) and requires reset.
     IncompatibleVersion(u32),
@@ -2338,15 +2910,17 @@ pub enum VaultPresence {
 
 #[derive(Debug)]
 pub enum Error {
-    /// IndexedDB failed, e.g. it is not available in a private window.
+    /// IndexedDB or localStorage failed, e.g. storage is disabled in a private window.
     Storage(String),
+    /// Browser storage quota was exhausted (IndexedDB `QuotaExceededError`).
+    QuotaExceeded(String),
     /// The passphrase does not open the vault.
     WrongPassphrase,
     /// Key derivation was explicitly cancelled by the user or aborted on `pagehide`.
     Cancelled,
     /// The ephemeral `vault_kdf` worker failed or timed out.
     Kdf(String),
-    /// Existing vault has an unsupported/legacy schema version (detected pre-KDF).
+    /// Existing vault has an unsupported/legacy or newer schema version (detected pre-KDF).
     IncompatibleVersion(u32),
     /// A record does not decode, failed parameter validation, or failed rollback/integrity check.
     Corrupt(String),
@@ -2358,6 +2932,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Storage(e) => write!(f, "the browser's storage failed: {e}"),
+            Self::QuotaExceeded(e) => write!(f, "browser storage quota exceeded: {e}"),
             Self::WrongPassphrase => write!(f, "wrong passphrase"),
             Self::Cancelled => write!(f, "key derivation was cancelled"),
             Self::Kdf(e) => f.write_str(e),
@@ -2379,7 +2954,7 @@ impl From<KdfError> for Error {
         match error {
             KdfError::Cancelled => Self::Cancelled,
             KdfError::InvalidParams(msg) => Self::Corrupt(msg),
-            KdfError::Timeout => Self::Kdf(error.to_string()),
+            KdfError::StartupTimeout | KdfError::Timeout => Self::Kdf(error.to_string()),
             KdfError::Worker(msg) => Self::Kdf(msg),
         }
     }
@@ -2387,37 +2962,278 @@ impl From<KdfError> for Error {
 
 impl std::error::Error for Error {}
 
+fn classify_dom_exception_parts(name: &str, message: &str) -> Error {
+    let detail = if message.is_empty() {
+        name.to_string()
+    } else if name.is_empty() {
+        message.to_string()
+    } else {
+        format!("{name}: {message}")
+    };
+    match name {
+        "QuotaExceededError" => Error::QuotaExceeded(detail),
+        _ => Error::Storage(detail),
+    }
+}
+
+fn classify_dom_exception(dom: &DomException) -> Error {
+    classify_dom_exception_parts(&dom.name(), &dom.message())
+}
+
 impl From<idb::Error> for Error {
     fn from(error: idb::Error) -> Self {
-        Self::Storage(error.to_string())
+        match error {
+            idb::Error::DomException(dom) => classify_dom_exception(&dom),
+            other => {
+                let text = other.to_string();
+                if text.contains("QuotaExceededError") {
+                    Self::QuotaExceeded(text)
+                } else {
+                    Self::Storage(text)
+                }
+            }
+        }
     }
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
 
-/// The open v3 vault.
-pub struct Vault {
+/// Owned IndexedDB connection keeping its `versionchange` handler alive so another tab's upgrade
+/// or an explicit reset never blocks on a stale connection, while also providing strict-durability
+/// `ReadWrite` transactions.
+struct VaultDb {
     database: Database,
+    raw: IdbDatabase,
+}
+
+impl VaultDb {
+    fn from_raw(raw: IdbDatabase) -> Self {
+        let close_handle = raw.clone();
+        let tx_handle = raw.clone();
+        let mut database = Database::from(raw);
+        database.on_version_change(move |_| {
+            close_handle.close();
+        });
+        Self {
+            database,
+            raw: tx_handle,
+        }
+    }
+
+    fn ro_transaction(&self) -> Result<idb::Transaction> {
+        self.database
+            .transaction(&[STORE], TransactionMode::ReadOnly)
+            .map_err(Error::from)
+    }
+
+    fn rw_transaction(&self, strict: bool) -> Result<(idb::Transaction, IdbTransaction)> {
+        let raw_tx = if strict {
+            match open_strict_rw_tx(&self.raw) {
+                Ok(tx) => tx,
+                Err(_) => self
+                    .database
+                    .transaction(&[STORE], TransactionMode::ReadWrite)?
+                    .into(),
+            }
+        } else {
+            self.database
+                .transaction(&[STORE], TransactionMode::ReadWrite)?
+                .into()
+        };
+        let handle = raw_tx.clone();
+        Ok((idb::Transaction::from(raw_tx), handle))
+    }
+
+    #[cfg(all(test, target_arch = "wasm32"))]
+    fn transaction(&self, stores: &[&str], mode: TransactionMode) -> Result<idb::Transaction> {
+        self.database.transaction(stores, mode).map_err(Error::from)
+    }
+
+    fn close(&self) {
+        self.database.close();
+    }
+}
+
+impl Drop for VaultDb {
+    fn drop(&mut self) {
+        self.database.close();
+    }
+}
+
+/// Request `durability: "strict"` on a `ReadWrite` IndexedDB transaction using standard JS
+/// reflection so we avoid `web_sys_unstable_apis` while gracefully falling back on older engines.
+fn open_strict_rw_tx(raw_db: &IdbDatabase) -> std::result::Result<IdbTransaction, JsValue> {
+    let opts = js_sys::Object::new();
+    js_sys::Reflect::set(
+        &opts,
+        &JsValue::from_str("durability"),
+        &JsValue::from_str("strict"),
+    )?;
+    let tx_fn = js_sys::Reflect::get(raw_db.as_ref(), &JsValue::from_str("transaction"))?
+        .dyn_into::<js_sys::Function>()?;
+    let args = js_sys::Array::of3(
+        &JsValue::from_str(STORE),
+        &JsValue::from_str("readwrite"),
+        &opts,
+    );
+    tx_fn
+        .apply(raw_db.as_ref(), &args)?
+        .dyn_into::<IdbTransaction>()
+}
+
+/// RAII wrapper around an IndexedDB `ReadWrite` transaction enforcing tab-lock ownership,
+/// synchronous teardown abort registration via [`crate::glue::register_active_write_tx`],
+/// drop-time abort + vault handle invalidation on uncertain outcomes (including drops mid-commit),
+/// and structured DOMException error capture on commit/abort.
+struct CheckedWrite<'a> {
+    vault: Option<&'a Vault>,
+    lock_generation: u64,
+    transaction: Option<idb::Transaction>,
+    raw_tx: IdbTransaction,
+    _active_guard: crate::glue::ActiveWriteTxGuard,
+    writes_submitted: bool,
+    commit_started: bool,
+    settled: bool,
+}
+
+impl<'a> CheckedWrite<'a> {
+    fn open(
+        db: &VaultDb,
+        lock_generation: u64,
+        strict: bool,
+        vault: Option<&'a Vault>,
+    ) -> Result<Self> {
+        if let Some(v) = vault {
+            v.ensure_lock_owned()?;
+        } else {
+            ensure_vault_lock_owned(lock_generation)?;
+        }
+        let (transaction, raw_tx) = db.rw_transaction(strict)?;
+        let abort_handle = raw_tx.clone();
+        let active_guard = crate::glue::register_active_write_tx(move || {
+            let _ = abort_handle.abort();
+        });
+        if let Some(v) = vault {
+            if let Err(e) = v.ensure_lock_owned() {
+                let _ = raw_tx.abort();
+                drop(active_guard);
+                return Err(e);
+            }
+        } else if let Err(e) = ensure_vault_lock_owned(lock_generation) {
+            let _ = raw_tx.abort();
+            drop(active_guard);
+            return Err(e);
+        }
+        Ok(Self {
+            vault,
+            lock_generation,
+            transaction: Some(transaction),
+            raw_tx,
+            _active_guard: active_guard,
+            writes_submitted: false,
+            commit_started: false,
+            settled: false,
+        })
+    }
+
+    fn store(&self) -> Result<idb::ObjectStore> {
+        self.transaction
+            .as_ref()
+            .ok_or_else(|| Error::Storage("transaction already consumed".into()))?
+            .object_store(STORE)
+            .map_err(Error::from)
+    }
+
+    fn mark_writes_submitted(&mut self) {
+        self.writes_submitted = true;
+    }
+
+    /// Explicitly abort before commit. If `raw_tx.abort()` succeeds, IndexedDB guarantees rollback,
+    /// so we do NOT invalidate the vault handle; only an abort failure after writes were submitted
+    /// leaves durable state uncertain and invalidates the handle.
+    fn abort_and_err<T>(mut self, err: Error) -> Result<T> {
+        self.settled = true;
+        self.transaction.take();
+        let abort_res = self.raw_tx.abort();
+        if self.writes_submitted
+            && abort_res.is_err()
+            && let Some(vault) = self.vault
+        {
+            vault.invalidated.set(true);
+        }
+        Err(err)
+    }
+
+    async fn commit(mut self) -> Result<()> {
+        let transaction = self
+            .transaction
+            .take()
+            .ok_or_else(|| Error::Storage("transaction already consumed".into()))?;
+        self.commit_started = true;
+        let outcome = commit(transaction).await;
+        // `commit()` settles strictly on `complete` (Ok) or `abort` (Err); reaching this line
+        // means the future was NOT dropped mid-commit.
+        self.settled = true;
+        match outcome {
+            Ok(()) => {
+                if let Err(e) = ensure_vault_lock_owned(self.lock_generation) {
+                    if let Some(vault) = self.vault {
+                        vault.invalidated.set(true);
+                    }
+                    return Err(e);
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Drop for CheckedWrite<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.transaction.take();
+            let abort_res = self.raw_tx.abort();
+            // If dropped after writes were submitted during `commit()` (even if `complete` already
+            // queued before Rust cancelled the future) or if `abort()` threw (transaction already
+            // committing/finished), durable state may differ from memory: invalidate fail-closed.
+            if self.writes_submitted
+                && (self.commit_started || abort_res.is_err())
+                && let Some(vault) = self.vault
+            {
+                vault.invalidated.set(true);
+            }
+        }
+    }
+}
+
+type AnchorStatusHook = Rc<dyn Fn(bool, Option<&str>)>;
+
+/// The open v4 vault.
+pub struct Vault {
+    database: VaultDb,
     keys: VaultKeys,
     header: RefCell<VaultHeader>,
     /// Random non-zero vault-instance epoch bound into per-record AADs.
     record_epoch: u64,
     /// Monotonic `glue::lock_generation()` captured when this vault was created/opened.
     lock_generation: u64,
-    /// Authoritative upload checkpoints persisted inside `STATE`.
-    upload_checkpoints: RefCell<Vec<UploadCheckpoint>>,
+    /// Set if an interrupted write may have committed without in-memory publication, forcing a
+    /// fail-closed reload instead of operating with stale revision metadata.
+    invalidated: Cell<bool>,
+    /// Set if reading or writing the external `localStorage` rollback anchor failed or found
+    /// contradictory evidence after an IndexedDB commit.
+    anchor_degraded: Cell<bool>,
+    /// Optional engine hook notified whenever rollback-anchor protection degrades or recovers.
+    anchor_status_hook: RefCell<Option<AnchorStatusHook>>,
+    /// Authoritative upload checkpoints persisted inside `STATE`, indexed by `(peer, attempt_id)`.
+    upload_checkpoints: RefCell<UploadCheckpointMap>,
     /// Authoritative per-outbox-record revisions persisted inside `STATE`.
     outbox_revisions: RefCell<BTreeMap<(AccountId, u64), u64>>,
     /// Authoritative compact per-peer storage indices persisted inside `STATE`.
     peer_storage: RefCell<BTreeMap<AccountId, PeerStorageIndex>>,
     /// Vault-wide monotonic conversation generation allocator persisted in `AppState`.
     next_conversation_gen: Cell<u64>,
-}
-
-impl Drop for Vault {
-    fn drop(&mut self) {
-        self.database.close();
-    }
 }
 
 /// Fail closed before opening or committing any IndexedDB transaction once `pagehide` has released
@@ -2432,6 +3248,22 @@ fn ensure_vault_lock_owned(expected_generation: u64) -> Result<()> {
     Ok(())
 }
 
+fn validate_create_identity(state: &AppState, expected_pk: &RootPublicKey) -> Result<()> {
+    let client_pk = state
+        .client
+        .as_ref()
+        .and_then(|c| RootPublicKey::from_slice(&c.root_pk).ok())
+        .ok_or_else(|| {
+            Error::Corrupt("vault creation requires a valid client identity public key".into())
+        })?;
+    if client_pk != *expected_pk {
+        return Err(Error::Corrupt(
+            "vault creation identity public key does not match signing root".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn outbox_revisions_to_proto(map: &BTreeMap<(AccountId, u64), u64>) -> Vec<OutboxRevision> {
     map.iter()
         .map(|((peer, index), &revision)| OutboxRevision {
@@ -2442,52 +3274,122 @@ fn outbox_revisions_to_proto(map: &BTreeMap<(AccountId, u64), u64>) -> Vec<Outbo
         .collect()
 }
 
-fn outbox_revisions_from_proto(list: &[OutboxRevision]) -> BTreeMap<(AccountId, u64), u64> {
+fn outbox_revisions_from_proto(list: &[OutboxRevision]) -> Result<BTreeMap<(AccountId, u64), u64>> {
     let mut map = BTreeMap::new();
     for entry in list {
-        if let Ok(peer) = AccountId::from_slice(entry.peer.as_slice()) {
-            map.insert((peer, entry.index), entry.revision);
+        let peer = AccountId::from_slice(entry.peer.as_slice())
+            .map_err(|_| Error::Corrupt("outbox revision has invalid peer identifier".into()))?;
+        if entry.revision == 0 {
+            return Err(Error::Corrupt(
+                "outbox revision entry has invalid revision 0".into(),
+            ));
+        }
+        if map.insert((peer, entry.index), entry.revision).is_some() {
+            return Err(Error::Corrupt(
+                "duplicate outbox revision entry in vault state".into(),
+            ));
         }
     }
-    map
+    Ok(map)
 }
 
 fn peer_storage_to_proto(map: &BTreeMap<AccountId, PeerStorageIndex>) -> Vec<PeerStorageIndex> {
     map.values().cloned().collect()
 }
 
-fn peer_storage_from_proto(list: &[PeerStorageIndex]) -> BTreeMap<AccountId, PeerStorageIndex> {
+fn peer_storage_from_proto(
+    list: &[PeerStorageIndex],
+) -> Result<BTreeMap<AccountId, PeerStorageIndex>> {
     let mut map = BTreeMap::new();
     for item in list {
-        if let Ok(peer) = AccountId::from_slice(item.peer.as_slice()) {
-            map.insert(peer, item.clone());
+        let peer = AccountId::from_slice(item.peer.as_slice())
+            .map_err(|_| Error::Corrupt("peer storage index has invalid peer identifier".into()))?;
+        if item.max_history_len > session::protocol::MAX_SAFE_INTEGER {
+            return Err(Error::Corrupt(
+                "peer storage max_history_len exceeds supported bound".into(),
+            ));
+        }
+        if item.file_indices.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(Error::Corrupt(
+                "peer storage file_indices are unsorted or contain duplicates".into(),
+            ));
+        }
+        let mut seen_attachments = HashSet::with_capacity(item.kept_chunks.len());
+        for chunks in &item.kept_chunks {
+            let id = <[u8; 16]>::try_from(chunks.id.as_slice()).map_err(|_| {
+                Error::Corrupt("peer storage kept_chunks entry has invalid attachment ID".into())
+            })?;
+            if chunks.chunks_bitmap.len() > MAX_CHUNK_BITMAP_BYTES {
+                return Err(Error::Corrupt(
+                    "peer storage kept_chunks bitmap exceeds maximum bound".into(),
+                ));
+            }
+            if !seen_attachments.insert(id) {
+                return Err(Error::Corrupt(
+                    "duplicate kept_chunks attachment ID in peer storage index".into(),
+                ));
+            }
+        }
+        if map.insert(peer, item.clone()).is_some() {
+            return Err(Error::Corrupt(
+                "duplicate peer storage index entry in vault state".into(),
+            ));
         }
     }
-    map
+    Ok(map)
 }
 
 fn peer_conversation_gen(storage: &BTreeMap<AccountId, PeerStorageIndex>, peer: &AccountId) -> u64 {
     storage.get(peer).map_or(0, |ps| ps.conversation_gen)
 }
 
+fn checked_next_gen(generation: u64) -> Result<u64> {
+    generation
+        .checked_add(1)
+        .ok_or_else(|| Error::Corrupt("conversation generation counter overflow".into()))
+}
+
 fn allocate_peer_conversation_gen(
     next_gen: &mut u64,
     contacts: &[ContactState],
     peer: &AccountId,
-) -> u64 {
+) -> Result<u64> {
     if let Some(conv_gen) = contacts
         .iter()
         .find(|c| c.peer.as_slice() == peer.as_bytes())
         .map(|c| c.conversation_gen)
         .filter(|&g| g > 0)
     {
-        *next_gen = (*next_gen).max(conv_gen.saturating_add(1));
-        conv_gen
+        *next_gen = (*next_gen).max(checked_next_gen(conv_gen)?);
+        Ok(conv_gen)
     } else {
         let conv_gen = (*next_gen).max(1);
-        *next_gen = conv_gen.saturating_add(1);
-        conv_gen
+        *next_gen = checked_next_gen(conv_gen)?;
+        Ok(conv_gen)
     }
+}
+
+fn validate_occupied_peer_storage_gen(
+    ps: &PeerStorageIndex,
+    contacts: &[ContactState],
+    peer: &AccountId,
+) -> Result<()> {
+    if ps.conversation_gen == 0 {
+        return Ok(());
+    }
+    if let Some(contact_gen) = contacts
+        .iter()
+        .find(|c| c.peer.as_slice() == peer.as_bytes())
+        .map(|c| c.conversation_gen)
+        .filter(|&g| g > 0)
+        && ps.conversation_gen != contact_gen
+    {
+        return Err(Error::Corrupt(format!(
+            "peer storage generation {} does not match contact generation {contact_gen}",
+            ps.conversation_gen
+        )));
+    }
+    Ok(())
 }
 
 fn record_peer_entry(
@@ -2497,18 +3399,33 @@ fn record_peer_entry(
     peer: AccountId,
     index: u64,
     has_file: bool,
-) {
-    let ps = storage.entry(peer).or_insert_with(|| PeerStorageIndex {
-        peer: peer.as_bytes().to_vec(),
-        max_history_len: 0,
-        file_indices: Vec::new(),
-        kept_chunks: Vec::new(),
-        conversation_gen: allocate_peer_conversation_gen(next_gen, contacts, &peer),
-    });
-    ps.max_history_len = ps.max_history_len.max(index.saturating_add(1));
+) -> Result<()> {
+    let next_len = index
+        .checked_add(1)
+        .filter(|&len| len <= session::protocol::MAX_SAFE_INTEGER)
+        .ok_or_else(|| Error::Corrupt("history index exceeds supported bound".into()))?;
+    let ps = match storage.entry(peer) {
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            let ps = entry.into_mut();
+            validate_occupied_peer_storage_gen(ps, contacts, &peer)?;
+            ps
+        }
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let conversation_gen = allocate_peer_conversation_gen(next_gen, contacts, &peer)?;
+            entry.insert(PeerStorageIndex {
+                peer: peer.as_bytes().to_vec(),
+                max_history_len: 0,
+                file_indices: Vec::new(),
+                kept_chunks: Vec::new(),
+                conversation_gen,
+            })
+        }
+    };
+    ps.max_history_len = ps.max_history_len.max(next_len);
     if has_file && let Err(pos) = ps.file_indices.binary_search(&index) {
         ps.file_indices.insert(pos, index);
     }
+    Ok(())
 }
 
 fn set_peer_chunk_bit(
@@ -2519,13 +3436,28 @@ fn set_peer_chunk_bit(
     id: &[u8],
     index: u32,
 ) -> Result<bool> {
-    let ps = storage.entry(peer).or_insert_with(|| PeerStorageIndex {
-        peer: peer.as_bytes().to_vec(),
-        max_history_len: 0,
-        file_indices: Vec::new(),
-        kept_chunks: Vec::new(),
-        conversation_gen: allocate_peer_conversation_gen(next_gen, contacts, &peer),
-    });
+    if id.len() != 16 {
+        return Err(Error::Corrupt(
+            "attachment chunk ID must be 16 bytes".into(),
+        ));
+    }
+    let ps = match storage.entry(peer) {
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            let ps = entry.into_mut();
+            validate_occupied_peer_storage_gen(ps, contacts, &peer)?;
+            ps
+        }
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let conversation_gen = allocate_peer_conversation_gen(next_gen, contacts, &peer)?;
+            entry.insert(PeerStorageIndex {
+                peer: peer.as_bytes().to_vec(),
+                max_history_len: 0,
+                file_indices: Vec::new(),
+                kept_chunks: Vec::new(),
+                conversation_gen,
+            })
+        }
+    };
     if let Some(existing) = ps.kept_chunks.iter_mut().find(|a| a.id.as_slice() == id) {
         existing.set_bit(index)
     } else {
@@ -2539,63 +3471,132 @@ fn set_peer_chunk_bit(
     }
 }
 
-type PreparedEntry = (
-    AccountId,
-    u64,
-    ZeroizingHistoryEntry,
-    Option<Zeroizing<Vec<u8>>>,
-);
+/// Validate a rollback anchor read before reading/committing `header`: rejects malformed anchors,
+/// mismatched `vault_id`, or an anchor ahead of `header.revision`.
+fn validate_anchor_for_header(
+    read_res: std::result::Result<Option<RollbackAnchor>, AnchorError>,
+    header: &VaultHeader,
+) -> Result<Option<RollbackAnchor>> {
+    let anchor = match read_res {
+        Ok(anchor) => anchor,
+        Err(AnchorError::Malformed) => {
+            return Err(Error::Corrupt(
+                "rollback anchor in browser storage is malformed; reset the vault explicitly to recover".into(),
+            ));
+        }
+        Err(e) => return Err(Error::Storage(e.to_string())),
+    };
+    check_unlock_against_anchor(anchor.as_ref(), header)?;
+    Ok(anchor)
+}
 
 impl Vault {
-    /// Inspect the stored vault header pre-KDF to distinguish absent, compatible (v3),
+    /// Whether the most recent rollback-anchor update failed or observed contradictory evidence
+    /// after an IndexedDB commit.
+    pub fn is_anchor_degraded(&self) -> bool {
+        self.anchor_degraded.get()
+    }
+
+    /// Install a session-wide listener notified whenever rollback-anchor protection degrades
+    /// (`degraded = true`, with diagnostic detail) or recovers (`degraded = false`).
+    pub fn set_anchor_status_hook(&self, hook: impl Fn(bool, Option<&str>) + 'static) {
+        *self.anchor_status_hook.borrow_mut() = Some(Rc::new(hook));
+    }
+
+    fn update_anchor_degraded(&self, degraded: bool, detail: Option<&str>) {
+        let prev = self.anchor_degraded.replace(degraded);
+        if degraded != prev
+            && let Some(hook) = self.anchor_status_hook.borrow().clone()
+        {
+            hook(degraded, detail);
+        }
+    }
+
+    /// Inspect the stored vault header pre-KDF to distinguish absent, compatible (v4),
     /// incompatible/legacy, and partially restored/corrupt vaults.
     pub async fn inspect() -> Result<VaultPresence> {
-        let database = open().await?;
-        let close = scopeguard::guard(&database, |db| db.close());
-        let (raw, count) = {
-            let tx = database.transaction(&[STORE], TransactionMode::ReadOnly)?;
+        let database = match open().await {
+            Ok(db) => db,
+            Err(Error::IncompatibleVersion(v)) => return Ok(VaultPresence::IncompatibleVersion(v)),
+            Err(e) => return Err(e),
+        };
+        let (raw, has_state, count) = {
+            let tx = database.ro_transaction()?;
             let store = tx.object_store(STORE)?;
-            let header = store
-                .get(JsValue::from_str(HEADER))?
-                .await?
-                .map(|v| Uint8Array::new(&v).to_vec());
+            let header_req = PendingIdbRequest::new(store.get(JsValue::from_str(HEADER))?.into());
+            let state_key_req =
+                PendingIdbRequest::new(store.get_key(JsValue::from_str(STATE))?.into());
+            let header = match header_req.finish_optional().await? {
+                Some(v) => Some(read_record_bytes(&v, MAX_HEADER_RECORD_BYTES)?),
+                None => None,
+            };
+            let has_state = state_key_req.finish_optional().await?.is_some();
             let count = if header.is_none() {
-                store.count(None)?.await?
+                PendingIdbRequest::new(store.count(None)?.into())
+                    .finish_u32()
+                    .await?
             } else {
                 0
             };
-            (header, count)
+            (header, has_state, count)
         };
-        drop(close);
+        database.close();
         let Some(raw) = raw else {
             if count > 0 {
                 return Err(Error::Corrupt(
                     "vault header is missing while encrypted vault records remain; reset the vault explicitly to start over".into(),
                 ));
             }
-            if has_rollback_anchor_entry() {
-                return Err(Error::Corrupt(
-                    "vault header is missing while a rollback anchor remains in browser storage; reset the vault explicitly to start over".into(),
-                ));
+            match read_rollback_anchor() {
+                Ok(None) => return Ok(VaultPresence::None),
+                Ok(Some(_)) => {
+                    return Err(Error::Corrupt(
+                        "vault header is missing while a rollback anchor remains in browser storage; reset the vault explicitly to start over".into(),
+                    ));
+                }
+                Err(AnchorError::Malformed) => {
+                    return Err(Error::Corrupt(
+                        "vault header is missing while a malformed rollback anchor remains in browser storage; reset the vault explicitly to start over".into(),
+                    ));
+                }
+                Err(e) => return Err(Error::Storage(e.to_string())),
             }
-            return Ok(VaultPresence::None);
         };
         let header =
             VaultHeader::decode(raw.as_slice()).map_err(|e| Error::Corrupt(e.to_string()))?;
         if header.version != VAULT_VERSION_V4 {
             return Ok(VaultPresence::IncompatibleVersion(header.version));
         }
+        header.validate()?;
+        if !has_state {
+            return Err(Error::Corrupt(
+                "vault state record is missing; reset the vault explicitly to start over".into(),
+            ));
+        }
+        validate_anchor_for_header(read_rollback_anchor(), &header)?;
         Ok(VaultPresence::Compatible)
     }
 
+    /// Whether this vault handle was permanently invalidated after an interrupted write
+    /// transaction (`CheckedWrite::drop`), requiring a page reload (`DR-P2-10`).
+    pub fn is_invalidated(&self) -> bool {
+        self.invalidated.get()
+    }
+
     fn ensure_lock_owned(&self) -> Result<()> {
+        if self.invalidated.get() {
+            return Err(Error::Storage(
+                "vault handle invalidated after interrupted write; reload this page".into(),
+            ));
+        }
         ensure_vault_lock_owned(self.lock_generation)
     }
 
-    /// Create a new v3 vault holding `state` under `passphrase` in an empty store.
+    /// Create a new v4 vault holding `state` under `passphrase` in an empty store.
     ///
-    /// Refuses to overwrite existing records or a surviving rollback anchor (use
-    /// [`Vault::destroy`] for explicit reset) and aborts if cancelled before commit.
+    /// Validates client identity consistency before running Argon2id, refuses to overwrite
+    /// existing records or a surviving rollback anchor (use [`Vault::destroy`] for explicit
+    /// reset), and aborts if cancelled before commit.
     pub async fn create(
         passphrase: &[u8],
         state: &mut AppState,
@@ -2604,9 +3605,10 @@ impl Vault {
     ) -> Result<Self> {
         let lock_generation = crate::glue::lock_generation();
         ensure_vault_lock_owned(lock_generation)?;
+        let pk = root.public_key().map_err(|_| Error::Cancelled)?;
+        validate_create_identity(state, &pk)?;
         let (header, keys, identity) =
             VaultHeader::create_with_passphrase_async(passphrase, cancel).await?;
-        let pk = root.public_key().map_err(|_| Error::Cancelled)?;
         state.sealed_identity_root = root
             .with_bytes(|bytes| identity.seal(&header.vault_id, &pk, bytes))
             .map_err(|_| Error::Cancelled)??;
@@ -2616,80 +3618,91 @@ impl Vault {
         }
         ensure_vault_lock_owned(lock_generation)?;
         let database = open().await?;
-        let close_on_err = scopeguard::guard(&database, |db| db.close());
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         ensure_vault_lock_owned(lock_generation)?;
         let header_bytes = header.encode_to_vec();
+        if header_bytes.len() > MAX_HEADER_RECORD_BYTES {
+            return Err(Error::Storage(format!(
+                "vault header size {} exceeds maximum bound {MAX_HEADER_RECORD_BYTES}",
+                header_bytes.len()
+            )));
+        }
         let record_epoch = generate_record_epoch()?;
         let next_gen = state.next_conversation_gen.max(1);
-        let mut state_to_save = state.clone();
+        let mut state_to_save = GuardedAppState::new(state.clone());
         state_to_save.record_epoch = record_epoch;
         state_to_save.next_conversation_gen = next_gen;
         state_to_save.upload_checkpoints.clear();
         state_to_save.outbox_revisions.clear();
         state_to_save.peer_storage.clear();
         state_to_save.deferred_initials_digest = deferred_record_digest(&DeferredRecord::default());
-        scopeguard::ScopeGuard::into_inner(close_on_err);
         let vault = Self {
             database,
             keys,
             header: RefCell::new(header.clone()),
             record_epoch,
             lock_generation,
-            upload_checkpoints: RefCell::new(Vec::new()),
+            invalidated: Cell::new(false),
+            anchor_degraded: Cell::new(false),
+            anchor_status_hook: RefCell::new(None),
+            upload_checkpoints: RefCell::new(BTreeMap::new()),
             outbox_revisions: RefCell::new(BTreeMap::new()),
             peer_storage: RefCell::new(BTreeMap::new()),
             next_conversation_gen: Cell::new(next_gen),
         };
-        let sealed_state = vault.seal_state(&state_v4_aad(&header_bytes), &state_to_save)?;
-        state_to_save.zeroize_secrets();
+        let sealed_state = vault.seal_state(&state_v4_aad(&header_bytes), &*state_to_save)?;
+        drop(state_to_save);
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         vault.ensure_lock_owned()?;
-        let transaction = vault
-            .database
-            .transaction(&[STORE], TransactionMode::ReadWrite)?;
-        let store = transaction.object_store(STORE)?;
-        let existing_count = match store.count(None)?.await {
+        let mut tx = CheckedWrite::open(&vault.database, lock_generation, true, Some(&vault))?;
+        let store = tx.store()?;
+        let count_req = PendingIdbRequest::new(store.count(None)?.into());
+        let existing_count = match count_req.finish_u32().await {
             Ok(count) => count,
-            Err(e) => {
-                let _ = transaction.abort();
-                return Err(e.into());
-            }
+            Err(e) => return tx.abort_and_err(e),
         };
-        if existing_count > 0 || has_rollback_anchor_entry() {
-            let _ = transaction.abort();
-            return Err(Error::Corrupt(
+        if existing_count > 0 {
+            return tx.abort_and_err(Error::Corrupt(
                 "refusing to overwrite an existing or partial vault without explicit reset".into(),
             ));
         }
+        match read_rollback_anchor() {
+            Ok(None) => {}
+            Ok(Some(_)) | Err(AnchorError::Malformed) => {
+                return tx.abort_and_err(Error::Corrupt(
+                    "refusing to overwrite an existing or partial vault without explicit reset"
+                        .into(),
+                ));
+            }
+            Err(e) => return tx.abort_and_err(Error::Storage(e.to_string())),
+        }
         if cancel.is_cancelled() {
-            let _ = transaction.abort();
-            return Err(Error::Cancelled);
+            return tx.abort_and_err(Error::Cancelled);
         }
         if let Err(e) = vault.ensure_lock_owned() {
-            let _ = transaction.abort();
-            return Err(e);
+            return tx.abort_and_err(e);
         }
+        tx.mark_writes_submitted();
         let write_res: Result<()> = (|| {
             store.put(&bytes(&sealed_state), Some(&STATE.into()))?;
             store.put(&bytes(&header_bytes), Some(&HEADER.into()))?;
             Ok(())
         })();
         if let Err(e) = write_res {
-            let _ = transaction.abort();
-            return Err(e);
+            return tx.abort_and_err(e);
         }
-        commit(transaction).await?;
-        vault.ensure_lock_owned()?;
-        write_rollback_anchor(&RollbackAnchor::for_v4_header(&header));
+        tx.commit().await?;
+        if write_rollback_anchor(&RollbackAnchor::for_v4_header(&header)).is_err() {
+            vault.anchor_degraded.set(true);
+        }
         Ok(vault)
     }
 
-    /// Open the v3 vault with `passphrase`, enforcing pre-KDF header/version/anchor validation,
+    /// Open the v4 vault with `passphrase`, enforcing pre-KDF header/version/anchor validation,
     /// ephemeral worker KDF + KEK unwrapping, HKDF subkey derivation, and strict deferred sidecar
     /// digest verification.
     pub async fn unlock(
@@ -2700,22 +3713,21 @@ impl Vault {
         let lock_generation = crate::glue::lock_generation();
         ensure_vault_lock_owned(lock_generation)?;
         let database = open().await?;
-        let close_on_err = scopeguard::guard(&database, |db| db.close());
         ensure_vault_lock_owned(lock_generation)?;
-        // Read HEADER and STATE in one consistent ReadOnly snapshot.
+        // Read HEADER and STATE in one consistent ReadOnly snapshot with eagerly armed requests.
         let (header_bytes, sealed_state) = {
-            let tx = database.transaction(&[STORE], TransactionMode::ReadOnly)?;
+            let tx = database.ro_transaction()?;
             let store = tx.object_store(STORE)?;
-            let header = store
-                .get(JsValue::from_str(HEADER))?
-                .await?
-                .map(|v| Uint8Array::new(&v).to_vec())
-                .ok_or_else(|| Error::Corrupt("no vault".into()))?;
-            let state = store
-                .get(JsValue::from_str(STATE))?
-                .await?
-                .map(|v| Uint8Array::new(&v).to_vec())
-                .ok_or_else(|| Error::Corrupt("no state".into()))?;
+            let header_req = PendingIdbRequest::new(store.get(JsValue::from_str(HEADER))?.into());
+            let state_req = PendingIdbRequest::new(store.get(JsValue::from_str(STATE))?.into());
+            let header = match header_req.finish_optional().await? {
+                Some(v) => read_record_bytes(&v, MAX_HEADER_RECORD_BYTES)?,
+                None => return Err(Error::Corrupt("no vault".into())),
+            };
+            let state = match state_req.finish_optional().await? {
+                Some(v) => read_record_bytes(&v, MAX_STATE_RECORD_BYTES)?,
+                None => return Err(Error::Corrupt("no state".into())),
+            };
             (header, state)
         };
         ensure_vault_lock_owned(lock_generation)?;
@@ -2724,8 +3736,7 @@ impl Vault {
         // Validate version, revision, salt, Argon2 bounds, vault_id, wrapped_root_key, and
         // rollback anchor BEFORE deriving the Argon2id KEK.
         header.validate()?;
-        let anchor = read_rollback_anchor();
-        check_unlock_against_anchor(anchor.as_ref(), &header)?;
+        let _initial_anchor = validate_anchor_for_header(read_rollback_anchor(), &header)?;
 
         let (keys, identity) = header.unwrap_keys_async(passphrase, cancel).await?;
         if cancel.is_cancelled() {
@@ -2735,7 +3746,7 @@ impl Vault {
         let plain = open_bytes(&keys.state_key, &state_v4_aad(&header_bytes), &sealed_state)
             .ok_or_else(|| Error::Corrupt("vault state failed authentication".into()))?;
         let mut state =
-            AppState::decode(plain.as_slice()).map_err(|e| Error::Corrupt(e.to_string()))?;
+            GuardedAppState::decode(plain.as_slice()).map_err(|e| Error::Corrupt(e.to_string()))?;
         if state.record_epoch == 0 {
             return Err(Error::Corrupt("vault state missing record_epoch".into()));
         }
@@ -2756,7 +3767,7 @@ impl Vault {
         drop(identity);
         root.stage(encoded).map_err(|_| Error::Cancelled)?;
         let deferred_key = opaque_deferred_key(&keys.idb_mac_key);
-        let sealed_deferred = get(&database, &deferred_key).await?;
+        let sealed_deferred = get(&database, &deferred_key, MAX_STATE_RECORD_BYTES).await?;
         ensure_vault_lock_owned(lock_generation)?;
         let deferred = match sealed_deferred {
             Some(sealed) => open_deferred(&keys.record_key, state.record_epoch, &sealed)?,
@@ -2765,12 +3776,10 @@ impl Vault {
         verify_deferred_record_digest(&state.deferred_initials_digest, &deferred)?;
 
         ensure_vault_lock_owned(lock_generation)?;
-        let next_anchor = advance_anchor(anchor.as_ref(), &header);
-        write_rollback_anchor(&next_anchor);
         let record_epoch = state.record_epoch;
-        let checkpoints = state.upload_checkpoints.clone();
-        let outbox_revs = outbox_revisions_from_proto(&state.outbox_revisions);
-        let peer_storage = peer_storage_from_proto(&state.peer_storage);
+        let checkpoints = upload_checkpoints_from_proto(&state.upload_checkpoints)?;
+        let outbox_revs = outbox_revisions_from_proto(&state.outbox_revisions)?;
+        let peer_storage = peer_storage_from_proto(&state.peer_storage)?;
         let max_existing_gen = peer_storage
             .values()
             .map(|ps| ps.conversation_gen)
@@ -2779,52 +3788,76 @@ impl Vault {
             .unwrap_or(0);
         let next_conversation_gen = state
             .next_conversation_gen
-            .max(max_existing_gen.saturating_add(1))
+            .max(checked_next_gen(max_existing_gen)?)
             .max(1);
         state.next_conversation_gen = next_conversation_gen;
-        scopeguard::ScopeGuard::into_inner(close_on_err);
+        // Re-read and re-validate the rollback anchor right before final publication so any
+        // newer, mismatched, or malformed anchor appearing during KDF is never overwritten.
+        let latest_anchor = validate_anchor_for_header(read_rollback_anchor(), &header)?;
+        let next_anchor = advance_anchor(latest_anchor.as_ref(), &header);
+        let anchor_degraded = write_rollback_anchor(&next_anchor).is_err();
         let vault = Self {
             database,
             keys,
             header: RefCell::new(header),
             record_epoch,
             lock_generation,
+            invalidated: Cell::new(false),
+            anchor_degraded: Cell::new(anchor_degraded),
+            anchor_status_hook: RefCell::new(None),
             upload_checkpoints: RefCell::new(checkpoints),
             outbox_revisions: RefCell::new(outbox_revs),
             peer_storage: RefCell::new(peer_storage),
             next_conversation_gen: Cell::new(next_conversation_gen),
         };
-        Ok((vault, state, deferred, migrate))
+        Ok((vault, state.into_inner(), deferred, migrate))
     }
 
-    /// Open an IndexedDB RW transaction and enforce lock ownership, generation match, plus
-    /// monotonic CAS revision BEFORE any writes.
+    /// Open an IndexedDB RW transaction and enforce lock ownership, generation match,
+    /// monotonic CAS revision, and non-contradictory rollback-anchor evidence BEFORE any writes.
     async fn begin_checked_rw_tx(
         &self,
-    ) -> Result<(idb::Transaction, idb::ObjectStore, VaultHeader)> {
-        self.ensure_lock_owned()?;
-        let transaction = self
-            .database
-            .transaction(&[STORE], TransactionMode::ReadWrite)?;
-        let store = transaction.object_store(STORE)?;
-        let current = match store.get(JsValue::from_str(HEADER))?.await? {
-            Some(v) => Uint8Array::new(&v).to_vec(),
-            None => {
-                let _ = transaction.abort();
-                return Err(Error::Corrupt("vault header missing".into()));
-            }
+        strict: bool,
+    ) -> Result<(CheckedWrite<'_>, idb::ObjectStore, VaultHeader)> {
+        let tx = CheckedWrite::open(&self.database, self.lock_generation, strict, Some(self))?;
+        let store = tx.store()?;
+        let header_req = PendingIdbRequest::new(store.get(JsValue::from_str(HEADER))?.into());
+        let raw_val = match header_req.finish_optional().await {
+            Ok(v) => v,
+            Err(e) => return tx.abort_and_err(e),
+        };
+        let current = match raw_val {
+            Some(v) => match read_record_bytes(&v, MAX_HEADER_RECORD_BYTES) {
+                Ok(bytes) => bytes,
+                Err(e) => return tx.abort_and_err(e),
+            },
+            None => return tx.abort_and_err(Error::Corrupt("vault header missing".into())),
         };
         if let Err(e) = self.ensure_lock_owned() {
-            let _ = transaction.abort();
-            return Err(e);
+            return tx.abort_and_err(e);
         }
-        match verify_checked_header(&self.header.borrow(), &current) {
-            Ok(trusted) => Ok((transaction, store, trusted)),
-            Err(e) => {
-                let _ = transaction.abort();
-                Err(e)
+        let trusted = match verify_checked_header(&self.header.borrow(), &current) {
+            Ok(trusted) => trusted,
+            Err(e) => return tx.abort_and_err(e),
+        };
+        // Reject malformed or contradictory external anchor evidence before mutating IndexedDB
+        // (while still allowing writes when localStorage is transiently unavailable).
+        match read_rollback_anchor() {
+            Ok(Some(anchor)) => {
+                if let Err(e) = check_unlock_against_anchor(Some(&anchor), &trusted) {
+                    return tx.abort_and_err(e);
+                }
             }
+            Err(AnchorError::Malformed) => {
+                return tx.abort_and_err(Error::Corrupt(
+                    "rollback anchor in browser storage is malformed; reload or reset the vault"
+                        .into(),
+                ));
+            }
+            Ok(None) | Err(AnchorError::StorageUnavailable(_)) => {}
+            Err(e) => return tx.abort_and_err(Error::Storage(e.to_string())),
         }
+        Ok((tx, store, trusted))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2832,29 +3865,309 @@ impl Vault {
         &self,
         state: &AppState,
         deferred: &DeferredRecord,
-        checkpoints: &[UploadCheckpoint],
+        checkpoints: &UploadCheckpointMap,
         outbox_revs: &BTreeMap<(AccountId, u64), u64>,
         peer_storage: &BTreeMap<AccountId, PeerStorageIndex>,
         next_conversation_gen: u64,
         next_header_bytes: &[u8],
     ) -> Result<Vec<u8>> {
-        let mut stamped = state.clone();
+        let mut stamped = GuardedAppState::new(state.clone());
         stamped.record_epoch = self.record_epoch;
         stamped.next_conversation_gen = stamped.next_conversation_gen.max(next_conversation_gen);
-        stamped.upload_checkpoints = checkpoints.to_vec();
+        stamped.upload_checkpoints = upload_checkpoints_to_proto(checkpoints);
         stamped.outbox_revisions = outbox_revisions_to_proto(outbox_revs);
         stamped.peer_storage = peer_storage_to_proto(peer_storage);
         stamped.deferred_initials_digest = deferred_record_digest(deferred);
-        let sealed = self.seal_state(&state_v4_aad(next_header_bytes), &stamped);
-        stamped.zeroize_secrets();
-        sealed
+        self.seal_state(&state_v4_aad(next_header_bytes), &*stamped)
     }
 
+    /// Publish the newly committed header into memory first (so callers never retry an already
+    /// committed revision) and monotonically advance the external rollback anchor without ever
+    /// overwriting malformed or contradictory anchor evidence.
     fn commit_header_and_anchor(&self, next_header: VaultHeader) {
-        let anchor = read_rollback_anchor();
-        let next_anchor = advance_anchor(anchor.as_ref(), &next_header);
-        write_rollback_anchor(&next_anchor);
-        *self.header.borrow_mut() = next_header;
+        *self.header.borrow_mut() = next_header.clone();
+        match read_rollback_anchor() {
+            Ok(existing) => {
+                if let Err(e) = check_unlock_against_anchor(existing.as_ref(), &next_header) {
+                    let detail = e.to_string();
+                    self.update_anchor_degraded(true, Some(&detail));
+                    return;
+                }
+                let next_anchor = advance_anchor(existing.as_ref(), &next_header);
+                match write_rollback_anchor(&next_anchor) {
+                    Ok(()) => self.update_anchor_degraded(false, None),
+                    Err(e) => {
+                        let detail = e.to_string();
+                        self.update_anchor_degraded(true, Some(&detail));
+                    }
+                }
+            }
+            Err(e) => {
+                let detail = e.to_string();
+                self.update_anchor_degraded(true, Some(&detail));
+            }
+        }
+    }
+
+    /// Shared atomic transaction planner & committer for [`save`](Self::save),
+    /// [`commit_upload_tx`](Self::commit_upload_tx), and [`forget`](Self::forget).
+    async fn commit_planned_tx<'a>(
+        &self,
+        state: &AppState,
+        deferred: &DeferredRecord,
+        forget_peer: Option<&AccountId>,
+        upload: UploadMutation<'_>,
+        entries: impl IntoIterator<Item = &'a (AccountId, u64, HistoryEntry)>,
+        outgoing: impl IntoIterator<Item = &'a (AccountId, u64, Option<OutgoingRecord>)>,
+    ) -> Result<()> {
+        let (mut tx, store, trusted) = self.begin_checked_rw_tx(true).await?;
+        let next_header = match trusted.next_revision() {
+            Ok(h) => h,
+            Err(e) => return tx.abort_and_err(e),
+        };
+        let next_header_bytes = next_header.encode_to_vec();
+        if next_header_bytes.len() > MAX_HEADER_RECORD_BYTES {
+            return tx.abort_and_err(Error::Storage(format!(
+                "vault header size {} exceeds maximum bound {MAX_HEADER_RECORD_BYTES}",
+                next_header_bytes.len()
+            )));
+        }
+        let entries_vec: Vec<&(AccountId, u64, HistoryEntry)> = entries.into_iter().collect();
+        let outgoing_vec: Vec<(AccountId, u64, Option<&OutgoingRecord>)> = outgoing
+            .into_iter()
+            .map(|(p, index, record)| (*p, *index, record.as_ref()))
+            .collect();
+
+        let mut next_peer_storage = self.peer_storage.borrow().clone();
+        let mut next_outbox_revs = self.outbox_revisions.borrow().clone();
+        let mut next_checkpoints = self.upload_checkpoints.borrow().clone();
+        let mut next_gen = self
+            .next_conversation_gen
+            .get()
+            .max(state.next_conversation_gen)
+            .max(1);
+
+        let mut forgotten_peer_storage: Option<PeerStorageIndex> = None;
+        let mut forgotten_outbox_indices: Vec<u64> = Vec::new();
+        let mut forgotten_upload_ids: Vec<[u8; 16]> = Vec::new();
+
+        if let Some(peer) = forget_peer {
+            // Retain compact index metadata to stream opaque deletes directly during the write
+            // phase without materializing all history key strings in WASM linear memory.
+            if let Some(old_ps) = next_peer_storage.remove(peer) {
+                match checked_next_gen(old_ps.conversation_gen) {
+                    Ok(bumped) => next_gen = next_gen.max(bumped),
+                    Err(e) => return tx.abort_and_err(e),
+                }
+                forgotten_peer_storage = Some(old_ps);
+            }
+            next_outbox_revs.retain(|&(p, idx), _| {
+                if p == *peer {
+                    forgotten_outbox_indices.push(idx);
+                    false
+                } else {
+                    true
+                }
+            });
+            next_checkpoints.retain(|&(p, attempt_id), _| {
+                if p == *peer {
+                    forgotten_upload_ids.push(attempt_id);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+
+        for &(p, index, record) in &outgoing_vec {
+            if record.is_some() {
+                next_outbox_revs.insert((p, index), next_header.revision);
+            } else {
+                next_outbox_revs.remove(&(p, index));
+            }
+        }
+        for &(p, index, entry) in &entries_vec {
+            if let Err(e) = record_peer_entry(
+                &mut next_peer_storage,
+                &mut next_gen,
+                &state.contacts,
+                *p,
+                *index,
+                entry.has_inline_file(),
+            ) {
+                return tx.abort_and_err(e);
+            }
+        }
+
+        let mut upload_ops: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        match upload {
+            UploadMutation::None => {}
+            UploadMutation::Upsert { peer, upload } => {
+                if let Err(e) = upsert_upload_checkpoint(
+                    &mut next_checkpoints,
+                    &peer,
+                    upload,
+                    next_header.revision,
+                ) {
+                    return tx.abort_and_err(e);
+                }
+                match self.seal_record(
+                    &upload_aad(
+                        &peer,
+                        &upload.attempt_id,
+                        self.record_epoch,
+                        next_header.revision,
+                    ),
+                    upload,
+                ) {
+                    Ok(sealed) => upload_ops.push((
+                        opaque_upload_key(&self.keys.idb_mac_key, &peer, &upload.attempt_id),
+                        Some(sealed),
+                    )),
+                    Err(e) => return tx.abort_and_err(e),
+                }
+            }
+            UploadMutation::UpsertWithSource {
+                peer,
+                upload,
+                source_bytes,
+            } => {
+                if source_bytes.len().saturating_add(NONCE_LEN + TAG_LEN) > MAX_RECORD_BYTES {
+                    return tx.abort_and_err(Error::Storage(format!(
+                        "upload source size {} exceeds maximum vault record bound {MAX_RECORD_BYTES}",
+                        source_bytes.len()
+                    )));
+                }
+                if let Err(e) = upsert_upload_checkpoint(
+                    &mut next_checkpoints,
+                    &peer,
+                    upload,
+                    next_header.revision,
+                ) {
+                    return tx.abort_and_err(e);
+                }
+                match self.seal_record(
+                    &upload_aad(
+                        &peer,
+                        &upload.attempt_id,
+                        self.record_epoch,
+                        next_header.revision,
+                    ),
+                    upload,
+                ) {
+                    Ok(sealed) => upload_ops.push((
+                        opaque_upload_key(&self.keys.idb_mac_key, &peer, &upload.attempt_id),
+                        Some(sealed),
+                    )),
+                    Err(e) => return tx.abort_and_err(e),
+                }
+                if let Err(e) =
+                    check_sealed_size(source_bytes.len(), MAX_RECORD_BYTES, "upload source")
+                {
+                    return tx.abort_and_err(e);
+                }
+                match try_seal_bytes(
+                    &self.keys.record_key,
+                    &upload_source_aad(
+                        &peer,
+                        &upload.attempt_id,
+                        self.record_epoch,
+                        upload.conversation_gen,
+                    ),
+                    source_bytes,
+                ) {
+                    Ok(sealed_source) => upload_ops.push((
+                        opaque_upload_source_key(&self.keys.idb_mac_key, &peer, &upload.attempt_id),
+                        Some(sealed_source),
+                    )),
+                    Err(e) => return tx.abort_and_err(e),
+                }
+            }
+            UploadMutation::Delete { peer, attempt_id } => {
+                remove_upload_checkpoint(&mut next_checkpoints, &peer, &attempt_id);
+                upload_ops.push((
+                    opaque_upload_key(&self.keys.idb_mac_key, &peer, &attempt_id),
+                    None,
+                ));
+                upload_ops.push((
+                    opaque_upload_source_key(&self.keys.idb_mac_key, &peer, &attempt_id),
+                    None,
+                ));
+            }
+        }
+
+        let sealed_state = match self.prepare_state_for_commit(
+            state,
+            deferred,
+            &next_checkpoints,
+            &next_outbox_revs,
+            &next_peer_storage,
+            next_gen,
+            &next_header_bytes,
+        ) {
+            Ok(s) => s,
+            Err(e) => return tx.abort_and_err(e),
+        };
+
+        tx.mark_writes_submitted();
+        let write_res: Result<()> = (|| {
+            if let Some(peer) = forget_peer {
+                if let Some(old_ps) = &forgotten_peer_storage {
+                    for idx in 0..old_ps.max_history_len {
+                        let key = opaque_history_key(&self.keys.idb_mac_key, peer, idx);
+                        store.delete(JsValue::from_str(&key))?;
+                    }
+                    for &idx in &old_ps.file_indices {
+                        let key = opaque_file_key(&self.keys.idb_mac_key, peer, idx);
+                        store.delete(JsValue::from_str(&key))?;
+                    }
+                    for ac in &old_ps.kept_chunks {
+                        for chunk_idx in ac.indices() {
+                            let key =
+                                opaque_chunk_key(&self.keys.idb_mac_key, peer, &ac.id, chunk_idx);
+                            store.delete(JsValue::from_str(&key))?;
+                        }
+                    }
+                }
+                for idx in &forgotten_outbox_indices {
+                    let key = opaque_outbox_key(&self.keys.idb_mac_key, peer, *idx);
+                    store.delete(JsValue::from_str(&key))?;
+                }
+                for attempt_id in &forgotten_upload_ids {
+                    let key = opaque_upload_key(&self.keys.idb_mac_key, peer, attempt_id);
+                    store.delete(JsValue::from_str(&key))?;
+                    let src_key =
+                        opaque_upload_source_key(&self.keys.idb_mac_key, peer, attempt_id);
+                    store.delete(JsValue::from_str(&src_key))?;
+                }
+            }
+            for (key, maybe_sealed) in &upload_ops {
+                match maybe_sealed {
+                    Some(sealed) => {
+                        store.put(&bytes(sealed), Some(&key.as_str().into()))?;
+                    }
+                    None => {
+                        store.delete(JsValue::from_str(key))?;
+                    }
+                }
+            }
+            self.put_entries(&store, &entries_vec, &next_peer_storage)?;
+            self.put_outgoing(&store, &outgoing_vec, next_header.revision)?;
+            self.put_deferred(&store, deferred)?;
+            store.put(&bytes(&sealed_state), Some(&STATE.into()))?;
+            store.put(&bytes(&next_header_bytes), Some(&HEADER.into()))?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            return tx.abort_and_err(e);
+        }
+        tx.commit().await?;
+        *self.upload_checkpoints.borrow_mut() = next_checkpoints;
+        *self.outbox_revisions.borrow_mut() = next_outbox_revs;
+        *self.peer_storage.borrow_mut() = next_peer_storage;
+        self.next_conversation_gen.set(next_gen);
+        self.commit_header_and_anchor(next_header);
+        Ok(())
     }
 
     /// Save `state`, `deferred`, `entries`, each file of theirs in a record of its own, and
@@ -2867,79 +4180,15 @@ impl Vault {
         entries: impl IntoIterator<Item = &'a (AccountId, u64, HistoryEntry)>,
         outgoing: impl IntoIterator<Item = &'a (AccountId, u64, Option<OutgoingRecord>)>,
     ) -> Result<()> {
-        let (transaction, store, trusted) = self.begin_checked_rw_tx().await?;
-        let next_header = trusted.next_revision()?;
-        let next_header_bytes = next_header.encode_to_vec();
-        let outgoing_vec: Vec<(AccountId, u64, Option<&OutgoingRecord>)> = outgoing
-            .into_iter()
-            .map(|(peer, index, record)| (*peer, *index, record.as_ref()))
-            .collect();
-        let mut next_outbox_revs = self.outbox_revisions.borrow().clone();
-        for &(peer, index, record) in &outgoing_vec {
-            if record.is_some() {
-                next_outbox_revs.insert((peer, index), next_header.revision);
-            } else {
-                next_outbox_revs.remove(&(peer, index));
-            }
-        }
-        let prepared_entries: Vec<PreparedEntry> = entries
-            .into_iter()
-            .map(|(peer, index, entry)| {
-                let (stripped, file_data) = entry.without_file();
-                (*peer, *index, stripped, file_data)
-            })
-            .collect();
-        let mut next_peer_storage = self.peer_storage.borrow().clone();
-        let mut next_gen = self
-            .next_conversation_gen
-            .get()
-            .max(state.next_conversation_gen)
-            .max(1);
-        for (peer, index, _, file_data) in &prepared_entries {
-            record_peer_entry(
-                &mut next_peer_storage,
-                &mut next_gen,
-                &state.contacts,
-                *peer,
-                *index,
-                file_data.is_some(),
-            );
-        }
-        let checkpoints = self.upload_checkpoints.borrow().clone();
-        let sealed_state = match self.prepare_state_for_commit(
+        self.commit_planned_tx(
             state,
             deferred,
-            &checkpoints,
-            &next_outbox_revs,
-            &next_peer_storage,
-            next_gen,
-            &next_header_bytes,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = transaction.abort();
-                return Err(e);
-            }
-        };
-        let write_res: Result<()> = (|| {
-            self.put_prepared_entries(&store, prepared_entries, &next_peer_storage)?;
-            self.put_outgoing(&store, &outgoing_vec, next_header.revision)?;
-            self.put_deferred(&store, deferred)?;
-            store.put(&bytes(&sealed_state), Some(&STATE.into()))?;
-            store.put(&bytes(&next_header_bytes), Some(&HEADER.into()))?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = transaction.abort();
-            return Err(e);
-        }
-        commit(transaction).await?;
-        self.ensure_lock_owned()?;
-        *self.outbox_revisions.borrow_mut() = next_outbox_revs;
-        *self.peer_storage.borrow_mut() = next_peer_storage;
-        self.next_conversation_gen.set(next_gen);
-        self.commit_header_and_anchor(next_header);
-        Ok(())
+            None,
+            UploadMutation::None,
+            entries,
+            outgoing,
+        )
+        .await
     }
 
     /// Put or delete the separate encrypted [`DeferredRecord`] under its opaque HMAC key.
@@ -2977,31 +4226,33 @@ impl Vault {
         Ok(())
     }
 
-    /// Put pre-stripped `entries` and optional separate `FileRecord`s into `store` under opaque keys.
-    fn put_prepared_entries(
+    /// Strip, seal, and store `entries` incrementally one at a time, moving any inline file buffer
+    /// into [`FileRecord`] without copying so peak plaintext RAM stays bounded to one file.
+    fn put_entries(
         &self,
         store: &idb::ObjectStore,
-        entries: Vec<PreparedEntry>,
+        entries: &[&(AccountId, u64, HistoryEntry)],
         peer_storage: &BTreeMap<AccountId, PeerStorageIndex>,
     ) -> Result<()> {
-        for (peer, index, entry, data) in entries {
-            let conversation_gen = peer_conversation_gen(peer_storage, &peer);
-            if let Some(data) = data {
-                let fkey = opaque_file_key(&self.keys.idb_mac_key, &peer, index);
+        for &(peer, index, raw_entry) in entries {
+            let conversation_gen = peer_conversation_gen(peer_storage, peer);
+            let (entry, data) = raw_entry.without_file();
+            if let Some(mut data) = data {
+                let fkey = opaque_file_key(&self.keys.idb_mac_key, peer, *index);
                 let record = FileRecord {
-                    data: data.to_vec(),
+                    data: std::mem::take(&mut *data),
                 };
                 let sealed = self.seal_record(
-                    &file_aad(&peer, index, self.record_epoch, conversation_gen),
+                    &file_aad(peer, *index, self.record_epoch, conversation_gen),
                     &record,
                 )?;
                 drop(record);
                 store.put(&bytes(&sealed), Some(&fkey.as_str().into()))?;
             }
-            let hkey = opaque_history_key(&self.keys.idb_mac_key, &peer, index);
+            let hkey = opaque_history_key(&self.keys.idb_mac_key, peer, *index);
             if let Some(entry_ref) = entry.as_ref() {
                 let sealed_entry = self.seal_record(
-                    &history_aad(&peer, index, self.record_epoch, conversation_gen),
+                    &history_aad(peer, *index, self.record_epoch, conversation_gen),
                     entry_ref,
                 )?;
                 drop(entry);
@@ -3022,10 +4273,11 @@ impl Vault {
         self.ensure_lock_owned()?;
         let conversation_gen = peer_conversation_gen(&self.peer_storage.borrow(), peer);
         let key = opaque_file_key(&self.keys.idb_mac_key, peer, index);
-        let Some(sealed) = get(&self.database, &key).await? else {
+        let sealed = get(&self.database, &key, MAX_RECORD_BYTES).await?;
+        self.ensure_lock_owned()?;
+        let Some(sealed) = sealed else {
             return Ok(None);
         };
-        self.ensure_lock_owned()?;
         let record = open_bytes(
             &self.keys.record_key,
             &file_aad(peer, index, self.record_epoch, conversation_gen),
@@ -3068,10 +4320,11 @@ impl Vault {
         self.ensure_lock_owned()?;
         let conversation_gen = peer_conversation_gen(&self.peer_storage.borrow(), peer);
         let key = opaque_history_key(&self.keys.idb_mac_key, peer, index);
-        let Some(sealed) = get(&self.database, &key).await? else {
+        let sealed = get(&self.database, &key, MAX_RECORD_BYTES).await?;
+        self.ensure_lock_owned()?;
+        let Some(sealed) = sealed else {
             return Ok(None);
         };
-        self.ensure_lock_owned()?;
         let entry = open_bytes(
             &self.keys.record_key,
             &history_aad(peer, index, self.record_epoch, conversation_gen),
@@ -3080,6 +4333,7 @@ impl Vault {
         .ok_or_else(|| Error::Corrupt(format!("history entry {index} does not decrypt")))?;
         let mut decoded = ZeroizingHistoryEntry::decode(entry.as_slice())
             .map_err(|e| Error::Corrupt(e.to_string()))?;
+        self.ensure_lock_owned()?;
         Ok(decoded.take())
     }
 
@@ -3088,10 +4342,10 @@ impl Vault {
     pub async fn outgoing(&self, peer: &AccountId, index: u64) -> Result<OutgoingRecord> {
         self.ensure_lock_owned()?;
         let key = opaque_outbox_key(&self.keys.idb_mac_key, peer, index);
-        let sealed = get(&self.database, &key)
-            .await?
-            .ok_or_else(|| Error::Corrupt(format!("outbox record {index} is missing")))?;
+        let sealed = get(&self.database, &key, MAX_RECORD_BYTES).await?;
         self.ensure_lock_owned()?;
+        let sealed =
+            sealed.ok_or_else(|| Error::Corrupt(format!("outbox record {index} is missing")))?;
         let expected_rev = self
             .outbox_revisions
             .borrow()
@@ -3107,8 +4361,26 @@ impl Vault {
         OutgoingRecord::decode(record.as_slice()).map_err(|e| Error::Corrupt(e.to_string()))
     }
 
+    /// Decode a raw IndexedDB `history` record value for `(peer, index, conversation_gen)`.
+    fn decode_history_value(
+        &self,
+        peer: &AccountId,
+        index: u64,
+        conversation_gen: u64,
+        value: &JsValue,
+    ) -> Result<ZeroizingHistoryEntry> {
+        let sealed = read_record_bytes(value, MAX_RECORD_BYTES)?;
+        let plain = open_bytes(
+            &self.keys.record_key,
+            &history_aad(peer, index, self.record_epoch, conversation_gen),
+            &sealed,
+        )
+        .ok_or_else(|| Error::Corrupt(format!("history entry {index} does not decrypt")))?;
+        ZeroizingHistoryEntry::decode(plain.as_slice()).map_err(|e| Error::Corrupt(e.to_string()))
+    }
+
     /// The history of the chat with `peer`, oldest first, at most the last `limit` entries,
-    /// pipelined as point gets inside a single `ReadOnly` transaction.
+    /// pipelined as eagerly-armed point gets inside a single `ReadOnly` transaction.
     pub async fn history(
         &self,
         peer: &AccountId,
@@ -3120,36 +4392,168 @@ impl Vault {
             return Ok(vec![]);
         };
         let conversation_gen = peer_conversation_gen(&self.peer_storage.borrow(), peer);
-        let transaction = self
-            .database
-            .transaction(&[STORE], TransactionMode::ReadOnly)?;
+        let transaction = self.database.ro_transaction()?;
         let store = transaction.object_store(STORE)?;
         let mut requests = Vec::with_capacity((last - first + 1) as usize);
         for index in first..=last {
             let key = opaque_history_key(&self.keys.idb_mac_key, peer, index);
-            requests.push((index, store.get(JsValue::from_str(&key))?));
+            let req = PendingIdbRequest::new(store.get(JsValue::from_str(&key))?.into());
+            requests.push((index, req));
         }
         let mut entries: Vec<(u64, ZeroizingHistoryEntry)> = Vec::with_capacity(requests.len());
         for (index, req) in requests {
-            let Some(value) = req.await? else {
+            let value = req.finish_optional().await?;
+            self.ensure_lock_owned()?;
+            let Some(value) = value else {
                 continue;
             };
-            self.ensure_lock_owned()?;
-            let sealed = Uint8Array::new(&value).to_vec();
-            let plain = open_bytes(
-                &self.keys.record_key,
-                &history_aad(peer, index, self.record_epoch, conversation_gen),
-                &sealed,
-            )
-            .ok_or_else(|| Error::Corrupt(format!("history entry {index} does not decrypt")))?;
-            let entry = ZeroizingHistoryEntry::decode(plain.as_slice())
-                .map_err(|e| Error::Corrupt(e.to_string()))?;
+            let entry = self.decode_history_value(peer, index, conversation_gen, &value)?;
             entries.push((index, entry));
         }
+        self.ensure_lock_owned()?;
         Ok(entries
             .into_iter()
             .filter_map(|(index, mut guard)| guard.take().map(|entry| (index, entry)))
             .collect())
+    }
+
+    /// Recovery-oriented single-transaction history read returning all intact entries alongside
+    /// any corrupt row indices, while still propagating transient IndexedDB/lock failures.
+    pub async fn history_for_recovery(
+        &self,
+        peer: &AccountId,
+        history_len: u64,
+        limit: u64,
+    ) -> Result<HistoryRecoveryPage> {
+        self.ensure_lock_owned()?;
+        let Some((first, last)) = history_bounds(history_len, limit) else {
+            return Ok(HistoryRecoveryPage::default());
+        };
+        let conversation_gen = peer_conversation_gen(&self.peer_storage.borrow(), peer);
+        let transaction = self.database.ro_transaction()?;
+        let store = transaction.object_store(STORE)?;
+        let mut requests = Vec::with_capacity((last - first + 1) as usize);
+        for index in first..=last {
+            let key = opaque_history_key(&self.keys.idb_mac_key, peer, index);
+            let req = PendingIdbRequest::new(store.get(JsValue::from_str(&key))?.into());
+            requests.push((index, req));
+        }
+        let mut entries: Vec<(u64, ZeroizingHistoryEntry)> = Vec::with_capacity(requests.len());
+        let mut corrupt_indices = Vec::new();
+        let mut first_corrupt_reason = None;
+        for (index, req) in requests {
+            let value = req.finish_optional().await?;
+            self.ensure_lock_owned()?;
+            let Some(value) = value else {
+                continue;
+            };
+            match self.decode_history_value(peer, index, conversation_gen, &value) {
+                Ok(entry) => entries.push((index, entry)),
+                Err(Error::Corrupt(reason)) => {
+                    if first_corrupt_reason.is_none() {
+                        first_corrupt_reason = Some(reason);
+                    }
+                    corrupt_indices.push(index);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.ensure_lock_owned()?;
+        Ok(HistoryRecoveryPage {
+            entries: entries
+                .into_iter()
+                .filter_map(|(index, mut guard)| guard.take().map(|entry| (index, entry)))
+                .collect(),
+            corrupt_indices,
+            first_corrupt_reason,
+        })
+    }
+
+    /// Shared read-modify-write helper for auxiliary index/record mutations (`put_chunk` and
+    /// `write_upload`) that decrypt `STATE` into a [`GuardedAppState`], validate and prepare all
+    /// mutations BEFORE submitting any IndexedDB writes, re-seal `STATE`/`HEADER`, and commit
+    /// atomically with strict durability.
+    async fn mutate_state_in_tx<T>(
+        &self,
+        strict: bool,
+        mutate: impl FnOnce(
+            &mut GuardedAppState,
+            &VaultHeader,
+        ) -> Result<(T, Vec<(String, Option<Vec<u8>>)>)>,
+    ) -> Result<(T, VaultHeader)> {
+        let (mut tx, store, trusted) = self.begin_checked_rw_tx(strict).await?;
+        let state_req = PendingIdbRequest::new(store.get(JsValue::from_str(STATE))?.into());
+        let state_raw = match state_req.finish_optional().await {
+            Ok(Some(v)) => v,
+            Ok(None) => return tx.abort_and_err(Error::Corrupt("no state".into())),
+            Err(e) => return tx.abort_and_err(e),
+        };
+        if let Err(e) = self.ensure_lock_owned() {
+            return tx.abort_and_err(e);
+        }
+        let state_bytes = match read_record_bytes(&state_raw, MAX_STATE_RECORD_BYTES) {
+            Ok(b) => b,
+            Err(e) => return tx.abort_and_err(e),
+        };
+        let plain = match open_bytes(
+            &self.keys.state_key,
+            &state_v4_aad(&trusted.encode_to_vec()),
+            &state_bytes,
+        ) {
+            Some(p) => p,
+            None => {
+                return tx
+                    .abort_and_err(Error::Corrupt("vault state failed authentication".into()));
+            }
+        };
+        let mut app_state = match GuardedAppState::decode(plain.as_slice()) {
+            Ok(s) => s,
+            Err(e) => return tx.abort_and_err(Error::Corrupt(e.to_string())),
+        };
+        drop(plain);
+        let next = match trusted.next_revision() {
+            Ok(h) => h,
+            Err(e) => return tx.abort_and_err(e),
+        };
+        let header_bytes = next.encode_to_vec();
+        if header_bytes.len() > MAX_HEADER_RECORD_BYTES {
+            return tx.abort_and_err(Error::Storage(format!(
+                "vault header size {} exceeds maximum bound {MAX_HEADER_RECORD_BYTES}",
+                header_bytes.len()
+            )));
+        }
+        // Complete ALL validation and encryption BEFORE marking writes submitted or touching IDB.
+        let (output, aux_ops) = match mutate(&mut app_state, &next) {
+            Ok(res) => res,
+            Err(e) => return tx.abort_and_err(e),
+        };
+        let sealed = match self.seal_state(&state_v4_aad(&header_bytes), &*app_state) {
+            Ok(s) => s,
+            Err(e) => return tx.abort_and_err(e),
+        };
+        drop(app_state);
+        tx.mark_writes_submitted();
+        let write_res: Result<()> = (|| {
+            for (aux_key, aux_value) in &aux_ops {
+                let aux_key_js = JsValue::from_str(aux_key);
+                match aux_value {
+                    Some(data) => {
+                        store.put(&bytes(data), Some(&aux_key_js))?;
+                    }
+                    None => {
+                        store.delete(aux_key_js)?;
+                    }
+                }
+            }
+            store.put(&bytes(&sealed), Some(&STATE.into()))?;
+            store.put(&bytes(&header_bytes), Some(&HEADER.into()))?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            return tx.abort_and_err(e);
+        }
+        tx.commit().await?;
+        Ok((output, next))
     }
 
     /// Keep chunk `index` of the attachment `id`, in the chat with `peer`, as the server has it.
@@ -3161,6 +4565,12 @@ impl Vault {
         index: u32,
         chunk: &[u8],
     ) -> Result<()> {
+        if chunk.len() > MAX_RECORD_BYTES {
+            return Err(Error::Storage(format!(
+                "attachment chunk size {} exceeds maximum vault record bound {MAX_RECORD_BYTES}",
+                chunk.len()
+            )));
+        }
         let key = opaque_chunk_key(&self.keys.idb_mac_key, peer, id, index);
         let already_tracked = self
             .peer_storage
@@ -3170,72 +4580,45 @@ impl Vault {
             .is_some_and(|a| a.has_bit(index));
 
         if already_tracked {
-            let (transaction, store, _) = self.begin_checked_rw_tx().await?;
+            let (mut tx, store, _) = self.begin_checked_rw_tx(false).await?;
+            tx.mark_writes_submitted();
             if let Err(e) = store.put(&bytes(chunk), Some(&key.as_str().into())) {
-                let _ = transaction.abort();
-                return Err(e.into());
+                return tx.abort_and_err(e.into());
             }
-            return commit(transaction).await;
+            return tx.commit().await;
         }
 
-        let (transaction, store, trusted) = self.begin_checked_rw_tx().await?;
-        let write = async {
-            let state_raw = store
-                .get(JsValue::from_str(STATE))?
-                .await?
-                .ok_or_else(|| Error::Corrupt("no state".into()))?;
-            self.ensure_lock_owned()?;
-            let state_bytes = Uint8Array::new(&state_raw).to_vec();
-            let plain = open_bytes(
-                &self.keys.state_key,
-                &state_v4_aad(&trusted.encode_to_vec()),
-                &state_bytes,
-            )
-            .ok_or_else(|| Error::Corrupt("vault state failed authentication".into()))?;
-            let mut app_state =
-                AppState::decode(plain.as_slice()).map_err(|e| Error::Corrupt(e.to_string()))?;
-
-            let mut next_peer_storage = self.peer_storage.borrow().clone();
-            let mut next_gen = self
-                .next_conversation_gen
-                .get()
-                .max(app_state.next_conversation_gen)
-                .max(1);
-            set_peer_chunk_bit(
-                &mut next_peer_storage,
-                &mut next_gen,
-                &app_state.contacts,
-                *peer,
-                id,
-                index,
-            )?;
-            app_state.record_epoch = self.record_epoch;
-            app_state.next_conversation_gen = app_state.next_conversation_gen.max(next_gen);
-            app_state.upload_checkpoints = self.upload_checkpoints.borrow().clone();
-            app_state.outbox_revisions = outbox_revisions_to_proto(&self.outbox_revisions.borrow());
-            app_state.peer_storage = peer_storage_to_proto(&next_peer_storage);
-
-            let next = trusted.next_revision()?;
-            let header = next.encode_to_vec();
-            let sealed = self.seal_state(&state_v4_aad(&header), &app_state);
-            app_state.zeroize_secrets();
-            let sealed = sealed?;
-
-            store.put(&bytes(chunk), Some(&key.as_str().into()))?;
-            store.put(&bytes(&sealed), Some(&STATE.into()))?;
-            store.put(&bytes(&header), Some(&HEADER.into()))?;
-            Ok((next, next_peer_storage, next_gen))
-        }
-        .await;
-        let (next, next_peer_storage, next_gen) = match write {
-            Ok(res) => res,
-            Err(e) => {
-                let _ = transaction.abort();
-                return Err(e);
-            }
-        };
-        commit(transaction).await?;
-        self.ensure_lock_owned()?;
+        // Newly tracked chunks rewrite authenticated `STATE` and advance `VaultHeader.revision` +
+        // the external rollback anchor, so request strict durability just like `save`/`forget`.
+        let ((next_peer_storage, next_gen), next) = self
+            .mutate_state_in_tx(true, |app_state, _| {
+                let mut next_peer_storage = self.peer_storage.borrow().clone();
+                let mut next_gen = self
+                    .next_conversation_gen
+                    .get()
+                    .max(app_state.next_conversation_gen)
+                    .max(1);
+                set_peer_chunk_bit(
+                    &mut next_peer_storage,
+                    &mut next_gen,
+                    &app_state.contacts,
+                    *peer,
+                    id,
+                    index,
+                )?;
+                app_state.record_epoch = self.record_epoch;
+                app_state.next_conversation_gen = app_state.next_conversation_gen.max(next_gen);
+                app_state.upload_checkpoints =
+                    upload_checkpoints_to_proto(&self.upload_checkpoints.borrow());
+                app_state.outbox_revisions =
+                    outbox_revisions_to_proto(&self.outbox_revisions.borrow());
+                app_state.peer_storage = peer_storage_to_proto(&next_peer_storage);
+                Ok((
+                    (next_peer_storage, next_gen),
+                    vec![(key, Some(chunk.to_vec()))],
+                ))
+            })
+            .await?;
         *self.peer_storage.borrow_mut() = next_peer_storage;
         self.next_conversation_gen.set(next_gen);
         self.commit_header_and_anchor(next);
@@ -3246,7 +4629,7 @@ impl Vault {
     pub async fn chunk(&self, peer: &AccountId, id: &[u8], index: u32) -> Result<Option<Vec<u8>>> {
         self.ensure_lock_owned()?;
         let key = opaque_chunk_key(&self.keys.idb_mac_key, peer, id, index);
-        let chunk = get(&self.database, &key).await?;
+        let chunk = get(&self.database, &key, MAX_RECORD_BYTES).await?;
         self.ensure_lock_owned()?;
         Ok(chunk)
     }
@@ -3275,7 +4658,23 @@ impl Vault {
     /// Keep `upload` in the chat with `peer`, replacing any previous copy under `upload.attempt_id`,
     /// and bind its checkpoint and commit revision into `STATE` in the same transaction.
     pub async fn save_upload(&self, peer: &AccountId, upload: &PendingUpload) -> Result<()> {
-        self.write_upload(peer, &upload.attempt_id, Some(upload))
+        self.write_upload_with_chunk(peer, &upload.attempt_id, Some(upload), None)
+            .await
+    }
+
+    /// Atomically cache uploaded encrypted `chunk` (and set its `peer_storage` bitmap bit) while
+    /// advancing or removing the `PendingUpload` checkpoint in ONE checked Vault v4 transaction
+    /// (`Round 8e L4`), avoiding a redundant full-`STATE` rewrite per uploaded chunk.
+    pub async fn put_chunk_and_write_upload(
+        &self,
+        peer: &AccountId,
+        id: &[u8],
+        index: u32,
+        chunk: &[u8],
+        attempt_id: &[u8],
+        upload: Option<&PendingUpload>,
+    ) -> Result<()> {
+        self.write_upload_with_chunk(peer, attempt_id, upload, Some((id, index, chunk)))
             .await
     }
 
@@ -3289,225 +4688,202 @@ impl Vault {
         entries: impl IntoIterator<Item = &'a (AccountId, u64, HistoryEntry)>,
         outgoing: impl IntoIterator<Item = &'a (AccountId, u64, Option<OutgoingRecord>)>,
     ) -> Result<()> {
-        let (transaction, store, trusted) = self.begin_checked_rw_tx().await?;
-        let next_header = trusted.next_revision()?;
-        let next_header_bytes = next_header.encode_to_vec();
-        let outgoing_vec: Vec<(AccountId, u64, Option<&OutgoingRecord>)> = outgoing
-            .into_iter()
-            .map(|(p, index, record)| (*p, *index, record.as_ref()))
-            .collect();
-        let mut next_outbox_revs = self.outbox_revisions.borrow().clone();
-        for &(p, index, record) in &outgoing_vec {
-            if record.is_some() {
-                next_outbox_revs.insert((p, index), next_header.revision);
-            } else {
-                next_outbox_revs.remove(&(p, index));
-            }
-        }
-        let prepared_entries: Vec<PreparedEntry> = entries
-            .into_iter()
-            .map(|(p, index, entry)| {
-                let (stripped, file_data) = entry.without_file();
-                (*p, *index, stripped, file_data)
-            })
-            .collect();
-        let mut next_peer_storage = self.peer_storage.borrow().clone();
-        let mut next_gen = self
-            .next_conversation_gen
-            .get()
-            .max(state.next_conversation_gen)
-            .max(1);
-        for (p, index, _, file_data) in &prepared_entries {
-            record_peer_entry(
-                &mut next_peer_storage,
-                &mut next_gen,
-                &state.contacts,
-                *p,
-                *index,
-                file_data.is_some(),
-            );
-        }
-        let mut next_checkpoints = self.upload_checkpoints.borrow().clone();
-        let upload_op: Option<(String, Option<Vec<u8>>)> = match upload {
-            UploadMutation::None => None,
-            UploadMutation::Upsert { peer, upload } => {
-                if let Err(e) = upsert_upload_checkpoint(
-                    &mut next_checkpoints,
-                    &peer,
-                    upload,
-                    next_header.revision,
-                ) {
-                    let _ = transaction.abort();
-                    return Err(e);
-                }
-                match self.seal_record(
-                    &upload_aad(
-                        &peer,
-                        &upload.attempt_id,
-                        self.record_epoch,
-                        next_header.revision,
-                    ),
-                    upload,
-                ) {
-                    Ok(sealed) => Some((
-                        opaque_upload_key(&self.keys.idb_mac_key, &peer, &upload.attempt_id),
-                        Some(sealed),
-                    )),
-                    Err(e) => {
-                        let _ = transaction.abort();
-                        return Err(e);
-                    }
-                }
-            }
-            UploadMutation::Delete { peer, attempt_id } => {
-                remove_upload_checkpoint(&mut next_checkpoints, &peer, &attempt_id);
-                Some((
-                    opaque_upload_key(&self.keys.idb_mac_key, &peer, &attempt_id),
-                    None,
-                ))
-            }
-        };
-
-        let sealed_state = match self.prepare_state_for_commit(
-            state,
-            deferred,
-            &next_checkpoints,
-            &next_outbox_revs,
-            &next_peer_storage,
-            next_gen,
-            &next_header_bytes,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = transaction.abort();
-                return Err(e);
-            }
-        };
-        let write_res: Result<()> = (|| {
-            if let Some((ref key, ref maybe_sealed)) = upload_op {
-                match maybe_sealed {
-                    Some(sealed) => {
-                        store.put(&bytes(sealed), Some(&key.as_str().into()))?;
-                    }
-                    None => {
-                        store.delete(JsValue::from_str(key))?;
-                    }
-                }
-            }
-            self.put_prepared_entries(&store, prepared_entries, &next_peer_storage)?;
-            self.put_outgoing(&store, &outgoing_vec, next_header.revision)?;
-            self.put_deferred(&store, deferred)?;
-            store.put(&bytes(&sealed_state), Some(&STATE.into()))?;
-            store.put(&bytes(&next_header_bytes), Some(&HEADER.into()))?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = transaction.abort();
-            return Err(e);
-        }
-        commit(transaction).await?;
-        self.ensure_lock_owned()?;
-        *self.upload_checkpoints.borrow_mut() = next_checkpoints;
-        *self.outbox_revisions.borrow_mut() = next_outbox_revs;
-        *self.peer_storage.borrow_mut() = next_peer_storage;
-        self.next_conversation_gen.set(next_gen);
-        self.commit_header_and_anchor(next_header);
-        Ok(())
+        self.commit_planned_tx(state, deferred, None, upload, entries, outgoing)
+            .await
     }
 
     /// Forget the upload `attempt_id`, removing its checkpoint from `STATE` in the same tx.
     pub async fn forget_upload(&self, peer: &AccountId, attempt_id: &[u8]) -> Result<()> {
-        self.write_upload(peer, attempt_id, None).await
+        self.write_upload_with_chunk(peer, attempt_id, None, None)
+            .await
     }
 
-    /// Advance the revision, seal `upload` under `next.revision` (if `Some`), update
+    /// Advance the revision, seal `upload` under `next.revision` (if `Some`), optionally cache
+    /// an encrypted attachment chunk and set its `peer_storage` bit, update
     /// `AppState.upload_checkpoints`, and rebind `STATE` to the new header in one atomic RW tx.
-    async fn write_upload(
+    async fn write_upload_with_chunk(
         &self,
         peer: &AccountId,
         attempt_id: &[u8],
         upload: Option<&PendingUpload>,
+        chunk_opt: Option<(&[u8], u32, &[u8])>,
     ) -> Result<()> {
-        let key = opaque_upload_key(&self.keys.idb_mac_key, peer, attempt_id);
-        let (transaction, store, trusted) = self.begin_checked_rw_tx().await?;
-        let write = async {
-            let state_raw = store
-                .get(JsValue::from_str(STATE))?
-                .await?
-                .ok_or_else(|| Error::Corrupt("no state".into()))?;
-            self.ensure_lock_owned()?;
-            let state_bytes = Uint8Array::new(&state_raw).to_vec();
-            let plain = open_bytes(
-                &self.keys.state_key,
-                &state_v4_aad(&trusted.encode_to_vec()),
-                &state_bytes,
-            )
-            .ok_or_else(|| Error::Corrupt("vault state failed authentication".into()))?;
-            let mut app_state =
-                AppState::decode(plain.as_slice()).map_err(|e| Error::Corrupt(e.to_string()))?;
-
-            let next = trusted.next_revision()?;
-            let mut next_checkpoints = self.upload_checkpoints.borrow().clone();
-            let sealed_upload = match upload {
-                Some(pending) => {
-                    upsert_upload_checkpoint(&mut next_checkpoints, peer, pending, next.revision)?;
-                    Some(self.seal_record(
-                        &upload_aad(peer, &pending.attempt_id, self.record_epoch, next.revision),
-                        pending,
-                    )?)
-                }
-                None => {
-                    remove_upload_checkpoint(&mut next_checkpoints, peer, attempt_id);
-                    None
-                }
-            };
-            app_state.record_epoch = self.record_epoch;
-            app_state.next_conversation_gen = app_state
-                .next_conversation_gen
-                .max(self.next_conversation_gen.get());
-            app_state.upload_checkpoints = next_checkpoints.clone();
-            app_state.outbox_revisions = outbox_revisions_to_proto(&self.outbox_revisions.borrow());
-            app_state.peer_storage = peer_storage_to_proto(&self.peer_storage.borrow());
-
-            let header = next.encode_to_vec();
-            let sealed_state = self.seal_state(&state_v4_aad(&header), &app_state);
-            app_state.zeroize_secrets();
-            let sealed_state = sealed_state?;
-
-            let key_js = JsValue::from_str(&key);
-            match sealed_upload {
-                Some(sealed_upload) => {
-                    store.put(&bytes(&sealed_upload), Some(&key_js))?;
-                }
-                None => {
-                    store.delete(key_js)?;
-                }
-            }
-            store.put(&bytes(&sealed_state), Some(&STATE.into()))?;
-            store.put(&bytes(&header), Some(&HEADER.into()))?;
-            Ok((next, next_checkpoints))
+        if let Some((_, _, chunk)) = chunk_opt
+            && chunk.len() > MAX_RECORD_BYTES
+        {
+            return Err(Error::Storage(format!(
+                "attachment chunk size {} exceeds maximum vault record bound {MAX_RECORD_BYTES}",
+                chunk.len()
+            )));
         }
-        .await;
-        let (next, next_checkpoints) = match write {
-            Ok(res) => res,
-            Err(e) => {
-                let _ = transaction.abort();
-                return Err(e);
+        // Round 8e DR #12: Validate upload attempt, relay ID, conversation generation, and chunk
+        // bounds BEFORE constructing any IndexedDB writes so inconsistent identities fail closed.
+        let attempt_arr: [u8; 16] = attempt_id
+            .try_into()
+            .map_err(|_| Error::Corrupt("upload attempt_id must be 16 bytes".into()))?;
+        if let Some(pending) = upload {
+            if pending.attempt_id.as_slice() != attempt_id {
+                return Err(Error::Corrupt(
+                    "upload attempt_id does not match PendingUpload.attempt_id".into(),
+                ));
             }
-        };
-        commit(transaction).await?;
-        self.ensure_lock_owned()?;
+            if let Some((id, index, _)) = chunk_opt {
+                if !pending.is_uploading() {
+                    return Err(Error::Corrupt(
+                        "combined chunk cache requires an uploading PendingUpload".into(),
+                    ));
+                }
+                if pending.relay_id.as_slice() != id {
+                    return Err(Error::Corrupt(
+                        "chunk relay_id does not match PendingUpload.relay_id".into(),
+                    ));
+                }
+                let total_chunks = pending
+                    .validate()
+                    .map_err(|e| Error::Corrupt(format!("invalid PendingUpload: {e}")))?;
+                if index >= total_chunks {
+                    return Err(Error::Corrupt(format!(
+                        "chunk index {index} out of bounds for upload ({total_chunks} chunks)"
+                    )));
+                }
+            }
+        } else if let Some((id, _, _)) = chunk_opt
+            && let Some(existing) = self.upload_checkpoints.borrow().get(&(*peer, attempt_arr))
+            && existing.relay_id.as_slice() != id
+        {
+            return Err(Error::Corrupt(
+                "chunk relay_id does not match tracked upload checkpoint".into(),
+            ));
+        }
+        let key = opaque_upload_key(&self.keys.idb_mac_key, peer, attempt_id);
+        let src_key = opaque_upload_source_key(&self.keys.idb_mac_key, peer, attempt_id);
+        let chunk_key = chunk_opt
+            .map(|(id, index, _)| opaque_chunk_key(&self.keys.idb_mac_key, peer, id, index));
+        let ((next_checkpoints, updated_peer_storage), next) = self
+            .mutate_state_in_tx(true, |app_state, next| {
+                let mut next_checkpoints = self.upload_checkpoints.borrow().clone();
+                let mut aux_ops = Vec::with_capacity(3);
+                match upload {
+                    Some(pending) => {
+                        if let Some(existing) = next_checkpoints.get(&(*peer, attempt_arr))
+                            && existing.conversation_gen != pending.conversation_gen
+                        {
+                            return Err(Error::Corrupt(
+                                "upload conversation_gen changed across checkpoint update".into(),
+                            ));
+                        }
+                        upsert_upload_checkpoint(
+                            &mut next_checkpoints,
+                            peer,
+                            pending,
+                            next.revision,
+                        )?;
+                        let sealed = self.seal_record(
+                            &upload_aad(
+                                peer,
+                                &pending.attempt_id,
+                                self.record_epoch,
+                                next.revision,
+                            ),
+                            pending,
+                        )?;
+                        aux_ops.push((key, Some(sealed)));
+                    }
+                    None => {
+                        remove_upload_checkpoint(&mut next_checkpoints, peer, attempt_id);
+                        aux_ops.push((key, None));
+                        aux_ops.push((src_key, None));
+                    }
+                };
+                let updated_peer_storage = if let Some((id, index, chunk)) = chunk_opt {
+                    let mut next_peer_storage = self.peer_storage.borrow().clone();
+                    let mut next_gen = self
+                        .next_conversation_gen
+                        .get()
+                        .max(app_state.next_conversation_gen)
+                        .max(1);
+                    set_peer_chunk_bit(
+                        &mut next_peer_storage,
+                        &mut next_gen,
+                        &app_state.contacts,
+                        *peer,
+                        id,
+                        index,
+                    )?;
+                    if let Some(ckey) = chunk_key.clone() {
+                        aux_ops.push((ckey, Some(chunk.to_vec())));
+                    }
+                    app_state.next_conversation_gen = app_state.next_conversation_gen.max(next_gen);
+                    app_state.peer_storage = peer_storage_to_proto(&next_peer_storage);
+                    Some((next_peer_storage, next_gen))
+                } else {
+                    app_state.next_conversation_gen = app_state
+                        .next_conversation_gen
+                        .max(self.next_conversation_gen.get());
+                    app_state.peer_storage = peer_storage_to_proto(&self.peer_storage.borrow());
+                    None
+                };
+                app_state.record_epoch = self.record_epoch;
+                app_state.upload_checkpoints = upload_checkpoints_to_proto(&next_checkpoints);
+                app_state.outbox_revisions =
+                    outbox_revisions_to_proto(&self.outbox_revisions.borrow());
+                Ok(((next_checkpoints, updated_peer_storage), aux_ops))
+            })
+            .await?;
         *self.upload_checkpoints.borrow_mut() = next_checkpoints;
+        if let Some((next_peer_storage, next_gen)) = updated_peer_storage {
+            *self.peer_storage.borrow_mut() = next_peer_storage;
+            self.next_conversation_gen.set(next_gen);
+        }
         self.commit_header_and_anchor(next);
         Ok(())
+    }
+
+    /// Lightweight metadata-only existence check for a persisted encrypted voice upload source
+    /// record using IndexedDB `get_key` (zero ciphertext read, zero AEAD decrypt, zero WASM heap
+    /// growth) (`Round 8e DR #10`).
+    pub async fn has_upload_source(&self, peer: &AccountId, attempt_id: &[u8]) -> Result<bool> {
+        self.ensure_lock_owned()?;
+        let key = opaque_upload_source_key(&self.keys.idb_mac_key, peer, attempt_id);
+        let transaction = self.database.ro_transaction()?;
+        let store = transaction.object_store(STORE)?;
+        let req = PendingIdbRequest::new(store.get_key(JsValue::from_str(&key))?.into());
+        let exists = req.finish_optional().await?.is_some();
+        self.ensure_lock_owned()?;
+        Ok(exists)
+    }
+
+    /// Load and authenticate the persisted encrypted upload source bytes for a browser-generated
+    /// voice recording tied to `(peer, attempt_id, conversation_gen)` (`Round 8e H2`).
+    pub async fn upload_source(
+        &self,
+        peer: &AccountId,
+        attempt_id: &[u8],
+        conversation_gen: u64,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.ensure_lock_owned()?;
+        let key = opaque_upload_source_key(&self.keys.idb_mac_key, peer, attempt_id);
+        let sealed = get(&self.database, &key, MAX_RECORD_BYTES).await?;
+        self.ensure_lock_owned()?;
+        let Some(sealed) = sealed else {
+            return Ok(None);
+        };
+        let plain = open_bytes(
+            &self.keys.record_key,
+            &upload_source_aad(peer, attempt_id, self.record_epoch, conversation_gen),
+            &sealed,
+        )
+        .ok_or_else(|| Error::Corrupt("upload source record failed authentication".into()))?;
+        Ok(Some(plain))
     }
 
     /// The upload `id`, in the chat with `peer`, if kept and matching its `STATE` checkpoint.
     pub async fn upload(&self, peer: &AccountId, id: &[u8]) -> Result<Option<PendingUpload>> {
         self.ensure_lock_owned()?;
         let key = opaque_upload_key(&self.keys.idb_mac_key, peer, id);
-        let Some(sealed) = get(&self.database, &key).await? else {
-            self.ensure_lock_owned()?;
+        let sealed = get(&self.database, &key, MAX_RECORD_BYTES).await?;
+        self.ensure_lock_owned()?;
+        let Some(sealed) = sealed else {
             if find_upload_checkpoint(&self.upload_checkpoints.borrow(), peer, id).is_some() {
                 return Err(Error::Corrupt(
                     "upload record missing for tracked upload checkpoint".into(),
@@ -3515,7 +4891,6 @@ impl Vault {
             }
             return Ok(None);
         };
-        self.ensure_lock_owned()?;
         let checkpoints = self.upload_checkpoints.borrow();
         let cp = find_upload_checkpoint(&checkpoints, peer, id).ok_or_else(|| {
             Error::Corrupt("upload record missing authenticated upload checkpoint".into())
@@ -3540,9 +4915,21 @@ impl Vault {
         self.upload_checkpoints
             .borrow()
             .iter()
-            .filter(|cp| peer.is_none_or(|p| cp.peer.as_slice() == p.as_bytes()))
-            .cloned()
+            .filter(|((p, _), _)| peer.is_none_or(|wanted| wanted == p))
+            .map(|(_, cp)| cp.clone())
             .collect()
+    }
+
+    /// O(log N) point lookup for a single tracked upload checkpoint by `(peer, attempt_id)`.
+    pub fn tracked_upload_checkpoint(
+        &self,
+        peer: &AccountId,
+        attempt_id: &[u8; 16],
+    ) -> Option<UploadCheckpoint> {
+        self.upload_checkpoints
+            .borrow()
+            .get(&(*peer, *attempt_id))
+            .cloned()
     }
 
     /// Authenticated exclusive upper bound on history indices stored for `peer` inside
@@ -3555,6 +4942,59 @@ impl Vault {
             .map_or(0, |ps| ps.max_history_len)
     }
 
+    /// Pipelined single-transaction read of all tracked upload checkpoints (optionally filtered to
+    /// `peer`), returning per-checkpoint [`LoadedUpload`] outcomes while propagating transient
+    /// IndexedDB/lock errors.
+    pub async fn load_uploads_for_checkpoints(
+        &self,
+        peer: Option<&AccountId>,
+    ) -> Result<Vec<(AccountId, UploadCheckpoint, LoadedUpload)>> {
+        self.ensure_lock_owned()?;
+        let matching: Vec<(AccountId, UploadCheckpoint)> = self
+            .upload_checkpoints
+            .borrow()
+            .iter()
+            .filter(|((p, _), _)| peer.is_none_or(|wanted| wanted == p))
+            .map(|((p, _), cp)| (*p, cp.clone()))
+            .collect();
+        if matching.is_empty() {
+            return Ok(Vec::new());
+        }
+        let transaction = self.database.ro_transaction()?;
+        let store = transaction.object_store(STORE)?;
+        let mut requests = Vec::with_capacity(matching.len());
+        for (p, cp) in matching {
+            let key = opaque_upload_key(&self.keys.idb_mac_key, &p, &cp.attempt_id);
+            let req = PendingIdbRequest::new(store.get(JsValue::from_str(&key))?.into());
+            requests.push((p, cp, req));
+        }
+        let mut out = Vec::with_capacity(requests.len());
+        for (p, cp, req) in requests {
+            let val = req.finish_optional().await?;
+            self.ensure_lock_owned()?;
+            let Some(val) = val else {
+                out.push((p, cp, LoadedUpload::MissingOrCorrupt));
+                continue;
+            };
+            let outcome = match read_record_bytes(&val, MAX_RECORD_BYTES) {
+                Ok(sealed) => match decode_upload_with_checkpoint(
+                    &self.keys.record_key,
+                    self.record_epoch,
+                    &cp,
+                    &p,
+                    &sealed,
+                ) {
+                    Some(upload) => LoadedUpload::Intact(Box::new(upload)),
+                    None => LoadedUpload::MissingOrCorrupt,
+                },
+                Err(_) => LoadedUpload::MissingOrCorrupt,
+            };
+            out.push((p, cp, outcome));
+        }
+        self.ensure_lock_owned()?;
+        Ok(out)
+    }
+
     /// The uploads kept, those not done, with the peers of their chats: those of the chat with
     /// `peer` only, if given. Point-gets each tracked checkpoint without prefix scanning,
     /// tolerating individual corrupt records.
@@ -3562,50 +5002,15 @@ impl Vault {
         &self,
         peer: Option<&AccountId>,
     ) -> Result<Vec<(AccountId, PendingUpload)>> {
-        self.ensure_lock_owned()?;
-        let matching: Vec<(AccountId, UploadCheckpoint)> = self
-            .upload_checkpoints
-            .borrow()
-            .iter()
-            .filter_map(|cp| {
-                let p = AccountId::from_slice(cp.peer.as_slice()).ok()?;
-                if peer.is_none_or(|wanted| wanted == &p) {
-                    Some((p, cp.clone()))
-                } else {
-                    None
-                }
+        Ok(self
+            .load_uploads_for_checkpoints(peer)
+            .await?
+            .into_iter()
+            .filter_map(|(p, _, outcome)| match outcome {
+                LoadedUpload::Intact(upload) => Some((p, *upload)),
+                LoadedUpload::MissingOrCorrupt => None,
             })
-            .collect();
-        if matching.is_empty() {
-            return Ok(Vec::new());
-        }
-        let transaction = self
-            .database
-            .transaction(&[STORE], TransactionMode::ReadOnly)?;
-        let store = transaction.object_store(STORE)?;
-        let mut requests = Vec::with_capacity(matching.len());
-        for (p, cp) in matching {
-            let key = opaque_upload_key(&self.keys.idb_mac_key, &p, &cp.attempt_id);
-            requests.push((p, cp, store.get(JsValue::from_str(&key))?));
-        }
-        let mut out = Vec::with_capacity(requests.len());
-        for (p, cp, req) in requests {
-            let Some(val) = req.await? else {
-                continue;
-            };
-            self.ensure_lock_owned()?;
-            let sealed = Uint8Array::new(&val).to_vec();
-            if let Some(upload) = decode_upload_with_checkpoint(
-                &self.keys.record_key,
-                self.record_epoch,
-                &cp,
-                &p,
-                &sealed,
-            ) {
-                out.push((p, upload));
-            }
-        }
-        Ok(out)
+            .collect())
     }
 
     /// Save `state` and `deferred`, point-deleting all history, files, outbox, kept chunks, and
@@ -3619,161 +5024,68 @@ impl Vault {
         entries: impl IntoIterator<Item = &'a (AccountId, u64, HistoryEntry)>,
         outgoing: impl IntoIterator<Item = &'a (AccountId, u64, Option<OutgoingRecord>)>,
     ) -> Result<()> {
-        let (transaction, store, trusted) = self.begin_checked_rw_tx().await?;
-        let next_header = trusted.next_revision()?;
-        let next_header_bytes = next_header.encode_to_vec();
-        let outgoing_vec: Vec<(AccountId, u64, Option<&OutgoingRecord>)> = outgoing
-            .into_iter()
-            .map(|(p, index, record)| (*p, *index, record.as_ref()))
-            .collect();
-
-        // Collect all opaque keys to delete for `peer` from authenticated STATE indices, advance
-        // the vault-wide monotonic `next_conversation_gen` so deleted history/file ciphertexts
-        // can never decrypt if spliced into a recreated conversation, and completely remove
-        // `peer` from `peer_storage` so zero deleted peer identities remain persisted in `STATE`.
-        let mut keys_to_delete: Vec<String> = Vec::new();
-        let mut next_peer_storage = self.peer_storage.borrow().clone();
-        let mut next_gen = self
-            .next_conversation_gen
-            .get()
-            .max(state.next_conversation_gen)
-            .max(1);
-        if let Some(old_ps) = next_peer_storage.remove(peer) {
-            for idx in 0..old_ps.max_history_len {
-                keys_to_delete.push(opaque_history_key(&self.keys.idb_mac_key, peer, idx));
-            }
-            for idx in old_ps.file_indices {
-                keys_to_delete.push(opaque_file_key(&self.keys.idb_mac_key, peer, idx));
-            }
-            for ac in old_ps.kept_chunks {
-                for chunk_idx in ac.indices() {
-                    keys_to_delete.push(opaque_chunk_key(
-                        &self.keys.idb_mac_key,
-                        peer,
-                        &ac.id,
-                        chunk_idx,
-                    ));
-                }
-            }
-            next_gen = next_gen.max(old_ps.conversation_gen.saturating_add(1));
-        }
-        let mut next_outbox_revs = self.outbox_revisions.borrow().clone();
-        next_outbox_revs.retain(|&(p, idx), _| {
-            if p == *peer {
-                keys_to_delete.push(opaque_outbox_key(&self.keys.idb_mac_key, peer, idx));
-                false
-            } else {
-                true
-            }
-        });
-        for &(p, index, record) in &outgoing_vec {
-            if record.is_some() {
-                next_outbox_revs.insert((p, index), next_header.revision);
-            } else {
-                next_outbox_revs.remove(&(p, index));
-            }
-        }
-        let mut next_checkpoints = self.upload_checkpoints.borrow().clone();
-        next_checkpoints.retain(|cp| {
-            if cp.peer.as_slice() == peer.as_bytes() {
-                keys_to_delete.push(opaque_upload_key(
-                    &self.keys.idb_mac_key,
-                    peer,
-                    &cp.attempt_id,
-                ));
-                false
-            } else {
-                true
-            }
-        });
-
-        let prepared_entries: Vec<PreparedEntry> = entries
-            .into_iter()
-            .map(|(p, index, entry)| {
-                let (stripped, file_data) = entry.without_file();
-                (*p, *index, stripped, file_data)
-            })
-            .collect();
-        for (p, index, _, file_data) in &prepared_entries {
-            record_peer_entry(
-                &mut next_peer_storage,
-                &mut next_gen,
-                &state.contacts,
-                *p,
-                *index,
-                file_data.is_some(),
-            );
-        }
-
-        let sealed_state = match self.prepare_state_for_commit(
+        self.commit_planned_tx(
             state,
             deferred,
-            &next_checkpoints,
-            &next_outbox_revs,
-            &next_peer_storage,
-            next_gen,
-            &next_header_bytes,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = transaction.abort();
-                return Err(e);
-            }
-        };
-        let write_res: Result<()> = (|| {
-            for key in &keys_to_delete {
-                store.delete(JsValue::from_str(key))?;
-            }
-            self.put_prepared_entries(&store, prepared_entries, &next_peer_storage)?;
-            self.put_outgoing(&store, &outgoing_vec, next_header.revision)?;
-            self.put_deferred(&store, deferred)?;
-            store.put(&bytes(&sealed_state), Some(&STATE.into()))?;
-            store.put(&bytes(&next_header_bytes), Some(&HEADER.into()))?;
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = transaction.abort();
-            return Err(e);
-        }
-        commit(transaction).await?;
-        self.ensure_lock_owned()?;
-        *self.upload_checkpoints.borrow_mut() = next_checkpoints;
-        *self.outbox_revisions.borrow_mut() = next_outbox_revs;
-        *self.peer_storage.borrow_mut() = next_peer_storage;
-        self.next_conversation_gen.set(next_gen);
-        self.commit_header_and_anchor(next_header);
-        Ok(())
+            Some(peer),
+            UploadMutation::None,
+            entries,
+            outgoing,
+        )
+        .await
     }
 
     /// Delete the vault for good and clear external rollback anchors.
+    ///
+    /// Falls back to deleting the IndexedDB database directly when the schema is corrupt (e.g.
+    /// missing `records` object store) or from a newer incompatible database version, and
+    /// propagates rollback-anchor removal failures rather than silently leaving a stale anchor.
     pub async fn destroy() -> Result<()> {
         let lock_generation = crate::glue::lock_generation();
         ensure_vault_lock_owned(lock_generation)?;
-        let database = open().await?;
-        let result: Result<()> = async {
-            ensure_vault_lock_owned(lock_generation)?;
-            let transaction = database.transaction(&[STORE], TransactionMode::ReadWrite)?;
-            transaction.object_store(STORE)?.clear()?;
-            commit(transaction).await?;
-            Ok(())
+        match open().await {
+            Ok(database) => {
+                let result: Result<()> = async {
+                    let mut tx = CheckedWrite::open(&database, lock_generation, true, None)?;
+                    let store = tx.store()?;
+                    tx.mark_writes_submitted();
+                    if let Err(e) = store.clear() {
+                        return tx.abort_and_err(e.into());
+                    }
+                    tx.commit().await
+                }
+                .await;
+                database.close();
+                result?;
+            }
+            Err(Error::Corrupt(_) | Error::IncompatibleVersion(_)) => {
+                ensure_vault_lock_owned(lock_generation)?;
+                delete_database().await?;
+            }
+            Err(e) => return Err(e),
         }
-        .await;
-        database.close();
-        result?;
         ensure_vault_lock_owned(lock_generation)?;
-        clear_rollback_anchor();
+        clear_rollback_anchor().map_err(|e| {
+            Error::Storage(format!(
+                "vault storage cleared, but failed to clear rollback anchor: {e}"
+            ))
+        })?;
         crate::theme::clear_and_reset();
         Ok(())
     }
 
-    /// Seal `AppState` under `state_key` with `aad`, zeroizing the encoded plaintext buffer.
+    /// Seal `AppState` under `state_key` with `aad`, enforcing the symmetric state size bound
+    /// and zeroizing the encoded plaintext buffer.
     fn seal_state(&self, aad: &[u8], record: &impl Message) -> Result<Vec<u8>> {
+        check_sealed_size(record.encoded_len(), MAX_STATE_RECORD_BYTES, "vault state")?;
         let plaintext = Zeroizing::new(record.encode_to_vec());
         try_seal_bytes(&self.keys.state_key, aad, &plaintext)
     }
 
-    /// Seal a non-state record under `record_key` with `aad`, zeroizing the encoded plaintext buffer.
+    /// Seal a non-state record under `record_key` with `aad`, enforcing the symmetric record size
+    /// bound and zeroizing the encoded plaintext buffer.
     fn seal_record(&self, aad: &[u8], record: &impl Message) -> Result<Vec<u8>> {
+        check_sealed_size(record.encoded_len(), MAX_RECORD_BYTES, "vault record")?;
         let plaintext = Zeroizing::new(record.encode_to_vec());
         try_seal_bytes(&self.keys.record_key, aad, &plaintext)
     }
@@ -3791,34 +5103,512 @@ pub fn upload_resume_digests(upload: &PendingUpload) -> HashMap<u32, [u8; 32]> {
     digests
 }
 
-async fn open() -> Result<Database> {
-    let mut request = Factory::new()?.open(DATABASE, Some(DATABASE_VERSION))?;
-    request.on_upgrade_needed(|event| {
-        if let Ok(database) = event.database()
-            && !database.store_names().iter().any(|name| name == STORE)
+/// Checked conversion of a stored IndexedDB record value into bytes, accepting only `Uint8Array`
+/// (direct copy, zero extra typed-array allocation) or `ArrayBuffer` within `max_bytes`, and
+/// mapping unexpected JS value types or oversized records to [`Error::Corrupt`].
+fn read_record_bytes(value: &JsValue, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(view) = value.dyn_ref::<Uint8Array>() {
+        let len = view.byte_length() as usize;
+        if len > max_bytes {
+            return Err(Error::Corrupt(format!(
+                "IndexedDB record length {len} exceeds maximum bound {max_bytes}"
+            )));
+        }
+        let mut out = vec![0u8; len];
+        view.copy_to(&mut out);
+        return Ok(out);
+    }
+    if let Some(buffer) = value.dyn_ref::<ArrayBuffer>() {
+        let len = buffer.byte_length() as usize;
+        if len > max_bytes {
+            return Err(Error::Corrupt(format!(
+                "IndexedDB record length {len} exceeds maximum bound {max_bytes}"
+            )));
+        }
+        let view = Uint8Array::new(buffer);
+        let mut out = vec![0u8; len];
+        view.copy_to(&mut out);
+        return Ok(out);
+    }
+    Err(Error::Corrupt(
+        "unexpected IndexedDB record value type".into(),
+    ))
+}
+
+/// Cancellation-safe, eagerly-armed future adapter around a raw [`IdbRequest`].
+///
+/// Installs `onsuccess` and `onerror` immediately on creation (or reads the result directly if
+/// `ready_state == Done`) so pipelined requests can never miss completion events between awaits,
+/// and detaches both handlers on `Drop` so dropping a pending future or aborting the enclosing
+/// transaction can never invoke a dropped Rust closure.
+struct PendingIdbRequest {
+    raw: IdbRequest,
+    rx: Option<oneshot::Receiver<Result<JsValue>>>,
+    immediate: Option<Result<JsValue>>,
+    _on_success: Option<Closure<dyn FnMut(Event)>>,
+    _on_error: Option<Closure<dyn FnMut(Event)>>,
+}
+
+impl PendingIdbRequest {
+    fn new(raw: IdbRequest) -> Self {
+        if raw.ready_state() == IdbRequestReadyState::Done {
+            let immediate = match raw.error().ok().flatten() {
+                Some(dom) => Err(classify_dom_exception(&dom)),
+                None => raw.result().map_err(|e| Error::Storage(js_error(e))),
+            };
+            return Self {
+                raw,
+                rx: None,
+                immediate: Some(immediate),
+                _on_success: None,
+                _on_error: None,
+            };
+        }
+        let (tx, rx) = oneshot::channel::<Result<JsValue>>();
+        let tx = Rc::new(RefCell::new(Some(tx)));
+        let on_success = {
+            let tx = tx.clone();
+            let raw_ok = raw.clone();
+            Closure::<dyn FnMut(Event)>::new(move |_| {
+                let res = raw_ok.result().map_err(|e| Error::Storage(js_error(e)));
+                if let Some(sender) = tx.borrow_mut().take() {
+                    let _ = sender.send(res);
+                }
+            })
+        };
+        let on_error = {
+            let tx = tx.clone();
+            let raw_err = raw.clone();
+            Closure::<dyn FnMut(Event)>::new(move |_| {
+                let err = match raw_err.error().ok().flatten() {
+                    Some(dom) => classify_dom_exception(&dom),
+                    None => Error::Storage("IndexedDB request failed".into()),
+                };
+                if let Some(sender) = tx.borrow_mut().take() {
+                    let _ = sender.send(Err(err));
+                }
+            })
+        };
+        raw.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+        raw.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+        Self {
+            raw,
+            rx: Some(rx),
+            immediate: None,
+            _on_success: Some(on_success),
+            _on_error: Some(on_error),
+        }
+    }
+
+    async fn finish_value(mut self) -> Result<JsValue> {
+        if let Some(immediate) = self.immediate.take() {
+            return immediate;
+        }
+        let rx = self
+            .rx
+            .take()
+            .ok_or_else(|| Error::Storage("IndexedDB request already consumed".into()))?;
+        rx.await
+            .unwrap_or_else(|_| Err(Error::Storage("IndexedDB request was cancelled".into())))
+    }
+
+    async fn finish_optional(self) -> Result<Option<JsValue>> {
+        let value = self.finish_value().await?;
+        if value.is_undefined() || value.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(value))
+        }
+    }
+
+    async fn finish_u32(self) -> Result<u32> {
+        let value = self.finish_value().await?;
+        value
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0 && *n <= f64::from(u32::MAX))
+            .map(|n| n as u32)
+            .ok_or_else(|| Error::Storage("IndexedDB count returned non-integer".into()))
+    }
+}
+
+impl Drop for PendingIdbRequest {
+    fn drop(&mut self) {
+        self.raw.set_onsuccess(None);
+        self.raw.set_onerror(None);
+    }
+}
+
+/// Owning guard for an [`IdbDatabase`] sent across a oneshot channel: calls `db.close()` on drop
+/// if the receiver drops before consuming the connection.
+struct OwnedIdbDatabase(Option<IdbDatabase>);
+
+impl OwnedIdbDatabase {
+    fn take(mut self) -> IdbDatabase {
+        self.0.take().expect("OwnedIdbDatabase already taken")
+    }
+}
+
+impl Drop for OwnedIdbDatabase {
+    fn drop(&mut self) {
+        if let Some(db) = self.0.take() {
+            db.close();
+        }
+    }
+}
+
+thread_local! {
+    /// Late-upgrade aborter installed when a versioned `IdbOpenDbRequest` settles via `blocked` or
+    /// drop so a subsequently unblocked upgrade never creates a schema-less v4 database without
+    /// the `records` object store.
+    static ABORT_LATE_UPGRADE: Closure<dyn FnMut(IdbVersionChangeEvent)> =
+        Closure::new(|event: IdbVersionChangeEvent| {
+            if let Some(req) = event.target().and_then(|t| t.dyn_into::<IdbOpenDbRequest>().ok())
+                && let Some(tx) = req.transaction()
+            {
+                let _ = tx.abort();
+            }
+        });
+
+    /// Late-open closer installed when an `IdbOpenDbRequest` settles via `blocked` or drop so a
+    /// subsequently unblocked connection is closed immediately instead of leaking.
+    static CLOSE_LATE_DB: Closure<dyn FnMut(Event)> = Closure::new(|event: Event| {
+        if let Some(req) = event.target().and_then(|t| t.dyn_into::<IdbOpenDbRequest>().ok())
+            && let Ok(val) = req.result()
+            && let Ok(db) = val.dyn_into::<IdbDatabase>()
         {
-            let _ = database.create_object_store(STORE, ObjectStoreParams::new());
+            db.close();
         }
     });
-    Ok(request.await?)
 }
 
-async fn get(database: &Database, name: &str) -> Result<Option<Vec<u8>>> {
-    let transaction = database.transaction(&[STORE], TransactionMode::ReadOnly)?;
-    let value = transaction
-        .object_store(STORE)?
-        .get(JsValue::from_str(name))?
-        .await?;
-    Ok(value.map(|value| Uint8Array::new(&value).to_vec()))
+enum OpenFailure {
+    VersionError,
+    Error(Error),
 }
 
-/// Wait for the requests of `transaction`, which fails as a whole if one does.
-async fn commit(transaction: idb::Transaction) -> Result<()> {
-    if transaction.await?.is_committed() {
-        Ok(())
+async fn open_raw_database(version: Option<u32>) -> std::result::Result<IdbDatabase, OpenFailure> {
+    let factory = Factory::new().map_err(|e| OpenFailure::Error(e.into()))?;
+    let request = factory
+        .open(DATABASE, version)
+        .map_err(|e| OpenFailure::Error(e.into()))?;
+    let raw: IdbOpenDbRequest = request.into();
+
+    let (tx, rx) = oneshot::channel::<std::result::Result<OwnedIdbDatabase, OpenFailure>>();
+    let tx = Rc::new(RefCell::new(Some(tx)));
+    let terminal = Rc::new(Cell::new(false));
+    let upgrade_err: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let active_upgrade_tx: Rc<RefCell<Option<IdbTransaction>>> = Rc::new(RefCell::new(None));
+
+    let on_upgrade = if version.is_some() {
+        let raw_up = raw.clone();
+        let err_slot = upgrade_err.clone();
+        let up_tx_slot = active_upgrade_tx.clone();
+        let closure = Closure::<dyn FnMut(IdbVersionChangeEvent)>::new(move |_| {
+            *up_tx_slot.borrow_mut() = raw_up.transaction();
+            let db = match raw_up
+                .result()
+                .ok()
+                .and_then(|v| v.dyn_into::<IdbDatabase>().ok())
+            {
+                Some(db) => db,
+                None => {
+                    *err_slot.borrow_mut() =
+                        Some("upgrade event missing database handle".to_string());
+                    if let Some(upgrade_tx) = raw_up.transaction() {
+                        let _ = upgrade_tx.abort();
+                    }
+                    return;
+                }
+            };
+            if !db.object_store_names().contains(STORE) {
+                let params: web_sys::IdbObjectStoreParameters = ObjectStoreParams::new().into();
+                if let Err(err) = db.create_object_store_with_optional_parameters(STORE, &params) {
+                    *err_slot.borrow_mut() = Some(js_error(err));
+                    if let Some(upgrade_tx) = raw_up.transaction() {
+                        let _ = upgrade_tx.abort();
+                    }
+                }
+            }
+        });
+        raw.set_onupgradeneeded(Some(closure.as_ref().unchecked_ref()));
+        Some(closure)
     } else {
-        Err(Error::Storage("the transaction was aborted".into()))
+        None
+    };
+
+    let on_blocked = {
+        let tx = tx.clone();
+        Closure::<dyn FnMut(IdbVersionChangeEvent)>::new(move |_| {
+            if let Some(sender) = tx.borrow_mut().take() {
+                let _ = sender.send(Err(OpenFailure::Error(Error::Storage(
+                    "vault database is blocked by another open tab or connection; close other tabs and retry".into(),
+                ))));
+            }
+        })
+    };
+    raw.set_onblocked(Some(on_blocked.as_ref().unchecked_ref()));
+
+    let on_error = {
+        let tx = tx.clone();
+        let terminal = terminal.clone();
+        let raw_err = raw.clone();
+        let upgrade_err = upgrade_err.clone();
+        Closure::<dyn FnMut(Event)>::new(move |_| {
+            terminal.set(true);
+            let failure = if let Some(msg) = upgrade_err.borrow_mut().take() {
+                OpenFailure::Error(Error::Storage(format!(
+                    "vault database upgrade failed: {msg}"
+                )))
+            } else {
+                match raw_err.error().ok().flatten() {
+                    Some(dom) if dom.name() == "VersionError" => OpenFailure::VersionError,
+                    Some(dom) => OpenFailure::Error(classify_dom_exception(&dom)),
+                    None => OpenFailure::Error(Error::Storage(
+                        "failed to open IndexedDB database".into(),
+                    )),
+                }
+            };
+            if let Some(sender) = tx.borrow_mut().take() {
+                let _ = sender.send(Err(failure));
+            }
+        })
+    };
+    raw.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+
+    let on_success = {
+        let tx = tx.clone();
+        let terminal = terminal.clone();
+        let raw_ok = raw.clone();
+        Closure::<dyn FnMut(Event)>::new(move |_| {
+            terminal.set(true);
+            let db = match raw_ok
+                .result()
+                .ok()
+                .and_then(|v| v.dyn_into::<IdbDatabase>().ok())
+            {
+                Some(db) => OwnedIdbDatabase(Some(db)),
+                None => {
+                    if let Some(sender) = tx.borrow_mut().take() {
+                        let _ = sender.send(Err(OpenFailure::Error(Error::Storage(
+                            "IndexedDB open succeeded without a database handle".into(),
+                        ))));
+                    }
+                    return;
+                }
+            };
+            if let Some(sender) = tx.borrow_mut().take() {
+                let _ = sender.send(Ok(db));
+            }
+            // If `sender` was None or `send` failed, `OwnedIdbDatabase::drop` closes `db`.
+        })
+    };
+    raw.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+
+    let is_versioned = version.is_some();
+    let _detach = scopeguard::guard(
+        (raw.clone(), terminal, active_upgrade_tx),
+        move |(r, term, up_tx)| {
+            r.set_onblocked(None);
+            r.set_onerror(None);
+            if term.get() {
+                r.set_onupgradeneeded(None);
+                r.set_onsuccess(None);
+            } else {
+                // Request has not reached a terminal event (settled via `blocked` or dropped early):
+                // abort any active upgrade, abort any future late upgrade so an empty v4 DB is never
+                // committed without `records`, and close any late-opened connection.
+                if let Some(tx) = up_tx.borrow_mut().take() {
+                    let _ = tx.abort();
+                }
+                if is_versioned {
+                    ABORT_LATE_UPGRADE.with(|abort_late| {
+                        r.set_onupgradeneeded(Some(abort_late.as_ref().unchecked_ref()));
+                    });
+                } else {
+                    r.set_onupgradeneeded(None);
+                }
+                CLOSE_LATE_DB.with(|close_late| {
+                    r.set_onsuccess(Some(close_late.as_ref().unchecked_ref()));
+                });
+            }
+        },
+    );
+
+    let result = rx.await.unwrap_or_else(|_| {
+        Err(OpenFailure::Error(Error::Storage(
+            "IndexedDB open request was cancelled".into(),
+        )))
+    });
+    drop(_detach);
+    drop(on_upgrade);
+    drop(on_blocked);
+    drop(on_error);
+    drop(on_success);
+    result.map(OwnedIdbDatabase::take)
+}
+
+async fn open() -> Result<VaultDb> {
+    match open_raw_database(Some(DATABASE_VERSION)).await {
+        Ok(raw_db) => {
+            if !raw_db.object_store_names().contains(STORE) {
+                raw_db.close();
+                return Err(Error::Corrupt(
+                    "vault database is missing the records object store; reset the vault explicitly to recover".into(),
+                ));
+            }
+            Ok(VaultDb::from_raw(raw_db))
+        }
+        Err(OpenFailure::VersionError) => match open_raw_database(None).await {
+            Ok(existing) => {
+                let actual = existing.version() as u32;
+                existing.close();
+                Err(Error::IncompatibleVersion(actual))
+            }
+            Err(_) => Err(Error::Storage(
+                "vault database has a newer incompatible IndexedDB version".into(),
+            )),
+        },
+        Err(OpenFailure::Error(e)) => Err(e),
     }
+}
+
+/// Delete the IndexedDB database, waiting for the terminal `success` or `error` event rather than
+/// failing prematurely on `blocked` (which would leave IndexedDB completing deletion after
+/// `Vault::destroy` reported failure and left the rollback anchor behind).
+async fn delete_database() -> Result<()> {
+    let request = Factory::new()?.delete(DATABASE)?;
+    let raw: IdbOpenDbRequest = request.into();
+    let (tx, rx) = oneshot::channel::<Result<()>>();
+    let tx = Rc::new(RefCell::new(Some(tx)));
+
+    let on_error = {
+        let tx = tx.clone();
+        let raw_err = raw.clone();
+        Closure::<dyn FnMut(Event)>::new(move |_| {
+            let err = match raw_err.error().ok().flatten() {
+                Some(dom) => classify_dom_exception(&dom),
+                None => Error::Storage("failed to delete IndexedDB database".into()),
+            };
+            if let Some(sender) = tx.borrow_mut().take() {
+                let _ = sender.send(Err(err));
+            }
+        })
+    };
+    raw.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+
+    let on_success = {
+        let tx = tx.clone();
+        Closure::<dyn FnMut(Event)>::new(move |_| {
+            if let Some(sender) = tx.borrow_mut().take() {
+                let _ = sender.send(Ok(()));
+            }
+        })
+    };
+    raw.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+
+    let _detach = scopeguard::guard(raw, |r| {
+        r.set_onblocked(None);
+        r.set_onerror(None);
+        r.set_onsuccess(None);
+    });
+
+    let result = rx
+        .await
+        .unwrap_or_else(|_| Err(Error::Storage("IndexedDB delete was cancelled".into())));
+    drop(_detach);
+    drop(on_error);
+    drop(on_success);
+    result
+}
+
+async fn get(database: &VaultDb, name: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+    let transaction = database.ro_transaction()?;
+    let req = PendingIdbRequest::new(
+        transaction
+            .object_store(STORE)?
+            .get(JsValue::from_str(name))?
+            .into(),
+    );
+    let value = req.finish_optional().await?;
+    value
+        .map(|value| read_record_bytes(&value, max_bytes))
+        .transpose()
+}
+
+/// Wait for `transaction` to settle exclusively on `complete` or `abort`.
+///
+/// Captures the originating request's `DomException` during `error` (before default abort
+/// processing sets `transaction.error`) as a fallback, then resolves `onabort` using
+/// `transaction.error` first so both request-level and commit-time `QuotaExceededError` are
+/// accurately preserved.
+async fn commit(transaction: idb::Transaction) -> Result<()> {
+    let raw: IdbTransaction = transaction.into();
+    let (tx, rx) = oneshot::channel::<Result<()>>();
+    let tx = Rc::new(RefCell::new(Some(tx)));
+    let last_error: Rc<RefCell<Option<Error>>> = Rc::new(RefCell::new(None));
+
+    let on_complete = {
+        let tx = tx.clone();
+        Closure::<dyn FnMut(Event)>::new(move |_| {
+            if let Some(sender) = tx.borrow_mut().take() {
+                let _ = sender.send(Ok(()));
+            }
+        })
+    };
+    let on_error = {
+        let last_error = last_error.clone();
+        let raw_err = raw.clone();
+        Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+            let mut slot = last_error.borrow_mut();
+            if slot.is_some() {
+                return;
+            }
+            let dom = event
+                .target()
+                .and_then(|t| t.dyn_into::<IdbRequest>().ok())
+                .and_then(|req| req.error().ok().flatten())
+                .or_else(|| raw_err.error());
+            if let Some(dom) = dom {
+                *slot = Some(classify_dom_exception(&dom));
+            }
+        })
+    };
+    let on_abort = {
+        let tx = tx.clone();
+        let last_error = last_error.clone();
+        let raw_abort = raw.clone();
+        Closure::<dyn FnMut(Event)>::new(move |_| {
+            let err = match raw_abort.error() {
+                Some(dom) => classify_dom_exception(&dom),
+                None => last_error
+                    .borrow_mut()
+                    .take()
+                    .unwrap_or_else(|| Error::Storage("the transaction was aborted".into())),
+            };
+            if let Some(sender) = tx.borrow_mut().take() {
+                let _ = sender.send(Err(err));
+            }
+        })
+    };
+
+    raw.set_oncomplete(Some(on_complete.as_ref().unchecked_ref()));
+    raw.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    raw.set_onabort(Some(on_abort.as_ref().unchecked_ref()));
+
+    let _detach = scopeguard::guard(raw, |r| {
+        r.set_oncomplete(None);
+        r.set_onerror(None);
+        r.set_onabort(None);
+    });
+
+    let result = rx
+        .await
+        .unwrap_or_else(|_| Err(Error::Storage("the transaction was aborted".into())));
+    drop(_detach);
+    drop(on_complete);
+    drop(on_error);
+    drop(on_abort);
+    result
 }
 
 fn bytes(bytes: &[u8]) -> JsValue {
@@ -4098,13 +5888,67 @@ mod tests {
     fn sensitive_records_implement_zeroize_on_drop_and_redacted_debug() {
         fn requires_wipe_on_drop<T: ZeroizeOnDrop>(_: &T) {}
         let mut upload = PendingUpload::default();
+        upload.name = "top-secret-filename.pdf".to_string();
         upload.token.extend([1; 16]);
         upload.key.extend([2; 32]);
         upload.prefix_hash.extend([3; 32]);
         upload.sealed_chunk_hash.extend([4; 32]);
         requires_wipe_on_drop(&upload);
+        let udbg = format!("{upload:?}");
+        assert!(!udbg.contains("top-secret-filename"));
+        assert!(!udbg.contains("[1, 1, 1"));
         upload.clear_secrets();
         assert!(upload.token.is_empty() && upload.key.is_empty());
+
+        let legacy_root = LegacyIdentityRoot {
+            bytes: vec![0xCA; ROOT_SECRET_KEY_LENGTH],
+        };
+        let ldbg = format!("{legacy_root:?}");
+        assert!(!ldbg.contains("202")); // 0xCA
+        assert!(ldbg.contains("bytes_len"));
+
+        let file_rec = FileRecord {
+            data: b"secret-file-payload-bytes".to_vec(),
+        };
+        requires_wipe_on_drop(&file_rec);
+        let frdbg = format!("{file_rec:?}");
+        assert!(!frdbg.contains("secret-file"));
+        assert!(!frdbg.contains("115")); // 's'
+        assert!(frdbg.contains("data_len: 25"));
+
+        let cp = UploadCheckpoint {
+            peer: vec![0xAB; 32],
+            attempt_id: vec![0xBC; 16],
+            uploaded: 1,
+            encrypted: 2,
+            prefix_hash: vec![0xCD; 32],
+            sealed_chunk_hash: vec![0xDE; 32],
+            phase: UPLOAD_PHASE_UPLOADING,
+            revision: 3,
+            history_index: 4,
+            relay_id: vec![0xEF; 16],
+            conversation_gen: 5,
+        };
+        let cpdbg = format!("{cp:?}");
+        assert!(!cpdbg.contains("205")); // 0xCD
+        assert!(!cpdbg.contains("222")); // 0xDE
+        assert!(!cpdbg.contains("171")); // 0xAB
+
+        let hist = HistoryEntry {
+            outgoing: true,
+            at: 1234,
+            content: Some(Content {
+                clock: 1,
+                kind: Some(Kind::Text("classified-chat-message".to_string())),
+                ..Content::default()
+            }),
+            delivery: Delivery::Sent.into(),
+            place: 1,
+            ..HistoryEntry::default()
+        };
+        let hdbg = format!("{hist:?}");
+        assert!(!hdbg.contains("classified-chat-message"));
+        assert!(hdbg.contains("has_content: true"));
 
         let mut app_state = AppState {
             sealed_identity_root: vec![0x99; 168],
@@ -4200,6 +6044,302 @@ mod tests {
             check_unlock_against_anchor(Some(&anchor), &swapped_id),
             Err(Error::Corrupt(_))
         ));
+
+        // Structured localStorage anchor parsing distinguishes absent, valid, and malformed.
+        assert_eq!(parse_anchor_storage_value(None), Ok(None));
+        assert_eq!(
+            parse_anchor_storage_value(Some(&encoded)),
+            Ok(Some(anchor.clone()))
+        );
+        assert_eq!(
+            parse_anchor_storage_value(Some("")),
+            Err(AnchorError::Malformed)
+        );
+        assert_eq!(
+            parse_anchor_storage_value(Some("v4:not-a-number:00")),
+            Err(AnchorError::Malformed)
+        );
+        assert_eq!(
+            parse_anchor_storage_value(Some("corrupted-entry")),
+            Err(AnchorError::Malformed)
+        );
+    }
+
+    #[test]
+    fn dom_exception_classification_preserves_quota_exceeded() {
+        assert!(matches!(
+            classify_dom_exception_parts("QuotaExceededError", "disk full"),
+            Error::QuotaExceeded(msg) if msg.contains("QuotaExceededError") && msg.contains("disk full")
+        ));
+        assert!(matches!(
+            classify_dom_exception_parts("AbortError", "transaction aborted"),
+            Error::Storage(msg) if msg.contains("AbortError")
+        ));
+    }
+
+    #[test]
+    fn validate_create_identity_requires_matching_root_public_key() {
+        let pk = RootPublicKey::from_bytes([0x44; 64]);
+        let wrong_pk = RootPublicKey::from_bytes([0x55; 64]);
+
+        // Missing client fails pre-KDF.
+        assert!(matches!(
+            validate_create_identity(&AppState::default(), &pk),
+            Err(Error::Corrupt(_))
+        ));
+
+        // Mismatched root_pk fails pre-KDF.
+        let mut wrong_client = session::proto::ClientState::default();
+        wrong_client.root_pk.extend_from_slice(wrong_pk.as_bytes());
+        let bad_state = AppState {
+            client: Some(wrong_client),
+            ..AppState::default()
+        };
+        assert!(matches!(
+            validate_create_identity(&bad_state, &pk),
+            Err(Error::Corrupt(_))
+        ));
+
+        // Exact matching root_pk succeeds.
+        let mut good_client = session::proto::ClientState::default();
+        good_client.root_pk.extend_from_slice(pk.as_bytes());
+        let good_state = AppState {
+            client: Some(good_client),
+            ..AppState::default()
+        };
+        assert!(validate_create_identity(&good_state, &pk).is_ok());
+    }
+
+    #[test]
+    fn index_restoration_rejects_malformed_or_duplicate_entries_and_gen_overflow() {
+        let peer = AccountId::from_bytes([0x11; 32]);
+
+        // Outbox revisions: bad peer, revision 0, and duplicates rejected.
+        assert!(matches!(
+            outbox_revisions_from_proto(&[OutboxRevision {
+                peer: vec![1, 2, 3],
+                index: 0,
+                revision: 1,
+            }]),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            outbox_revisions_from_proto(&[OutboxRevision {
+                peer: peer.as_bytes().to_vec(),
+                index: 0,
+                revision: 0,
+            }]),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            outbox_revisions_from_proto(&[
+                OutboxRevision {
+                    peer: peer.as_bytes().to_vec(),
+                    index: 0,
+                    revision: 1,
+                },
+                OutboxRevision {
+                    peer: peer.as_bytes().to_vec(),
+                    index: 0,
+                    revision: 2,
+                },
+            ]),
+            Err(Error::Corrupt(_))
+        ));
+
+        // Peer storage: bad peer, duplicate peer, unsorted/duplicate file_indices, bad/duplicate kept_chunks.
+        let valid_ps = PeerStorageIndex {
+            peer: peer.as_bytes().to_vec(),
+            max_history_len: 5,
+            file_indices: vec![1, 3],
+            kept_chunks: vec![AttachmentChunks {
+                id: vec![0xAA; 16],
+                chunks_bitmap: vec![0b101],
+            }],
+            conversation_gen: 1,
+        };
+        assert!(peer_storage_from_proto(std::slice::from_ref(&valid_ps)).is_ok());
+        assert!(matches!(
+            peer_storage_from_proto(&[valid_ps.clone(), valid_ps.clone()]),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            peer_storage_from_proto(&[PeerStorageIndex {
+                file_indices: vec![3, 1],
+                ..valid_ps.clone()
+            }]),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            peer_storage_from_proto(&[PeerStorageIndex {
+                file_indices: vec![2, 2],
+                ..valid_ps.clone()
+            }]),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            peer_storage_from_proto(&[PeerStorageIndex {
+                kept_chunks: vec![AttachmentChunks {
+                    id: vec![0xAA; 8],
+                    chunks_bitmap: vec![1],
+                }],
+                ..valid_ps.clone()
+            }]),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            peer_storage_from_proto(&[PeerStorageIndex {
+                kept_chunks: vec![
+                    AttachmentChunks {
+                        id: vec![0xAA; 16],
+                        chunks_bitmap: vec![1],
+                    },
+                    AttachmentChunks {
+                        id: vec![0xAA; 16],
+                        chunks_bitmap: vec![2],
+                    },
+                ],
+                ..valid_ps.clone()
+            }]),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            peer_storage_from_proto(&[PeerStorageIndex {
+                kept_chunks: vec![AttachmentChunks {
+                    id: vec![0xAA; 16],
+                    chunks_bitmap: vec![0; MAX_CHUNK_BITMAP_BYTES + 1],
+                }],
+                ..valid_ps.clone()
+            }]),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            peer_storage_from_proto(&[PeerStorageIndex {
+                max_history_len: session::protocol::MAX_SAFE_INTEGER + 1,
+                ..valid_ps
+            }]),
+            Err(Error::Corrupt(_))
+        ));
+
+        // Recording u64::MAX or MAX_SAFE_INTEGER index fails closed instead of saturating.
+        let mut storage = BTreeMap::new();
+        let mut gen_alloc = 1u64;
+        assert!(matches!(
+            record_peer_entry(&mut storage, &mut gen_alloc, &[], peer, u64::MAX, false),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            record_peer_entry(
+                &mut storage,
+                &mut gen_alloc,
+                &[],
+                peer,
+                session::protocol::MAX_SAFE_INTEGER,
+                false
+            ),
+            Err(Error::Corrupt(_))
+        ));
+
+        // Upload checkpoints: duplicate, revision 0, bad phase, uploaded > encrypted, bad relay_id.
+        let valid_cp = UploadCheckpoint {
+            peer: peer.as_bytes().to_vec(),
+            attempt_id: vec![0x22; 16],
+            uploaded: 1,
+            encrypted: 2,
+            prefix_hash: vec![],
+            sealed_chunk_hash: vec![],
+            phase: UPLOAD_PHASE_UPLOADING,
+            revision: 3,
+            history_index: 0,
+            relay_id: vec![0x33; 16],
+            conversation_gen: 1,
+        };
+        assert!(upload_checkpoints_from_proto(std::slice::from_ref(&valid_cp)).is_ok());
+        assert!(matches!(
+            upload_checkpoints_from_proto(&[valid_cp.clone(), valid_cp.clone()]),
+            Err(Error::Corrupt(_))
+        ));
+        let mut zero_rev_cp = valid_cp.clone();
+        zero_rev_cp.revision = 0;
+        assert!(matches!(
+            upload_checkpoints_from_proto(&[zero_rev_cp]),
+            Err(Error::Corrupt(_))
+        ));
+        let mut inverted_cp = valid_cp.clone();
+        inverted_cp.uploaded = 5;
+        inverted_cp.encrypted = 2;
+        assert!(matches!(
+            upload_checkpoints_from_proto(&[inverted_cp]),
+            Err(Error::Corrupt(_))
+        ));
+        // Writer path (`upsert_upload_checkpoint`) uses the exact same validator and rejects
+        // malformed non-empty relay_id lengths before committing.
+        let mut map = UploadCheckpointMap::new();
+        let mut bad_upload = PendingUpload::default();
+        bad_upload.attempt_id = vec![0x22; 16];
+        bad_upload.phase = UPLOAD_PHASE_UPLOADING;
+        bad_upload.relay_id = vec![0x33; 7];
+        assert!(matches!(
+            upsert_upload_checkpoint(&mut map, &peer, &bad_upload, 1),
+            Err(Error::Corrupt(_))
+        ));
+
+        // Conversation generation counter overflow fails closed.
+        assert!(matches!(checked_next_gen(u64::MAX), Err(Error::Corrupt(_))));
+        let mut next_gen = u64::MAX;
+        assert!(matches!(
+            allocate_peer_conversation_gen(&mut next_gen, &[], &peer),
+            Err(Error::Corrupt(_))
+        ));
+    }
+
+    #[test]
+    fn symmetric_record_size_bounds_check_exact_aead_overhead() {
+        let max = MAX_STATE_RECORD_BYTES;
+        let max_plain = max - (NONCE_LEN + TAG_LEN);
+        assert!(check_sealed_size(max_plain - 1, max, "state").is_ok());
+        assert!(check_sealed_size(max_plain, max, "state").is_ok());
+        assert!(matches!(
+            check_sealed_size(max_plain + 1, max, "state"),
+            Err(Error::Storage(_))
+        ));
+        assert!(matches!(
+            check_sealed_size(usize::MAX, max, "state"),
+            Err(Error::Storage(_))
+        ));
+    }
+
+    #[test]
+    fn guarded_app_state_decodes_removes_contacts_and_transfers_cleanly() {
+        let peer_a = AccountId::from_bytes([0x11; 32]);
+        let peer_b = AccountId::from_bytes([0x22; 32]);
+        let state = AppState {
+            name: "Alice".to_string(),
+            record_epoch: 9,
+            preferred_audio_in: "mic-123".to_string(),
+            contacts: vec![
+                ContactState {
+                    peer: peer_a.as_bytes().to_vec(),
+                    name: "Peer A".into(),
+                    ..ContactState::default()
+                },
+                ContactState {
+                    peer: peer_b.as_bytes().to_vec(),
+                    name: "Peer B".into(),
+                    ..ContactState::default()
+                },
+            ],
+            ..AppState::default()
+        };
+        let encoded = state.encode_to_vec();
+        let mut guarded = GuardedAppState::decode(&encoded).expect("decode valid AppState");
+        assert_eq!(guarded.name, "Alice");
+        assert_eq!(guarded.record_epoch, 9);
+        guarded.remove_contact(&peer_a);
+        assert_eq!(guarded.contacts.len(), 1);
+        assert_eq!(guarded.contacts[0].peer, peer_b.as_bytes());
+        let owned = guarded.into_inner();
+        assert_eq!(owned.preferred_audio_in, "mic-123");
     }
 
     #[test]
@@ -4312,7 +6452,7 @@ mod tests {
         let mut next_gen = 1u64;
         // Unknown peer allocates from monotonic vault-wide counter without needing peer_storage tombstones.
         assert_eq!(
-            allocate_peer_conversation_gen(&mut next_gen, &[], &peer_a),
+            allocate_peer_conversation_gen(&mut next_gen, &[], &peer_a).unwrap(),
             1
         );
         assert_eq!(next_gen, 2);
@@ -4323,13 +6463,13 @@ mod tests {
             ..ContactState::default()
         }];
         assert_eq!(
-            allocate_peer_conversation_gen(&mut next_gen, &contacts, &peer_b),
+            allocate_peer_conversation_gen(&mut next_gen, &contacts, &peer_b).unwrap(),
             7
         );
         assert_eq!(next_gen, 8);
         // Recreating previously forgotten peer_a receives fresh gen 8 (never collides with gen 1).
         assert_eq!(
-            allocate_peer_conversation_gen(&mut next_gen, &contacts, &peer_a),
+            allocate_peer_conversation_gen(&mut next_gen, &contacts, &peer_a).unwrap(),
             8
         );
         assert_eq!(next_gen, 9);
@@ -4587,6 +6727,147 @@ mod tests {
             decoded_corrupt.theme_preference(),
             ThemePreference::default()
         );
+    }
+
+    #[test]
+    fn round8e2_h2_upload_source_key_and_aad_domain_separation() {
+        let mac_key = [0x42u8; 32];
+        let peer_a = AccountId::from_bytes([0x11u8; 32]);
+        let peer_b = AccountId::from_bytes([0x22u8; 32]);
+        let attempt_a = [0xAAu8; 16];
+        let attempt_b = [0xBBu8; 16];
+
+        let upload_key = opaque_upload_key(&mac_key, &peer_a, &attempt_a);
+        let src_key = opaque_upload_source_key(&mac_key, &peer_a, &attempt_a);
+        assert_ne!(
+            upload_key, src_key,
+            "upload source key must be disjoint from upload metadata key"
+        );
+        assert_ne!(
+            src_key,
+            opaque_upload_source_key(&mac_key, &peer_b, &attempt_a)
+        );
+        assert_ne!(
+            src_key,
+            opaque_upload_source_key(&mac_key, &peer_a, &attempt_b)
+        );
+
+        let aad_gen1 = upload_source_aad(&peer_a, &attempt_a, 7, 1);
+        let aad_gen2 = upload_source_aad(&peer_a, &attempt_a, 7, 2);
+        let meta_aad = upload_aad(&peer_a, &attempt_a, 7, 1);
+        assert_ne!(aad_gen1, aad_gen2, "upload source AAD must bind conv_gen");
+        assert_ne!(
+            aad_gen1, meta_aad,
+            "upload source AAD must be domain-separated from upload metadata AAD"
+        );
+
+        // Encrypt & authenticate round-trip fails if conversation_gen mismatches.
+        let rec_key = [0x77u8; 32];
+        let sealed = try_seal_bytes(&rec_key, &aad_gen1, b"voice-payload").expect("seal");
+        assert_eq!(
+            open_bytes(&rec_key, &aad_gen1, &sealed)
+                .expect("open")
+                .as_slice(),
+            b"voice-payload"
+        );
+        assert!(
+            open_bytes(&rec_key, &aad_gen2, &sealed).is_none(),
+            "wrong conversation_gen must fail authentication"
+        );
+    }
+
+    #[test]
+    fn round8e2_m2_validate_occupied_peer_storage_gen_fails_closed() {
+        let peer = AccountId::from_bytes([0x33u8; 32]);
+        let ps = PeerStorageIndex {
+            peer: peer.as_bytes().to_vec(),
+            max_history_len: 3,
+            file_indices: Vec::new(),
+            kept_chunks: Vec::new(),
+            conversation_gen: 1,
+        };
+        let matching = [ContactState {
+            peer: peer.as_bytes().to_vec(),
+            conversation_gen: 1,
+            ..Default::default()
+        }];
+        validate_occupied_peer_storage_gen(&ps, &matching, &peer)
+            .expect("matching conversation_gen must succeed");
+
+        let mismatched = [ContactState {
+            peer: peer.as_bytes().to_vec(),
+            conversation_gen: 2,
+            ..Default::default()
+        }];
+        let err = validate_occupied_peer_storage_gen(&ps, &mismatched, &peer)
+            .expect_err("occupied peer_storage gen mismatch must fail closed");
+        assert!(
+            matches!(err, Error::Corrupt(ref msg) if msg.contains("does not match contact generation 2")),
+            "expected Corrupt mismatch error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn round8e3_l1_rollback_anchor_rejects_revision_zero() {
+        let (header, _) = test_header_and_keys(b"anchor-zero");
+        let vid_hex = hex(&header.vault_id);
+        assert!(
+            RollbackAnchor::parse(&format!("v4:0:{vid_hex}")).is_none(),
+            "Round 8e L1: RollbackAnchor::parse must reject impossible v4 revision 0"
+        );
+        assert_eq!(
+            RollbackAnchor::parse(&format!("v4:1:{vid_hex}")),
+            Some(RollbackAnchor {
+                max_revision: 1,
+                vault_id_hex: vid_hex.clone(),
+            })
+        );
+        let fabricated_zero = RollbackAnchor {
+            max_revision: 0,
+            vault_id_hex: vid_hex,
+        };
+        assert!(
+            matches!(
+                check_unlock_against_anchor(Some(&fabricated_zero), &header),
+                Err(Error::Corrupt(msg)) if msg.contains("revision 0")
+            ),
+            "Round 8e L1: structured anchor validation must reject revision 0"
+        );
+    }
+
+    #[test]
+    fn round8e3_l3_zeroizing_history_collections_expose_and_clean_entries() {
+        let peer = AccountId::from_bytes([0x44u8; 32]);
+        let make_entry = |msg: &str| HistoryEntry {
+            outgoing: false,
+            at: 123,
+            content: Some(Content {
+                clock: 1,
+                kind: Some(Kind::Text(msg.to_string())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut recs = ZeroizingHistoryRecords::new();
+        recs.push((peer, 0, make_entry("secret-a")));
+        assert_eq!(recs.len(), 1);
+        recs[0].2.zeroize_secrets();
+        match recs[0].2.content.as_ref().and_then(|c| c.kind.as_ref()) {
+            Some(Kind::Text(t)) => assert!(t.is_empty(), "zeroize_secrets must clear Kind::Text"),
+            other => panic!("unexpected kind {other:?}"),
+        }
+        let mut map = ZeroizingHistoryMap::new();
+        map.entry(peer)
+            .or_default()
+            .push((1, make_entry("secret-b")));
+        assert_eq!(map.get(&peer).unwrap().len(), 1);
+        let mut tree = ZeroizingHistoryBTree::new();
+        tree.insert(2, make_entry("secret-c"));
+        let moved = tree.into_vec();
+        assert_eq!(moved.len(), 1);
+        drop(recs);
+        drop(map);
     }
 }
 
@@ -4934,11 +7215,11 @@ mod wasm_tests {
         // a recreated conversation fails authentication due to bumped `conversation_gen`.
         let old_hist_key = opaque_history_key(&reopened.keys.idb_mac_key, &peer, 0);
         let old_file_key = opaque_file_key(&reopened.keys.idb_mac_key, &peer, 1);
-        let old_hist_raw = get(&reopened.database, &old_hist_key)
+        let old_hist_raw = get(&reopened.database, &old_hist_key, MAX_RECORD_BYTES)
             .await
             .unwrap()
             .expect("old history[0] raw bytes");
-        let old_file_raw = get(&reopened.database, &old_file_key)
+        let old_file_raw = get(&reopened.database, &old_file_key, MAX_RECORD_BYTES)
             .await
             .unwrap()
             .expect("old file[1] raw bytes");
@@ -5038,18 +7319,40 @@ mod wasm_tests {
             Err(Error::IncompatibleVersion(3))
         ));
 
-        // Create a real v4 vault, advance revision to 2, then tamper anchor to test rejection.
+        // Creating a vault without a matching client identity public key fails pre-KDF.
         clean_browser_vault().await;
-        let vault = Vault::create(
-            b"passphrase-rollback",
-            &mut AppState::default(),
-            &root,
-            &cancel,
-        )
-        .await
-        .expect("create");
+        assert!(matches!(
+            Vault::create(
+                b"passphrase-missing-id",
+                &mut AppState::default(),
+                &root,
+                &cancel,
+            )
+            .await,
+            Err(Error::Corrupt(_))
+        ));
+
+        // Create a real v4 vault, then tamper anchor to test rejection in both inspect & unlock.
+        let mut identity = session::proto::ClientState::default();
+        identity
+            .root_pk
+            .extend_from_slice(sk.public_key().as_bytes());
+        let mut valid_state = AppState {
+            client: Some(identity),
+            ..AppState::default()
+        };
+        let vault = Vault::create(b"passphrase-rollback", &mut valid_state, &root, &cancel)
+            .await
+            .expect("create");
         let vault_id_hex = hex(&vault.header.borrow().vault_id);
         drop(vault);
+
+        set_raw_local_storage(ROLLBACK_ANCHOR_KEY, "malformed-anchor");
+        assert!(matches!(Vault::inspect().await, Err(Error::Corrupt(_))));
+        assert!(matches!(
+            Vault::unlock(b"passphrase-rollback", &open_root, &cancel).await,
+            Err(Error::Corrupt(msg)) if msg.contains("malformed")
+        ));
 
         set_raw_local_storage(ROLLBACK_ANCHOR_KEY, &format!("v4:9:{vault_id_hex}"));
         assert!(matches!(
@@ -5076,11 +7379,196 @@ mod wasm_tests {
         commit(tx).await.expect("commit header delete");
         db.close();
         assert!(matches!(Vault::inspect().await, Err(Error::Corrupt(_))));
+        let mut retry_identity = session::proto::ClientState::default();
+        retry_identity
+            .root_pk
+            .extend_from_slice(sk.public_key().as_bytes());
+        let mut retry_state = AppState {
+            client: Some(retry_identity),
+            ..AppState::default()
+        };
         assert!(matches!(
-            Vault::create(b"new-pass", &mut AppState::default(), &root, &cancel).await,
+            Vault::create(b"new-pass", &mut retry_state, &root, &cancel).await,
             Err(Error::Corrupt(_))
         ));
 
+        clean_browser_vault().await;
+    }
+
+    #[wasm_bindgen_test]
+    async fn round8e_dr14_idb_v4_voice_source_and_coalesced_chunk_checkpoint_atomicity() {
+        let _kdf = crate::kdf_worker::install_test_kdf_worker();
+        let sk = pq_identity::RootSecretKey::from_seeds(&[7; 32], &[8; 32], &[9; 32]);
+        let root = std::rc::Rc::new(crate::signer::RootCell::default()).handle(0);
+        root.install_test_key(&sk);
+        let open_root = std::rc::Rc::new(crate::signer::RootCell::default()).handle(0);
+        let cancel = KdfCancelToken::new();
+        clean_browser_vault().await;
+
+        let peer = AccountId::from_bytes([0x61u8; 32]);
+        let mut identity = session::proto::ClientState::default();
+        identity
+            .root_pk
+            .extend_from_slice(sk.public_key().as_bytes());
+        let mut state = AppState {
+            client: Some(identity),
+            name: "Alice".to_string(),
+            server: "https://chat.example.com".to_string(),
+            contacts: vec![ContactState {
+                peer: peer.as_bytes().to_vec(),
+                root_pk: vec![0x62u8; 64],
+                name: "Bob".to_string(),
+                conversation_gen: 1,
+                ..Default::default()
+            }],
+            next_conversation_gen: 2,
+            ..Default::default()
+        };
+        let vault = Vault::create(b"round8e-dr14-pass", &mut state, &root, &cancel)
+            .await
+            .expect("Vault::create");
+        let attempt_id = [0xA1u8; 16];
+        let relay_id = [0xB2u8; 16];
+        let two_chunks_len = (session::attachment::CHUNK_SIZE + 64) as u64;
+        let voice_src = vec![0x4Fu8; 128];
+
+        // 1. Atomic `UpsertWithSource` stores both PendingUpload and encrypted voice source.
+        let mut pending = PendingUpload::default();
+        pending.attempt_id = attempt_id.to_vec();
+        pending.relay_id = relay_id.to_vec();
+        pending.token = vec![0x11u8; 16];
+        pending.key = vec![0x22u8; 32];
+        pending.name = "voice.ogg".into();
+        pending.mime = "audio/ogg".into();
+        pending.size = two_chunks_len;
+        pending.phase = UPLOAD_PHASE_UPLOADING;
+        pending.conversation_gen = 1;
+        pending.voice_note = true;
+        pending.encrypted = 1;
+        pending.prefix_hash = vec![0x33u8; 32];
+        pending.sealed_chunk_hash = vec![0x44u8; 32];
+        vault
+            .commit_upload_tx(
+                &state,
+                &DeferredRecord::default(),
+                UploadMutation::UpsertWithSource {
+                    peer,
+                    upload: &pending,
+                    source_bytes: &voice_src,
+                },
+                std::iter::empty(),
+                std::iter::empty(),
+            )
+            .await
+            .expect("UpsertWithSource");
+        assert!(
+            vault
+                .has_upload_source(&peer, &attempt_id)
+                .await
+                .expect("has_upload_source")
+        );
+        assert_eq!(
+            vault
+                .upload_source(&peer, &attempt_id, 1)
+                .await
+                .expect("upload_source")
+                .expect("present")
+                .as_slice(),
+            voice_src.as_slice()
+        );
+
+        // 2. Intermediate `put_chunk_and_write_upload` advances revision by EXACTLY 1 while
+        //    persisting chunk 0, its bitmap bit, and updated checkpoint atomically.
+        let rev_before = vault.header.borrow().revision;
+        pending.uploaded = 1;
+        pending.sealed_chunk_hash.clear();
+        vault
+            .put_chunk_and_write_upload(
+                &peer,
+                &relay_id,
+                0,
+                b"encrypted-chunk-0",
+                &attempt_id,
+                Some(&pending),
+            )
+            .await
+            .expect("intermediate put_chunk_and_write_upload");
+        assert_eq!(
+            vault.header.borrow().revision,
+            rev_before + 1,
+            "combined chunk+checkpoint commit must increment revision exactly once"
+        );
+
+        // 3. Reopen vault and validate chunk bitmap, sealed metadata, and voice source survive.
+        drop(vault);
+        let (reopened, _, _, _) = Vault::unlock(b"round8e-dr14-pass", &open_root, &cancel)
+            .await
+            .expect("reopen vault");
+        assert_eq!(
+            reopened
+                .chunks_kept(&peer, &relay_id)
+                .await
+                .expect("chunks_kept"),
+            1
+        );
+        assert_eq!(
+            reopened
+                .chunk(&peer, &relay_id, 0)
+                .await
+                .expect("chunk 0")
+                .as_deref(),
+            Some(&b"encrypted-chunk-0"[..])
+        );
+        let loaded = reopened
+            .upload(&peer, &attempt_id)
+            .await
+            .expect("upload")
+            .expect("present");
+        assert_eq!(loaded.uploaded, 1);
+        assert!(
+            reopened
+                .has_upload_source(&peer, &attempt_id)
+                .await
+                .expect("has source")
+        );
+
+        // 4. Final `put_chunk_and_write_upload(..., None)` caches chunk 1 AND deletes both
+        //    PendingUpload and persisted voice source in ONE revision increment.
+        let rev_final = reopened.header.borrow().revision;
+        reopened
+            .put_chunk_and_write_upload(
+                &peer,
+                &relay_id,
+                1,
+                b"encrypted-chunk-1",
+                &attempt_id,
+                None,
+            )
+            .await
+            .expect("final put_chunk_and_write_upload");
+        assert_eq!(reopened.header.borrow().revision, rev_final + 1);
+        assert_eq!(
+            reopened
+                .chunks_kept(&peer, &relay_id)
+                .await
+                .expect("chunks_kept"),
+            2
+        );
+        assert!(
+            reopened
+                .upload(&peer, &attempt_id)
+                .await
+                .expect("upload gone")
+                .is_none()
+        );
+        assert!(
+            !reopened
+                .has_upload_source(&peer, &attempt_id)
+                .await
+                .expect("source deleted")
+        );
+
+        drop(reopened);
         clean_browser_vault().await;
     }
 }

@@ -287,6 +287,20 @@ describe("workerd Pure-PQC v3 runtime", () => {
       state.storage.getAlarm(),
     );
     expect(scheduledAlarm).not.toBeNull();
+    // An early alarm delivery before `created_at + FILE_RETENTION_DAYS` MUST preserve the live
+    // attachment and reschedule the alarm rather than prematurely deleting active chunks.
+    expect(await runDurableObjectAlarm(attStub)).toBe(true);
+    expect(await env.BUCKET.get(key0)).not.toBeNull();
+    expect(await env.BUCKET.get(key1)).not.toBeNull();
+    const rescheduledAlarm = await runInDurableObject(attStub, (_inst, state) =>
+      state.storage.getAlarm(),
+    );
+    expect(rescheduledAlarm).not.toBeNull();
+
+    // Once `created_at` has aged past retention, firing the alarm deletes all R2 chunks and the row.
+    await runInDurableObject(attStub, (_inst, state) => {
+      state.storage.sql.exec("UPDATE attachment SET created_at = 0 WHERE only = 0");
+    });
     expect(await runDurableObjectAlarm(attStub)).toBe(true);
 
     expect(await env.BUCKET.get(key0)).toBeNull();
@@ -513,6 +527,8 @@ describe("workerd Pure-PQC v3 runtime", () => {
     const verified1 = await verifyClaimedBundleV3({
       responseBytes: new Uint8Array(await claim1Res.arrayBuffer()),
       nowMs: now + 200,
+      expectedAccountIdHex: bob.accountIdHex,
+      knownCertSeq: 0,
     });
     expect(verified1).toMatchObject({
       ok: true,
@@ -540,6 +556,8 @@ describe("workerd Pure-PQC v3 runtime", () => {
       responseBytes: new Uint8Array(await claim2Res.arrayBuffer()),
       pinnedCertB64: pub1.certB64,
       nowMs: now + 300,
+      expectedAccountIdHex: bob.accountIdHex,
+      knownCertSeq: 1,
     });
     expect(verified2).toMatchObject({
       ok: true,
@@ -645,6 +663,9 @@ describe("workerd Pure-PQC v3 runtime", () => {
       responseBytes: new Uint8Array(await mfRes.arrayBuffer()),
       pinnedCertB64: pub2.certB64,
       nowMs: now + 700,
+      expectedAccountIdHex: bob.accountIdHex,
+      knownCertSeq: 2,
+      requestedCertSeq: 1,
     });
     expect(verifiedMf).toMatchObject({
       ok: true,
@@ -670,6 +691,8 @@ describe("workerd Pure-PQC v3 runtime", () => {
       responseBytes: new Uint8Array(await claim3Res.arrayBuffer()),
       pinnedCertB64: pub2.certB64,
       nowMs: now + 700,
+      expectedAccountIdHex: bob.accountIdHex,
+      knownCertSeq: 2,
     });
     expect(verified3).toMatchObject({
       ok: true,
@@ -691,6 +714,7 @@ describe("workerd Pure-PQC v3 runtime", () => {
       }),
     );
     expect(staleListRes.status).toBe(401);
+    expect(staleListRes.headers.get("www-authenticate")).toBe('ConnectV3 realm="e2ee-chat"');
     const staleJson = (await staleListRes.json()) as {
       code: string;
       details?: { type: string; value: string }[];
@@ -724,16 +748,24 @@ describe("workerd Pure-PQC v3 runtime", () => {
     expect(expiredJson.code).toBe("unauthenticated");
     expect(decodeErrorDetailReason(expiredJson)).toBe(1); // ERROR_REASON_CERT_EXPIRED
 
-    // Restore expires_at and test 35-day superseded_certs DO alarm purge!
-    await runInDurableObject(bobStub, async (_inst, state) => {
+    // Restore expires_at and test production-scheduled 35-day superseded_certs DO alarm purge!
+    const scheduledSupersededAlarm = await runInDurableObject(bobStub, async (_inst, state) => {
+      const alarm = await state.storage.getAlarm();
       state.storage.sql.exec(
         "UPDATE identity_cert SET expires_at = ? WHERE only = 0",
         savedExpiresAt,
       );
       state.storage.sql.exec("UPDATE superseded_certs SET superseded_at = 1");
-      await state.storage.setAlarm(Date.now() + 60_000);
+      return alarm;
     });
+    expect(scheduledSupersededAlarm).not.toBeNull();
+    expect(scheduledSupersededAlarm!).toBeGreaterThan(Date.now());
     expect(await runDurableObjectAlarm(bobStub)).toBe(true);
+    const remainingSuperseded = await runInDurableObject(bobStub, async (_inst, state) => ({
+      count: Number(state.storage.sql.exec("SELECT count(*) AS c FROM superseded_certs").one().c),
+      nextAlarm: await state.storage.getAlarm(),
+    }));
+    expect(remainingSuperseded).toEqual({ count: 0, nextAlarm: null });
     const mfAfterPurge = await connectPost(
       "/handshake.v3.HandshakeService/GetManifestV3",
       encodeGetManifestV3Request(bob.accountId, 2n, 1n),
@@ -743,6 +775,9 @@ describe("workerd Pure-PQC v3 runtime", () => {
       responseBytes: new Uint8Array(await mfAfterPurge.arrayBuffer()),
       pinnedCertB64: pub2.certB64,
       nowMs: now + 900,
+      expectedAccountIdHex: bob.accountIdHex,
+      knownCertSeq: 2,
+      requestedCertSeq: 1,
     });
     expect(verifiedAfterPurge.requested_cert_seq).toBeNull();
 
@@ -790,6 +825,9 @@ describe("workerd Pure-PQC v3 runtime", () => {
       responseBytes: new Uint8Array(await mfComp.arrayBuffer()),
       pinnedCertB64: pub3.certB64,
       nowMs: now + 1_100,
+      expectedAccountIdHex: bob.accountIdHex,
+      knownCertSeq: 3,
+      requestedCertSeq: 2,
     });
     expect(verifiedComp.revoked_before_seq).toBe(3);
     expect(verifiedComp.requested_cert_seq).toBeNull();
@@ -840,7 +878,49 @@ describe("workerd Pure-PQC v3 runtime", () => {
       sentIds.push(Number(sent.id));
     }
 
-    // List with max_bytes=10_000 -> fits ONLY msg 1; msg 2 & msg 3 MUST remain listed=0!
+    // Budget too small for the first message returns empty page with hasMore=true and exact requiredBytes.
+    const tinyBudgetRes = await connectPost(
+      "/handshake.v3.HandshakeService/ListInitialMessagesV3",
+      await signListInitialV3({
+        rootSeed: bob.rootSeed,
+        opSeed: 1003,
+        certSeq: 3,
+        timestamp: Date.now(),
+        afterId: 0,
+        maxBytes: 64,
+      }),
+    );
+    expect(tinyBudgetRes.status).toBe(200);
+    const tinyPage = decodeListInitialMessagesV3Response(
+      new Uint8Array(await tinyBudgetRes.arrayBuffer()),
+    );
+    expect(tinyPage.messages).toEqual([]);
+    expect(tinyPage.hasMore).toBe(true);
+    expect(tinyPage.requiredBytes).toBeGreaterThan(64);
+
+    // One byte below `requiredBytes` still returns an empty page requesting the exact same budget.
+    const underByOneRes = await connectPost(
+      "/handshake.v3.HandshakeService/ListInitialMessagesV3",
+      await signListInitialV3({
+        rootSeed: bob.rootSeed,
+        opSeed: 1003,
+        certSeq: 3,
+        timestamp: Date.now(),
+        afterId: 0,
+        maxBytes: tinyPage.requiredBytes - 1,
+      }),
+    );
+    expect(underByOneRes.status).toBe(200);
+    const underByOnePage = decodeListInitialMessagesV3Response(
+      new Uint8Array(await underByOneRes.arrayBuffer()),
+    );
+    expect(underByOnePage).toEqual({
+      messages: [],
+      hasMore: true,
+      requiredBytes: tinyPage.requiredBytes,
+    });
+
+    // Exact `requiredBytes` budget fits ONLY msg 1, matches wire byte length exactly, and leaves msg 2 & msg 3 listed=0!
     const page1Res = await connectPost(
       "/handshake.v3.HandshakeService/ListInitialMessagesV3",
       await signListInitialV3({
@@ -849,12 +929,15 @@ describe("workerd Pure-PQC v3 runtime", () => {
         certSeq: 3,
         timestamp: Date.now(),
         afterId: 0,
-        maxBytes: 10_000,
+        maxBytes: tinyPage.requiredBytes,
       }),
     );
     expect(page1Res.status).toBe(200);
-    const page1 = decodeListInitialMessagesV3Response(new Uint8Array(await page1Res.arrayBuffer()));
+    const page1Bytes = new Uint8Array(await page1Res.arrayBuffer());
+    expect(page1Bytes.length).toBe(tinyPage.requiredBytes);
+    const page1 = decodeListInitialMessagesV3Response(page1Bytes);
     expect(page1.hasMore).toBe(true);
+    expect(page1.requiredBytes).toBe(0);
     expect(page1.messages.length).toBe(1);
     expect(Number(page1.messages[0].id)).toBe(sentIds[0]);
 
@@ -903,11 +986,13 @@ describe("workerd Pure-PQC v3 runtime", () => {
       2,
     );
 
-    // Backdate 3rd initial > 30 days and run alarm -> pruned from inbox_v3.
-    await runInDurableObject(bobStub, async (_inst, state) => {
+    // Backdate 3rd initial > 30 days and fire production-scheduled alarm -> pruned from inbox_v3.
+    const inboxAlarm = await runInDurableObject(bobStub, async (_inst, state) => {
+      const alarm = await state.storage.getAlarm();
       state.storage.sql.exec("UPDATE inbox_v3 SET enqueued_at = 1");
-      await state.storage.setAlarm(Date.now() + 60_000);
+      return alarm;
     });
+    expect(inboxAlarm).not.toBeNull();
     expect(await runDurableObjectAlarm(bobStub)).toBe(true);
     const remainingInbox = await runInDurableObject(bobStub, (_inst, state) =>
       Number(state.storage.sql.exec("SELECT count(*) AS c FROM inbox_v3").one().c),
@@ -916,12 +1001,12 @@ describe("workerd Pure-PQC v3 runtime", () => {
   });
 
   // -------------------------------------------------------------------------
-  // 5. IdentityV3 SCHEMA_V7 mailbox: 64-byte SHA-512 write tokens, PushV3 with
+  // 5. IdentityV3 SCHEMA_V8 mailbox: 64-byte SHA-512 write tokens, PushV3 with
   //    carried initial + quota accounting, zero mailbox R2, eviction,
   //    transactionSync throw-rollback, piggybacked prefix ACK, auth-before-dedup,
   //    and alarm cleanup
   // -------------------------------------------------------------------------
-  it("enforces SCHEMA_V7 mailbox: SHA-512 write tokens, PushV3 carried-initial quota accounting, eviction, rollback, prefix ACK, auth-before-dedup, and alarm cleanup", async () => {
+  it("enforces SCHEMA_V8 mailbox: SHA-512 write tokens, PushV3 carried-initial quota accounting, eviction, rollback, prefix ACK, auth-before-dedup, and alarm cleanup", async () => {
     const cookie = await signInCookie(env.PASSWORD, "198.51.100.20");
     const bob = await pqcIdentity(201);
     const alice = await pqcIdentity(202);
@@ -1061,8 +1146,11 @@ describe("workerd Pure-PQC v3 runtime", () => {
     // Zero mailbox objects ever written to R2.
     expect((await env.BUCKET.list({ prefix: "messages/" })).objects.length).toBe(0);
 
-    // Inspect IdentityV3 DO: SCHEMA_V7 (schema_version == 7), carried-initial bytes charged
+    // Inspect IdentityV3 DO: SCHEMA_V8 (schema_version == 8), exact carried-initial bytes charged
     // against peer_grants & recipient_stats, and transactionSync throw-rollback.
+    const expectedPush1Bytes =
+      utf8("h1").length + utf8("payload-from-a").length + carried.initialBytes.length;
+    const expectedPush2Bytes = utf8("h2").length + utf8("payload-from-b").length;
     const bobStub = env.IDENTITIES.get(env.IDENTITIES.idFromName(bob.accountIdHex));
     const inspection = await runInDurableObject(bobStub, (_inst, state) => {
       const schemaVersion = Number(
@@ -1101,12 +1189,12 @@ describe("workerd Pure-PQC v3 runtime", () => {
       );
       return { schemaVersion, totalBytes, peerABytes, threw, rolledBack };
     });
-    expect(inspection.schemaVersion).toBe(7);
+    expect(inspection.schemaVersion).toBe(8);
     expect(inspection.threw).toBe(true);
     expect(inspection.rolledBack).toBe(0);
-    // Carried initial bytes (> 7 KiB) MUST be charged against both peer A and recipient totals!
-    expect(inspection.peerABytes).toBeGreaterThan(carried.rawByteLen);
-    expect(inspection.totalBytes).toBeGreaterThan(inspection.peerABytes);
+    // Carried initial bytes MUST be accounted to the exact byte in peer A and recipient totals!
+    expect(inspection.peerABytes).toBe(expectedPush1Bytes);
+    expect(inspection.totalBytes).toBe(expectedPush1Bytes + expectedPush2Bytes);
 
     // Evict IdentityV3 DO and verify persisted rows survive cold restart.
     await evictDurableObject(bobStub);
@@ -1192,6 +1280,18 @@ describe("workerd Pure-PQC v3 runtime", () => {
     expect(page2.messages.length).toBe(1);
     expect(page2.messages[0].sequence).toBe(2n);
     expect(page2.messages[0].tokenHash).toEqual(tokenHashB);
+    const afterSeq1Ack = await runInDurableObject(bobStub, (_inst, state) => ({
+      totalBytes: Number(
+        state.storage.sql.exec("SELECT total_bytes FROM recipient_stats WHERE only = 0").one()
+          .total_bytes,
+      ),
+      peerABytes: Number(
+        state.storage.sql
+          .exec("SELECT total_bytes FROM peer_grants WHERE peer_slot_id = ?", peerSlotA)
+          .one().total_bytes,
+      ),
+    }));
+    expect(afterSeq1Ack).toEqual({ totalBytes: expectedPush2Bytes, peerABytes: 0 });
 
     // Explicit AckMessagesV3 rejects > last_sequence (seq 3) and accepts seq 2.
     const futureAck = await connectPost(
@@ -1219,8 +1319,25 @@ describe("workerd Pure-PQC v3 runtime", () => {
     );
     expect(goodAck.status).toBe(200);
     expect(decodeAckMessagesV3Response(new Uint8Array(await goodAck.arrayBuffer()))).toBe(1n);
+    const afterSeq2Ack = await runInDurableObject(bobStub, (_inst, state) => ({
+      totalBytes: Number(
+        state.storage.sql.exec("SELECT total_bytes FROM recipient_stats WHERE only = 0").one()
+          .total_bytes,
+      ),
+      peerBBytes: Number(
+        state.storage.sql
+          .exec("SELECT total_bytes FROM peer_grants WHERE peer_slot_id = ?", peerSlotB)
+          .one().total_bytes,
+      ),
+    }));
+    expect(afterSeq2Ack).toEqual({ totalBytes: 0, peerBBytes: 0 });
 
-    // Revoke peer A -> auth-before-dedup rejects cid1 retry with 409 aborted!
+    // Revoke peer A -> auth-before-dedup rejects cid1 retry with 409 aborted and pulls the DO
+    // alarm earlier (11m revocation tombstone beats 24h dedup / 30d message deadlines).
+    const beforeRevokeAlarm = await runInDurableObject(bobStub, async (_inst, state) =>
+      state.storage.getAlarm(),
+    );
+    expect(beforeRevokeAlarm).not.toBeNull();
     const revokeA = await connectPost(
       "/mailbox.v3.MailboxService/RevokeWriteTokenV3",
       await signRevokeWriteTokenV3({
@@ -1239,15 +1356,18 @@ describe("workerd Pure-PQC v3 runtime", () => {
     expect(revokedRetry.status).toBe(409);
     expect(await revokedRetry.json()).toMatchObject({ code: "aborted" });
 
-    // Backdate dedup & revoked peer_grants tombstone and fire IdentityV3 alarm ->
-    // zeroed `dedup_counts` and empty expired `peer_grants` tombstones are pruned cleanly.
-    await runInDurableObject(bobStub, async (_inst, state) => {
+    // Backdate dedup & revoked peer_grants tombstone and fire production-scheduled IdentityV3
+    // alarm -> zeroed `dedup_counts` and empty expired `peer_grants` tombstones are pruned cleanly.
+    const afterRevokeAlarm = await runInDurableObject(bobStub, async (_inst, state) => {
+      const alarm = await state.storage.getAlarm();
       state.storage.sql.exec("UPDATE dedup SET expires_at = 1");
       state.storage.sql.exec("UPDATE peer_grants SET revoked_at = 1 WHERE revoked_at > 0");
-      await state.storage.setAlarm(Date.now() + 60_000);
+      return alarm;
     });
+    expect(afterRevokeAlarm).not.toBeNull();
+    expect(afterRevokeAlarm!).toBeLessThan(beforeRevokeAlarm!);
     expect(await runDurableObjectAlarm(bobStub)).toBe(true);
-    const afterAlarm = await runInDurableObject(bobStub, (_inst, state) => ({
+    const afterAlarm = await runInDurableObject(bobStub, async (_inst, state) => ({
       dedup: Number(state.storage.sql.exec("SELECT count(*) AS c FROM dedup").one().c),
       dedupCounts: Number(state.storage.sql.exec("SELECT count(*) AS c FROM dedup_counts").one().c),
       revokedPeerA: Number(
@@ -1255,8 +1375,9 @@ describe("workerd Pure-PQC v3 runtime", () => {
           .exec("SELECT count(*) AS c FROM peer_grants WHERE peer_slot_id = ?", peerSlotA)
           .one().c,
       ),
+      nextAlarm: await state.storage.getAlarm(),
     }));
-    expect(afterAlarm).toEqual({ dedup: 0, dedupCounts: 0, revokedPeerA: 0 });
+    expect(afterAlarm).toEqual({ dedup: 0, dedupCounts: 0, revokedPeerA: 0, nextAlarm: null });
   });
 
   // -------------------------------------------------------------------------
@@ -1315,14 +1436,14 @@ describe("workerd Pure-PQC v3 runtime", () => {
     expect(regTokenRes.status).toBe(200);
     await regTokenRes.arrayBuffer();
 
-    // Non-WS -> 426, unauthed -> 403, cross-origin -> 403, missing subprotocol -> 400.
-    expect(
-      (
-        await exports.default.fetch(wsUrl, {
-          headers: { Cookie: cookie, "CF-Connecting-IP": "198.51.100.30" },
-        })
-      ).status,
-    ).toBe(426);
+    // Non-WS -> 426 (+ Upgrade: websocket + Connection: Upgrade + Date), unauthed -> 403, cross-origin -> 403, missing subprotocol -> 400.
+    const nonWsRes = await exports.default.fetch(wsUrl, {
+      headers: { Cookie: cookie, "CF-Connecting-IP": "198.51.100.30" },
+    });
+    expect(nonWsRes.status).toBe(426);
+    expect(nonWsRes.headers.get("upgrade")).toBe("websocket");
+    expect(nonWsRes.headers.get("connection")).toBe("Upgrade");
+    expect(nonWsRes.headers.get("date")).toBeTruthy();
     expect(
       (
         await exports.default.fetch(wsUrl, {
@@ -1665,9 +1786,11 @@ describe("workerd Pure-PQC v3 runtime", () => {
     const wsExp = upgradeGen2.webSocket!;
     wsExp.accept();
 
-    // Sign-in cookie `session_expires` survives hibernation and DO alarm closes expired socket (1008).
+    // Sign-in cookie `session_expires` survives hibernation; after draining `ws_replay` so cookie
+    // expiry is the sole remaining deadline, production alarm recomputation schedules the exact
+    // `session_expires` timestamp and closes the expired socket (1008).
     await evictDurableObject(bobStub, { webSockets: "hibernate" });
-    const preservedExpires = await runInDurableObject(bobStub, async (_inst, state) => {
+    const initialSessionExpires = await runInDurableObject(bobStub, async (_inst, state) => {
       const sockets = state.getWebSockets();
       expect(sockets.length).toBe(1);
       const serverWs = sockets[0];
@@ -1675,6 +1798,28 @@ describe("workerd Pure-PQC v3 runtime", () => {
         | Map<string, unknown>
         | Record<string, unknown>;
       const prev = att instanceof Map ? att.get("session_expires") : att.session_expires;
+      // Expire all DB deadlines so the next alarm run leaves ONLY this socket's cookie deadline.
+      state.storage.sql.exec("UPDATE ws_replay SET expires_at = 1");
+      state.storage.sql.exec("UPDATE mailbox_v3 SET created_at = 1");
+      state.storage.sql.exec("UPDATE superseded_certs SET superseded_at = 1");
+      return Number(prev);
+    });
+    expect(initialSessionExpires).toBeGreaterThan(Date.now());
+    expect(await runDurableObjectAlarm(bobStub)).toBe(true);
+
+    const exactSocketAlarm = await runInDurableObject(bobStub, async (_inst, state) => {
+      const remainingDb =
+        Number(state.storage.sql.exec("SELECT count(*) AS c FROM ws_replay").one().c) +
+        Number(state.storage.sql.exec("SELECT count(*) AS c FROM mailbox_v3").one().c) +
+        Number(state.storage.sql.exec("SELECT count(*) AS c FROM superseded_certs").one().c);
+      expect(remainingDb).toBe(0);
+      const alarm = await state.storage.getAlarm();
+      const sockets = state.getWebSockets();
+      expect(sockets.length).toBe(1);
+      const serverWs = sockets[0];
+      const att = serverWs.deserializeAttachment() as
+        | Map<string, unknown>
+        | Record<string, unknown>;
       const expiredAt = Date.now() - 1;
       if (att instanceof Map) {
         att.set("session_expires", expiredAt);
@@ -1682,16 +1827,16 @@ describe("workerd Pure-PQC v3 runtime", () => {
       } else {
         serverWs.serializeAttachment({ ...att, session_expires: expiredAt });
       }
-      await state.storage.setAlarm(Date.now() + 60_000);
-      return Number(prev);
+      return alarm;
     });
-    expect(preservedExpires).toBeGreaterThan(Date.now());
+    expect(exactSocketAlarm).toBe(initialSessionExpires);
 
     const expClosePromise = waitForClose(wsExp);
     expect(await runDurableObjectAlarm(bobStub)).toBe(true);
     const expClosed = await expClosePromise;
     expect(expClosed.code).toBe(1008);
     expect(expClosed.reason).toBe("session expired");
+    expect(await runInDurableObject(bobStub, (_inst, state) => state.storage.getAlarm())).toBeNull();
   });
 
   // -------------------------------------------------------------------------
@@ -1968,6 +2113,21 @@ describe("workerd Pure-PQC v3 runtime", () => {
       {
         limit() {
           return Promise.resolve({ success: "not-a-bool" });
+        },
+      },
+      {
+        limit() {
+          return { success: true };
+        },
+      },
+      {
+        limit() {
+          return null;
+        },
+      },
+      {
+        limit() {
+          return undefined;
         },
       },
     ].entries()) {

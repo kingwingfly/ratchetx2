@@ -11,6 +11,7 @@ pub struct Error {
     kind: ErrorKind,
     source: Option<Box<dyn StdError + Send + Sync>>,
     origin: ErrorOrigin,
+    retry_after_ms: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -94,6 +95,18 @@ impl Error {
         self.kind == ErrorKind::StaleCertSeq
     }
 
+    /// Attach bounded HTTP `Retry-After` guidance (in milliseconds) learned from the server's
+    /// response headers.
+    pub fn with_retry_after_ms(mut self, retry_after_ms: Option<u64>) -> Self {
+        self.retry_after_ms = retry_after_ms;
+        self
+    }
+
+    /// Bounded HTTP `Retry-After` delay (in milliseconds) supplied by the server, if any.
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        self.retry_after_ms
+    }
+
     /// The kind of this error.
     pub fn kind(&self) -> ErrorKind {
         self.kind
@@ -109,6 +122,7 @@ impl From<ErrorKind> for Error {
                 ErrorKind::Connect | ErrorKind::InvalidResponse => ErrorOrigin::Transport,
                 _ => ErrorOrigin::Protocol,
             },
+            retry_after_ms: None,
         }
     }
 }

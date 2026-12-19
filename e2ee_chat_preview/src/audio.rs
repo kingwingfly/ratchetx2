@@ -24,15 +24,30 @@ pub fn is_image_mime(mime: &str) -> bool {
     crate::sniff::is_raster_image_mime(mime)
 }
 
-/// Maximum byte length kept for a single audio text tag (title, artist, album).
+/// Maximum byte length kept for a single audio text tag (title, artist, album), shared with
+/// `rpc::wire::decode_audio_tags` (`Round 8b #9`).
+pub const TAG_TEXT_MAX: usize = 1024;
+/// Maximum encoded metadata container / single-item allocation limit passed to `lofty` (8 MiB),
+/// separated from [`COVER_MAX`] (4 MiB) so Base64-encoded Vorbis `METADATA_BLOCK_PICTURE` comments
+/// (~5.33 MiB for a 4 MiB cover) and rich metadata blocks do not discard otherwise valid tags.
 #[cfg(feature = "audio")]
-const TAG_TEXT_MAX: usize = 1024;
-/// Maximum single-item allocation limit passed to `lofty` (cover budget + 256 KiB metadata slack).
+const ENCODED_METADATA_LIMIT: usize = 8 << 20;
+/// Maximum bytes scanned in an ID3v2 `APIC`/`PIC` description field during incremental cover
+/// recovery.
 #[cfg(feature = "audio")]
-const LOFTY_ALLOCATION_LIMIT: usize = COVER_MAX + 256 * 1024;
+const ID3V2_PIC_DESC_MAX: usize = 64 * 1024;
+/// Maximum leading-junk prefix scanned for fallback/polyglot ID3v2 discovery when a file does not
+/// begin with `ID3`, `RIFF..WAVE`, or `FORM..AIFF`/`AIFC`.
+#[cfg(feature = "audio")]
+const ID3V2_PREFIX_SCAN_MAX: usize = 4096;
 /// Maximum nested `CHAP`/`CTOC` recursion depth allowed in an ID3v2 tag before rejecting.
 #[cfg(feature = "audio")]
 const ID3V2_MAX_DEPTH: usize = 4;
+/// Maximum cumulative ID3v2 frames permitted across all discovered tags (including nested
+/// `CHAP`/`CTOC` sub-frames) before rejecting metadata prior to invoking `lofty`, preventing
+/// quadratic `TXXX` frame insertion work (`Round 8b #2`).
+#[cfg(feature = "audio")]
+const ID3V2_MAX_FRAMES: usize = 2_048;
 /// Maximum Vorbis comment items allowed in a FLAC or Ogg comment block before rejecting
 /// (`lofty 0.25.5` calls infallible `Vec::with_capacity(number_of_items)`).
 #[cfg(feature = "audio")]
@@ -169,18 +184,289 @@ fn parse_id3v2_ext_header(data: &[u8], pos: usize, major: u8, tag_size: u32) -> 
     }
 }
 
-/// Inspect a slice of ID3v2.3/2.4 frames (at `depth`) for compressed frames, deep `CHAP`/`CTOC`
-/// recursion, or `lofty 0.25.5` partial-read `Take` desynchronisation vectors.
+/// Returns `true` if `id` is one of the ID3v2.3/2.4 frame types inspected for nested chapters or
+/// `lofty 0.25.5` partial-read desynchronisation hazards. Frames outside this set (such as `APIC`)
+/// never need unsynchronisation during preflight.
 #[cfg(feature = "audio")]
-fn scan_id3v2_frames(frames: &[u8], major: u8, tag_unsynch: bool, depth: usize) -> Id3v2ScanResult {
+fn is_inspected_id3v2_frame(id: &[u8; 4], major: u8) -> bool {
+    id == b"CHAP"
+        || id == b"CTOC"
+        || (id[0] == b'W' && id != b"WXXX" && !(major == 3 && id == b"WXX\0"))
+        || id == b"TIPL"
+        || id == b"TMCL"
+        || (major == 3 && id == b"IPL\0")
+        || id == b"COMM"
+        || id == b"USLT"
+        || (major == 3 && (id == b"COM\0" || id == b"ULT\0"))
+}
+
+/// Zero-allocation streaming cursor over an optional ID3v2 unsynchronised byte stream.
+#[cfg(feature = "audio")]
+struct UnsynchCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    unsynch: bool,
+    prev_ff: bool,
+}
+
+#[cfg(feature = "audio")]
+impl<'a> UnsynchCursor<'a> {
+    fn new(bytes: &'a [u8], unsynch: bool) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            unsynch,
+            prev_ff: false,
+        }
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if self.unsynch && self.prev_ff && b == 0x00 {
+                self.prev_ff = false;
+                continue;
+            }
+            self.prev_ff = self.unsynch && b == 0xFF;
+            return Some(b);
+        }
+        None
+    }
+
+    fn read_exact<const N: usize>(&mut self) -> Option<[u8; N]> {
+        let mut out = [0u8; N];
+        for slot in &mut out {
+            *slot = self.next_byte()?;
+        }
+        Some(out)
+    }
+
+    fn skip(&mut self, len: usize) -> bool {
+        if !self.unsynch {
+            let remaining = self.bytes.len().saturating_sub(self.pos);
+            if len > remaining {
+                self.pos = self.bytes.len();
+                return false;
+            }
+            self.pos += len;
+            return true;
+        }
+        for _ in 0..len {
+            if self.next_byte().is_none() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Decoded ID3v2.3 / ID3v2.4 10-byte frame header shared between preflight scanning and bounded
+/// picture recovery.
+#[cfg(feature = "audio")]
+#[derive(Debug, Clone, Copy)]
+struct Id3v2FrameHeader {
+    id: [u8; 4],
+    size: usize,
+    compressed: bool,
+    encrypted: bool,
+    frame_unsynch: bool,
+    payload_skip: usize,
+}
+
+#[cfg(feature = "audio")]
+fn parse_id3v2_frame_header(hdr: &[u8; 10], major: u8) -> Id3v2FrameHeader {
+    let id = [hdr[0], hdr[1], hdr[2], hdr[3]];
+    let size = if major == 4 {
+        unsynch_u32(&hdr[4..8]) as usize
+    } else {
+        u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize
+    };
+    let flags = u16::from_be_bytes([hdr[8], hdr[9]]);
+    let (compressed, encrypted, frame_unsynch, payload_skip) = if major == 4 {
+        (
+            (flags & 0x0008) != 0,
+            (flags & 0x0004) != 0,
+            (flags & 0x0002) != 0,
+            usize::from((flags & 0x0040) != 0) + if (flags & 0x0001) != 0 { 4 } else { 0 },
+        )
+    } else {
+        (
+            (flags & 0x0080) != 0,
+            (flags & 0x0040) != 0,
+            false,
+            usize::from((flags & 0x0020) != 0),
+        )
+    };
+    Id3v2FrameHeader {
+        id,
+        size,
+        compressed,
+        encrypted,
+        frame_unsynch,
+        payload_skip,
+    }
+}
+
+/// Scan an ID3v2.2 tag body (6-byte frame headers: 3-byte ID + 3-byte big-endian size) with zero
+/// allocation to enforce [`ID3V2_MAX_FRAMES`] and flag picture frames that exceed [`COVER_MAX`].
+#[cfg(feature = "audio")]
+fn scan_id3v2_2_frames(
+    raw_body: &[u8],
+    tag_unsynch: bool,
+    frame_count: &mut usize,
+    oversized_picture: &mut bool,
+) -> Id3v2ScanResult {
+    let mut cursor = UnsynchCursor::new(raw_body, tag_unsynch);
+    while let Some(hdr) = cursor.read_exact::<6>() {
+        if hdr[0] == 0 {
+            break;
+        }
+        *frame_count = frame_count.saturating_add(1);
+        if *frame_count > ID3V2_MAX_FRAMES {
+            return Id3v2ScanResult::Unsafe;
+        }
+        let valid_id = hdr[..3]
+            .iter()
+            .all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit());
+        let frame_size = ((hdr[3] as usize) << 16) | ((hdr[4] as usize) << 8) | (hdr[5] as usize);
+        if valid_id && &hdr[..3] == b"PIC" && frame_size > COVER_MAX {
+            *oversized_picture = true;
+        }
+        if !cursor.skip(frame_size) {
+            break;
+        }
+    }
+    Id3v2ScanResult::Clean
+}
+
+/// Inspect the decoded payload of a single ID3v2.3/2.4 frame that is susceptible to recursion
+/// or `lofty 0.25.5` partial-read `Take` desynchronisation.
+#[cfg(feature = "audio")]
+fn inspect_id3v2_frame_content(
+    id: &[u8; 4],
+    content: &[u8],
+    major: u8,
+    depth: usize,
+    frame_count: &mut usize,
+    oversized_picture: &mut bool,
+) -> Id3v2ScanResult {
+    if id == b"CHAP" {
+        let Some(nul) = content.iter().position(|&b| b == 0) else {
+            return Id3v2ScanResult::Unsafe;
+        };
+        let Some(sub_start) = nul.checked_add(17) else {
+            return Id3v2ScanResult::Unsafe;
+        };
+        if sub_start > content.len() {
+            return Id3v2ScanResult::Unsafe;
+        }
+        if scan_id3v2_frames(
+            &content[sub_start..],
+            major,
+            false,
+            depth + 1,
+            frame_count,
+            oversized_picture,
+        ) != Id3v2ScanResult::Clean
+        {
+            return Id3v2ScanResult::Unsafe;
+        }
+    } else if id == b"CTOC" {
+        let Some(nul) = content.iter().position(|&b| b == 0) else {
+            return Id3v2ScanResult::Unsafe;
+        };
+        let Some(&entry_count) = content.get(nul + 2) else {
+            return Id3v2ScanResult::Unsafe;
+        };
+        let mut pos = nul + 3;
+        for _ in 0..entry_count {
+            let Some(rel) = content
+                .get(pos..)
+                .and_then(|s| s.iter().position(|&b| b == 0))
+            else {
+                return Id3v2ScanResult::Unsafe;
+            };
+            pos += rel + 1;
+        }
+        if scan_id3v2_frames(
+            &content[pos..],
+            major,
+            false,
+            depth + 1,
+            frame_count,
+            oversized_picture,
+        ) != Id3v2ScanResult::Clean
+        {
+            return Id3v2ScanResult::Unsafe;
+        }
+    } else if id[0] == b'W' && id != b"WXXX" && !(major == 3 && id == b"WXX\0") {
+        // `UrlLinkFrame::parse` stops at the first NUL without draining `Take`.
+        // At top level, trailing non-zero bytes would be reparsed as a frame; inside
+        // `CHAP`/`CTOC` (`depth > 0`), even a single trailing `0x00` exits the child
+        // loop early without draining `CHAP`/`CTOC`'s `Take`.
+        if let Some(nul) = content.iter().position(|&b| b == 0)
+            && ((depth > 0 && nul + 1 < content.len())
+                || content[nul + 1..].iter().any(|&b| b != 0))
+        {
+            return Id3v2ScanResult::Unsafe;
+        }
+    } else if id == b"TIPL" || id == b"TMCL" || (major == 3 && id == b"IPL\0") {
+        // `KeyValueFrame::parse` returns `Ok(None)` immediately on an empty first key
+        // without draining `Take`.
+        let empty_tail = match content.first() {
+            Some(0 | 3) if content.get(1) == Some(&0) => Some(&content[2..]),
+            Some(1 | 2) if content.get(1..3) == Some(&[0, 0]) => Some(&content[3..]),
+            _ => None,
+        };
+        if let Some(tail) = empty_tail
+            && ((depth > 0 && !tail.is_empty()) || tail.iter().any(|&b| b != 0))
+        {
+            return Id3v2ScanResult::Unsafe;
+        }
+    } else if id == b"COMM" || id == b"USLT" || (major == 3 && (id == b"COM\0" || id == b"ULT\0")) {
+        // `LanguageFrame::parse` uses terminated UTF-16 decoding on encodings 1/2,
+        // which can stop early at an aligned `[0, 0]` without draining `Take`.
+        if matches!(content.first(), Some(1 | 2)) && content.len() > 4 {
+            let rest = &content[4..];
+            if let Some(desc_end) = rest.as_chunks::<2>().0.iter().position(|c| *c == [0, 0]) {
+                let text = &rest[(desc_end + 1) * 2..];
+                if let Some(text_end) = text.as_chunks::<2>().0.iter().position(|c| *c == [0, 0]) {
+                    let tail = &text[(text_end + 1) * 2..];
+                    if (depth > 0 && !tail.is_empty()) || tail.iter().any(|&b| b != 0) {
+                        return Id3v2ScanResult::Unsafe;
+                    }
+                }
+            }
+        }
+    }
+    Id3v2ScanResult::Clean
+}
+
+/// Inspect a slice of ID3v2.3/2.4 frames (at `depth`) for compressed frames, deep `CHAP`/`CTOC`
+/// recursion, `lofty 0.25.5` partial-read `Take` desynchronisation vectors, or picture frames
+/// larger than [`COVER_MAX`] (routed through incremental bounded recovery so valid unsynchronised
+/// or long-description covers `<= COVER_MAX` still survive while oversized images do not force
+/// unbounded allocations).
+#[cfg(feature = "audio")]
+fn scan_id3v2_frames(
+    frames: &[u8],
+    major: u8,
+    tag_unsynch: bool,
+    depth: usize,
+    frame_count: &mut usize,
+    oversized_picture: &mut bool,
+) -> Id3v2ScanResult {
     if depth > ID3V2_MAX_DEPTH {
         return Id3v2ScanResult::Unsafe;
     }
-    let mut offset = 0;
-    while offset + 10 <= frames.len() {
-        let hdr = &frames[offset..offset + 10];
+    let mut offset = 0usize;
+    while frames.len().saturating_sub(offset) >= 10 {
+        let hdr: [u8; 10] = frames[offset..offset + 10]
+            .try_into()
+            .expect("slice has at least 10 bytes");
         if hdr[0] == 0 {
-            return if (depth > 0 && offset + 10 < frames.len())
+            return if (depth > 0 && frames.len().saturating_sub(offset) > 10)
                 || frames[offset + 1..].iter().any(|&b| b != 0)
             {
                 Id3v2ScanResult::EarlyPaddingWithTrailingData
@@ -188,133 +474,52 @@ fn scan_id3v2_frames(frames: &[u8], major: u8, tag_unsynch: bool, depth: usize) 
                 Id3v2ScanResult::Clean
             };
         }
-        let frame_size = if major == 4 {
-            unsynch_u32(&hdr[4..8])
-        } else {
-            u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]])
-        };
-        let flags = u16::from_be_bytes([hdr[8], hdr[9]]);
-        let compressed = if major == 4 {
-            (flags & 0x0008) != 0
-        } else {
-            (flags & 0x0080) != 0
-        };
-        let valid_id = is_id3v2_frame_id(&hdr[..4]);
-        if compressed && frame_size > 0 && valid_id {
+        *frame_count = frame_count.saturating_add(1);
+        if *frame_count > ID3V2_MAX_FRAMES {
             return Id3v2ScanResult::Unsafe;
         }
+        let fh = parse_id3v2_frame_header(&hdr, major);
+        let id = fh.id;
+        let valid_id = is_id3v2_frame_id(&id);
+        if fh.compressed && fh.size > 0 && valid_id {
+            return Id3v2ScanResult::Unsafe;
+        }
+        if valid_id && (&id == b"APIC" || (major == 3 && &id == b"PIC\0")) && fh.size > COVER_MAX {
+            *oversized_picture = true;
+        }
         let body_start = offset + 10;
-        let next = body_start.checked_add(frame_size as usize);
+        let next = body_start.checked_add(fh.size);
         let truncated = next.is_none_or(|n| n > frames.len());
         let body_end = next.unwrap_or(frames.len()).min(frames.len());
         let body = &frames[body_start..body_end];
 
-        let encrypted = if major == 4 {
-            (flags & 0x0004) != 0
-        } else {
-            (flags & 0x0040) != 0
-        };
-        if valid_id && !encrypted && !body.is_empty() {
-            let skip = if major == 4 {
-                usize::from((flags & 0x0040) != 0) + if (flags & 0x0001) != 0 { 4 } else { 0 }
-            } else {
-                usize::from((flags & 0x0020) != 0)
-            };
-            if skip <= body.len() {
-                let raw_content = &body[skip..];
-                let decoded_content;
-                let content: &[u8] = if major == 4 && (tag_unsynch || (flags & 0x0002) != 0) {
-                    decoded_content = unsynchronise(raw_content);
-                    &decoded_content
-                } else {
-                    raw_content
-                };
-
-                let id = &hdr[..4];
-                if id == b"CHAP" {
-                    let Some(nul) = content.iter().position(|&b| b == 0) else {
-                        return Id3v2ScanResult::Unsafe;
-                    };
-                    let Some(sub_start) = nul.checked_add(17) else {
-                        return Id3v2ScanResult::Unsafe;
-                    };
-                    if sub_start > content.len() {
-                        return Id3v2ScanResult::Unsafe;
-                    }
-                    if scan_id3v2_frames(&content[sub_start..], major, false, depth + 1)
-                        != Id3v2ScanResult::Clean
-                    {
-                        return Id3v2ScanResult::Unsafe;
-                    }
-                } else if id == b"CTOC" {
-                    let Some(nul) = content.iter().position(|&b| b == 0) else {
-                        return Id3v2ScanResult::Unsafe;
-                    };
-                    let Some(&entry_count) = content.get(nul + 2) else {
-                        return Id3v2ScanResult::Unsafe;
-                    };
-                    let mut pos = nul + 3;
-                    for _ in 0..entry_count {
-                        let Some(rel) = content
-                            .get(pos..)
-                            .and_then(|s| s.iter().position(|&b| b == 0))
-                        else {
-                            return Id3v2ScanResult::Unsafe;
-                        };
-                        pos += rel + 1;
-                    }
-                    if scan_id3v2_frames(&content[pos..], major, false, depth + 1)
-                        != Id3v2ScanResult::Clean
-                    {
-                        return Id3v2ScanResult::Unsafe;
-                    }
-                } else if id[0] == b'W' && id != b"WXXX" && !(major == 3 && id == b"WXX\0") {
-                    // `UrlLinkFrame::parse` stops at the first NUL without draining `Take`.
-                    // At top level, trailing non-zero bytes would be reparsed as a frame; inside
-                    // `CHAP`/`CTOC` (`depth > 0`), even a single trailing `0x00` exits the child
-                    // loop early without draining `CHAP`/`CTOC`'s `Take`.
-                    if let Some(nul) = content.iter().position(|&b| b == 0)
-                        && ((depth > 0 && nul + 1 < content.len())
-                            || content[nul + 1..].iter().any(|&b| b != 0))
-                    {
-                        return Id3v2ScanResult::Unsafe;
-                    }
-                } else if id == b"TIPL" || id == b"TMCL" || (major == 3 && id == b"IPL\0") {
-                    // `KeyValueFrame::parse` returns `Ok(None)` immediately on an empty first key
-                    // without draining `Take`.
-                    let empty_tail = match content.first() {
-                        Some(0 | 3) if content.get(1) == Some(&0) => Some(&content[2..]),
-                        Some(1 | 2) if content.get(1..3) == Some(&[0, 0]) => Some(&content[3..]),
-                        _ => None,
-                    };
-                    if let Some(tail) = empty_tail
-                        && ((depth > 0 && !tail.is_empty()) || tail.iter().any(|&b| b != 0))
-                    {
-                        return Id3v2ScanResult::Unsafe;
-                    }
-                } else if id == b"COMM"
-                    || id == b"USLT"
-                    || (major == 3 && (id == b"COM\0" || id == b"ULT\0"))
-                {
-                    // `LanguageFrame::parse` uses terminated UTF-16 decoding on encodings 1/2,
-                    // which can stop early at an aligned `[0, 0]` without draining `Take`.
-                    if matches!(content.first(), Some(1 | 2)) && content.len() > 4 {
-                        let rest = &content[4..];
-                        if let Some(desc_end) =
-                            rest.as_chunks::<2>().0.iter().position(|c| *c == [0, 0])
-                        {
-                            let text = &rest[(desc_end + 1) * 2..];
-                            if let Some(text_end) =
-                                text.as_chunks::<2>().0.iter().position(|c| *c == [0, 0])
-                            {
-                                let tail = &text[(text_end + 1) * 2..];
-                                if (depth > 0 && !tail.is_empty()) || tail.iter().any(|&b| b != 0) {
-                                    return Id3v2ScanResult::Unsafe;
-                                }
-                            }
-                        }
-                    }
+        if valid_id
+            && !fh.encrypted
+            && !body.is_empty()
+            && is_inspected_id3v2_frame(&id, major)
+            && fh.payload_skip <= body.len()
+        {
+            let raw_content = &body[fh.payload_skip..];
+            let decoded_content;
+            let content: &[u8] = if major == 4 && (tag_unsynch || fh.frame_unsynch) {
+                if raw_content.len() > ENCODED_METADATA_LIMIT {
+                    return Id3v2ScanResult::Unsafe;
                 }
+                decoded_content = unsynchronise(raw_content);
+                &decoded_content
+            } else {
+                raw_content
+            };
+            let res = inspect_id3v2_frame_content(
+                &id,
+                content,
+                major,
+                depth,
+                frame_count,
+                oversized_picture,
+            );
+            if res != Id3v2ScanResult::Clean {
+                return res;
             }
         }
         if truncated {
@@ -325,10 +530,119 @@ fn scan_id3v2_frames(frames: &[u8], major: u8, tag_unsynch: bool, depth: usize) 
     Id3v2ScanResult::Clean
 }
 
-/// Preflight check rejecting any audio file containing a compressed ID3v2.3 or ID3v2.4 frame,
-/// deeply nested `CHAP`/`CTOC` frames, or ID3v2 parser-desynchronisation hazards.
+/// Stream-scan a tag-unsynchronised ID3v2.3 tag body in O(1) memory for uninspected and `APIC`
+/// frames (avoiding allocating the entire unsynchronised tag during preflight), allocating only
+/// bounded buffers (`<= ENCODED_METADATA_LIMIT`) for inspected frames (`CHAP`/`CTOC`/`W*`/`TIPL`/
+/// `COMM`/etc.).
 #[cfg(feature = "audio")]
-fn has_compressed_id3v2(data: &[u8]) -> bool {
+fn scan_id3v2_3_unsynch_frames(
+    raw_body: &[u8],
+    frame_count: &mut usize,
+    oversized_picture: &mut bool,
+) -> Id3v2ScanResult {
+    let mut cursor = UnsynchCursor::new(raw_body, true);
+    while let Some(hdr) = cursor.read_exact::<10>() {
+        if hdr[0] == 0 {
+            if hdr[1..].iter().any(|&b| b != 0) {
+                return Id3v2ScanResult::EarlyPaddingWithTrailingData;
+            }
+            while let Some(b) = cursor.next_byte() {
+                if b != 0 {
+                    return Id3v2ScanResult::EarlyPaddingWithTrailingData;
+                }
+            }
+            return Id3v2ScanResult::Clean;
+        }
+        *frame_count = frame_count.saturating_add(1);
+        if *frame_count > ID3V2_MAX_FRAMES {
+            return Id3v2ScanResult::Unsafe;
+        }
+        let fh = parse_id3v2_frame_header(&hdr, 3);
+        let id = fh.id;
+        let valid_id = is_id3v2_frame_id(&id);
+        if fh.compressed && fh.size > 0 && valid_id {
+            return Id3v2ScanResult::Unsafe;
+        }
+        if valid_id && (&id == b"APIC" || &id == b"PIC\0") && fh.size > COVER_MAX {
+            *oversized_picture = true;
+        }
+        if valid_id && !fh.encrypted && fh.size > 0 && is_inspected_id3v2_frame(&id, 3) {
+            if fh.size > ENCODED_METADATA_LIMIT {
+                return Id3v2ScanResult::Unsafe;
+            }
+            let mut body = Vec::with_capacity(fh.size.min(64 * 1024));
+            let mut truncated = false;
+            for _ in 0..fh.size {
+                if let Some(b) = cursor.next_byte() {
+                    body.push(b);
+                } else {
+                    truncated = true;
+                    break;
+                }
+            }
+            if fh.payload_skip <= body.len() {
+                let res = inspect_id3v2_frame_content(
+                    &id,
+                    &body[fh.payload_skip..],
+                    3,
+                    0,
+                    frame_count,
+                    oversized_picture,
+                );
+                if res != Id3v2ScanResult::Clean {
+                    return res;
+                }
+            }
+            if truncated {
+                break;
+            }
+        } else if !cursor.skip(fh.size) {
+            break;
+        }
+    }
+    Id3v2ScanResult::Clean
+}
+
+#[cfg(feature = "audio")]
+#[derive(Debug, Clone, Copy)]
+struct Id3v2Span {
+    start: usize,
+    /// Enclosing container limit (`chunk_end` for RIFF/AIFF `ID3 ` chunks, `body_end` for leading
+    /// ID3v2 chains, `data.len()` for speculative prefix scans) so a truncated chunk can never
+    /// bleed into subsequent chunks.
+    limit: usize,
+    /// `true` for container-validated tag locations (RIFF/AIFF `ID3 `/`id3 ` chunks and leading
+    /// `ID3` chains at offset 0); `false` for speculative prefix scans on raw streams.
+    validated: bool,
+}
+
+#[cfg(feature = "audio")]
+#[derive(Debug, Default)]
+struct Id3v2Preflight {
+    unsafe_tag: bool,
+    oversized_picture: bool,
+    /// Discovered ID3v2 spans from preflight (both speculative and validated); cover recovery only
+    /// uses `span.validated` spans bounded by `span.limit`.
+    spans: Vec<Id3v2Span>,
+}
+
+/// Container-aware discovery of ID3v2 tag spans:
+/// - RIFF/WAVE: walks top-level RIFF chunks and collects `ID3 `/`id3 ` chunks with exact chunk
+///   boundaries (skipping `data` PCM); fails closed if `MAX_RIFF_CHUNKS` is exhausted with
+///   remaining chunks.
+/// - FORM/AIFF/AIFC: walks top-level IFF chunks and collects `ID3 `/`id3 ` chunks with exact chunk
+///   boundaries (skipping `SSND`); fails closed if `MAX_RIFF_CHUNKS` is exhausted with remaining
+///   chunks.
+/// - Leading `ID3`: walks consecutive leading ID3v2 tags (rejecting truncated headers or >
+///   `MAX_CHAINED_TAGS` chained tags), skipping tag bodies and trailing audio frames.
+/// - Other containers/polyglots: inspects only a bounded [`ID3V2_PREFIX_SCAN_MAX`] leading window
+///   as speculative (`validated: false`) preflight candidates, failing closed if more than
+///   `MAX_CHAINED_TAGS` markers appear within the prefix.
+#[cfg(feature = "audio")]
+fn discover_id3v2_spans(data: &[u8]) -> Result<Vec<Id3v2Span>, ()> {
+    const MAX_RIFF_CHUNKS: usize = 4096;
+    const MAX_CHAINED_TAGS: usize = 64;
+
     if matches!(
         lofty::file::FileType::from_buffer(&data[..data.len().min(36)]),
         Some(
@@ -339,36 +653,269 @@ fn has_compressed_id3v2(data: &[u8]) -> bool {
                 | lofty::file::FileType::WavPack
         )
     ) {
-        return false;
+        return Ok(Vec::new());
     }
-    let max_work = data.len().saturating_mul(2).max(64 * 1024);
-    let mut scanned = 0usize;
-    let mut start = 0;
-    while start + 10 <= data.len() {
-        let Some(rel) = data[start..].windows(3).position(|w| w == b"ID3") else {
+
+    let mut spans = Vec::new();
+    let is_riff_wav = data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE");
+    let is_aiff = data.starts_with(b"FORM") && matches!(data.get(8..12), Some(b"AIFF" | b"AIFC"));
+    if is_riff_wav || is_aiff {
+        let mut pos = 12usize;
+        for _ in 0..MAX_RIFF_CHUNKS {
+            let Some(hdr) = data.get(pos..pos.saturating_add(8)) else {
+                return Ok(spans);
+            };
+            let chunk_id = &hdr[0..4];
+            let chunk_size = if is_riff_wav {
+                u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize
+            } else {
+                u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize
+            };
+            let payload_start = pos + 8;
+            let Some(raw_chunk_end) = payload_start.checked_add(chunk_size) else {
+                return Err(());
+            };
+            let chunk_end = raw_chunk_end.min(data.len());
+            if (chunk_id == b"ID3 " || chunk_id == b"id3 ")
+                && data.get(payload_start..payload_start.saturating_add(3)) == Some(b"ID3")
+            {
+                // Discover every consecutive chained ID3v2 tag inside the RIFF/AIFF chunk so
+                // preflight accounts for all tags that an isolated MPEG fallback could read, and
+                // each validated span bounds only its exact preflighted tag extent.
+                let mut tag_pos = payload_start;
+                while tag_pos < chunk_end {
+                    let Some(tag_hdr) = data.get(tag_pos..tag_pos.saturating_add(10)) else {
+                        break;
+                    };
+                    if tag_pos.saturating_add(10) > chunk_end || &tag_hdr[0..3] != b"ID3" {
+                        break;
+                    }
+                    if spans.len() >= MAX_CHAINED_TAGS {
+                        return Err(());
+                    }
+                    let major = tag_hdr[3];
+                    let flags = tag_hdr[5];
+                    let tag_size = unsynch_u32(&tag_hdr[6..10]) as usize;
+                    let footer = if major == 4 && (flags & 0x10) != 0 {
+                        10usize
+                    } else {
+                        0usize
+                    };
+                    let Some(raw_body_end) = tag_pos
+                        .checked_add(10)
+                        .and_then(|v| v.checked_add(tag_size))
+                    else {
+                        return Err(());
+                    };
+                    let span_limit = raw_body_end.min(chunk_end);
+                    spans.push(Id3v2Span {
+                        start: tag_pos,
+                        limit: span_limit,
+                        validated: true,
+                    });
+                    if raw_body_end >= chunk_end {
+                        break;
+                    }
+                    let Some(next_tag) = raw_body_end.checked_add(footer) else {
+                        return Err(());
+                    };
+                    if next_tag <= tag_pos || next_tag >= chunk_end {
+                        break;
+                    }
+                    tag_pos = next_tag;
+                }
+            }
+            let Some(padded) = chunk_size.checked_add(chunk_size & 1) else {
+                return Err(());
+            };
+            let Some(next) = payload_start.checked_add(padded) else {
+                return Err(());
+            };
+            if next <= pos || next > data.len() {
+                return Ok(spans);
+            }
+            pos = next;
+        }
+        if pos.saturating_add(8) <= data.len() {
+            return Err(());
+        }
+        return Ok(spans);
+    }
+
+    if data.starts_with(b"ID3") {
+        let mut pos = 0usize;
+        for _ in 0..MAX_CHAINED_TAGS {
+            let Some(hdr) = data.get(pos..pos.saturating_add(10)) else {
+                return Ok(spans);
+            };
+            if &hdr[0..3] != b"ID3" {
+                return Ok(spans);
+            }
+            let major = hdr[3];
+            let flags = hdr[5];
+            let tag_size = unsynch_u32(&hdr[6..10]) as usize;
+            let footer = if major == 4 && (flags & 0x10) != 0 {
+                10usize
+            } else {
+                0usize
+            };
+            let Some(body_end) = pos.checked_add(10).and_then(|v| v.checked_add(tag_size)) else {
+                return Err(());
+            };
+            if body_end > data.len() {
+                return Err(());
+            }
+            spans.push(Id3v2Span {
+                start: pos,
+                limit: body_end,
+                validated: true,
+            });
+            let Some(next) = body_end.checked_add(footer) else {
+                return Err(());
+            };
+            if next <= pos {
+                return Ok(spans);
+            }
+            pos = next;
+        }
+        if data.get(pos..pos.saturating_add(3)) == Some(b"ID3") {
+            return Err(());
+        }
+        return Ok(spans);
+    }
+
+    // Fallback/polyglot prefix check bounded to `ID3V2_PREFIX_SCAN_MAX` bytes so leading-junk
+    // polyglots cannot bypass preflight while audio samples past the prefix are never inspected.
+    // Marked `validated: false` so speculative hits are preflight-checked but never used to
+    // synthesize cover art from raw payload bytes.
+    let prefix_limit = data.len().min(ID3V2_PREFIX_SCAN_MAX);
+    let mut start = 0usize;
+    while prefix_limit.saturating_sub(start) >= 3 {
+        let Some(rel) = data[start..prefix_limit]
+            .windows(3)
+            .position(|w| w == b"ID3")
+        else {
             break;
         };
         let pos = start + rel;
-        start = pos + 3;
-        if pos + 10 > data.len() {
+        if data.len().saturating_sub(pos) < 10 {
             break;
         }
+        if spans.len() >= MAX_CHAINED_TAGS {
+            return Err(());
+        }
+        spans.push(Id3v2Span {
+            start: pos,
+            limit: data.len(),
+            validated: false,
+        });
         let major = data[pos + 3];
+        let flags = data[pos + 5];
+        if matches!(major, 2..=4) {
+            let tag_size = unsynch_u32(&data[pos + 6..pos + 10]) as usize;
+            let footer = if major == 4 && (flags & 0x10) != 0 {
+                10usize
+            } else {
+                0usize
+            };
+            if let Some(next) = pos
+                .checked_add(10)
+                .and_then(|v| v.checked_add(tag_size))
+                .and_then(|v| v.checked_add(footer))
+                && next > pos
+                && next <= data.len()
+            {
+                start = next;
+                continue;
+            }
+        }
+        start = pos + 3;
+    }
+    Ok(spans)
+}
+
+/// Preflight check inspecting container-discovered ID3v2 tags for compressed frames, deeply nested
+/// `CHAP`/`CTOC` frames, parser-desynchronisation hazards, and picture frames larger than
+/// [`COVER_MAX`].
+#[cfg(feature = "audio")]
+fn preflight_id3v2(data: &[u8]) -> Id3v2Preflight {
+    let Ok(spans) = discover_id3v2_spans(data) else {
+        return Id3v2Preflight {
+            unsafe_tag: true,
+            oversized_picture: false,
+            spans: Vec::new(),
+        };
+    };
+    let max_work = data.len().saturating_mul(2).max(64 * 1024);
+    let mut scanned = 0usize;
+    let mut frame_count = 0usize;
+    let mut oversized_picture = false;
+    for &span in &spans {
+        let scope = &data[..span.limit.min(data.len())];
+        let pos = span.start;
+        if scope.len().saturating_sub(pos) < 10 {
+            continue;
+        }
+        let major = scope[pos + 3];
+        if major == 2 {
+            let tag_flags = scope[pos + 5];
+            let unsynch = (tag_flags & 0x80) != 0;
+            let compressed = (tag_flags & 0x40) != 0;
+            if compressed {
+                return Id3v2Preflight {
+                    unsafe_tag: true,
+                    oversized_picture,
+                    spans,
+                };
+            }
+            let tag_size = unsynch_u32(&scope[pos + 6..pos + 10]) as usize;
+            let body_start = pos + 10;
+            let body_end = body_start.saturating_add(tag_size).min(scope.len());
+            let raw_body = &scope[body_start..body_end];
+            scanned = scanned.saturating_add(raw_body.len().max(1));
+            if scanned > max_work {
+                return Id3v2Preflight {
+                    unsafe_tag: true,
+                    oversized_picture,
+                    spans,
+                };
+            }
+            if scan_id3v2_2_frames(raw_body, unsynch, &mut frame_count, &mut oversized_picture)
+                != Id3v2ScanResult::Clean
+            {
+                return Id3v2Preflight {
+                    unsafe_tag: true,
+                    oversized_picture,
+                    spans,
+                };
+            }
+            continue;
+        }
         if major != 3 && major != 4 {
             continue;
         }
-        let tag_flags = data[pos + 5];
+        let tag_flags = scope[pos + 5];
         let unsynch = (tag_flags & 0x80) != 0;
         let has_ext = (tag_flags & 0x40) != 0;
         if major == 3 && unsynch && has_ext {
-            return true;
+            return Id3v2Preflight {
+                unsafe_tag: true,
+                oversized_picture,
+                spans,
+            };
         }
-        let tag_size = unsynch_u32(&data[pos + 6..pos + 10]);
+        let tag_size = unsynch_u32(&scope[pos + 6..pos + 10]);
 
         let (cursor, ext_size) = if has_ext {
-            match parse_id3v2_ext_header(data, pos, major, tag_size) {
+            match parse_id3v2_ext_header(scope, pos, major, tag_size) {
                 Id3v2ExtHeader::Invalid => continue,
-                Id3v2ExtHeader::Desync => return true,
+                Id3v2ExtHeader::Desync => {
+                    return Id3v2Preflight {
+                        unsafe_tag: true,
+                        oversized_picture,
+                        spans,
+                    };
+                }
                 Id3v2ExtHeader::Valid {
                     frame_start,
                     ext_size,
@@ -379,25 +926,353 @@ fn has_compressed_id3v2(data: &[u8]) -> bool {
         };
 
         let body_len = (tag_size - ext_size) as usize;
-        let body_end = cursor.saturating_add(body_len).min(data.len());
-        let raw_body = &data[cursor..body_end];
+        let body_end = cursor.saturating_add(body_len).min(scope.len());
+        let raw_body = &scope[cursor..body_end];
         scanned = scanned.saturating_add(raw_body.len().max(1));
         if scanned > max_work {
-            return true;
+            return Id3v2Preflight {
+                unsafe_tag: true,
+                oversized_picture,
+                spans,
+            };
         }
-        let decoded_body;
-        let frames: &[u8] = if major == 3 && unsynch {
-            decoded_body = unsynchronise(raw_body);
-            &decoded_body
-        } else {
-            raw_body
-        };
 
-        if scan_id3v2_frames(frames, major, unsynch, 0) != Id3v2ScanResult::Clean {
-            return true;
+        let scan_res = if major == 3 && unsynch {
+            scan_id3v2_3_unsynch_frames(raw_body, &mut frame_count, &mut oversized_picture)
+        } else {
+            scan_id3v2_frames(
+                raw_body,
+                major,
+                unsynch,
+                0,
+                &mut frame_count,
+                &mut oversized_picture,
+            )
+        };
+        if scan_res != Id3v2ScanResult::Clean {
+            return Id3v2Preflight {
+                unsafe_tag: true,
+                oversized_picture,
+                spans,
+            };
         }
     }
-    false
+    Id3v2Preflight {
+        unsafe_tag: false,
+        oversized_picture,
+        spans,
+    }
+}
+
+#[cfg(feature = "audio")]
+type DecodedId3v2Picture = (bool, &'static str, Vec<u8>);
+
+/// Incrementally decode an ID3v2 `APIC` or `PIC` frame payload from a bounded byte stream,
+/// rejecting incomplete reads and enforcing [`COVER_MAX`] strictly against the decoded image bytes
+/// (so ID3v2.4 unsynchronisation expansion and long descriptions never discard valid covers
+/// `<= COVER_MAX`, while oversized covers abort without allocating > `COVER_MAX`).
+#[cfg(feature = "audio")]
+fn decode_bounded_id3v2_picture(
+    cursor: &mut UnsynchCursor<'_>,
+    max_frame_bytes: Option<usize>,
+    is_pic_v2: bool,
+) -> (Option<DecodedId3v2Picture>, bool) {
+    struct FrameReader<'a, 'b> {
+        cursor: &'a mut UnsynchCursor<'b>,
+        limit: Option<usize>,
+        consumed: usize,
+        hit_eof: bool,
+    }
+
+    impl FrameReader<'_, '_> {
+        fn next_byte(&mut self) -> Option<u8> {
+            if self.limit.is_some_and(|limit| self.consumed >= limit) {
+                return None;
+            }
+            match self.cursor.next_byte() {
+                Some(b) => {
+                    self.consumed += 1;
+                    Some(b)
+                }
+                None => {
+                    self.hit_eof = true;
+                    None
+                }
+            }
+        }
+
+        fn remaining_hint(&self) -> usize {
+            self.limit.map_or(
+                self.cursor.bytes.len().saturating_sub(self.cursor.pos),
+                |limit| limit.saturating_sub(self.consumed),
+            )
+        }
+
+        fn finish(self, res: Option<DecodedId3v2Picture>) -> (Option<DecodedId3v2Picture>, bool) {
+            let mut ok = !self.hit_eof;
+            if let Some(limit) = self.limit
+                && self.consumed < limit
+                && !self.cursor.skip(limit - self.consumed)
+            {
+                ok = false;
+            }
+            (if ok { res } else { None }, ok)
+        }
+    }
+
+    let mut reader = FrameReader {
+        cursor,
+        limit: max_frame_bytes,
+        consumed: 0,
+        hit_eof: false,
+    };
+
+    let Some(encoding) = reader.next_byte() else {
+        return reader.finish(None);
+    };
+    let pic_type = if is_pic_v2 {
+        for _ in 0..3 {
+            if reader.next_byte().is_none() {
+                return reader.finish(None);
+            }
+        }
+        let Some(pt) = reader.next_byte() else {
+            return reader.finish(None);
+        };
+        pt
+    } else {
+        let mut mime_len = 0usize;
+        let mut found_nul = false;
+        while mime_len <= 256 {
+            let Some(b) = reader.next_byte() else {
+                return reader.finish(None);
+            };
+            if b == 0 {
+                found_nul = true;
+                break;
+            }
+            mime_len += 1;
+        }
+        if !found_nul {
+            return reader.finish(None);
+        }
+        let Some(pt) = reader.next_byte() else {
+            return reader.finish(None);
+        };
+        pt
+    };
+
+    // Consume NUL-terminated description (bounded to `ID3V2_PIC_DESC_MAX`).
+    match encoding {
+        0 | 3 => {
+            let mut desc_len = 0usize;
+            let mut found = false;
+            while desc_len <= ID3V2_PIC_DESC_MAX {
+                let Some(b) = reader.next_byte() else {
+                    return reader.finish(None);
+                };
+                if b == 0 {
+                    found = true;
+                    break;
+                }
+                desc_len += 1;
+            }
+            if !found {
+                return reader.finish(None);
+            }
+        }
+        1 | 2 => {
+            let mut desc_len = 0usize;
+            let mut found = false;
+            while desc_len <= ID3V2_PIC_DESC_MAX {
+                let Some(b0) = reader.next_byte() else {
+                    return reader.finish(None);
+                };
+                let Some(b1) = reader.next_byte() else {
+                    return reader.finish(None);
+                };
+                if b0 == 0 && b1 == 0 {
+                    found = true;
+                    break;
+                }
+                desc_len += 2;
+            }
+            if !found {
+                return reader.finish(None);
+            }
+        }
+        _ => return reader.finish(None),
+    }
+
+    let cap_hint = reader.remaining_hint().min(COVER_MAX);
+    let mut image = Vec::with_capacity(cap_hint);
+    while let Some(b) = reader.next_byte() {
+        if image.len() >= COVER_MAX {
+            return reader.finish(None);
+        }
+        image.push(b);
+    }
+    if reader.hit_eof && reader.limit.is_some_and(|limit| reader.consumed < limit) {
+        return (None, false);
+    }
+    let res = picture_type(&image).map(|mime| (pic_type == 0x03, mime, image));
+    (res, true)
+}
+
+/// Extract the best bounded cover (`<= COVER_MAX`, preferring `CoverFront`) directly from the
+/// already-validated ID3v2 spans (enforcing enclosing chunk limits) when `read_cover_art(false)`
+/// was used to avoid allocating an oversized picture frame in `lofty`.
+#[cfg(feature = "audio")]
+fn extract_bounded_id3v2_cover(data: &[u8], spans: &[Id3v2Span]) -> Option<(String, Vec<u8>)> {
+    let mut fallback: Option<(String, Vec<u8>)> = None;
+    for span in spans.iter().filter(|span| span.validated) {
+        let scope = &data[..span.limit.min(data.len())];
+        let pos = span.start;
+        if scope.len().saturating_sub(pos) < 10 {
+            continue;
+        }
+        let major = scope[pos + 3];
+        let tag_flags = scope[pos + 5];
+        let tag_unsynch = (tag_flags & 0x80) != 0;
+        let tag_size = unsynch_u32(&scope[pos + 6..pos + 10]);
+
+        if major == 2 {
+            let body_start = pos + 10;
+            let body_end = body_start
+                .saturating_add(tag_size as usize)
+                .min(scope.len());
+            let mut cursor = UnsynchCursor::new(&scope[body_start..body_end], tag_unsynch);
+            while let Some(hdr) = cursor.read_exact::<6>() {
+                if hdr[0] == 0 {
+                    break;
+                }
+                let frame_size =
+                    ((hdr[3] as usize) << 16) | ((hdr[4] as usize) << 8) | (hdr[5] as usize);
+                if &hdr[..3] == b"PIC" {
+                    let (decoded, intact) =
+                        decode_bounded_id3v2_picture(&mut cursor, Some(frame_size), true);
+                    if let Some((is_front, mime, bytes)) = decoded {
+                        if is_front {
+                            return Some((mime.to_string(), bytes));
+                        }
+                        if fallback.is_none() {
+                            fallback = Some((mime.to_string(), bytes));
+                        }
+                    }
+                    if !intact {
+                        break;
+                    }
+                } else if !cursor.skip(frame_size) {
+                    break;
+                }
+            }
+            continue;
+        }
+        if major != 3 && major != 4 {
+            continue;
+        }
+        let has_ext = (tag_flags & 0x40) != 0;
+        let (cursor_start, ext_size) = if has_ext {
+            match parse_id3v2_ext_header(scope, pos, major, tag_size) {
+                Id3v2ExtHeader::Valid {
+                    frame_start,
+                    ext_size,
+                } => (frame_start, ext_size),
+                _ => continue,
+            }
+        } else {
+            (pos + 10, 0)
+        };
+        let body_len = (tag_size.saturating_sub(ext_size)) as usize;
+        let body_end = cursor_start.saturating_add(body_len).min(scope.len());
+        let raw_body = &scope[cursor_start..body_end];
+
+        if major == 4 {
+            // ID3v2.4 applies unsynchronisation per-frame (`tag_unsynch || fh.frame_unsynch`), so
+            // frame headers sit directly on `raw_body` and `fh.size` is exact raw frame length.
+            let mut offset = 0usize;
+            while raw_body.len().saturating_sub(offset) >= 10 {
+                let hdr: [u8; 10] = raw_body[offset..offset + 10]
+                    .try_into()
+                    .expect("slice has at least 10 bytes");
+                if hdr[0] == 0 {
+                    break;
+                }
+                let fh = parse_id3v2_frame_header(&hdr, 4);
+                let frame_start = offset + 10;
+                let Some(frame_end) = frame_start.checked_add(fh.size) else {
+                    break;
+                };
+                if frame_end > raw_body.len() {
+                    break;
+                }
+                if &fh.id == b"APIC"
+                    && !fh.encrypted
+                    && !fh.compressed
+                    && let Some(raw_content) =
+                        raw_body[frame_start..frame_end].get(fh.payload_skip..)
+                {
+                    let mut frame_cursor =
+                        UnsynchCursor::new(raw_content, tag_unsynch || fh.frame_unsynch);
+                    let (decoded, _) = decode_bounded_id3v2_picture(&mut frame_cursor, None, false);
+                    if let Some((is_front, mime, bytes)) = decoded {
+                        if is_front {
+                            return Some((mime.to_string(), bytes));
+                        }
+                        if fallback.is_none() {
+                            fallback = Some((mime.to_string(), bytes));
+                        }
+                    }
+                }
+                offset = frame_end;
+            }
+        } else {
+            let mut cursor = UnsynchCursor::new(raw_body, tag_unsynch);
+            while let Some(hdr) = cursor.read_exact::<10>() {
+                if hdr[0] == 0 {
+                    break;
+                }
+                let fh = parse_id3v2_frame_header(&hdr, 3);
+                let is_apic = &fh.id == b"APIC";
+                let is_pic = &fh.id == b"PIC\0";
+                if (is_apic || is_pic) && !fh.encrypted && !fh.compressed {
+                    if fh.payload_skip > fh.size {
+                        if !cursor.skip(fh.size) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if !cursor.skip(fh.payload_skip) {
+                        break;
+                    }
+                    let (decoded, intact) = decode_bounded_id3v2_picture(
+                        &mut cursor,
+                        Some(fh.size - fh.payload_skip),
+                        is_pic,
+                    );
+                    if let Some((is_front, mime, bytes)) = decoded {
+                        if is_front {
+                            return Some((mime.to_string(), bytes));
+                        }
+                        if fallback.is_none() {
+                            fallback = Some((mime.to_string(), bytes));
+                        }
+                    }
+                    if !intact {
+                        break;
+                    }
+                } else if !cursor.skip(fh.size) {
+                    break;
+                }
+            }
+        }
+    }
+    fallback
+}
+
+#[cfg(all(test, feature = "audio"))]
+fn has_compressed_id3v2(data: &[u8]) -> bool {
+    preflight_id3v2(data).unsafe_tag
 }
 
 #[cfg(feature = "audio")]
@@ -410,16 +1285,20 @@ struct Mp4Atom {
     end: usize,
 }
 
-/// Read one MP4 atom header at exact offset `pos` within `parent_end`, returning `Err(())` when a
-/// `lofty 0.25.5` panic vector is found (`----`/`mean`/`name`/`data` extended or undersized, or
-/// truncated extended header).
+/// Read one MP4 atom header at exact offset `pos` within `parent_end`, delegating checked
+/// 32-bit/64-bit/size-0 parsing to [`crate::sniff::parse_mp4_box_header`] while rejecting `lofty
+/// 0.25.5` underflow vectors (`----`/`mean`/`name`/`data` extended, EOF-extending, or undersized).
 #[cfg(feature = "audio")]
 fn read_mp4_atom(data: &[u8], pos: usize, parent_end: usize) -> Result<Option<Mp4Atom>, ()> {
-    if pos + 8 > parent_end || pos + 8 > data.len() {
+    let Some(header_end) = pos.checked_add(8) else {
+        return Ok(None);
+    };
+    if header_end > parent_end || header_end > data.len() {
         return Ok(None);
     }
-    let len_raw = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
-    let fourcc = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
+    let header = &data[pos..header_end];
+    let len_raw = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let fourcc = [header[4], header[5], header[6], header[7]];
 
     // Reject extended (`len_raw == 1`), EOF-extending (`len_raw == 0`), or undersized freeform /
     // data atoms at actual container boundaries (prevents `lofty 0.25.5` underflows).
@@ -434,46 +1313,16 @@ fn read_mp4_atom(data: &[u8], pos: usize, parent_end: usize) -> Result<Option<Mp
         return Err(());
     }
 
-    let (payload_start, end) = match len_raw {
-        0 => (pos + 8, parent_end),
-        1 => {
-            let Some(ext_bytes) = data.get(pos + 8..pos + 16) else {
-                return Ok(None);
-            };
-            let ext_len = u64::from_be_bytes([
-                ext_bytes[0],
-                ext_bytes[1],
-                ext_bytes[2],
-                ext_bytes[3],
-                ext_bytes[4],
-                ext_bytes[5],
-                ext_bytes[6],
-                ext_bytes[7],
-            ]);
-            if ext_len < 16 {
-                return Ok(None);
-            }
-            let Ok(ext_len) = usize::try_from(ext_len) else {
-                return Ok(None);
-            };
-            let Some(end) = pos.checked_add(ext_len) else {
-                return Ok(None);
-            };
-            (pos + 16, end)
-        }
-        n if n < 8 => return Ok(None),
-        n => {
-            let Some(end) = pos.checked_add(n as usize) else {
-                return Ok(None);
-            };
-            (pos + 8, end)
-        }
+    let Some(parsed) = crate::sniff::parse_mp4_box_header(data, pos, parent_end) else {
+        return Ok(None);
     };
-
+    let Some(end) = parsed.box_end else {
+        return Ok(None);
+    };
     Ok(Some(Mp4Atom {
-        fourcc,
-        len_raw,
-        payload_start,
+        fourcc: parsed.box_type,
+        len_raw: parsed.len_raw,
+        payload_start: parsed.payload_start,
         end,
     }))
 }
@@ -499,7 +1348,7 @@ fn scan_mp4_children(
     visited: &mut usize,
 ) -> bool {
     let limit = end.min(data.len());
-    while pos + 8 <= limit {
+    while limit.saturating_sub(pos) >= 8 {
         *visited += 1;
         if *visited > MP4_MAX_ATOMS {
             return true;
@@ -566,7 +1415,9 @@ fn scan_mp4_children(
             return true;
         }
 
-        if atom.end <= pos {
+        // Stop advancing once an atom reaches or overshoots the parent's available data so `pos`
+        // can never exceed `limit` or wrap unchecked arithmetic on 32-bit targets.
+        if atom.end <= pos || atom.end >= limit {
             break;
         }
         pos = atom.end;
@@ -580,14 +1431,21 @@ fn scan_mp4_children(
 fn scan_mp4_meta(data: &[u8], payload_start: usize, meta_end: usize, visited: &mut usize) -> bool {
     let is_meta_child_ident =
         |ident: &[u8]| matches!(ident, b"hdlr" | b"ilst" | b"mhdr" | b"ctry" | b"lang");
-    let children_start = match data.get(payload_start + 4..payload_start + 8) {
+    let Some(ident_start) = payload_start.checked_add(4) else {
+        return false;
+    };
+    let Some(ident_end) = payload_start.checked_add(8) else {
+        return false;
+    };
+    let children_start = match data.get(ident_start..ident_end) {
         Some(ident) if is_meta_child_ident(ident) => payload_start,
-        Some(_) => payload_start + 4,
+        Some(_) => ident_start,
         None => return false,
     };
     // Check the first child against `data.len()` directly in case `meta` overshot `moov`'s end
     // (the exact condition that triggers `end - pos` underflow in `lofty 0.25.5`).
-    if let Some(first_hdr) = data.get(children_start..children_start + 8)
+    if let Some(first_hdr_end) = children_start.checked_add(8)
+        && let Some(first_hdr) = data.get(children_start..first_hdr_end)
         && &first_hdr[0..4] == b"\x00\x00\x00\x00"
         && is_meta_child_ident(&first_hdr[4..8])
     {
@@ -878,7 +1736,12 @@ impl OggCommentScanner {
     }
 }
 
-/// Scan an Ogg container's first two packets in O(1) memory.
+/// Scan an Ogg container's header packets in O(1) memory (first 2 packets for Opus/Speex, first 3
+/// packets for Vorbis where `lofty` also reads the setup header packet).
+///
+/// Counts the complete buffered bytes of every header packet `lofty` reads against
+/// [`ENCODED_METADATA_LIMIT`] even after the Vorbis comment scanner finishes, so trailing padding
+/// in the comment packet or an oversized third Vorbis setup packet cannot bypass the budget.
 ///
 /// When `track_serial` is `true`, tracks the primary logical stream's `serial_number` from page 0,
 /// skips pages belonging to interleaved foreign serials, and resyncs forward on `b"OggS"` within
@@ -896,6 +1759,10 @@ fn scan_ogg_comments(data: &[u8], track_serial: bool) -> bool {
     let mut pages_seen = 0usize;
     let mut header_bytes = 0usize;
     let mut packet_index = 0usize;
+    let mut packets_to_count = 2usize;
+    let mut ident_magic = [0u8; 7];
+    let mut ident_len = 0usize;
+    let mut comment_done = false;
     let mut scanner = OggCommentScanner::default();
     let mut pos = 0usize;
 
@@ -904,8 +1771,15 @@ fn scan_ogg_comments(data: &[u8], track_serial: bool) -> bool {
             if !track_serial {
                 break;
             }
-            let Some(rel) = data[pos..].windows(4).position(|w| w == b"OggS") else {
-                break;
+            // Bound the resynchronisation search itself to the remaining 64 KiB budget so a file
+            // without another `"OggS"` marker does not scan up to 64 MiB before tripping the cap.
+            let budget_left = max_resync_bytes.saturating_sub(resync_bytes);
+            let search_end = pos
+                .saturating_add(budget_left)
+                .saturating_add(4)
+                .min(data.len());
+            let Some(rel) = data[pos..search_end].windows(4).position(|w| w == b"OggS") else {
+                return search_end < data.len();
             };
             resync_bytes = resync_bytes.saturating_add(rel);
             if resync_bytes > max_resync_bytes {
@@ -922,57 +1796,59 @@ fn scan_ogg_comments(data: &[u8], track_serial: bool) -> bool {
             return true;
         }
 
-        let version = data[pos + 4];
-        let serial = u32::from_le_bytes([
-            data[pos + 14],
-            data[pos + 15],
-            data[pos + 16],
-            data[pos + 17],
-        ]);
-        let num_segments = data[pos + 26] as usize;
-        let table_start = pos + 27;
-        let body_start = table_start + num_segments;
-        if version != 0 || num_segments == 0 || body_start > data.len() {
+        let Some(page) = crate::sniff::parse_ogg_page_header(data, pos) else {
+            if !track_serial {
+                break;
+            }
+            pos += 4;
+            continue;
+        };
+        if page.lacing.is_empty() {
             if !track_serial {
                 break;
             }
             pos += 4;
             continue;
         }
-
-        let payload_len: usize = data[table_start..body_start]
-            .iter()
-            .map(|&s| usize::from(s))
-            .sum();
-        let Some(page_end) = body_start.checked_add(payload_len) else {
+        let Some(page_end) = page.page_end else {
             return false;
         };
         if page_end > data.len() {
             return false;
         }
 
-        if track_serial && serial != primary_serial {
+        if track_serial && page.serial != primary_serial {
             pos = page_end;
             continue;
         }
 
-        let mut seg_cursor = body_start;
-        for &seg_len in &data[table_start..body_start] {
+        let mut seg_cursor = page.body_start;
+        for &seg_len in page.lacing {
             let len = usize::from(seg_len);
             let seg_end = seg_cursor + len;
             header_bytes = header_bytes.saturating_add(len);
-            if header_bytes > LOFTY_ALLOCATION_LIMIT {
+            if header_bytes > ENCODED_METADATA_LIMIT {
                 return true;
             }
-            if packet_index == 1
-                && let Some(is_unsafe) = scanner.feed_packet(&data[seg_cursor..seg_end])
-            {
-                return is_unsafe;
+            let seg = &data[seg_cursor..seg_end];
+            if packet_index == 0 && ident_len < ident_magic.len() {
+                let take = (ident_magic.len() - ident_len).min(seg.len());
+                ident_magic[ident_len..ident_len + take].copy_from_slice(&seg[..take]);
+                ident_len += take;
+                if ident_len == ident_magic.len() && &ident_magic == b"\x01vorbis" {
+                    packets_to_count = 3;
+                }
+            } else if packet_index == 1 && !comment_done {
+                match scanner.feed_packet(seg) {
+                    Some(true) => return true,
+                    Some(false) => comment_done = true,
+                    None => {}
+                }
             }
             seg_cursor = seg_end;
             if seg_len < 255 {
                 packet_index += 1;
-                if packet_index > 1 {
+                if packet_index >= packets_to_count {
                     return false;
                 }
             }
@@ -985,48 +1861,97 @@ fn scan_ogg_comments(data: &[u8], track_serial: bool) -> bool {
 /// Inspect FLAC `VORBIS_COMMENT` metadata blocks and Ogg comment packets (Vorbis, Opus, Speex)
 /// without allocating, rejecting oversized `number_of_items` counts and `< 8`-byte `COVERART=`
 /// entries before `lofty` reads them.
+///
+/// Uses container-aware FLAC discovery: offset `0` for raw `fLaC` streams, or a bounded 4 KiB
+/// window immediately following any leading ID3v2 tag chain, avoiding scanning artwork or PCM
+/// payloads for accidental `"fLaC"` byte sequences.
 #[cfg(feature = "audio")]
 fn has_oversized_vorbis_comments(data: &[u8]) -> bool {
-    if data.starts_with(b"ID3") || data.starts_with(b"fLaC") {
+    let inspect_flac_at = |flac_pos: usize, total_blocks: &mut usize| -> bool {
+        let mut cursor = flac_pos + 4;
+        let Some(first_hdr) = data.get(cursor..cursor + 4) else {
+            return false;
+        };
+        let first_type = first_hdr[0] & 0x7F;
+        let first_len = u32::from_be_bytes([0, first_hdr[1], first_hdr[2], first_hdr[3]]) as usize;
+        if first_type != 0 || first_len < 14 {
+            return false;
+        }
+        while cursor + 4 <= data.len() {
+            *total_blocks += 1;
+            if *total_blocks > 4096 {
+                return true;
+            }
+            let hdr = &data[cursor..cursor + 4];
+            let is_last = (hdr[0] & 0x80) != 0;
+            let block_type = hdr[0] & 0x7F;
+            let block_len = u32::from_be_bytes([0, hdr[1], hdr[2], hdr[3]]) as usize;
+            cursor += 4;
+            let Some(end) = cursor.checked_add(block_len) else {
+                break;
+            };
+            if end > data.len() {
+                break;
+            }
+            if block_type == 4 && vorbis_comment_is_unsafe(&data[cursor..end]) {
+                return true;
+            }
+            cursor = end;
+            if is_last {
+                break;
+            }
+        }
+        false
+    };
+
+    if data.starts_with(b"fLaC") {
         let mut total_blocks = 0usize;
-        for flac_pos in data
+        if inspect_flac_at(0, &mut total_blocks) {
+            return true;
+        }
+    } else if data.starts_with(b"ID3") {
+        // Advance past consecutive leading ID3v2 tags (never scanning tag bodies/artwork), then
+        // search only a bounded 4 KiB window right after the leading tag chain for `"fLaC"`.
+        let mut pos = 0usize;
+        for _ in 0..64 {
+            let Some(hdr) = data.get(pos..pos.saturating_add(10)) else {
+                break;
+            };
+            if &hdr[0..3] != b"ID3" {
+                break;
+            }
+            let major = hdr[3];
+            let flags = hdr[5];
+            let tag_size = unsynch_u32(&hdr[6..10]) as usize;
+            let footer = if major == 4 && (flags & 0x10) != 0 {
+                10usize
+            } else {
+                0usize
+            };
+            let Some(next) = pos
+                .checked_add(10)
+                .and_then(|v| v.checked_add(tag_size))
+                .and_then(|v| v.checked_add(footer))
+            else {
+                break;
+            };
+            if next <= pos || next > data.len() {
+                break;
+            }
+            pos = next;
+        }
+        if data.get(pos..pos.saturating_add(3)) == Some(b"ID3") {
+            return true;
+        }
+        let scan_end = pos.saturating_add(ID3V2_PREFIX_SCAN_MAX).min(data.len());
+        let mut total_blocks = 0usize;
+        for rel in data[pos..scan_end]
             .windows(4)
             .enumerate()
             .filter_map(|(i, w)| (w == b"fLaC").then_some(i))
         {
-            let mut cursor = flac_pos + 4;
-            let Some(first_hdr) = data.get(cursor..cursor + 4) else {
-                continue;
-            };
-            let first_type = first_hdr[0] & 0x7F;
-            let first_len =
-                u32::from_be_bytes([0, first_hdr[1], first_hdr[2], first_hdr[3]]) as usize;
-            if first_type != 0 || first_len < 14 {
-                continue;
-            }
-            while cursor + 4 <= data.len() {
-                total_blocks += 1;
-                if total_blocks > 4096 {
-                    return true;
-                }
-                let hdr = &data[cursor..cursor + 4];
-                let is_last = (hdr[0] & 0x80) != 0;
-                let block_type = hdr[0] & 0x7F;
-                let block_len = u32::from_be_bytes([0, hdr[1], hdr[2], hdr[3]]) as usize;
-                cursor += 4;
-                let Some(end) = cursor.checked_add(block_len) else {
-                    break;
-                };
-                if end > data.len() {
-                    break;
-                }
-                if block_type == 4 && vorbis_comment_is_unsafe(&data[cursor..end]) {
-                    return true;
-                }
-                cursor = end;
-                if is_last {
-                    break;
-                }
+            if inspect_flac_at(pos + rel, &mut total_blocks) {
+                return true;
             }
         }
     }
@@ -1034,17 +1959,324 @@ fn has_oversized_vorbis_comments(data: &[u8]) -> bool {
     data.starts_with(b"OggS") && (scan_ogg_comments(data, true) || scan_ogg_comments(data, false))
 }
 
+/// Zero-copy `Read + Seek` view that normalizes a 64-bit extended-size MP4 `ftyp` header
+/// (`size == 1`, `24 <= largesize <= 4096`) into an equivalent 32-bit `ftyp` header so pinned
+/// `lofty 0.25.5` (`mp4/read/mod.rs:40`, which seeks `atom.len - 12` instead of `atom.len - 20`
+/// after an extended `ftyp` header) lands on the exact start of `moov`.
+#[cfg(feature = "audio")]
+struct ExtendedFtypReader<'a> {
+    header: [u8; 8],
+    rest: &'a [u8],
+    pos: usize,
+}
+
+#[cfg(feature = "audio")]
+impl<'a> ExtendedFtypReader<'a> {
+    fn try_new(data: &'a [u8]) -> Option<Self> {
+        if data.len() < 24 || &data[0..8] != b"\x00\x00\x00\x01ftyp" {
+            return None;
+        }
+        let large_size = u64::from_be_bytes([
+            data[8], data[9], data[10], data[11], data[12], data[13], data[14], data[15],
+        ]);
+        if !(24..=4096).contains(&large_size) || (large_size as usize) > data.len() {
+            return None;
+        }
+        let compact_size = (large_size - 8) as u32;
+        let mut header = [0u8; 8];
+        header[0..4].copy_from_slice(&compact_size.to_be_bytes());
+        header[4..8].copy_from_slice(b"ftyp");
+        Some(Self {
+            header,
+            rest: &data[16..],
+            pos: 0,
+        })
+    }
+
+    fn total_len(&self) -> usize {
+        self.header.len() + self.rest.len()
+    }
+}
+
+#[cfg(feature = "audio")]
+impl std::io::Read for ExtendedFtypReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut written = 0usize;
+        if self.pos < self.header.len() && !buf.is_empty() {
+            let n = (self.header.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.header[self.pos..self.pos + n]);
+            self.pos += n;
+            written += n;
+        }
+        if written < buf.len() && self.pos >= self.header.len() {
+            let rest_off = self.pos - self.header.len();
+            if rest_off < self.rest.len() {
+                let n = (self.rest.len() - rest_off).min(buf.len() - written);
+                buf[written..written + n].copy_from_slice(&self.rest[rest_off..rest_off + n]);
+                self.pos += n;
+                written += n;
+            }
+        }
+        Ok(written)
+    }
+}
+
+#[cfg(feature = "audio")]
+impl std::io::Seek for ExtendedFtypReader<'_> {
+    fn seek(&mut self, style: std::io::SeekFrom) -> std::io::Result<u64> {
+        let len = self.total_len() as i128;
+        let target: i128 = match style {
+            std::io::SeekFrom::Start(n) => i128::from(n),
+            std::io::SeekFrom::End(n) => len + i128::from(n),
+            std::io::SeekFrom::Current(n) => (self.pos as i128) + i128::from(n),
+        };
+        let pos = usize::try_from(target).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid seek position")
+        })?;
+        self.pos = pos;
+        Ok(pos as u64)
+    }
+}
+
+#[cfg(feature = "audio")]
+fn probe_audio_file(data: &[u8], read_cover_art: bool) -> Option<lofty::file::TaggedFile> {
+    use lofty::{
+        config::{ParseOptions, ParsingMode},
+        probe::Probe,
+    };
+    let parse_options = ParseOptions::new()
+        .read_properties(false)
+        .read_cover_art(read_cover_art)
+        .parsing_mode(ParsingMode::Strict);
+    if let Some(reader) = ExtendedFtypReader::try_new(data) {
+        return Probe::new(reader)
+            .options(parse_options)
+            .guess_file_type()
+            .ok()?
+            .read()
+            .ok();
+    }
+    Probe::new(std::io::Cursor::new(data))
+        .options(parse_options)
+        .guess_file_type()
+        .ok()?
+        .read()
+        .ok()
+}
+
 /// Truncate `text` to at most `max_bytes` bytes on a UTF-8 character boundary.
 #[cfg(feature = "audio")]
 fn bound_text(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_string();
+    text[..text.floor_char_boundary(max_bytes)].to_string()
+}
+
+/// Decode a bounded MP4 `ilst` `data` text atom (`type_indicator == 1` UTF-8 or `2` UTF-16BE).
+#[cfg(feature = "audio")]
+fn decode_mp4_text_data(data_payload: &[u8]) -> Option<String> {
+    const MAX_MP4_TEXT_ATOM_BYTES: usize = 64 * 1024;
+    if data_payload.len() < 8 {
+        return None;
     }
-    let mut end = max_bytes;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+    let type_indicator = u32::from_be_bytes([
+        data_payload[0],
+        data_payload[1],
+        data_payload[2],
+        data_payload[3],
+    ]) & 0x00FF_FFFF;
+    let raw = &data_payload[8..];
+    if raw.is_empty() || raw.len() > MAX_MP4_TEXT_ATOM_BYTES {
+        return None;
     }
-    text[..end].to_string()
+    let decoded = match type_indicator {
+        1 => std::str::from_utf8(raw).ok()?.to_string(),
+        2 => {
+            if !raw.len().is_multiple_of(2) {
+                return None;
+            }
+            let units = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair));
+            char::decode_utf16(units)
+                .collect::<Result<String, _>>()
+                .ok()?
+        }
+        _ => return None,
+    };
+    let trimmed = decoded.trim();
+    (!trimmed.is_empty()).then(|| bound_text(trimmed, TAG_TEXT_MAX))
+}
+
+/// Bounded, zero-allocation-for-oversized-artwork fallback for MP4 containers whose `ilst` box
+/// exceeds [`ENCODED_METADATA_LIMIT`] due to an oversized `covr` atom (since `lofty 0.25.5`
+/// allocates the entire `ilst` box before checking `read_cover_art`). Walks `moov -> [udta ->]
+/// meta -> ilst` reusing [`crate::sniff::parse_mp4_box_header`], recovering `©nam`/`©ART`/`©alb`/
+/// `©day` text tags and any valid `<= COVER_MAX` `covr` image.
+#[cfg(feature = "audio")]
+fn extract_mp4_ilst_fallback(data: &[u8]) -> Option<Tags> {
+    use lofty::{config::ParsingMode, tag::items::Timestamp};
+
+    if data.len() < 16 || &data[4..8] != b"ftyp" {
+        return None;
+    }
+    let mut atoms_seen = 0usize;
+    let mut find_child = |start: usize, end: usize, target: &[u8; 4]| -> Option<(usize, usize)> {
+        let mut pos = start;
+        while pos < end {
+            atoms_seen += 1;
+            if atoms_seen > MP4_MAX_ATOMS {
+                return None;
+            }
+            let atom = crate::sniff::parse_mp4_box_header(data, pos, end)?;
+            let next = atom.box_end?.min(end);
+            if next <= pos || atom.payload_start > next {
+                return None;
+            }
+            if &atom.box_type == target {
+                return Some((atom.payload_start, next));
+            }
+            pos = next;
+        }
+        None
+    };
+
+    let (moov_start, moov_end) = find_child(0, data.len(), b"moov")?;
+    let (meta_start, meta_end) = find_child(moov_start, moov_end, b"meta").or_else(|| {
+        let (udta_start, udta_end) = find_child(moov_start, moov_end, b"udta")?;
+        find_child(udta_start, udta_end, b"meta")
+    })?;
+    // Match `lofty`'s `meta` full-box heuristic: if bytes +4..+8 name a direct child (`hdlr`/
+    // `ilst`/`mhdr`/`ctry`/`lang`), this is a non-full QuickTime `meta` atom; otherwise skip the
+    // 4-byte FullBox version/flags field.
+    let meta_children_start = match data.get(meta_start + 4..meta_start + 8) {
+        Some(b"hdlr" | b"ilst" | b"mhdr" | b"ctry" | b"lang") => meta_start,
+        _ => meta_start.checked_add(4)?,
+    };
+    if meta_children_start >= meta_end {
+        return None;
+    }
+    let (ilst_start, ilst_end) = find_child(meta_children_start, meta_end, b"ilst")?;
+    // Only engage this fallback when `ilst` itself exceeded `lofty`'s allocation limit so small
+    // malformed MP4s rejected by `lofty`'s strict parser are never silently bypassed.
+    if ilst_end.saturating_sub(ilst_start) <= ENCODED_METADATA_LIMIT {
+        return None;
+    }
+
+    let mut tags = Tags::default();
+    let mut pos = ilst_start;
+    while pos < ilst_end {
+        atoms_seen += 1;
+        if atoms_seen > MP4_MAX_ATOMS {
+            break;
+        }
+        let Some(item) = crate::sniff::parse_mp4_box_header(data, pos, ilst_end) else {
+            break;
+        };
+        let Some(item_end) = item.box_end.map(|e| e.min(ilst_end)) else {
+            break;
+        };
+        if item_end <= pos || item.payload_start > item_end {
+            break;
+        }
+        if matches!(
+            &item.box_type,
+            b"\xa9nam" | b"\xa9ART" | b"\xa9alb" | b"\xa9day" | b"covr"
+        ) {
+            let mut sub_pos = item.payload_start;
+            while sub_pos < item_end {
+                atoms_seen += 1;
+                if atoms_seen > MP4_MAX_ATOMS {
+                    break;
+                }
+                let Some(sub) = crate::sniff::parse_mp4_box_header(data, sub_pos, item_end) else {
+                    break;
+                };
+                let Some(sub_end) = sub.box_end.map(|e| e.min(item_end)) else {
+                    break;
+                };
+                if sub_end <= sub_pos || sub.payload_start > sub_end {
+                    break;
+                }
+                if &sub.box_type == b"data" {
+                    let payload = &data[sub.payload_start..sub_end];
+                    match &item.box_type {
+                        b"\xa9nam" if tags.title.is_none() => {
+                            tags.title = decode_mp4_text_data(payload);
+                        }
+                        b"\xa9ART" if tags.artist.is_none() => {
+                            tags.artist = decode_mp4_text_data(payload);
+                        }
+                        b"\xa9alb" if tags.album.is_none() => {
+                            tags.album = decode_mp4_text_data(payload);
+                        }
+                        b"\xa9day" if tags.year.is_none() => {
+                            if let Some(raw_date) = decode_mp4_text_data(payload) {
+                                tags.year = Timestamp::parse(
+                                    &mut raw_date.as_bytes(),
+                                    ParsingMode::Relaxed,
+                                )
+                                .ok()
+                                .flatten()
+                                .map(|ts| ts.year);
+                            }
+                        }
+                        b"covr" if tags.cover.is_none() => {
+                            if let Some(img) = payload.get(8..)
+                                && img.len() <= COVER_MAX
+                                && let Some(mime) = picture_type(img)
+                            {
+                                tags.cover = Some((mime.to_string(), img.to_vec()));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                sub_pos = sub_end;
+            }
+        }
+        pos = item_end;
+    }
+
+    (tags != Tags::default()).then_some(tags)
+}
+
+/// Parse an isolated RIFF/AIFF `ID3 ` chunk directly through `lofty`'s streaming ID3v2 parser
+/// (`FileType::Mpeg` with `read_cover_art(false)`) when the container's chunk size exceeded
+/// [`ENCODED_METADATA_LIMIT`] and prevented `lofty`'s `chunk.content()` from buffering the whole
+/// chunk up front.
+#[cfg(feature = "audio")]
+fn probe_isolated_id3_chunk(data: &[u8], spans: &[Id3v2Span]) -> Option<lofty::file::TaggedFile> {
+    use lofty::{
+        config::{ParseOptions, ParsingMode},
+        file::FileType,
+        probe::Probe,
+    };
+
+    let is_riff_or_aiff = (data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE"))
+        || (data.starts_with(b"FORM") && matches!(data.get(8..12), Some(b"AIFF" | b"AIFC")));
+    if !is_riff_or_aiff {
+        return None;
+    }
+    let parse_options = ParseOptions::new()
+        .read_properties(false)
+        .read_cover_art(false)
+        .parsing_mode(ParsingMode::Strict);
+    for span in spans.iter().filter(|s| s.validated) {
+        let slice = data.get(span.start..span.limit.min(data.len()))?;
+        // Only bypass `lofty`'s whole-chunk read when the ID3 chunk itself exceeded
+        // `ENCODED_METADATA_LIMIT` (so strict rejection of malformed small WAV/AIFF files stays).
+        if slice.len() <= ENCODED_METADATA_LIMIT {
+            continue;
+        }
+        if let Ok(tagged) = Probe::with_file_type(std::io::Cursor::new(slice), FileType::Mpeg)
+            .options(parse_options)
+            .read()
+        {
+            return Some(tagged);
+        }
+    }
+    None
 }
 
 /// The tags of the audio file `data`, if it has any: ID3, MP4, FLAC or Vorbis comments. Its
@@ -1052,21 +2284,19 @@ fn bound_text(text: &str, max_bytes: usize) -> String {
 /// its first picture, only if it is an image a page shows, whatever its tag calls it.
 #[cfg(feature = "audio")]
 pub fn tags(data: &[u8]) -> Option<Tags> {
-    use std::{borrow::Cow, io::Cursor};
-
     use lofty::{
-        config::{GlobalOptions, ParseOptions, ParsingMode, apply_global_options},
+        config::{GlobalOptions, ParsingMode, apply_global_options},
         picture::PictureType,
-        prelude::{Accessor, TaggedFileExt},
-        probe::Probe,
-        tag::Tag,
+        prelude::TaggedFileExt,
+        tag::{ItemKey, Tag, TagType, items::Timestamp},
     };
 
     if data.len() > MAX_AUDIO_BYTES {
         return None;
     }
 
-    if has_compressed_id3v2(data)
+    let id3_preflight = preflight_id3v2(data);
+    if id3_preflight.unsafe_tag
         || has_mp4_extended_freeform_atom(data)
         || has_oversized_ape_footer(data)
         || has_oversized_vorbis_comments(data)
@@ -1076,49 +2306,105 @@ pub fn tags(data: &[u8]) -> Option<Tags> {
 
     apply_global_options(
         GlobalOptions::new()
-            .allocation_limit(LOFTY_ALLOCATION_LIMIT)
+            .allocation_limit(ENCODED_METADATA_LIMIT)
             .preserve_format_specific_items(false),
     );
 
-    let file = Probe::new(Cursor::new(data))
-        .options(
-            ParseOptions::new()
-                .read_properties(false)
-                .parsing_mode(ParsingMode::Strict),
+    let mut used_cover_art = !id3_preflight.oversized_picture;
+    let file_opt = probe_audio_file(data, used_cover_art)
+        .or_else(|| {
+            // If cover-art allocation exceeded `ENCODED_METADATA_LIMIT` (e.g. a >8 MiB FLAC
+            // picture block), fall back to a bounded text-only pass so text tags still recover.
+            if used_cover_art {
+                used_cover_art = false;
+                probe_audio_file(data, false)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            // WAV/AIFF `ID3 ` chunks buffer the entire chunk in `lofty` before checking
+            // `read_cover_art`; parse validated ID3 chunks via streaming `read_cover_art(false)`.
+            used_cover_art = false;
+            probe_isolated_id3_chunk(data, &id3_preflight.spans)
+        });
+    let Some(mut file) = file_opt else {
+        // MP4 `ilst` allocates the entire `ilst` box in `lofty` before checking `read_cover_art`;
+        // fall back to bounded direct `ilst` reading when an oversized `covr` atom tripped the cap.
+        return extract_mp4_ilst_fallback(data);
+    };
+    let primary = file.primary_tag();
+    let all: Vec<&Tag> = primary
+        .into_iter()
+        .chain(
+            file.tags()
+                .iter()
+                .filter(|tag| primary.is_none_or(|p| !std::ptr::eq(*tag, p))),
         )
-        .guess_file_type()
-        .ok()?
-        .read()
-        .ok()?;
-    let all: Vec<&Tag> = file.primary_tag().into_iter().chain(file.tags()).collect();
-    let text = |field: fn(&Tag) -> Option<Cow<'_, str>>| {
+        .collect();
+    let text = |key: ItemKey| {
         all.iter().find_map(|tag| {
-            let value = field(tag)?;
-            let trimmed = value.trim();
-            (!trimmed.is_empty()).then(|| bound_text(trimmed, TAG_TEXT_MAX))
+            tag.get_strings(key).find_map(|value| {
+                let trimmed = value.trim();
+                (!trimmed.is_empty()).then(|| bound_text(trimmed, TAG_TEXT_MAX))
+            })
         })
     };
-    let valid_pictures = || {
-        all.iter()
-            .flat_map(|tag| tag.pictures())
-            .filter_map(|picture| {
-                let bytes = picture.data();
-                if bytes.len() > COVER_MAX {
-                    return None;
-                }
-                let mime = picture_type(bytes)?;
-                Some((picture.pic_type(), mime, bytes))
+    let title = text(ItemKey::TrackTitle);
+    let artist = text(ItemKey::TrackArtist);
+    let album = text(ItemKey::AlbumTitle);
+    let year = all.iter().find_map(|tag| {
+        tag.get_strings(ItemKey::RecordingDate)
+            .chain(tag.get_strings(ItemKey::Year))
+            .find_map(|value| {
+                let trimmed = value.trim();
+                (!trimmed.is_empty())
+                    .then(|| {
+                        Timestamp::parse(&mut trimmed.as_bytes(), ParsingMode::Relaxed)
+                            .ok()
+                            .flatten()
+                            .map(|ts| ts.year)
+                    })
+                    .flatten()
             })
-    };
-    let cover = valid_pictures()
-        .find(|(pic_type, _, _)| *pic_type == PictureType::CoverFront)
-        .or_else(|| valid_pictures().next())
-        .map(|(_, mime, bytes)| (mime.to_string(), bytes.to_vec()));
+    });
+
+    let mut chosen_cover: Option<(TagType, usize, &'static str)> = None;
+    'select_cover: for tag in &all {
+        for (pic_idx, picture) in tag.pictures().iter().enumerate() {
+            let bytes = picture.data();
+            if bytes.len() > COVER_MAX {
+                continue;
+            }
+            let Some(mime) = picture_type(bytes) else {
+                continue;
+            };
+            if picture.pic_type() == PictureType::CoverFront {
+                chosen_cover = Some((tag.tag_type(), pic_idx, mime));
+                break 'select_cover;
+            }
+            if chosen_cover.is_none() {
+                chosen_cover = Some((tag.tag_type(), pic_idx, mime));
+            }
+        }
+    }
+    let has_parsed_id3v2 = file.tag(TagType::Id3v2).is_some();
+    let cover = chosen_cover
+        .and_then(|(tag_type, pic_idx, mime)| {
+            let tag = file.tag_mut(tag_type)?;
+            Some((mime.to_string(), tag.remove_picture(pic_idx).into_data()))
+        })
+        .or_else(|| {
+            (!used_cover_art && has_parsed_id3v2)
+                .then(|| extract_bounded_id3v2_cover(data, &id3_preflight.spans))
+                .flatten()
+        });
+
     let tags = Tags {
-        title: text(|tag| tag.title()),
-        artist: text(|tag| tag.artist()),
-        album: text(|tag| tag.album()),
-        year: all.iter().find_map(|tag| tag.date()).map(|date| date.year),
+        title,
+        artist,
+        album,
+        year,
         cover,
     };
     (tags != Tags::default()).then_some(tags)
@@ -1820,5 +3106,610 @@ mod tests {
             }
             let _ = tags(&buf);
         }
+    }
+
+    #[test]
+    fn mp4_atom_scanner_handles_max_boundary_declared_end_without_overflow() {
+        // Declared atom length puts `end` right near `u32::MAX` (would wrap `pos + 8` on wasm32
+        // if `scan_mp4_children` assigned `pos = atom.end` past `limit`).
+        let mut data = Vec::new();
+        data.extend_from_slice(&0xFFFF_FFF8u32.to_be_bytes());
+        data.extend_from_slice(b"free");
+        data.extend_from_slice(&[0u8; 16]);
+        let mut visited = 0;
+        assert!(!scan_mp4_children(
+            &data,
+            0,
+            data.len(),
+            Mp4Context::TopLevel,
+            &mut visited
+        ));
+    }
+
+    #[test]
+    fn oversized_id3v2_picture_is_flagged_so_text_tags_parse_without_allocating_cover() {
+        let mut id3 = b"ID3\x04\x00\x00".to_vec();
+        // Synchsafe total size placeholder (patched below).
+        id3.extend_from_slice(&[0u8; 4]);
+        // TIT2 text frame: "Song"
+        let tit2_body = b"\x03Song";
+        id3.extend_from_slice(b"TIT2");
+        id3.extend_from_slice(&(tit2_body.len() as u32).to_be_bytes());
+        id3.extend_from_slice(&[0, 0]);
+        id3.extend_from_slice(tit2_body);
+        // APIC frame declaring > COVER_MAX + 1024 bytes (truncated body so test stays tiny).
+        let huge_apic: u32 = (COVER_MAX as u32) + 4096;
+        let synchsafe = [
+            ((huge_apic >> 21) & 0x7F) as u8,
+            ((huge_apic >> 14) & 0x7F) as u8,
+            ((huge_apic >> 7) & 0x7F) as u8,
+            (huge_apic & 0x7F) as u8,
+        ];
+        id3.extend_from_slice(b"APIC");
+        id3.extend_from_slice(&synchsafe);
+        id3.extend_from_slice(&[0, 0, 0, b'i', b'm', b'g', 0]);
+        let body_len = (id3.len() - 10) as u32;
+        id3[6] = ((body_len >> 21) & 0x7F) as u8;
+        id3[7] = ((body_len >> 14) & 0x7F) as u8;
+        id3[8] = ((body_len >> 7) & 0x7F) as u8;
+        id3[9] = (body_len & 0x7F) as u8;
+
+        let preflight = preflight_id3v2(&id3);
+        assert!(!preflight.unsafe_tag);
+        assert!(preflight.oversized_picture);
+
+        // Genuine ID3v2.2 `PIC` (6-byte frame header) exceeding COVER_MAX is also flagged.
+        let mut v22 = b"ID3\x02\x00\x00".to_vec();
+        v22.extend_from_slice(&[0u8; 4]);
+        let huge_pic: u32 = (COVER_MAX as u32) + 4096;
+        v22.extend_from_slice(b"PIC");
+        v22.extend_from_slice(&[
+            ((huge_pic >> 16) & 0xFF) as u8,
+            ((huge_pic >> 8) & 0xFF) as u8,
+            (huge_pic & 0xFF) as u8,
+        ]);
+        v22.extend_from_slice(&[0, b'P', b'N', b'G', 3, 0]);
+        let v22_body = (v22.len() - 10) as u32;
+        v22[6] = ((v22_body >> 21) & 0x7F) as u8;
+        v22[7] = ((v22_body >> 14) & 0x7F) as u8;
+        v22[8] = ((v22_body >> 7) & 0x7F) as u8;
+        v22[9] = (v22_body & 0x7F) as u8;
+        let v22_preflight = preflight_id3v2(&v22);
+        assert!(!v22_preflight.unsafe_tag);
+        assert!(v22_preflight.oversized_picture);
+
+        // An MP3 containing BOTH a small valid front cover and an oversized back cover retains
+        // both text tags and the small valid cover without allocating the oversized picture.
+        let mut mixed = b"ID3\x04\x00\x00".to_vec();
+        mixed.extend_from_slice(&[0u8; 4]);
+        // TIT2: "Mixed"
+        let tit2 = b"\x03Mixed";
+        mixed.extend_from_slice(b"TIT2");
+        mixed.extend_from_slice(&[0, 0, 0, tit2.len() as u8]);
+        mixed.extend_from_slice(&[0, 0]);
+        mixed.extend_from_slice(tit2);
+        // Small valid front PNG APIC.
+        let small_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let mut small_apic = Vec::new();
+        small_apic.push(0); // latin-1
+        small_apic.extend_from_slice(b"image/png\0");
+        small_apic.push(3); // CoverFront
+        small_apic.push(0); // empty description
+        small_apic.extend_from_slice(small_png);
+        mixed.extend_from_slice(b"APIC");
+        mixed.extend_from_slice(&[
+            ((small_apic.len() >> 21) & 0x7F) as u8,
+            ((small_apic.len() >> 14) & 0x7F) as u8,
+            ((small_apic.len() >> 7) & 0x7F) as u8,
+            (small_apic.len() & 0x7F) as u8,
+        ]);
+        mixed.extend_from_slice(&[0, 0]);
+        mixed.extend_from_slice(&small_apic);
+        // Oversized back APIC (actual bytes > COVER_MAX + 1024 so lofty's strict frame reader
+        // sees a well-formed tag and skips cover art via `read_cover_art(false)`).
+        let big_apic_len = COVER_MAX + 2048;
+        mixed.extend_from_slice(b"APIC");
+        mixed.extend_from_slice(&[
+            ((big_apic_len >> 21) & 0x7F) as u8,
+            ((big_apic_len >> 14) & 0x7F) as u8,
+            ((big_apic_len >> 7) & 0x7F) as u8,
+            (big_apic_len & 0x7F) as u8,
+        ]);
+        mixed.extend_from_slice(&[0, 0]);
+        mixed.extend_from_slice(b"\x00image/jpeg\x00\x04\x00");
+        mixed.resize(mixed.len() + big_apic_len - 14, 0xAB);
+        let mixed_body = mixed.len() - 10;
+        mixed[6] = ((mixed_body >> 21) & 0x7F) as u8;
+        mixed[7] = ((mixed_body >> 14) & 0x7F) as u8;
+        mixed[8] = ((mixed_body >> 7) & 0x7F) as u8;
+        mixed[9] = (mixed_body & 0x7F) as u8;
+        // Append two minimal MPEG-1 Layer III frames so lofty recognizes the file as MPEG.
+        let mut frame = vec![0u8; 417];
+        frame[0..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+        mixed.extend_from_slice(&frame);
+        mixed.extend_from_slice(&frame);
+
+        let parsed = tags(&mixed).expect("mixed MP3 should parse tags and small front cover");
+        assert_eq!(parsed.title.as_deref(), Some("Mixed"));
+        assert_eq!(
+            parsed
+                .cover
+                .as_ref()
+                .map(|(mime, data)| (mime.as_str(), data.as_slice())),
+            Some(("image/png", small_png.as_slice()))
+        );
+    }
+
+    #[test]
+    fn extended_ftyp_mp4_recovers_metadata_end_to_end() {
+        fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn ilst_text_item(fourcc: &[u8; 4], text: &str) -> Vec<u8> {
+            let mut data_payload = Vec::with_capacity(8 + text.len());
+            data_payload.extend_from_slice(&1u32.to_be_bytes()); // UTF-8 type
+            data_payload.extend_from_slice(&0u32.to_be_bytes()); // locale
+            data_payload.extend_from_slice(text.as_bytes());
+            mp4_box(fourcc, &mp4_box(b"data", &data_payload))
+        }
+        let mut ilst_body = Vec::new();
+        ilst_body.extend_from_slice(&ilst_text_item(b"\xA9nam", "Extended Title"));
+        ilst_body.extend_from_slice(&ilst_text_item(b"\xA9ART", "Extended Artist"));
+        let mut meta_body = vec![0u8; 4]; // FullBox version+flags
+        meta_body.extend_from_slice(&mp4_box(b"ilst", &ilst_body));
+        let moov = mp4_box(b"moov", &mp4_box(b"udta", &mp4_box(b"meta", &meta_body)));
+
+        // Standard 32-bit `ftyp`.
+        let mut standard = mp4_box(b"ftyp", b"M4A \0\0\0\0M4A isom");
+        standard.extend_from_slice(&moov);
+
+        // Equivalent 64-bit extended-size `ftyp` (`size == 1`, `largesize == 32`).
+        let mut extended = Vec::new();
+        extended.extend_from_slice(&1u32.to_be_bytes());
+        extended.extend_from_slice(b"ftyp");
+        extended.extend_from_slice(&32u64.to_be_bytes());
+        extended.extend_from_slice(b"M4A \0\0\0\0M4A isom");
+        extended.extend_from_slice(&moov);
+
+        let std_tags = tags(&standard).expect("standard M4A should parse");
+        let ext_tags = tags(&extended).expect("extended-ftyp M4A should parse identically");
+        assert_eq!(ext_tags, std_tags);
+        assert_eq!(ext_tags.title.as_deref(), Some("Extended Title"));
+        assert_eq!(ext_tags.artist.as_deref(), Some("Extended Artist"));
+    }
+
+    #[test]
+    fn id3v24_unsynchronised_cover_and_pcm_payload_markers_do_not_false_reject() {
+        // 1. Valid ID3v2.4 unsynchronised APIC frame whose raw frame exceeds `COVER_MAX + 1024`
+        //    because of `0xFF 0x00` unsynchronisation expansion and a 2 KiB description, while the
+        //    decoded PNG image itself is strictly `<= COVER_MAX`, MUST recover cleanly!
+        let mut decoded_png = PNG.to_vec();
+        decoded_png.resize(COVER_MAX - 512, 0xFF);
+        let mut raw_apic_payload = Vec::new();
+        raw_apic_payload.extend_from_slice(b"\x03image/png\x00\x03");
+        raw_apic_payload.extend_from_slice(&vec![b'd'; 2048]);
+        raw_apic_payload.push(0x00);
+        raw_apic_payload.extend_from_slice(&decoded_png);
+        // Apply ID3v2.4 unsynchronisation (`0xFF` -> `0xFF 0x00`) to the payload.
+        let mut unsynched = Vec::with_capacity(raw_apic_payload.len() + 200_000);
+        for &b in &raw_apic_payload {
+            unsynched.push(b);
+            if b == 0xFF {
+                unsynched.push(0x00);
+            }
+        }
+        assert!(unsynched.len() > COVER_MAX + 1024);
+
+        let mut tag_body = v24_frame(b"TIT2", 0, b"\x03Unsynch Cover");
+        tag_body.extend_from_slice(&v24_frame(b"APIC", 0x0002, &unsynched));
+        let mut mp3_bytes = wrap_id3v24(&tag_body);
+        append_mp3_silence(&mut mp3_bytes);
+        let parsed =
+            tags(&mp3_bytes).expect("unsynchronised valid cover <= COVER_MAX should parse");
+        assert_eq!(parsed.title.as_deref(), Some("Unsynch Cover"));
+        assert_eq!(
+            parsed.cover.as_ref().map(|(m, b)| (m.as_str(), b.len())),
+            Some(("image/png", decoded_png.len()))
+        );
+
+        // 2. Accidental `ID3` + compressed-frame bytes inside a WAV `data` PCM chunk must NOT
+        //    trigger false rejection; the valid `ID3 ` chunk's tags still recover.
+        let tit2 = v24_frame(b"TIT2", 0, b"\x03Clean WAV");
+        let valid_id3 = wrap_id3v24(&tit2);
+        let mut wav = b"RIFF\0\0\0\0WAVE".to_vec();
+        // Minimal `fmt ` chunk (16 bytes PCM).
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&[1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0]);
+        // `data` PCM chunk containing bytes that resemble a compressed ID3v2 tag.
+        let fake_pcm = wrap_id3v24(&compressed_apic());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(fake_pcm.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&fake_pcm);
+        if fake_pcm.len() % 2 == 1 {
+            wav.push(0);
+        }
+        // Genuine `ID3 ` chunk after `data`.
+        wav.extend_from_slice(b"ID3 ");
+        wav.extend_from_slice(&(valid_id3.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&valid_id3);
+        if valid_id3.len() % 2 == 1 {
+            wav.push(0);
+        }
+        let riff_size = (wav.len() - 8) as u32;
+        wav[4..8].copy_from_slice(&riff_size.to_le_bytes());
+
+        assert!(!has_compressed_id3v2(&wav));
+        let wav_tags = tags(&wav).expect("WAV with ID3 bytes inside PCM data chunk should parse");
+        assert_eq!(wav_tags.title.as_deref(), Some("Clean WAV"));
+    }
+
+    #[test]
+    fn text_encodings_multibyte_truncation_repeated_vorbis_and_id3v1_fallback() {
+        // 1. ID3v2 Latin-1, UTF-16LE BOM, UTF-16BE BOM, and surrogate pairs (`😀`).
+        let mut frames = Vec::new();
+        // Encoding 0 (Latin-1): "Café" (`Caf\xE9`)
+        frames.extend_from_slice(&v24_frame(b"TIT2", 0, b"\x00Caf\xE9"));
+        // Encoding 1 (UTF-16LE with BOM): "日本語😀"
+        let mut utf16le = vec![0x01, 0xFF, 0xFE];
+        for unit in "日本語😀".encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        frames.extend_from_slice(&v24_frame(b"TPE1", 0, &utf16le));
+        // Encoding 1 (UTF-16BE with BOM): "Álbum 🎵"
+        let mut utf16be = vec![0x01, 0xFE, 0xFF];
+        for unit in "Álbum 🎵".encode_utf16() {
+            utf16be.extend_from_slice(&unit.to_be_bytes());
+        }
+        frames.extend_from_slice(&v24_frame(b"TALB", 0, &utf16be));
+        let mut mp3_enc = wrap_id3v24(&frames);
+        append_mp3_silence(&mut mp3_enc);
+        let read_enc = tags(&mp3_enc).expect("multi-encoding ID3v2 should parse");
+        assert_eq!(read_enc.title.as_deref(), Some("Café"));
+        assert_eq!(read_enc.artist.as_deref(), Some("日本語😀"));
+        assert_eq!(read_enc.album.as_deref(), Some("Álbum 🎵"));
+
+        // 2. Multibyte UTF-8 characters crossing `TAG_TEXT_MAX` (1024 bytes) truncate cleanly on a
+        //    UTF-8 character boundary.
+        let long_utf8 = "😀".repeat(300); // 1200 bytes (4 bytes each -> 1024 exact)
+        let long_utf8_offset = format!("x{}", "漢".repeat(400)); // 1 + 1200 bytes (3 bytes each)
+        assert_eq!(bound_text(&long_utf8, TAG_TEXT_MAX).len(), 1024);
+        let bounded_offset = bound_text(&long_utf8_offset, TAG_TEXT_MAX);
+        assert!(bounded_offset.len() <= TAG_TEXT_MAX);
+        assert_eq!(bounded_offset.len(), 1 + 341 * 3); // 1024 bytes
+
+        // 3. Repeated Vorbis fields where the first `TITLE=` is empty must fall through to the
+        //    next non-empty `TITLE=` value, AND oversized FLAC picture blocks (>8 MiB) must fall
+        //    back to text-only recovery instead of discarding title/artist!
+        let mut vc = Vec::new();
+        vc.extend_from_slice(&0u32.to_le_bytes()); // vendor len
+        vc.extend_from_slice(&5u32.to_le_bytes()); // 5 comments
+        for comment in [
+            b"TITLE=   ".as_slice(),
+            b"TITLE=Second Title".as_slice(),
+            b"ARTIST=Vorbis Artist".as_slice(),
+            b"DATE=   ".as_slice(),
+            b"DATE=2025".as_slice(),
+        ] {
+            vc.extend_from_slice(&(comment.len() as u32).to_le_bytes());
+            vc.extend_from_slice(comment);
+        }
+        let mut flac = b"fLaC".to_vec();
+        flac.extend_from_slice(&[0x00, 0x00, 0x00, 34]); // STREAMINFO (non-last)
+        flac.extend_from_slice(&[0u8; 34]);
+        let vc_len = vc.len() as u32;
+        flac.push(4); // VORBIS_COMMENT (non-last)
+        flac.extend_from_slice(&vc_len.to_be_bytes()[1..]);
+        flac.extend_from_slice(&vc);
+        // Append an oversized 9 MiB PICTURE block (> ENCODED_METADATA_LIMIT = 8 MiB).
+        let huge_pic_len = (9usize << 20) as u32;
+        flac.push(0x80 | 6); // last block, type 6 = PICTURE
+        flac.extend_from_slice(&huge_pic_len.to_be_bytes()[1..]);
+        flac.resize(flac.len() + huge_pic_len as usize, 0);
+
+        let flac_tags =
+            tags(&flac).expect("FLAC with empty-first TITLE/DATE and 9 MiB cover should recover");
+        assert_eq!(flac_tags.title.as_deref(), Some("Second Title"));
+        assert_eq!(flac_tags.artist.as_deref(), Some("Vorbis Artist"));
+        assert_eq!(flac_tags.year, Some(2025));
+        assert_eq!(flac_tags.cover, None);
+
+        // 4. ID3v1 fallback when no ID3v2 tag is present.
+        let mut mp3_v1 = Vec::new();
+        append_mp3_silence(&mut mp3_v1);
+        let mut id3v1 = [0u8; 128];
+        id3v1[0..3].copy_from_slice(b"TAG");
+        id3v1[3..15].copy_from_slice(b"V1 Track    ");
+        id3v1[33..42].copy_from_slice(b"V1 Artist");
+        id3v1[63..71].copy_from_slice(b"V1 Album");
+        id3v1[93..97].copy_from_slice(b"1999");
+        mp3_v1.extend_from_slice(&id3v1);
+        let v1_tags = tags(&mp3_v1).expect("ID3v1 fallback should parse");
+        assert_eq!(v1_tags.title.as_deref(), Some("V1 Track"));
+        assert_eq!(v1_tags.artist.as_deref(), Some("V1 Artist"));
+        assert_eq!(v1_tags.album.as_deref(), Some("V1 Album"));
+        assert_eq!(v1_tags.year, Some(1999));
+    }
+
+    #[test]
+    fn id3_caps_chunk_bounds_oversized_mp4_wav_and_ogg_budget() {
+        let valid_png: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+
+        // 1. Exceeding MAX_CHAINED_TAGS (65 leading ID3v2 tags) fails closed.
+        let mut chained = Vec::new();
+        for _ in 0..65 {
+            chained.extend_from_slice(b"ID3\x04\x00\x00\x00\x00\x00\x00");
+        }
+        assert!(preflight_id3v2(&chained).unsafe_tag);
+        assert_eq!(tags(&chained), None);
+
+        // 2. Exceeding MAX_RIFF_CHUNKS (>4096 chunks) fails closed.
+        let mut many_chunks = b"RIFF\x00\x00\x00\x00WAVE".to_vec();
+        for _ in 0..4097 {
+            many_chunks.extend_from_slice(b"JUNK\x00\x00\x00\x00");
+        }
+        let riff_len = (many_chunks.len() - 8) as u32;
+        many_chunks[4..8].copy_from_slice(&riff_len.to_le_bytes());
+        assert!(preflight_id3v2(&many_chunks).unsafe_tag);
+        assert_eq!(tags(&many_chunks), None);
+
+        // 3. Truncated WAV `ID3 ` chunk does NOT bleed into a following chunk carrying a fake APIC.
+        let mut apic_payload = vec![0x03];
+        apic_payload.extend_from_slice(b"image/png\0");
+        apic_payload.push(0x03); // CoverFront
+        apic_payload.push(0x00);
+        apic_payload.extend_from_slice(valid_png);
+        let fake_apic_frame = v24_frame(b"APIC", 0, &apic_payload);
+        // ID3 header declares tag_size large enough to cover the following chunk, but the RIFF
+        // `ID3 ` chunk ends right after the 10-byte ID3 header!
+        let mut truncated_id3_hdr = b"ID3\x04\x00\x00".to_vec();
+        truncated_id3_hdr.extend_from_slice(&synchsafe(fake_apic_frame.len() as u32));
+        let mut wav_trunc = b"RIFF\x00\x00\x00\x00WAVE".to_vec();
+        wav_trunc.extend_from_slice(b"ID3 ");
+        wav_trunc.extend_from_slice(&(truncated_id3_hdr.len() as u32).to_le_bytes());
+        wav_trunc.extend_from_slice(&truncated_id3_hdr);
+        wav_trunc.extend_from_slice(b"JUNK");
+        wav_trunc.extend_from_slice(&(fake_apic_frame.len() as u32).to_le_bytes());
+        wav_trunc.extend_from_slice(&fake_apic_frame);
+        let pre = preflight_id3v2(&wav_trunc);
+        assert!(!pre.unsafe_tag);
+        assert_eq!(extract_bounded_id3v2_cover(&wav_trunc, &pre.spans), None);
+
+        // 4. Speculative `ID3` + `APIC` bytes inside a raw FLAC payload within 4 KiB never produce
+        //    a spurious cover.
+        let fake_id3_with_apic = wrap_id3v24(&fake_apic_frame);
+        let mut vc = Vec::new();
+        vc.extend_from_slice(&0u32.to_le_bytes());
+        vc.extend_from_slice(&1u32.to_le_bytes());
+        let title_comment = b"TITLE=Raw FLAC";
+        vc.extend_from_slice(&(title_comment.len() as u32).to_le_bytes());
+        vc.extend_from_slice(title_comment);
+        let mut flac_spurious = b"fLaC".to_vec();
+        flac_spurious.extend_from_slice(&[0x00, 0x00, 0x00, 34]);
+        flac_spurious.extend_from_slice(&[0u8; 34]);
+        flac_spurious.push(0x80 | 4); // last block, VORBIS_COMMENT
+        flac_spurious.extend_from_slice(&(vc.len() as u32).to_be_bytes()[1..]);
+        flac_spurious.extend_from_slice(&vc);
+        flac_spurious.extend_from_slice(&fake_id3_with_apic);
+        let flac_res = tags(&flac_spurious).expect("FLAC text should parse");
+        assert_eq!(flac_res.title.as_deref(), Some("Raw FLAC"));
+        assert_eq!(flac_res.cover, None);
+
+        // 5. Oversized 9 MiB MP4 `covr` atom still recovers text tags + a second small valid `covr`.
+        fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn mp4_data(kind: u32, val: &[u8]) -> Vec<u8> {
+            let mut p = Vec::with_capacity(8 + val.len());
+            p.extend_from_slice(&kind.to_be_bytes());
+            p.extend_from_slice(&0u32.to_be_bytes());
+            p.extend_from_slice(val);
+            mp4_box(b"data", &p)
+        }
+        let mut ilst_body = Vec::new();
+        ilst_body.extend_from_slice(&mp4_box(b"\xa9nam", &mp4_data(1, b"Huge Cover MP4")));
+        ilst_body.extend_from_slice(&mp4_box(b"\xa9ART", &mp4_data(1, b"MP4 Artist")));
+        ilst_body.extend_from_slice(&mp4_box(b"\xa9alb", &mp4_data(1, b"MP4 Album")));
+        ilst_body.extend_from_slice(&mp4_box(b"\xa9day", &mp4_data(1, b"2024-05-01")));
+        let huge_covr_img = vec![0xFFu8; 9 << 20];
+        let mut covr_children = mp4_data(13, &huge_covr_img);
+        covr_children.extend_from_slice(&mp4_data(14, valid_png));
+        ilst_body.extend_from_slice(&mp4_box(b"covr", &covr_children));
+        let mut meta_body = vec![0u8; 4]; // FullBox version/flags
+        meta_body.extend_from_slice(&mp4_box(b"ilst", &ilst_body));
+        let mut mp4_huge = mp4_box(b"ftyp", b"M4A \x00\x00\x00\x00isomM4A ");
+        mp4_huge.extend_from_slice(&mp4_box(
+            b"moov",
+            &mp4_box(b"udta", &mp4_box(b"meta", &meta_body)),
+        ));
+        let mp4_tags = tags(&mp4_huge).expect("MP4 with 9 MiB covr should recover text and cover");
+        assert_eq!(mp4_tags.title.as_deref(), Some("Huge Cover MP4"));
+        assert_eq!(mp4_tags.artist.as_deref(), Some("MP4 Artist"));
+        assert_eq!(mp4_tags.album.as_deref(), Some("MP4 Album"));
+        assert_eq!(mp4_tags.year, Some(2024));
+        assert_eq!(
+            mp4_tags
+                .cover
+                .as_ref()
+                .map(|(m, b)| (m.as_str(), b.as_slice())),
+            Some(("image/png", valid_png))
+        );
+
+        // 6. Oversized 9 MiB WAV `ID3 ` chunk recovers ID3v2 text + bounded cover via streaming
+        //    ID3v2 fallback.
+        let mut big_apic_payload = vec![0x03];
+        big_apic_payload.extend_from_slice(b"image/png\0");
+        big_apic_payload.push(0x03);
+        big_apic_payload.push(0x00);
+        big_apic_payload.resize(big_apic_payload.len() + (9 << 20), 0xAB);
+        let mut wav_id3_frames = Vec::new();
+        wav_id3_frames.extend_from_slice(&v24_frame(b"TIT2", 0, b"\x03Huge WAV Title"));
+        wav_id3_frames.extend_from_slice(&v24_frame(b"APIC", 0, &big_apic_payload));
+        wav_id3_frames.extend_from_slice(&fake_apic_frame);
+        let wav_id3_tag = wrap_id3v24(&wav_id3_frames);
+        let mut wav_huge = b"RIFF\x00\x00\x00\x00WAVE".to_vec();
+        wav_huge.extend_from_slice(b"fmt ");
+        wav_huge.extend_from_slice(&16u32.to_le_bytes());
+        wav_huge.extend_from_slice(&[1, 0, 1, 0, 0x44, 0xAC, 0, 0, 0x88, 0x58, 1, 0, 2, 0, 16, 0]);
+        wav_huge.extend_from_slice(b"data");
+        wav_huge.extend_from_slice(&4u32.to_le_bytes());
+        wav_huge.extend_from_slice(&[0u8; 4]);
+        wav_huge.extend_from_slice(b"ID3 ");
+        wav_huge.extend_from_slice(&(wav_id3_tag.len() as u32).to_le_bytes());
+        wav_huge.extend_from_slice(&wav_id3_tag);
+        if wav_id3_tag.len() % 2 == 1 {
+            wav_huge.push(0);
+        }
+        let wav_riff_len = (wav_huge.len() - 8) as u32;
+        wav_huge[4..8].copy_from_slice(&wav_riff_len.to_le_bytes());
+        let wav_huge_tags =
+            tags(&wav_huge).expect("WAV with 9 MiB ID3 chunk should recover text and small cover");
+        assert_eq!(wav_huge_tags.title.as_deref(), Some("Huge WAV Title"));
+        assert_eq!(
+            wav_huge_tags
+                .cover
+                .as_ref()
+                .map(|(m, b)| (m.as_str(), b.as_slice())),
+            Some(("image/png", valid_png))
+        );
+
+        // 7. Ogg Vorbis trailing comment padding OR oversized 3rd setup packet trips the 8 MiB
+        //    header allocation budget even after `OggCommentScanner` finishes parsing comments.
+        fn build_ogg_pages(serial: u32, packets: &[Vec<u8>]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut seq = 0u32;
+            for (pidx, pkt) in packets.iter().enumerate() {
+                // Split packet into chunks of at most 255 * 250 bytes per page.
+                let mut segs = Vec::new();
+                let mut rem = pkt.len();
+                while rem >= 255 {
+                    segs.push(255u8);
+                    rem -= 255;
+                }
+                segs.push(rem as u8);
+                let mut seg_idx = 0usize;
+                let mut byte_idx = 0usize;
+                let mut continued = false;
+                while seg_idx < segs.len() {
+                    let take_segs = (segs.len() - seg_idx).min(255);
+                    let lacing = &segs[seg_idx..seg_idx + take_segs];
+                    let body_len: usize = lacing.iter().map(|&b| usize::from(b)).sum();
+                    out.extend_from_slice(b"OggS");
+                    out.push(0); // version
+                    let mut flags = 0u8;
+                    if pidx == 0 && !continued {
+                        flags |= 0x02; // BOS
+                    }
+                    if continued {
+                        flags |= 0x01;
+                    }
+                    out.push(flags);
+                    out.extend_from_slice(&0u64.to_le_bytes());
+                    out.extend_from_slice(&serial.to_le_bytes());
+                    out.extend_from_slice(&seq.to_le_bytes());
+                    out.extend_from_slice(&0u32.to_le_bytes()); // crc
+                    out.push(lacing.len() as u8);
+                    out.extend_from_slice(lacing);
+                    out.extend_from_slice(&pkt[byte_idx..byte_idx + body_len]);
+                    seq += 1;
+                    seg_idx += take_segs;
+                    byte_idx += body_len;
+                    continued = true;
+                }
+            }
+            out
+        }
+        let mut vorbis_ident = b"\x01vorbis".to_vec();
+        vorbis_ident.resize(30, 0);
+        // Case A: 0-comment packet followed by 9 MiB of trailing padding inside packet 1.
+        let mut padded_comment = b"\x03vorbis".to_vec();
+        padded_comment.extend_from_slice(&0u32.to_le_bytes()); // vendor len
+        padded_comment.extend_from_slice(&0u32.to_le_bytes()); // 0 comments
+        padded_comment.resize(padded_comment.len() + (9 << 20), 0x01);
+        let ogg_padded =
+            build_ogg_pages(1, &[vorbis_ident.clone(), padded_comment, vec![0x05; 16]]);
+        assert!(has_oversized_vorbis_comments(&ogg_padded));
+        // Case B: tiny comment packet followed by a 9 MiB 3rd Vorbis setup packet.
+        let mut tiny_comment = b"\x03vorbis".to_vec();
+        tiny_comment.extend_from_slice(&0u32.to_le_bytes());
+        tiny_comment.extend_from_slice(&0u32.to_le_bytes());
+        tiny_comment.push(1);
+        let mut huge_setup = b"\x05vorbis".to_vec();
+        huge_setup.resize(9 << 20, 0);
+        let ogg_huge_setup = build_ogg_pages(1, &[vorbis_ident, tiny_comment, huge_setup]);
+        assert!(has_oversized_vorbis_comments(&ogg_huge_setup));
+    }
+
+    #[test]
+    fn round8b_id3v2_preflight_enforces_cumulative_frame_budget() {
+        fn build_id3v2_3_txxx_tag(count: usize, start_idx: usize) -> Vec<u8> {
+            let mut body = Vec::new();
+            for i in 0..count {
+                let desc = format!("d{}", start_idx + i);
+                let mut payload = Vec::with_capacity(desc.len() + 3);
+                payload.push(0); // ISO-8859-1
+                payload.extend_from_slice(desc.as_bytes());
+                payload.push(0);
+                payload.push(b'v');
+                body.extend_from_slice(b"TXXX");
+                body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                body.extend_from_slice(&[0, 0]);
+                body.extend_from_slice(&payload);
+            }
+            let sz = body.len() as u32;
+            let synchsafe = [
+                ((sz >> 21) & 0x7F) as u8,
+                ((sz >> 14) & 0x7F) as u8,
+                ((sz >> 7) & 0x7F) as u8,
+                (sz & 0x7F) as u8,
+            ];
+            let mut tag = Vec::with_capacity(10 + body.len());
+            tag.extend_from_slice(b"ID3");
+            tag.push(3);
+            tag.push(0);
+            tag.push(0);
+            tag.extend_from_slice(&synchsafe);
+            tag.extend_from_slice(&body);
+            tag
+        }
+
+        // Exactly at `ID3V2_MAX_FRAMES`: accepted by preflight.
+        let at_cap = build_id3v2_3_txxx_tag(ID3V2_MAX_FRAMES, 0);
+        assert!(!preflight_id3v2(&at_cap).unsafe_tag);
+
+        // One frame over `ID3V2_MAX_FRAMES`: rejected during preflight before invoking `lofty`.
+        let over_cap = build_id3v2_3_txxx_tag(ID3V2_MAX_FRAMES + 1, 0);
+        assert!(preflight_id3v2(&over_cap).unsafe_tag);
+
+        // Frames split across two consecutive ID3v2 tags share the cumulative budget.
+        let half = ID3V2_MAX_FRAMES / 2;
+        let mut split = build_id3v2_3_txxx_tag(half, 0);
+        split.extend_from_slice(&build_id3v2_3_txxx_tag(ID3V2_MAX_FRAMES - half + 1, half));
+        assert!(preflight_id3v2(&split).unsafe_tag);
+
+        // Chained ID3v2 tags inside a RIFF `ID3 ` chunk (including oversized >8 MiB chunks) also
+        // share the cumulative frame budget so the oversized-chunk MPEG fallback cannot see an
+        // unpreflighted second tag.
+        let mut riff_payload = build_id3v2_3_txxx_tag(half, 0);
+        riff_payload.extend_from_slice(&build_id3v2_3_txxx_tag(ID3V2_MAX_FRAMES - half + 1, half));
+        let mut wav_chained = b"RIFF\x00\x00\x00\x00WAVE".to_vec();
+        wav_chained.extend_from_slice(b"ID3 ");
+        wav_chained.extend_from_slice(&(riff_payload.len() as u32).to_le_bytes());
+        wav_chained.extend_from_slice(&riff_payload);
+        if riff_payload.len() & 1 == 1 {
+            wav_chained.push(0);
+        }
+        let riff_len = (wav_chained.len() - 8) as u32;
+        wav_chained[4..8].copy_from_slice(&riff_len.to_le_bytes());
+        assert!(preflight_id3v2(&wav_chained).unsafe_tag);
+        assert_eq!(tags(&wav_chained), None);
     }
 }

@@ -123,13 +123,14 @@ impl SubscribeRequest {
             timestamp,
             &nonce,
         )?;
+        let tag = Zeroizing::new(mac(notify_key, &input));
         Ok(Self {
             account_id: Bytes::copy_from_slice(account_id.as_bytes()),
             notify_key_gen,
             timestamp,
             audience: audience.as_str().to_owned(),
             nonce: Bytes::copy_from_slice(&nonce),
-            mac: Bytes::copy_from_slice(&mac(notify_key, &input)),
+            mac: crate::zeroizing_bytes(tag.to_vec()),
         })
     }
 
@@ -183,12 +184,30 @@ impl SubscribeRequest {
     }
 
     /// The `Sec-WebSocket-Protocol` value carrying this subscription:
+    /// [`SUBSCRIBE_PROTOCOL_PREFIX`] followed by the unpadded base64url encoding, wrapped in a
+    /// [`Zeroizing`] buffer with all intermediate protobuf buffers wiped before returning.
+    pub fn to_header_value_zeroizing(&self) -> Zeroizing<String> {
+        let mut encoded = Zeroizing::new(Vec::with_capacity(self.encoded_len()));
+        // `encode` into a `Vec<u8>` is infallible.
+        let _ = self.encode(&mut *encoded);
+        let mut out = Zeroizing::new(String::with_capacity(
+            SUBSCRIBE_PROTOCOL_PREFIX.len() + encoded.len().div_ceil(3) * 4,
+        ));
+        out.push_str(SUBSCRIBE_PROTOCOL_PREFIX);
+        b64::encode_url_into(&encoded, &mut out);
+        out
+    }
+
+    /// The `Sec-WebSocket-Protocol` value carrying this subscription:
     /// [`SUBSCRIBE_PROTOCOL_PREFIX`] followed by the unpadded base64url encoding.
     pub fn to_header_value(&self) -> String {
-        format!(
-            "{SUBSCRIBE_PROTOCOL_PREFIX}{}",
-            b64::encode_url(&self.encode_to_vec())
-        )
+        let mut encoded = Zeroizing::new(Vec::with_capacity(self.encoded_len()));
+        let _ = self.encode(&mut *encoded);
+        let mut out =
+            String::with_capacity(SUBSCRIBE_PROTOCOL_PREFIX.len() + encoded.len().div_ceil(3) * 4);
+        out.push_str(SUBSCRIBE_PROTOCOL_PREFIX);
+        b64::encode_url_into(&encoded, &mut out);
+        out
     }
 
     /// Parses a `Sec-WebSocket-Protocol` value from [`to_header_value`](Self::to_header_value),
@@ -247,11 +266,42 @@ pub struct Subscription {
 
 /// Authenticates a subscription as the `IdentityV3` Durable Object does: looks up the account's
 /// private notify key (an unknown account is [`ErrorKind::InvalidSignature`], without allocating
-/// any state), verifies the MAC ([`SubscribeRequest::verify`]), and only then records the nonce
-/// against replay through `timestamp + MAX_CLOCK_SKEW` (a replay is
-/// [`ErrorKind::InvalidSignature`], a full replay table [`ErrorKind::LimitExceeded`]).
+/// any state), verifies the MAC ([`SubscribeRequest::verify`]), records the nonce against replay
+/// through `timestamp + MAX_CLOCK_SKEW` (a replay is [`ErrorKind::InvalidSignature`], a full
+/// replay table [`ErrorKind::LimitExceeded`]), and rechecks the current notify key generation so
+/// a concurrent rotation cannot leave a superseded subscription accepted.
 #[cfg(feature = "server")]
 pub async fn authenticate_subscription<S: storage::LocalNotifyStoreV3>(
+    store: &S,
+    request: &SubscribeRequest,
+    expected_audience: &NormalizedAudience,
+    now: u64,
+) -> Result<Subscription> {
+    authenticate_subscription_inner(store, request, expected_audience, now).await
+}
+
+/// Like [`authenticate_subscription`], serialized per account under a shared
+/// [`AccountGate`](crate::auth::AccountGate) coordinated with
+/// [`HandshakeV3Server`](crate::handshake_v3::HandshakeV3Server) rotations.
+///
+/// `clock` is sampled *after* acquiring the per-account gate so a request queued behind a slow
+/// rotation is checked against the post-wait timestamp rather than a stale pre-wait timestamp.
+#[cfg(feature = "server")]
+pub async fn authenticate_subscription_serialized<S: storage::LocalNotifyStoreV3>(
+    store: &S,
+    gate: &crate::auth::AccountGate,
+    request: &SubscribeRequest,
+    expected_audience: &NormalizedAudience,
+    clock: &crate::Clock,
+) -> Result<Subscription> {
+    let account_id = request.account()?;
+    let _guard = gate.lock(account_id).await;
+    let now = clock.now();
+    authenticate_subscription_inner(store, request, expected_audience, now).await
+}
+
+#[cfg(feature = "server")]
+async fn authenticate_subscription_inner<S: storage::LocalNotifyStoreV3>(
     store: &S,
     request: &SubscribeRequest,
     expected_audience: &NormalizedAudience,
@@ -290,10 +340,22 @@ pub async fn authenticate_subscription<S: storage::LocalNotifyStoreV3>(
         )
         .await?
     {
-        WsNonceOutcome::Accepted => Ok(Subscription {
-            account_id,
-            notify_key_gen,
-        }),
+        WsNonceOutcome::Accepted => {
+            // Re-verify notify_key_gen after recording the nonce so a concurrent rotation
+            // between `get_notify_auth` and `check_and_record_ws_nonce` cannot accept a stale
+            // generation on unserialized backends.
+            let current = store
+                .get_notify_auth(&account_id)
+                .await?
+                .ok_or(ErrorKind::InvalidSignature)?;
+            if current.notify_key_gen != notify_key_gen {
+                return Err(ErrorKind::InvalidSignature.into());
+            }
+            Ok(Subscription {
+                account_id,
+                notify_key_gen,
+            })
+        }
         WsNonceOutcome::UnknownAccount | WsNonceOutcome::Replayed => {
             Err(ErrorKind::InvalidSignature.into())
         }
@@ -420,6 +482,8 @@ mod tests {
         let account = AccountId::from_bytes([0x33; 32]);
         let request = SubscribeRequest::sign(&KEY, 1, &account, &audience(), NOW).unwrap();
         let header = request.to_header_value();
+        let zeroizing_header = request.to_header_value_zeroizing();
+        assert_eq!(*zeroizing_header, header);
         assert!(header.starts_with(SUBSCRIBE_PROTOCOL_PREFIX));
         assert!(header.len() <= 260, "{}", header.len());
         assert!(

@@ -134,9 +134,19 @@ impl Trace {
             .into_iter()
             .map(|r| r.claimed_at)
             .collect();
+        // Compare active enforcement floors (matching `MemoryStore::transition_snapshot`),
+        // excluding capture-only rows retained below or equal to the slot floor for retry safety.
         for f in sql
             .query::<FloorRow>(
-                "SELECT * FROM revoked_token_floors ORDER BY peer_slot_id,token_hash",
+                "SELECT peer_slot_id, token_hash, floor FROM revoked_token_floors \
+                 WHERE token_hash = x'' \
+                    OR floor > coalesce( \
+                         (SELECT s.floor FROM revoked_token_floors s \
+                          WHERE s.peer_slot_id = revoked_token_floors.peer_slot_id \
+                            AND s.token_hash = x''), \
+                         0 \
+                       ) \
+                 ORDER BY peer_slot_id, token_hash",
                 vec![],
             )
             .unwrap()
@@ -733,6 +743,7 @@ fn failed_cleanup_alarm_leaves_rotation_retryable() {
     let t = Trace::new(30);
     let mut r = t.genesis(None);
     t.publish(r.clone());
+    r.mutation = storage::testing::test_mutation(1, 1, 0);
     r.cert = test_cert(t.root, 7, 2, NOW, NOW + DEFAULT_CERT_TTL_MS);
     r.manifest.manifest_seq = 2;
     r.manifest.cert_seq = 2;
@@ -760,12 +771,28 @@ fn failed_cleanup_alarm_leaves_rotation_retryable() {
         .publish_after_arming(r.clone(), NOW, |_| async { Ok(()) })
         .now_or_never()
         .unwrap();
-    t.compare(
-        t.memory.publish_v3(r, NOW).now_or_never().unwrap(),
-        result,
-        NOW,
-    )
-    .unwrap();
+    let status = t
+        .compare(
+            t.memory.publish_v3(r, NOW).now_or_never().unwrap(),
+            result,
+            NOW,
+        )
+        .unwrap();
+    let PublishV3Status::Stored(receipt) = status else {
+        panic!("expected rotated receipt, got {status:?}");
+    };
+    assert_eq!(receipt.cert_seq, 2);
+    assert_eq!(receipt.notify_key_gen, 2);
+    let active = store.get_identity_cert().unwrap().unwrap();
+    assert_eq!(active.cert_seq, 2);
+    assert_eq!(active.notify_key_gen, 2);
+    let view = store
+        .get_manifest_v3(Some(2), Some(1), NOW)
+        .unwrap()
+        .unwrap();
+    let archived = view.requested_cert.expect("cert 1 must be archived");
+    assert_eq!(archived.cert.cert_seq(), 1);
+    assert_eq!(archived.superseded_at, Some(NOW));
 }
 
 #[test]

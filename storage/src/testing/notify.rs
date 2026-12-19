@@ -90,7 +90,15 @@ pub async fn notify_store_v3_at<S: LocalHandshakeStoreV3 + LocalNotifyStoreV3>(
     );
 
     // 3. Stale or far-future timestamps outside `now ± skew` are rejected with StaleTimestamp.
-    for bad_ts in [now - skew - 1, now + skew + 1] {
+    let min_base = skew.checked_add(1).expect("skew fits u64");
+    assert!(
+        now > min_base,
+        "base_now_ms ({now}) must exceed {min_base} to test stale past timestamps without underflow"
+    );
+    for bad_ts in [
+        now.checked_sub(skew + 1).expect("checked above"),
+        now.checked_add(skew + 1).expect("checked above"),
+    ] {
         let bad_key = ws_replay_key(&bob, "chat.example", 2, bad_ts, &[0xFF; 16]).unwrap();
         assert_eq!(
             store

@@ -66,6 +66,16 @@ impl AuthContext {
         check_positive_safe_integer(self.cert_seq)?;
         check_positive_safe_integer(self.timestamp)
     }
+
+    pub(crate) fn fields(&self) -> Result<(String, Bytes, u64, u64)> {
+        self.check()?;
+        Ok((
+            self.audience.clone(),
+            Bytes::copy_from_slice(self.account_id.as_bytes()),
+            self.cert_seq,
+            self.timestamp,
+        ))
+    }
 }
 
 /// A v3 request signed with `ML-DSA-87` under the account's operational key.
@@ -357,6 +367,221 @@ pub fn check_delegation_cert_cheap(
     Ok(())
 }
 
+/// Per-account asynchronous serialization gate coordinating authentication through operation
+/// commit with concurrent certificate/credential rotations across [`HandshakeV3Server`](crate::handshake_v3::HandshakeV3Server),
+/// [`MailboxV3Server`](crate::mailbox_v3::MailboxV3Server), and
+/// [`authenticate_subscription_serialized`](crate::notify_v3::authenticate_subscription_serialized).
+///
+/// Cloning an [`AccountGate`] shares the same underlying per-account lock table. Idle account
+/// entries are removed once no guard or pending waiter remains.
+///
+/// Multi-service deployments running [`HandshakeV3Server`](crate::handshake_v3::HandshakeV3Server),
+/// [`MailboxV3Server`](crate::mailbox_v3::MailboxV3Server), and
+/// [`authenticate_subscription_serialized`](crate::notify_v3::authenticate_subscription_serialized)
+/// over a shared store should share one [`AccountGate`] (either via [`AccountGate::v3_servers`] or
+/// by passing `.gate(gate.clone())` to each builder) so certificate/notify rotations cannot
+/// interleave between authentication and commit.
+#[cfg(feature = "server")]
+#[derive(Clone, Default)]
+pub struct AccountGate {
+    slots: std::sync::Arc<Mutex<std::collections::HashMap<AccountId, GateSlot>>>,
+}
+
+#[cfg(feature = "server")]
+struct GateSlot {
+    locked: bool,
+    next_ticket: u64,
+    waiters: VecDeque<(u64, Option<core::task::Waker>)>,
+}
+
+#[cfg(feature = "server")]
+impl fmt::Debug for AccountGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("AccountGate");
+        match self.slots.try_lock() {
+            Ok(slots) => {
+                s.field("active_accounts", &slots.len());
+            }
+            Err(_) => {
+                s.field("state", &"<locked>");
+            }
+        }
+        s.finish()
+    }
+}
+
+#[cfg(feature = "server")]
+pub(crate) struct AccountGateGuard {
+    slots: std::sync::Arc<Mutex<std::collections::HashMap<AccountId, GateSlot>>>,
+    account_id: AccountId,
+}
+
+#[cfg(feature = "server")]
+impl Drop for AccountGateGuard {
+    fn drop(&mut self) {
+        let waker = {
+            let mut map = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(slot) = map.get_mut(&self.account_id) {
+                slot.locked = false;
+                if let Some((_, next_waker)) = slot.waiters.front_mut() {
+                    next_waker.take()
+                } else {
+                    map.remove(&self.account_id);
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+pub(crate) struct AccountLockFuture {
+    slots: std::sync::Arc<Mutex<std::collections::HashMap<AccountId, GateSlot>>>,
+    account_id: AccountId,
+    ticket: Option<u64>,
+    acquired: bool,
+}
+
+#[cfg(feature = "server")]
+impl core::future::Future for AccountLockFuture {
+    type Output = AccountGateGuard;
+
+    fn poll(
+        self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut map = this
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = map.entry(this.account_id).or_insert_with(|| GateSlot {
+            locked: false,
+            next_ticket: 0,
+            waiters: VecDeque::new(),
+        });
+        let can_acquire = !slot.locked
+            && match this.ticket {
+                None => slot.waiters.is_empty(),
+                Some(ticket) => slot
+                    .waiters
+                    .front()
+                    .is_some_and(|(head, _)| *head == ticket),
+            };
+        if can_acquire {
+            if this.ticket.is_some() {
+                slot.waiters.pop_front();
+            }
+            slot.locked = true;
+            this.acquired = true;
+            return core::task::Poll::Ready(AccountGateGuard {
+                slots: std::sync::Arc::clone(&this.slots),
+                account_id: this.account_id,
+            });
+        }
+        if let Some(ticket) = this.ticket {
+            if let Some((_, waker_slot)) = slot.waiters.iter_mut().find(|(t, _)| *t == ticket) {
+                *waker_slot = Some(cx.waker().clone());
+            } else {
+                slot.waiters.push_back((ticket, Some(cx.waker().clone())));
+            }
+        } else {
+            let ticket = slot.next_ticket;
+            slot.next_ticket = slot.next_ticket.wrapping_add(1);
+            slot.waiters.push_back((ticket, Some(cx.waker().clone())));
+            this.ticket = Some(ticket);
+        }
+        core::task::Poll::Pending
+    }
+}
+
+#[cfg(feature = "server")]
+impl Drop for AccountLockFuture {
+    fn drop(&mut self) {
+        if self.acquired {
+            return;
+        }
+        let Some(ticket) = self.ticket else {
+            return;
+        };
+        let waker = {
+            let mut map = self
+                .slots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(slot) = map.get_mut(&self.account_id) {
+                if let Some(pos) = slot.waiters.iter().position(|(t, _)| *t == ticket) {
+                    slot.waiters.remove(pos);
+                }
+                if !slot.locked {
+                    if let Some((_, next_waker)) = slot.waiters.front_mut() {
+                        next_waker.take()
+                    } else {
+                        map.remove(&self.account_id);
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl AccountGate {
+    /// Creates a new shared per-account serialization gate.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Construct a paired [`HandshakeV3Server`](crate::handshake_v3::HandshakeV3Server) and
+    /// [`MailboxV3Server`](crate::mailbox_v3::MailboxV3Server) sharing `store`, `server_id`, and
+    /// this [`AccountGate`], with default limits and the system clock.
+    #[must_use]
+    pub fn v3_servers<S: Clone>(
+        &self,
+        store: S,
+        server_id: crate::NormalizedAudience,
+    ) -> (
+        crate::handshake_v3::HandshakeV3Server<S>,
+        crate::mailbox_v3::MailboxV3Server<S>,
+    ) {
+        let handshake = crate::handshake_v3::HandshakeV3Server::builder(store.clone())
+            .server_id(server_id.clone())
+            .gate(self.clone())
+            .build();
+        let mailbox = crate::mailbox_v3::MailboxV3Server::builder(store)
+            .server_id(server_id)
+            .gate(self.clone())
+            .build();
+        (handshake, mailbox)
+    }
+
+    pub(crate) fn lock(&self, account_id: AccountId) -> AccountLockFuture {
+        AccountLockFuture {
+            slots: std::sync::Arc::clone(&self.slots),
+            account_id,
+            ticket: None,
+            acquired: false,
+        }
+    }
+}
+
 /// Server-side helpers over the `storage` traits.
 #[cfg(feature = "server")]
 pub(crate) mod server {
@@ -453,5 +678,121 @@ mod tests {
                 ErrorKind::CertExpired
             );
         }
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn account_gate_is_cancellation_safe_fifo_and_cleans_up() {
+        use core::future::Future;
+        use core::pin::Pin;
+        use core::task::{Context, Poll, Waker};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::task::Wake;
+
+        struct CountWaker(AtomicUsize);
+        impl Wake for CountWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let make_cx = || {
+            let counter = Arc::new(CountWaker(AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&counter));
+            (counter, waker)
+        };
+
+        let gate = AccountGate::new();
+        let acct = AccountId::from_bytes([0x42; 32]);
+
+        // 1. A acquires; B and C queue; B is polled repeatedly without growing waiter queue;
+        //    A releases (waking B), then B is cancelled BEFORE polling -> C MUST be woken
+        //    immediately and acquire the lock, and map MUST clean up to 0.
+        let (_, w_a) = make_cx();
+        let mut cx_a = Context::from_waker(&w_a);
+        let mut fut_a = gate.lock(acct);
+        let guard_a = match Pin::new(&mut fut_a).poll(&mut cx_a) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("A should acquire immediately"),
+        };
+
+        let (cnt_b, w_b) = make_cx();
+        let mut cx_b = Context::from_waker(&w_b);
+        let mut fut_b = gate.lock(acct);
+        assert!(Pin::new(&mut fut_b).poll(&mut cx_b).is_pending());
+        // Repeated polls of B must update in place rather than pushing duplicate wakers.
+        assert!(Pin::new(&mut fut_b).poll(&mut cx_b).is_pending());
+        assert!(Pin::new(&mut fut_b).poll(&mut cx_b).is_pending());
+        assert_eq!(
+            gate.slots.lock().unwrap().get(&acct).unwrap().waiters.len(),
+            1
+        );
+
+        let (cnt_c, w_c) = make_cx();
+        let mut cx_c = Context::from_waker(&w_c);
+        let mut fut_c = gate.lock(acct);
+        assert!(Pin::new(&mut fut_c).poll(&mut cx_c).is_pending());
+        assert_eq!(
+            gate.slots.lock().unwrap().get(&acct).unwrap().waiters.len(),
+            2
+        );
+
+        // Drop A: wakes B (not C yet).
+        drop(guard_a);
+        assert_eq!(cnt_b.0.load(Ordering::SeqCst), 1);
+        assert_eq!(cnt_c.0.load(Ordering::SeqCst), 0);
+
+        // Cancel B BEFORE B polls: must pass wakeup baton to C immediately!
+        drop(fut_b);
+        assert_eq!(cnt_c.0.load(Ordering::SeqCst), 1);
+
+        // C acquires cleanly.
+        let guard_c = match Pin::new(&mut fut_c).poll(&mut cx_c) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("C should acquire after B was cancelled"),
+        };
+        drop(guard_c);
+        assert!(gate.slots.lock().unwrap().is_empty());
+
+        // 2. B cancelled WHILE A still holds lock -> A unlocks -> wakes C directly.
+        let mut fut_a2 = gate.lock(acct);
+        let guard_a2 = match Pin::new(&mut fut_a2).poll(&mut cx_a) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("A2 should acquire"),
+        };
+        let mut fut_b2 = gate.lock(acct);
+        assert!(Pin::new(&mut fut_b2).poll(&mut cx_b).is_pending());
+        let (cnt_c2, w_c2) = make_cx();
+        let mut cx_c2 = Context::from_waker(&w_c2);
+        let mut fut_c2 = gate.lock(acct);
+        assert!(Pin::new(&mut fut_c2).poll(&mut cx_c2).is_pending());
+        drop(fut_b2);
+        assert_eq!(cnt_c2.0.load(Ordering::SeqCst), 0);
+        drop(guard_a2);
+        assert_eq!(cnt_c2.0.load(Ordering::SeqCst), 1);
+        let guard_c2 = match Pin::new(&mut fut_c2).poll(&mut cx_c2) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("C2 should acquire"),
+        };
+        drop(guard_c2);
+        assert!(gate.slots.lock().unwrap().is_empty());
+
+        // 3. Sole waiter cancelled after A unlocks cleans up the slot completely.
+        let mut fut_a3 = gate.lock(acct);
+        let guard_a3 = match Pin::new(&mut fut_a3).poll(&mut cx_a) {
+            Poll::Ready(g) => g,
+            Poll::Pending => panic!("A3 should acquire"),
+        };
+        let mut fut_b3 = gate.lock(acct);
+        assert!(Pin::new(&mut fut_b3).poll(&mut cx_b).is_pending());
+        drop(guard_a3);
+        drop(fut_b3);
+        assert!(gate.slots.lock().unwrap().is_empty());
     }
 }

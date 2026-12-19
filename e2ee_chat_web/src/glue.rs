@@ -112,7 +112,7 @@ const LOCK_RELOAD_GRACE_MS: i32 = 250;
 /// Handler callback for media range requests forwarded from `media-worker.js`.
 type MediaHandler = Rc<dyn Fn(MediaRequest)>;
 /// Tracked service-worker media reply port and its shared abort flag.
-type MediaPortEntry = (Rc<Cell<bool>>, MessagePort);
+type MediaPortEntry = (crate::util::CancelSignal, MessagePort);
 /// Callback notified when browser PWA installability changes.
 type InstallAvailableCallback = Rc<dyn Fn(bool)>;
 /// Callback notified with a PWA `window.launchQueue` target URL.
@@ -150,6 +150,11 @@ thread_local! {
     static ACTIVE_MEDIA_PORTS: RefCell<HashMap<u64, MediaPortEntry>> =
         RefCell::new(HashMap::new());
     static NEXT_MEDIA_PORT_ID: Cell<u64> = const { Cell::new(0) };
+    /// Active IndexedDB write transaction abort hooks invoked synchronously during teardown
+    /// BEFORE the Web Lock is released so in-flight writes abort cleanly while still abortable.
+    static ACTIVE_WRITE_TXS: RefCell<HashMap<u64, Box<dyn FnOnce()>>> =
+        RefCell::new(HashMap::new());
+    static NEXT_WRITE_TX_ID: Cell<u64> = const { Cell::new(0) };
     /// Captured Chrome `BeforeInstallPromptEvent`, held until the user opts in via Settings or the
     /// app is installed.
     static DEFERRED_INSTALL_PROMPT: RefCell<Option<JsValue>> = const { RefCell::new(None) };
@@ -160,6 +165,9 @@ thread_local! {
     static LAUNCH_CONSUMER_CB: RefCell<Option<LaunchConsumerCallback>> =
         const { RefCell::new(None) };
     static LAUNCH_CONSUMER_INSTALLED: Cell<bool> = const { Cell::new(false) };
+    /// Once-per-page guard ensuring [`teardown_and_release_lock`] runs at most once even when
+    /// manual Lock triggers `location.reload()` followed by browser `pagehide` (`Round 8f L7`).
+    static TEARDOWN_COMPLETED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether `pagehide` has fired for this page (releasing or forfeiting its exclusive vault lock).
@@ -193,24 +201,73 @@ pub fn close_all_media_ports() {
     MEDIA_HANDLER.with(|handler| *handler.borrow_mut() = None);
     let ports: Vec<_> = ACTIVE_MEDIA_PORTS.with(|map| map.borrow_mut().drain().collect());
     for (_, (aborted, port)) in ports {
-        aborted.set(true);
+        aborted.cancel();
         post_aborted(&port);
         port.set_onmessage(None);
         port.close();
     }
 }
 
-/// Synchronously revoke lock ownership, bump the monotonic lock generation, close all media ports,
-/// invoke the registered `pagehide` teardown callback (e.g. `Engine::teardown_on_pagehide`), and
-/// release the exclusive Web Lock. Shared by both the browser `pagehide` listener and manual vault
-/// Lock so `lock_released()` is `true` BEFORE `teardown_on_pagehide()` scrubs `Ui` signals.
-/// Idempotent.
+/// RAII registration for an in-flight IndexedDB write transaction so [`teardown_and_release_lock`]
+/// can attempt synchronous `abort()` before releasing the exclusive Web Lock.
+pub(crate) struct ActiveWriteTxGuard {
+    id: u64,
+}
+
+impl Drop for ActiveWriteTxGuard {
+    fn drop(&mut self) {
+        ACTIVE_WRITE_TXS.with(|map| {
+            map.borrow_mut().remove(&self.id);
+        });
+    }
+}
+
+/// Register a synchronous abort callback for an active IndexedDB write transaction.
+///
+/// If lock ownership has already been revoked, invokes `abort` immediately and returns an inert
+/// guard.
+pub(crate) fn register_active_write_tx(abort: impl FnOnce() + 'static) -> ActiveWriteTxGuard {
+    if !owns_lock() || lock_released() {
+        abort();
+        return ActiveWriteTxGuard { id: 0 };
+    }
+    let id = NEXT_WRITE_TX_ID.with(|cell| {
+        let next = cell.get().wrapping_add(1).max(1);
+        cell.set(next);
+        next
+    });
+    ACTIVE_WRITE_TXS.with(|map| {
+        map.borrow_mut().insert(id, Box::new(abort));
+    });
+    ActiveWriteTxGuard { id }
+}
+
+/// Synchronously invoke all registered active write-transaction abort hooks.
+pub(crate) fn abort_active_write_txs() {
+    let callbacks: Vec<_> =
+        ACTIVE_WRITE_TXS.with(|map| map.borrow_mut().drain().map(|(_, cb)| cb).collect());
+    for cb in callbacks {
+        cb();
+    }
+}
+
+/// Synchronously revoke lock ownership, bump the monotonic lock generation, abort in-flight
+/// IndexedDB write transactions, close all media ports, invoke the registered `pagehide` teardown
+/// callback (e.g. `Engine::teardown_on_pagehide`), and release the exclusive Web Lock. Shared by
+/// both the browser `pagehide` listener and manual vault Lock so `lock_released()` is `true`
+/// BEFORE `teardown_on_pagehide()` scrubs `Ui` signals. Strictly once-per-page idempotent
+/// (`Round 8f L7`).
 pub fn teardown_and_release_lock() {
+    if TEARDOWN_COMPLETED.with(|done| done.replace(true)) {
+        return;
+    }
     // 1. Revoke lock ownership and bump monotonic generation FIRST so no in-flight IDB
     //    operation, reactive history Effect, or async continuation can act after this point.
     LOCK_RELEASED.with(|released| released.set(true));
     LOCK_HELD.with(|held| held.set(false));
     bump_lock_generation();
+    // 1b. Synchronously abort any in-flight IndexedDB write transactions while still abortable.
+    abort_active_write_txs();
     // 2. Close all active service-worker media ports synchronously.
     close_all_media_ports();
     // 3. Run synchronous Engine teardown (cancel KDF, close WS, revoke blob URLs,
@@ -437,6 +494,8 @@ impl Drop for TimeoutGuard {
 enum SignalWaitResult {
     Status(LockStatus),
     AbortedInactive,
+    /// Genuine Web Locks / AbortController API error distinct from lock contention (`Round 8f M11`).
+    ApiError,
 }
 
 async fn request_lock_with_signal(
@@ -444,7 +503,6 @@ async fn request_lock_with_signal(
     name: &str,
     timeout_ms: Option<i32>,
     abort_when_inactive: bool,
-    fallback_on_error: LockStatus,
 ) -> SignalWaitResult {
     if lock_released() {
         return SignalWaitResult::Status(LockStatus::HeldElsewhere);
@@ -453,7 +511,7 @@ async fn request_lock_with_signal(
         return SignalWaitResult::AbortedInactive;
     }
     let Ok(controller) = AbortController::new() else {
-        return SignalWaitResult::Status(fallback_on_error);
+        return SignalWaitResult::ApiError;
     };
     let (taken, told) = oneshot::channel();
     let taken = Rc::new(RefCell::new(Some(taken)));
@@ -572,19 +630,17 @@ async fn request_lock_with_signal(
                 } else if cancelled.get() || lock_released() {
                     tell(SignalWaitResult::Status(LockStatus::HeldElsewhere));
                 } else {
-                    tell(SignalWaitResult::Status(fallback_on_error));
+                    tell(SignalWaitResult::ApiError);
                 }
             });
         }
         Err(_) => {
             clear_timer();
             clear_lock_wait_abort(&cancelled);
-            tell(SignalWaitResult::Status(fallback_on_error));
+            tell(SignalWaitResult::ApiError);
         }
     }
-    let outcome = told
-        .await
-        .unwrap_or(SignalWaitResult::Status(fallback_on_error));
+    let outcome = told.await.unwrap_or(SignalWaitResult::ApiError);
     settled.set(true);
     drop(_timeout_guard);
     drop(_inactive_listeners);
@@ -644,18 +700,16 @@ pub async fn take_lock(name: &str) -> LockStatus {
         return LockStatus::HeldElsewhere;
     }
     match request_lock_if_available(&locks, name, unavailable).await {
-        LockStatus::HeldElsewhere if !lock_released() => match request_lock_with_signal(
-            &locks,
-            name,
-            Some(LOCK_RELOAD_GRACE_MS),
-            false,
-            LockStatus::HeldElsewhere,
-        )
-        .await
-        {
-            SignalWaitResult::Status(status) => status,
-            SignalWaitResult::AbortedInactive => LockStatus::HeldElsewhere,
-        },
+        LockStatus::HeldElsewhere if !lock_released() => {
+            if !is_tab_active() {
+                return LockStatus::HeldElsewhere;
+            }
+            match request_lock_with_signal(&locks, name, Some(LOCK_RELOAD_GRACE_MS), true).await {
+                SignalWaitResult::Status(status) => status,
+                SignalWaitResult::AbortedInactive => LockStatus::HeldElsewhere,
+                SignalWaitResult::ApiError => unavailable,
+            }
+        }
         status => status,
     }
 }
@@ -664,13 +718,20 @@ pub async fn take_lock(name: &str) -> LockStatus {
 /// (e.g. while displaying `Open in another tab`), pausing whenever the tab moves to the background
 /// or loses focus so refreshing or locking a foreground tab never hands the vault to an idle
 /// background waiter.
+///
+/// Distinguishes genuine contention from Web Locks API failures (`Round 8f M11`): retries
+/// transiently with bounded focus-aware backoff, then surfaces `LockStatus::Unavailable` instead
+/// of stranding the tab in `Elsewhere` with no active waiter.
 pub async fn wait_for_lock_when_active(name: &str) -> LockStatus {
+    const MAX_LOCK_API_RETRIES: u8 = 3;
+    const LOCK_API_RETRY_DELAY_MS: i32 = 500;
     let insecure_context = !is_secure_context();
     let unavailable = LockStatus::Unavailable { insecure_context };
     let Ok(Some(locks)) = navigator().optional_locks() else {
         return unavailable;
     };
     install_lock_lifecycle();
+    let mut api_errors: u8 = 0;
     loop {
         if lock_released() {
             return LockStatus::HeldElsewhere;
@@ -679,8 +740,19 @@ pub async fn wait_for_lock_when_active(name: &str) -> LockStatus {
             wait_until_tab_active().await;
             continue;
         }
-        match request_lock_with_signal(&locks, name, None, true, LockStatus::HeldElsewhere).await {
-            SignalWaitResult::AbortedInactive => continue,
+        match request_lock_with_signal(&locks, name, None, true).await {
+            SignalWaitResult::AbortedInactive => {
+                api_errors = 0;
+                continue;
+            }
+            SignalWaitResult::ApiError => {
+                api_errors = api_errors.saturating_add(1);
+                if api_errors > MAX_LOCK_API_RETRIES {
+                    return unavailable;
+                }
+                crate::util::sleep(LOCK_API_RETRY_DELAY_MS).await;
+                continue;
+            }
             SignalWaitResult::Status(status) => return status,
         }
     }
@@ -726,8 +798,12 @@ pub fn start_copy_png(bytes: &[u8]) -> Option<Promise> {
 /// Register the service worker that streams media, `media-worker.js`, if the browser has them.
 pub fn register_media_worker() {
     if let Ok(Some(container)) = navigator().optional_service_worker() {
-        // Unregistered, it does nothing; its promise only tells so.
-        let _ = container.register("/media-worker.js");
+        let promise = container.register("/media-worker.js");
+        // Consume rejection explicitly so restricted contexts (private windows, blocked SWs) do
+        // not surface unhandled promise rejections.
+        spawn_local(async move {
+            let _ = JsFuture::from(promise).await;
+        });
     }
 }
 
@@ -768,7 +844,7 @@ pub struct MediaRequest {
     pub token: String,
     pub range: MediaRange,
     reply: MessagePort,
-    aborted: Rc<Cell<bool>>,
+    aborted: crate::util::CancelSignal,
     replied: bool,
     _on_abort: Option<Closure<dyn FnMut(MessageEvent)>>,
 }
@@ -780,25 +856,33 @@ pub type MediaReply<'a> = Result<(u64, u64, &'a str, &'a [u8]), MediaError>;
 impl MediaRequest {
     /// Whether the service worker signalled that the underlying fetch request was aborted.
     pub fn is_aborted(&self) -> bool {
-        self.aborted.get()
+        self.aborted.is_cancelled()
+    }
+
+    /// Cooperative cancellation signal fired immediately when the service worker aborts this
+    /// range request or `pagehide` closes active media ports (`P2-16`).
+    pub fn cancel_signal(&self) -> crate::util::CancelSignal {
+        self.aborted.clone()
     }
 
     pub fn reply(mut self, reply: MediaReply<'_>) {
-        if self.aborted.get() {
+        if self.aborted.is_cancelled() {
             return;
         }
-        self.replied = true;
         let message: MediaReplyMsg = Object::new().unchecked_into();
         let transfer = Array::new();
+        let mut js_view: Option<Uint8Array> = None;
         match reply {
             Ok((size, start, mime, bytes)) => {
                 // Moved to the service worker rather than copied.
-                let buffer = Uint8Array::from(bytes).buffer();
+                let view = Uint8Array::from(bytes);
+                let buffer = view.buffer();
                 message.set_size(size as f64);
                 message.set_start(start as f64);
                 message.set_mime(mime);
                 message.set_bytes(&buffer);
                 transfer.push(&buffer);
+                js_view = Some(view);
             }
             Err(MediaError::Status(status)) => message.set_error(status),
             Err(MediaError::OutOfRange { size }) => {
@@ -806,9 +890,20 @@ impl MediaRequest {
                 message.set_size(size as f64);
             }
         }
-        let _ = self
+        if self
             .reply
-            .post_message_with_transferable(&message, &transfer);
+            .post_message_with_transferable(&message, &transfer)
+            .is_ok()
+        {
+            self.replied = true;
+        } else if let Some(view) = js_view {
+            // Transfer failed: wipe the still-attached JS buffer before `Drop` notifies abort and
+            // closes the port.
+            let len = view.byte_length();
+            if len > 0 {
+                view.fill(0, 0, len);
+            }
+        }
     }
 }
 
@@ -817,7 +912,7 @@ impl Drop for MediaRequest {
         ACTIVE_MEDIA_PORTS.with(|map| {
             map.borrow_mut().remove(&self.id);
         });
-        if !self.replied && !self.aborted.get() {
+        if !self.replied && !self.aborted.is_cancelled() {
             post_aborted(&self.reply);
         }
         self.reply.set_onmessage(None);
@@ -890,7 +985,7 @@ pub fn serve_media(answer: impl Fn(MediaRequest) + 'static) {
         } else {
             MediaRange::Invalid
         };
-        let aborted = Rc::new(Cell::new(false));
+        let aborted = crate::util::CancelSignal::default();
         let on_abort = {
             let aborted = aborted.clone();
             Closure::<dyn FnMut(MessageEvent)>::new(move |msg: MessageEvent| {
@@ -902,7 +997,7 @@ pub fn serve_media(answer: impl Fn(MediaRequest) + 'static) {
                         .and_then(|v| v.as_bool())
                         == Some(true)
                 {
-                    aborted.set(true);
+                    aborted.cancel();
                 }
             })
         };
@@ -1019,6 +1114,21 @@ fn notify_install_available(available: bool) {
     }
 }
 
+/// Claim any `beforeinstallprompt` event captured early by `init.js` before WASM mounted, removing
+/// `init.js`'s early listeners in the same atomic handoff (`Round 7d #17`).
+#[cfg(target_arch = "wasm32")]
+fn take_early_install_prompt(window: &web_sys::Window) -> Option<JsValue> {
+    let taker = Reflect::get(
+        window.as_ref(),
+        &JsValue::from_str("__e2eeTakeDeferredInstallPrompt"),
+    )
+    .ok()?
+    .dyn_into::<Function>()
+    .ok()?;
+    let captured = taker.call0(window.as_ref()).ok()?;
+    (!captured.is_null() && !captured.is_undefined()).then_some(captured)
+}
+
 /// Listen for Chrome's `beforeinstallprompt` and `appinstalled` lifecycle events.
 ///
 /// Calling `preventDefault()` on `beforeinstallprompt` suppresses Chrome's automatic mobile
@@ -1028,49 +1138,68 @@ pub fn install_pwa_listeners(on_available: impl Fn(bool) + 'static) {
     INSTALL_AVAILABLE_CB.with(|slot| {
         *slot.borrow_mut() = Some(cb.clone());
     });
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        if !PWA_LISTENERS_INSTALLED.with(|installed| installed.replace(true)) {
+            if let Some(window) = web_sys::window() {
+                if let Some(early) = take_early_install_prompt(&window)
+                    && !is_standalone_display_mode()
+                {
+                    DEFERRED_INSTALL_PROMPT.with(|slot| {
+                        *slot.borrow_mut() = Some(early);
+                    });
+                }
+                let on_prompt =
+                    EventListener::new_cancellable(&window, "beforeinstallprompt", move |event| {
+                        event.prevent_default();
+                        if is_standalone_display_mode() {
+                            DEFERRED_INSTALL_PROMPT.with(|slot| *slot.borrow_mut() = None);
+                            notify_install_available(false);
+                            return;
+                        }
+                        let event_val: JsValue = event.into();
+                        DEFERRED_INSTALL_PROMPT.with(|slot| {
+                            *slot.borrow_mut() = Some(event_val);
+                        });
+                        notify_install_available(true);
+                    });
+                let on_installed = EventListener::new(&window, "appinstalled", move |_| {
+                    DEFERRED_INSTALL_PROMPT.with(|slot| {
+                        *slot.borrow_mut() = None;
+                    });
+                    notify_install_available(false);
+                });
+                on_prompt.forget();
+                on_installed.forget();
+            } else {
+                PWA_LISTENERS_INSTALLED.with(|installed| installed.set(false));
+            }
+        }
+    }
+
     let already_available = !is_standalone_display_mode()
         && DEFERRED_INSTALL_PROMPT.with(|slot| slot.borrow().is_some());
     cb(already_available);
-
-    #[cfg(target_arch = "wasm32")]
-    {
-        if PWA_LISTENERS_INSTALLED.with(|installed| installed.replace(true)) {
-            return;
-        }
-        let Some(window) = web_sys::window() else {
-            PWA_LISTENERS_INSTALLED.with(|installed| installed.set(false));
-            return;
-        };
-        let on_prompt =
-            EventListener::new_cancellable(&window, "beforeinstallprompt", move |event| {
-                event.prevent_default();
-                if is_standalone_display_mode() {
-                    DEFERRED_INSTALL_PROMPT.with(|slot| *slot.borrow_mut() = None);
-                    notify_install_available(false);
-                    return;
-                }
-                let event_val: JsValue = event.into();
-                DEFERRED_INSTALL_PROMPT.with(|slot| {
-                    *slot.borrow_mut() = Some(event_val);
-                });
-                notify_install_available(true);
-            });
-        let on_installed = EventListener::new(&window, "appinstalled", move |_| {
-            DEFERRED_INSTALL_PROMPT.with(|slot| {
-                *slot.borrow_mut() = None;
-            });
-            notify_install_available(false);
-        });
-        on_prompt.forget();
-        on_installed.forget();
-    }
 }
 
 /// Trigger Chrome's saved PWA install prompt. Returns `Some(true)` if accepted, `Some(false)` if
-/// dismissed, or `None` if no deferred prompt is available.
+/// dismissed, or `None` if no deferred prompt is available, `prompt()` rejected, or the complete
+/// install interaction (`prompt()` + optional `userChoice`) timed out (`Round 8f M12` / `P2-13`).
 pub async fn prompt_install() -> Option<bool> {
     #[cfg(target_arch = "wasm32")]
     {
+        const INSTALL_INTERACTION_TIMEOUT_MS: i32 = 120_000;
+        let parse_outcome = |val: &JsValue| -> Option<bool> {
+            let outcome = Reflect::get(val, &JsValue::from_str("outcome"))
+                .ok()?
+                .as_string()?;
+            match outcome.as_str() {
+                "accepted" => Some(true),
+                "dismissed" => Some(false),
+                _ => None,
+            }
+        };
         let event = DEFERRED_INSTALL_PROMPT.with(|slot| slot.borrow_mut().take())?;
         notify_install_available(false);
         let prompt_fn = Reflect::get(&event, &JsValue::from_str("prompt"))
@@ -1078,21 +1207,30 @@ pub async fn prompt_install() -> Option<bool> {
             .dyn_into::<Function>()
             .ok()?;
         let prompt_res = prompt_fn.call0(&event).ok()?;
-        if let Ok(prompt_promise) = prompt_res.dyn_into::<Promise>() {
-            let _ = JsFuture::from(prompt_promise).await;
-        }
-        let choice_promise = Reflect::get(&event, &JsValue::from_str("userChoice"))
-            .ok()?
-            .dyn_into::<Promise>()
-            .ok()?;
-        let choice = JsFuture::from(choice_promise).await.ok()?;
-        let outcome = Reflect::get(&choice, &JsValue::from_str("outcome"))
-            .ok()?
-            .as_string()?;
-        match outcome.as_str() {
-            "accepted" => Some(true),
-            "dismissed" => Some(false),
-            _ => None,
+        let install_fut = std::pin::pin!(async {
+            if let Ok(prompt_promise) = prompt_res.dyn_into::<Promise>() {
+                // Round 8f M12 + P2-13: Await `prompt()` inside the shared deadline so an
+                // unsettled or rejected `prompt()` never hangs `install_busy` or falls through
+                // to an orphaned `userChoice`.
+                let prompt_val = JsFuture::from(prompt_promise).await.ok()?;
+                if let Some(direct) = parse_outcome(&prompt_val) {
+                    return Some(direct);
+                }
+            }
+            if lock_released() {
+                return None;
+            }
+            let choice_promise = Reflect::get(&event, &JsValue::from_str("userChoice"))
+                .ok()?
+                .dyn_into::<Promise>()
+                .ok()?;
+            let choice = JsFuture::from(choice_promise).await.ok()?;
+            parse_outcome(&choice)
+        });
+        let timeout_fut = std::pin::pin!(crate::util::sleep(INSTALL_INTERACTION_TIMEOUT_MS));
+        match futures_util::future::select(install_fut, timeout_fut).await {
+            futures_util::future::Either::Left((outcome, _)) => outcome,
+            futures_util::future::Either::Right(((), _)) => None,
         }
     }
     #[cfg(not(target_arch = "wasm32"))]

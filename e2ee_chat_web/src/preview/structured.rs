@@ -142,6 +142,32 @@ pub(super) fn table(text: &str, delimiter: u8) -> Table {
     }
 }
 
+/// Parse unified hunk line counts `(old_count, new_count)` from `@@ -a[,b] +c[,d] @@`.
+///
+/// Follows standard unified diff syntax where omitted `,count` implies `1` line. Returns `None`
+/// for malformed headers so callers can fall back to lookahead heuristics (`P3-04`).
+fn parse_unified_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ ")?;
+    let end = rest.find(" @@")?;
+    let header = &rest[..end];
+    let mut parts = header.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let parse_count = |spec: &str| -> Option<usize> {
+        match spec.split_once(',') {
+            Some((start, count)) => {
+                start.parse::<usize>().ok()?;
+                count.parse::<usize>().ok()
+            }
+            None => {
+                spec.parse::<usize>().ok()?;
+                Some(1)
+            }
+        }
+    };
+    Some((parse_count(old_part)?, parse_count(new_part)?))
+}
+
 /// The lines of the unified diff `text`, each with its kind, bounded to [`DIFF_LINES_MAX`].
 pub(super) fn diff(text: &str) -> Diff {
     let mut raw_lines = text.lines();
@@ -152,32 +178,63 @@ pub(super) fn diff(text: &str) -> Diff {
     let mut budget = PreviewBudget::new(DIFF_LINES_MAX);
     let mut lines = Vec::new();
     let mut in_hunk = false;
+    let mut hunk_remaining: Option<(usize, usize)> = None;
 
     while let Some(line) = current {
         if !budget.try_push() {
             break;
         }
-        let is_file_header_transition = line.starts_with("diff ")
-            || (line.starts_with("--- ")
-                && (!in_hunk
-                    || (next.is_some_and(|n| n.starts_with("+++ "))
-                        && (line.starts_with("--- a/")
-                            || line.starts_with("--- /dev/null")
-                            || after_next.is_none_or(|a| a.starts_with("@@ "))))));
-        let kind = if line.starts_with("@@") {
-            in_hunk = true;
-            DiffLine::Hunk
-        } else if is_file_header_transition {
-            in_hunk = false;
-            DiffLine::File
-        } else if !in_hunk {
-            DiffLine::File
-        } else if line.starts_with('+') {
-            DiffLine::Added
-        } else if line.starts_with('-') {
-            DiffLine::Removed
+        let mut classified = None;
+        if let Some((old_rem, new_rem)) = hunk_remaining
+            && (old_rem > 0 || new_rem > 0)
+        {
+            if line.starts_with('\\') {
+                classified = Some(DiffLine::Context);
+            } else if line.starts_with('-') && old_rem > 0 {
+                let next_old = old_rem - 1;
+                hunk_remaining = (next_old > 0 || new_rem > 0).then_some((next_old, new_rem));
+                classified = Some(DiffLine::Removed);
+            } else if line.starts_with('+') && new_rem > 0 {
+                let next_new = new_rem - 1;
+                hunk_remaining = (old_rem > 0 || next_new > 0).then_some((old_rem, next_new));
+                classified = Some(DiffLine::Added);
+            } else if (line.starts_with(' ') || line.is_empty()) && old_rem > 0 && new_rem > 0 {
+                let next_old = old_rem - 1;
+                let next_new = new_rem - 1;
+                hunk_remaining = (next_old > 0 || next_new > 0).then_some((next_old, next_new));
+                classified = Some(DiffLine::Context);
+            } else {
+                // Incomplete or malformed hunk ended early; fall back to lookahead heuristics.
+                hunk_remaining = None;
+            }
+        }
+        let kind = if let Some(kind) = classified {
+            kind
         } else {
-            DiffLine::Context
+            let is_file_header_transition = line.starts_with("diff ")
+                || (line.starts_with("--- ")
+                    && (!in_hunk
+                        || (next.is_some_and(|n| n.starts_with("+++ "))
+                            && (line.starts_with("--- a/")
+                                || line.starts_with("--- /dev/null")
+                                || after_next.is_none_or(|a| a.starts_with("@@ "))))));
+            if line.starts_with("@@") {
+                in_hunk = true;
+                hunk_remaining = parse_unified_hunk_counts(line).filter(|&(o, n)| o > 0 || n > 0);
+                DiffLine::Hunk
+            } else if is_file_header_transition {
+                in_hunk = false;
+                hunk_remaining = None;
+                DiffLine::File
+            } else if !in_hunk {
+                DiffLine::File
+            } else if line.starts_with('+') {
+                DiffLine::Added
+            } else if line.starts_with('-') {
+                DiffLine::Removed
+            } else {
+                DiffLine::Context
+            }
         };
         lines.push((kind, line.to_string()));
 
@@ -230,26 +287,74 @@ fn split_unquoted_semicolons(head: &str) -> Vec<&str> {
     parts
 }
 
-/// The content lines of a vCard or iCalendar file: unfolded, parsed without splitting on colons
-/// inside quoted parameters, with Apple group prefixes (`item1.EMAIL`) stripped and `TZID`
-/// extracted. Values remain raw so structured properties (`N`/`ADR`/`ORG`) split on unescaped `;`
-/// before unescaping.
-fn content_lines(text: &str) -> Vec<ContentLine> {
-    let mut unfolded: Vec<String> = vec![];
-    for line in text.lines() {
-        match (line.strip_prefix([' ', '\t']), unfolded.last_mut()) {
-            (Some(rest), Some(last)) => last.push_str(rest),
-            _ => unfolded.push(line.to_string()),
+/// Maximum byte length retained for a single unfolded vCard / iCalendar logical line.
+const CONTENT_LINE_MAX_BYTES: usize = 64 * 1024;
+
+/// Append `fragment` onto `logical` within [`CONTENT_LINE_MAX_BYTES`] on a valid UTF-8 boundary,
+/// returning `true` if bytes were truncated (`P3-12`).
+fn push_bounded_utf8(logical: &mut String, fragment: &str) -> bool {
+    if logical.len() >= CONTENT_LINE_MAX_BYTES {
+        return !fragment.is_empty();
+    }
+    let avail = CONTENT_LINE_MAX_BYTES - logical.len();
+    if fragment.len() <= avail {
+        logical.push_str(fragment);
+        false
+    } else {
+        let mut end = avail;
+        while end > 0 && !fragment.is_char_boundary(end) {
+            end -= 1;
+        }
+        logical.push_str(&fragment[..end]);
+        true
+    }
+}
+
+/// Streaming iterator that unfolds RFC 5545 / RFC 6350 folded lines one logical line at a time so
+/// `parse_cards` stops reading immediately once [`CARDS_MAX`] is reached (`P2-11`, `P3-12`).
+struct ContentLines<'a> {
+    raw: std::iter::Peekable<std::str::Lines<'a>>,
+    truncated_any_line: bool,
+}
+
+impl<'a> ContentLines<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            raw: text.lines().peekable(),
+            truncated_any_line: false,
         }
     }
-    unfolded
-        .iter()
-        .filter_map(|line| {
-            let colon = find_unquoted_colon(line)?;
-            let head = &line[..colon];
-            let raw_value = &line[colon + 1..];
+}
+
+impl Iterator for ContentLines<'_> {
+    type Item = ContentLine;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let first = self.raw.next()?;
+            let mut logical = String::with_capacity(first.len().min(CONTENT_LINE_MAX_BYTES));
+            if push_bounded_utf8(&mut logical, first) {
+                self.truncated_any_line = true;
+            }
+            while let Some(&peeked) = self.raw.peek() {
+                if let Some(rest) = peeked.strip_prefix([' ', '\t']) {
+                    self.raw.next();
+                    if push_bounded_utf8(&mut logical, rest) {
+                        self.truncated_any_line = true;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let Some(colon) = find_unquoted_colon(&logical) else {
+                continue;
+            };
+            let head = &logical[..colon];
+            let raw_value = &logical[colon + 1..];
             let mut segments = split_unquoted_semicolons(head).into_iter();
-            let raw_name = segments.next()?.trim();
+            let Some(raw_name) = segments.next().map(str::trim) else {
+                continue;
+            };
             // Strip optional RFC 6350 / Apple group prefix (e.g. `item1.EMAIL` -> `EMAIL`).
             let name = raw_name
                 .rsplit_once('.')
@@ -257,7 +362,7 @@ fn content_lines(text: &str) -> Vec<ContentLine> {
                 .trim()
                 .to_ascii_uppercase();
             if name.is_empty() {
-                return None;
+                continue;
             }
             let mut tzid = None;
             for param in segments {
@@ -270,13 +375,18 @@ fn content_lines(text: &str) -> Vec<ContentLine> {
                     }
                 }
             }
-            Some(ContentLine {
+            return Some(ContentLine {
                 name,
                 tzid,
                 raw_value: raw_value.to_string(),
-            })
-        })
-        .collect()
+            });
+        }
+    }
+}
+
+/// Streaming logical content lines of a vCard or iCalendar file (`P2-11`).
+fn content_lines(text: &str) -> ContentLines<'_> {
+    ContentLines::new(text)
 }
 
 /// Unescape RFC 5545 / RFC 6350 backslash sequences in a single pass so `\\n` becomes `\n`
@@ -340,7 +450,8 @@ fn parse_cards(
     let mut current: Option<(Card, PreviewBudget)> = None;
     let mut nested: Vec<String> = Vec::new();
 
-    for line in content_lines(text) {
+    let mut iter = content_lines(text);
+    for line in &mut iter {
         let name = line.name.as_str();
         if name == "BEGIN" {
             let block = line.raw_value.trim();
@@ -393,6 +504,8 @@ fn parse_cards(
             apply_field(card, &line, field_budget);
         }
     }
+
+    truncated_fields |= iter.truncated_any_line;
 
     Cards {
         items: cards,

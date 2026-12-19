@@ -2,14 +2,24 @@
 //! helpers in [`crate::call::bridge`].
 //!
 //! Only one voice recording may be active at a time so [`cancel_active`] can synchronously stop
-//! microphone tracks, close `AudioContext`, and discard unsent buffers on `pagehide`, vault lock,
-//! or incoming call acceptance.
+//! `MediaRecorder`, stop all microphone tracks, disconnect the `AnalyserNode`, and discard unsent
+//! buffers on `pagehide`, vault lock, or incoming call acceptance.
+//!
+//! **AudioContext ownership:** the underlying browser `AudioContext` (`sharedAudioCtx` in
+//! `crate::call::bridge`) is intentionally shared and kept alive across recordings and calls once
+//! unlocked inside a user gesture (required by iOS/macOS Safari autoplay rules). Recording teardown
+//! disconnects only this recording's `MediaStreamAudioSourceNode`/`AnalyserNode` without closing
+//! the shared context; full context shutdown occurs when the page unloads.
+//!
+//! **MIME single source of truth:** [`VOICE_MIME_CANDIDATES`] and [`normalize_voice_mime`] are the
+//! sole candidate-priority and MIME/extension rules executed at runtime and covered by unit tests.
+
+use std::cell::Cell;
+#[cfg(target_arch = "wasm32")]
+use std::cell::RefCell;
 
 #[cfg(target_arch = "wasm32")]
-use std::cell::{Cell, RefCell};
-
-#[cfg(target_arch = "wasm32")]
-use js_sys::{Reflect, Uint8Array};
+use js_sys::{Array, Date, Reflect, Uint8Array};
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 #[cfg(target_arch = "wasm32")]
@@ -18,8 +28,9 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 #[cfg(target_arch = "wasm32")]
 use crate::{
     call::bridge::{
-        js_voice_cancel_active, js_voice_is_paused, js_voice_is_recording, js_voice_is_supported,
-        js_voice_pause, js_voice_resume, js_voice_start, js_voice_stop, unlock_audio_context,
+        js_voice_cancel_active, js_voice_is_finalizing, js_voice_is_paused, js_voice_is_recording,
+        js_voice_is_supported, js_voice_make_file, js_voice_pause, js_voice_resume, js_voice_start,
+        js_voice_stop,
     },
     content::MAX_VOICE_WAVEFORM_BYTES,
     util::js_error,
@@ -43,38 +54,56 @@ pub const VOICE_MIME_CANDIDATES: &[(&str, &str, &str)] = &[
     ("audio/ogg;codecs=opus", "ogg", "audio/ogg"),
 ];
 
+#[cfg(target_arch = "wasm32")]
+fn voice_mime_probe_array() -> Array {
+    VOICE_MIME_CANDIDATES
+        .iter()
+        .map(|(mime, _, _)| JsValue::from_str(mime))
+        .collect()
+}
+
+/// Canonical `(clean_mime, file_extension)` mapping for supported voice audio MIME types,
+/// shared by recording capture ([`normalize_voice_mime`]) and playback
+/// (`crate::app::voice::normalize_declared_voice_mime`).
+#[allow(dead_code)]
+pub fn canonical_voice_mime_and_ext(raw: &str) -> Option<(&'static str, &'static str)> {
+    let essence = raw.split(';').next().unwrap_or("").trim();
+    if essence.eq_ignore_ascii_case("audio/mp4")
+        || essence.eq_ignore_ascii_case("audio/x-m4a")
+        || essence.eq_ignore_ascii_case("audio/aac")
+        || essence.eq_ignore_ascii_case("video/mp4")
+    {
+        Some(("audio/mp4", "m4a"))
+    } else if essence.eq_ignore_ascii_case("audio/webm")
+        || essence.eq_ignore_ascii_case("video/webm")
+    {
+        Some(("audio/webm", "weba"))
+    } else if essence.eq_ignore_ascii_case("audio/ogg")
+        || essence.eq_ignore_ascii_case("application/ogg")
+    {
+        Some(("audio/ogg", "ogg"))
+    } else if essence.eq_ignore_ascii_case("audio/mpeg")
+        || essence.eq_ignore_ascii_case("audio/mp3")
+    {
+        Some(("audio/mpeg", "mp3"))
+    } else if essence.eq_ignore_ascii_case("audio/wav")
+        || essence.eq_ignore_ascii_case("audio/wave")
+        || essence.eq_ignore_ascii_case("audio/x-wav")
+    {
+        Some(("audio/wav", "wav"))
+    } else if essence.eq_ignore_ascii_case("audio/flac") {
+        Some(("audio/flac", "flac"))
+    } else {
+        None
+    }
+}
+
 /// Normalize an observed `MediaRecorder.mimeType` (which may carry codec parameters or be empty)
 /// into a canonical `(clean_mime, file_extension)` pair, falling back to `fallback_mime`.
 #[allow(dead_code)]
 pub fn normalize_voice_mime(actual_mime: Option<&str>, fallback_mime: &str) -> (String, String) {
-    let pick = |raw: &str| -> Option<(&'static str, &'static str)> {
-        let essence = raw.split(';').next().unwrap_or("").trim();
-        if essence.eq_ignore_ascii_case("audio/mp4")
-            || essence.eq_ignore_ascii_case("audio/x-m4a")
-            || essence.eq_ignore_ascii_case("audio/aac")
-            || essence.eq_ignore_ascii_case("video/mp4")
-        {
-            Some(("audio/mp4", "m4a"))
-        } else if essence.eq_ignore_ascii_case("audio/webm")
-            || essence.eq_ignore_ascii_case("video/webm")
-        {
-            Some(("audio/webm", "weba"))
-        } else if essence.eq_ignore_ascii_case("audio/ogg")
-            || essence.eq_ignore_ascii_case("application/ogg")
-        {
-            Some(("audio/ogg", "ogg"))
-        } else if essence.eq_ignore_ascii_case("audio/wav")
-            || essence.eq_ignore_ascii_case("audio/wave")
-            || essence.eq_ignore_ascii_case("audio/x-wav")
-        {
-            Some(("audio/wav", "wav"))
-        } else {
-            None
-        }
-    };
-
     if let Some(raw) = actual_mime.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some((clean, ext)) = pick(raw) {
+        if let Some((clean, ext)) = canonical_voice_mime_and_ext(raw) {
             return (clean.to_string(), ext.to_string());
         }
         let essence = raw
@@ -84,17 +113,62 @@ pub fn normalize_voice_mime(actual_mime: Option<&str>, fallback_mime: &str) -> (
             .trim()
             .to_ascii_lowercase();
         if essence.starts_with("audio/") {
-            let fallback_ext = pick(fallback_mime).map_or("m4a", |(_, ext)| ext);
+            let fallback_ext =
+                canonical_voice_mime_and_ext(fallback_mime).map_or("m4a", |(_, ext)| ext);
             return (essence, fallback_ext.to_string());
         }
     }
-    if let Some((clean, ext)) = pick(fallback_mime) {
+    if let Some((clean, ext)) = canonical_voice_mime_and_ext(fallback_mime) {
         return (clean.to_string(), ext.to_string());
     }
     ("audio/mp4".to_string(), "m4a".to_string())
 }
 
-/// Finished voice-message recording ready to pass to
+#[cfg(target_arch = "wasm32")]
+fn build_voice_filename(ext: &str) -> String {
+    let d = Date::new_0();
+    format!(
+        "voice-{:04}{:02}{:02}-{:02}{:02}{:02}.{ext}",
+        d.get_full_year(),
+        d.get_month() + 1,
+        d.get_date(),
+        d.get_hours(),
+        d.get_minutes(),
+        d.get_seconds()
+    )
+}
+
+/// How the underlying `MediaRecorder` finalized the audio capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum VoiceStopStatus {
+    /// `MediaRecorder` fired its normal `onstop` completion sequence.
+    Complete,
+    /// The finalization watchdog fired before `onstop`, recovering only buffered partial chunks.
+    TimedOut,
+    /// `MediaRecorder.stop()` threw an exception, recovering only previously flushed chunks.
+    StopFailed,
+}
+
+#[allow(dead_code)]
+impl VoiceStopStatus {
+    /// Parse the JS bridge's `stopStatus` string conservatively (unknown values default to
+    /// [`Self::StopFailed`] so callers never silently auto-send unverified partial audio).
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some("complete") => Self::Complete,
+            Some("timeout") => Self::TimedOut,
+            _ => Self::StopFailed,
+        }
+    }
+
+    /// Whether the recording did not complete its normal stop sequence and may be truncated.
+    pub const fn is_incomplete(self) -> bool {
+        !matches!(self, Self::Complete)
+    }
+}
+
+/// Finished voice-message recording ready for preview or
 /// [`Engine::send_voice_note`](crate::engine::Engine::send_voice_note).
 #[derive(Clone)]
 #[allow(dead_code)]
@@ -103,12 +177,22 @@ pub struct RecordedVoice {
     pub duration_ms: u32,
     pub waveform: Vec<u8>,
     pub mime: String,
+    pub stop_status: VoiceStopStatus,
+}
+
+#[allow(dead_code)]
+impl RecordedVoice {
+    /// Whether this recording was recovered after a stop timeout or error and must be reviewed in
+    /// preview rather than sent automatically.
+    pub const fn is_incomplete(&self) -> bool {
+        self.stop_status.is_incomplete()
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
 struct RecorderClosures {
     _on_tick: Closure<dyn FnMut(u32, u8)>,
-    _on_max_reached: Closure<dyn FnMut()>,
+    _on_max_reached: Closure<dyn FnMut(bool)>,
     _on_error: Closure<dyn FnMut(String)>,
 }
 
@@ -116,6 +200,41 @@ struct RecorderClosures {
 thread_local! {
     static ACTIVE_CLOSURES: RefCell<Option<RecorderClosures>> = const { RefCell::new(None) };
     static NEXT_RECORDING_GEN: Cell<u64> = const { Cell::new(0) };
+}
+
+thread_local! {
+    /// Tracks whether `stop_and_collect()` is currently awaiting `MediaRecorder` finalization so
+    /// call setup (`cancel_active_unless_finalizing`) does not wipe recorded chunks mid-stop
+    /// (`Round 8d H1`).
+    static VOICE_FINALIZING_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct FinalizingGuard;
+
+impl FinalizingGuard {
+    fn enter() -> Self {
+        VOICE_FINALIZING_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for FinalizingGuard {
+    fn drop(&mut self) {
+        VOICE_FINALIZING_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Whether either Rust's `stop_and_collect()` or JS's interrupted-finalization pipeline is
+/// currently flushing a stopped recording into a `Blob`/`File` (`Round 8d H1`, `diff P2`).
+pub fn is_finalizing() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        VOICE_FINALIZING_DEPTH.with(|depth| depth.get() > 0) || js_voice_is_finalizing()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        VOICE_FINALIZING_DEPTH.with(|depth| depth.get() > 0)
+    }
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -136,12 +255,13 @@ fn clear_closures_deferred() {
 }
 
 /// Whether this browser exposes `MediaRecorder`, `getUserMedia`, and at least one supported
-/// voice-recording audio format (`audio/mp4`, `audio/webm;codecs=opus`, or `audio/ogg;codecs=opus`).
+/// voice-recording audio format from [`VOICE_MIME_CANDIDATES`].
 #[allow(dead_code)]
 pub fn is_supported() -> bool {
     #[cfg(target_arch = "wasm32")]
     {
-        js_voice_is_supported()
+        let candidates = voice_mime_probe_array();
+        js_voice_is_supported(&candidates)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -206,21 +326,23 @@ pub fn is_paused() -> bool {
 ///
 /// - `on_tick(elapsed_ms, level)` fires ~10 times per second with elapsed milliseconds
 ///   (`0..=MAX_VOICE_DURATION_MS`) and quantized live level (`0..=255`).
-/// - `on_max_reached()` fires once when the 600-second recording cap is reached (recording stops
-///   automatically and remains collectable via [`stop_and_collect`]).
+/// - `on_max_reached(unexpected)` fires once when the 600-second / size cap is reached
+///   (`unexpected == false`) or when the browser stops `MediaRecorder` unexpectedly after
+///   capturing partial audio (`unexpected == true`); recording stops automatically and remains
+///   collectable via [`stop_and_collect`].
 /// - `on_error(message)` fires if `MediaRecorder` encounters a fatal error mid-recording.
 #[allow(dead_code)]
 pub async fn start_recording(
     on_tick: impl Fn(u32, u8) + 'static,
-    on_max_reached: impl Fn() + 'static,
+    on_max_reached: impl Fn(bool) + 'static,
     on_error: impl Fn(String) + 'static,
 ) -> Result<(), String> {
     #[cfg(target_arch = "wasm32")]
     {
-        // Synchronously unlock the shared Web Audio context inside the user click gesture before
-        // `getUserMedia` awaits so live recording waveform analysers work on iOS Safari.
-        unlock_audio_context();
-        cancel_active();
+        // `js_voice_start` synchronously unlocks the shared `AudioContext` inside the user tap
+        // and cancels any previous JS recorder before awaiting `getUserMedia`; release only our
+        // previous Rust closure bindings here to avoid duplicate unlock/cancel calls.
+        clear_closures_deferred();
         let rec_gen = NEXT_RECORDING_GEN.with(|slot| {
             let next = slot.get().wrapping_add(1).max(1);
             slot.set(next);
@@ -230,8 +352,8 @@ pub async fn start_recording(
         let on_tick_cb = Closure::<dyn FnMut(u32, u8)>::new(move |elapsed_ms: u32, level: u8| {
             on_tick(elapsed_ms, level);
         });
-        let on_max_cb = Closure::<dyn FnMut()>::new(move || {
-            on_max_reached();
+        let on_max_cb = Closure::<dyn FnMut(bool)>::new(move |unexpected: bool| {
+            on_max_reached(unexpected);
         });
         let on_err_cb = Closure::<dyn FnMut(String)>::new(move |msg: String| {
             if NEXT_RECORDING_GEN.with(|slot| should_clear_closures_for_gen(slot.get(), rec_gen)) {
@@ -240,7 +362,9 @@ pub async fn start_recording(
             on_error(msg);
         });
 
+        let candidates = voice_mime_probe_array();
         let promise = js_voice_start(
+            &candidates,
             on_tick_cb.as_ref().unchecked_ref(),
             on_max_cb.as_ref().unchecked_ref(),
             on_err_cb.as_ref().unchecked_ref(),
@@ -272,10 +396,12 @@ pub async fn start_recording(
     }
 }
 
-/// Stop the active voice recording, release the microphone, and collect the recorded
-/// [`web_sys::File`], duration in milliseconds, and quantized 40-bar waveform peaks.
+/// Stop the active voice recording, release the microphone, normalize its MIME/extension via
+/// [`normalize_voice_mime`], and collect the recorded [`web_sys::File`], duration in milliseconds,
+/// quantized 40-bar waveform peaks, and explicit [`VoiceStopStatus`].
 #[allow(dead_code)]
 pub async fn stop_and_collect() -> Result<RecordedVoice, String> {
+    let _finalizing = FinalizingGuard::enter();
     #[cfg(target_arch = "wasm32")]
     {
         let rec_gen = NEXT_RECORDING_GEN.with(Cell::get);
@@ -285,10 +411,33 @@ pub async fn stop_and_collect() -> Result<RecordedVoice, String> {
         }
         let value = res.map_err(js_error)?;
 
-        let file_val = Reflect::get(&value, &JsValue::from_str("file")).map_err(js_error)?;
-        let file: web_sys::File = file_val
+        let blob_val = Reflect::get(&value, &JsValue::from_str("blob")).map_err(js_error)?;
+        let blob: web_sys::Blob = blob_val
             .dyn_into()
-            .map_err(|_| "Voice recorder returned an invalid File object.".to_string())?;
+            .map_err(|_| "Voice recorder returned an invalid Blob object.".to_string())?;
+        let observed_mime = Reflect::get(&value, &JsValue::from_str("observedMime"))
+            .map_err(js_error)?
+            .as_string();
+        let fallback_mime = Reflect::get(&value, &JsValue::from_str("fallbackMime"))
+            .map_err(js_error)?
+            .as_string()
+            .unwrap_or_default();
+        if observed_mime
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+            && fallback_mime.trim().is_empty()
+        {
+            return Err(
+                "Browser did not report the recorded voice audio format; cannot safely package it."
+                    .to_string(),
+            );
+        }
+        let (mime, ext) = normalize_voice_mime(observed_mime.as_deref(), &fallback_mime);
+        let filename = build_voice_filename(&ext);
+        let file = js_voice_make_file(&blob, &filename, &mime).map_err(js_error)?;
+
         let duration_ms = Reflect::get(&value, &JsValue::from_str("durationMs"))
             .map_err(js_error)?
             .as_f64()
@@ -296,10 +445,12 @@ pub async fn stop_and_collect() -> Result<RecordedVoice, String> {
             .map_or(0, |v| {
                 (v.round() as u64).min(u64::from(MAX_VOICE_DURATION_MS)) as u32
             });
-        let mime = Reflect::get(&value, &JsValue::from_str("mime"))
-            .map_err(js_error)?
-            .as_string()
-            .unwrap_or_else(|| file.type_());
+        let stop_status = VoiceStopStatus::parse(
+            Reflect::get(&value, &JsValue::from_str("stopStatus"))
+                .map_err(js_error)?
+                .as_string()
+                .as_deref(),
+        );
         let waveform_val =
             Reflect::get(&value, &JsValue::from_str("waveform")).map_err(js_error)?;
         let mut waveform = if let Ok(arr) = waveform_val.dyn_into::<Uint8Array>() {
@@ -316,6 +467,7 @@ pub async fn stop_and_collect() -> Result<RecordedVoice, String> {
             duration_ms,
             waveform,
             mime,
+            stop_status,
         })
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -325,14 +477,25 @@ pub async fn stop_and_collect() -> Result<RecordedVoice, String> {
 }
 
 /// Synchronously abort any active voice recording: stops `MediaRecorder`, stops all microphone
-/// tracks, disconnects the shared `AudioContext` analyser, and discards unsent audio buffers. Safe
-/// to call on `pagehide`, vault lock, or incoming call acceptance.
+/// tracks, disconnects the analyser node (keeping the shared `AudioContext` gesture-unlocked for
+/// subsequent recordings and calls), and discards unsent audio buffers. Safe to call on `pagehide`,
+/// vault lock, or incoming call acceptance.
 pub fn cancel_active() {
     #[cfg(target_arch = "wasm32")]
     {
         js_voice_cancel_active();
         clear_closures_deferred();
     }
+}
+
+/// Abort active microphone capture for an incoming/outgoing call unless the recorder is already
+/// finalizing (`stop_and_collect` in flight), letting the stopped clip settle safely into preview
+/// instead of discarding collected chunks (`Round 8d H1`).
+pub fn cancel_active_unless_finalizing() {
+    if is_finalizing() {
+        return;
+    }
+    cancel_active();
 }
 
 /// Downsample arbitrary raw level samples (`0..=255`) into `bars` quantized peak bars (`0..=255`).
@@ -415,6 +578,47 @@ mod tests {
         assert_eq!(
             normalize_voice_mime(None, "audio/mp4"),
             ("audio/mp4".to_string(), "m4a".to_string())
+        );
+        // MP3 and FLAC normalize consistently between capture and playback.
+        assert_eq!(
+            normalize_voice_mime(Some("audio/mp3"), "audio/mp4"),
+            ("audio/mpeg".to_string(), "mp3".to_string())
+        );
+        assert_eq!(
+            normalize_voice_mime(Some("audio/mpeg"), "audio/mp4"),
+            ("audio/mpeg".to_string(), "mp3".to_string())
+        );
+        assert_eq!(
+            normalize_voice_mime(Some("audio/flac"), "audio/mp4"),
+            ("audio/flac".to_string(), "flac".to_string())
+        );
+    }
+
+    #[test]
+    fn voice_stop_status_flags_timeout_and_stop_error_as_incomplete() {
+        assert_eq!(
+            VoiceStopStatus::parse(Some("complete")),
+            VoiceStopStatus::Complete
+        );
+        assert!(!VoiceStopStatus::Complete.is_incomplete());
+
+        assert_eq!(
+            VoiceStopStatus::parse(Some("timeout")),
+            VoiceStopStatus::TimedOut
+        );
+        assert!(VoiceStopStatus::TimedOut.is_incomplete());
+
+        assert_eq!(
+            VoiceStopStatus::parse(Some("stop_error")),
+            VoiceStopStatus::StopFailed
+        );
+        assert!(VoiceStopStatus::StopFailed.is_incomplete());
+
+        // Missing or unexpected status defaults conservatively to incomplete.
+        assert_eq!(VoiceStopStatus::parse(None), VoiceStopStatus::StopFailed);
+        assert_eq!(
+            VoiceStopStatus::parse(Some("unexpected")),
+            VoiceStopStatus::StopFailed
         );
     }
 

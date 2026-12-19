@@ -1,6 +1,9 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
-use leptos::{prelude::*, task::spawn_local};
+use leptos::{ev, html, prelude::*, task::spawn_local};
 use pq_identity::AccountId;
 
 use crate::{
@@ -8,18 +11,18 @@ use crate::{
     icon::{Icon, icon},
     preview::Sort,
     state::{Body, FileView, Ui},
-    util::{day, month, sanitize_filename, size_u64},
+    util::{CancelSignal, day, month, sanitize_filename, size_u64},
 };
 
 use super::{
-    common::{ConfirmGuard, close_dialog, extension},
+    common::{ConfirmGuard, RafSlot, close_dialog, extension, ignore_repeated_activation},
     engine,
     media::{MediaThumb, Source, cancel_pending_previews, inline_media},
     ui,
 };
 
 /// The shelves of a chat's file browser, each holding files of some sorts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Shelf {
     All,
     Media,
@@ -105,6 +108,60 @@ impl ShelfCounts {
     }
 }
 
+/// Resolve the active shelf after counts change so a selected shelf that dropped to zero
+/// entries cleanly resets to [`Shelf::All`] instead of vanishing (`P3-06`).
+fn effective_selected_shelf(selected: Shelf, counts: ShelfCounts) -> Shelf {
+    if selected != Shelf::All && counts.get(selected) == 0 {
+        Shelf::All
+    } else {
+        selected
+    }
+}
+
+/// Ignore pointer multi-click bursts (`event.detail > 1`, e.g. accidental double-click) while
+/// `DeleteFromServer` is already armed so the second half of a single double-click gesture cannot
+/// immediately trigger permanent server deletion, while preserving keyboard activation (`detail == 0`)
+/// and deliberate separate clicks (`detail == 1`) (`P3-07`).
+pub(super) fn should_ignore_delete_click(is_armed: bool, click_detail: i32) -> bool {
+    is_armed && click_detail > 1
+}
+
+/// Whether post-delete keyboard focus restoration is allowed given the current active element:
+/// restores focus only when focus remained on the removed delete button or fell to the document
+/// root (`None`/`<body>`/`<html>`), never stealing focus if the user already moved elsewhere.
+fn active_element_allows_focus_restore(
+    active_tag: Option<&str>,
+    active_is_delete_button: bool,
+) -> bool {
+    active_is_delete_button
+        || active_tag.is_none()
+        || active_tag
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("body") || tag.eq_ignore_ascii_case("html"))
+}
+
+/// Stable `<For>` key for a file row or tile in [`FileBrowser`].
+///
+/// Tracks attachment identity and structural state so unchanged entries keep their DOM,
+/// thumbnails, and observers mounted across refreshes while entries whose upload completes,
+/// fails, or changes attachment pointer remount with fresh handlers and delete targets.
+/// Pure `deletable -> gone` transitions preserve the same key (`can_delete_or_gone`) and update
+/// reactively via `listed_gone`, preventing focus loss right after server deletion.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct FileItemKey {
+    conversation_gen: u64,
+    index: u64,
+    sort: Sort,
+    is_local: bool,
+    failed: bool,
+    can_delete_or_gone: bool,
+    outgoing: bool,
+    has_preview: bool,
+    remote_id: Option<Vec<u8>>,
+    display_name: String,
+    formatted_size: String,
+    day_label: String,
+}
+
 /// Target metadata for deleting a remote attachment from the server.
 #[derive(Debug, Clone, PartialEq)]
 struct DeleteTarget {
@@ -123,6 +180,8 @@ struct DeleteTarget {
 struct FileItemModel {
     /// Stable history-entry index in the chat.
     index: u64,
+    /// Conversation generation owning this file entry (paired with `index` as stable `<For>` key).
+    conversation_gen: u64,
     sort: Sort,
     /// Concrete non-`All` shelf classification derived from `sort`.
     shelf: Shelf,
@@ -137,6 +196,7 @@ struct FileItemModel {
     failed: bool,
     deletable: bool,
     outgoing: bool,
+    remote_id: Option<Vec<u8>>,
     source: Source,
     preview_source: Option<Source>,
     delete_target: Option<DeleteTarget>,
@@ -158,6 +218,10 @@ impl FileItemModel {
             format!("from {from}")
         };
         let preview_source = inline_media(&file.body).map(|(src, _)| src);
+        let remote_id = match &file.body {
+            Body::Remote(remote) => Some(remote.pointer.id.clone()),
+            _ => None,
+        };
         let delete_target = match &file.body {
             Body::Remote(remote) if file.deletable => Some(DeleteTarget {
                 peer: remote.peer,
@@ -169,6 +233,7 @@ impl FileItemModel {
         };
         Some(Self {
             index: file.index,
+            conversation_gen: file.conversation_gen,
             sort: file.sort,
             shelf: Shelf::of(file.sort),
             display_name,
@@ -182,10 +247,28 @@ impl FileItemModel {
             failed: file.failed,
             deletable: file.deletable,
             outgoing: file.outgoing,
+            remote_id,
             source,
             preview_source,
             delete_target,
         })
+    }
+
+    fn item_key(&self) -> FileItemKey {
+        FileItemKey {
+            conversation_gen: self.conversation_gen,
+            index: self.index,
+            sort: self.sort,
+            is_local: self.is_local,
+            failed: self.failed,
+            can_delete_or_gone: self.deletable || self.listed_gone,
+            outgoing: self.outgoing,
+            has_preview: self.preview_source.is_some(),
+            remote_id: self.remote_id.clone(),
+            display_name: self.display_name.clone(),
+            formatted_size: self.formatted_size.clone(),
+            day_label: self.day_label.clone(),
+        }
     }
 
     fn details_base(&self) -> String {
@@ -198,18 +281,23 @@ impl FileItemModel {
     fn reactive_state(
         &self,
         peer: AccountId,
-        deleted: RwSignal<HashSet<u64>>,
+        deleted: RwSignal<HashSet<(u64, u64)>>,
+        listed_gone: Memo<HashSet<(u64, u64)>>,
         ui: Ui,
     ) -> FileItemState {
+        let conversation_gen = self.conversation_gen;
         let index = self.index;
-        let listed_gone = self.listed_gone;
+        let initial_gone = self.listed_gone;
         let is_local = self.is_local;
         let failed = self.failed;
         let deletable = self.deletable;
         let outgoing = self.outgoing;
-        let gone = Signal::derive(move || {
-            listed_gone
-                || deleted.with(|deleted| deleted.contains(&index))
+        // Memoize the per-item boolean so unrelated file deletions updating shared sets never
+        // re-run this row's delete control branch or reset its confirmation/busy state (`Round 8a #6`).
+        let gone = Memo::new(move |_| {
+            initial_gone
+                || listed_gone.with(|gone| gone.contains(&(conversation_gen, index)))
+                || deleted.with(|deleted| deleted.contains(&(conversation_gen, index)))
                 || ui.gone.with(|gone| gone.contains(&(peer, index)))
         });
         let status = Signal::derive(move || {
@@ -222,7 +310,7 @@ impl FileItemModel {
 /// Reactive lifecycle signals shared by [`file_tile`] and [`file_row`].
 #[derive(Clone, Copy)]
 struct FileItemState {
-    gone: Signal<bool>,
+    gone: Memo<bool>,
     status: Signal<Option<&'static str>>,
 }
 
@@ -255,20 +343,89 @@ fn build_file_models(
         .collect()
 }
 
-/// Filter `items` to `shelf` and group contiguous entries sharing the same precomputed month
-/// bucket while preserving newest-first order.
+/// Filter `items` to `shelf` and group entries by their precomputed month bucket, preserving
+/// first-seen newest-first month order and item order while consolidating noncontiguous repeated
+/// months so every `<For>` month section key stays unique and no entries are lost.
 fn group_by_month(items: &[Arc<FileItemModel>], shelf: Shelf) -> Vec<MonthGroup> {
     let mut groups: Vec<MonthGroup> = Vec::new();
+    let mut index_by_month: HashMap<&str, usize> = HashMap::new();
     for item in items.iter().filter(|item| shelf.matches_item(item.shelf)) {
-        match groups.last_mut() {
-            Some(last) if last.month == item.month_label => last.items.push(Arc::clone(item)),
-            _ => groups.push(MonthGroup {
+        if let Some(&idx) = index_by_month.get(item.month_label.as_str()) {
+            groups[idx].items.push(Arc::clone(item));
+        } else {
+            let idx = groups.len();
+            index_by_month.insert(item.month_label.as_str(), idx);
+            groups.push(MonthGroup {
                 month: item.month_label.clone(),
                 items: vec![Arc::clone(item)],
-            }),
+            });
         }
     }
     groups
+}
+
+/// Coarse state of the loaded file list so live refreshes keep the keyed `<For>` sections
+/// mounted instead of tearing down thumbnails and observers (`P2-12`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FilesListStatus {
+    Loading,
+    Error(String),
+    Empty,
+    Ready,
+}
+
+/// Pure non-starving scan scheduler for [`FileBrowser`] (`Round 8a #7`): lets an active scan
+/// finish and publish a valid snapshot while coalescing all revisions that arrived mid-scan into
+/// one follow-up pass, canceling immediately ONLY on teardown or conversation invalidation.
+#[derive(Debug, Default)]
+struct FileScanScheduler {
+    in_flight: bool,
+    followup_queued: bool,
+    active_gen: u64,
+}
+
+impl FileScanScheduler {
+    /// Record a `files_revision` update. Returns `Some(scan_gen)` if a new scan loop should start,
+    /// or `None` if an active scan is already running (which will run one coalesced follow-up).
+    fn on_revision(&mut self) -> Option<u64> {
+        self.followup_queued = true;
+        if self.in_flight {
+            return None;
+        }
+        self.in_flight = true;
+        self.followup_queued = false;
+        self.active_gen = self.active_gen.wrapping_add(1).max(1);
+        Some(self.active_gen)
+    }
+
+    /// Whether a completed scan for `scan_gen` should publish its result (true as long as it was
+    /// not invalidated by teardown or conversation replacement — even when a follow-up is queued).
+    fn should_publish(&self, scan_gen: u64, cancelled: bool) -> bool {
+        !cancelled && self.in_flight && self.active_gen == scan_gen
+    }
+
+    /// Finish the current scan iteration and return `Some(next_gen)` if a coalesced follow-up is
+    /// queued, or `None` to go idle.
+    fn finish_iteration(&mut self, scan_gen: u64) -> Option<u64> {
+        if !self.in_flight || self.active_gen != scan_gen {
+            return None;
+        }
+        if self.followup_queued {
+            self.followup_queued = false;
+            self.active_gen = self.active_gen.wrapping_add(1).max(1);
+            Some(self.active_gen)
+        } else {
+            self.in_flight = false;
+            None
+        }
+    }
+
+    /// Immediately invalidate any active scan (on teardown or conversation generation change).
+    fn invalidate(&mut self) {
+        self.followup_queued = false;
+        self.in_flight = false;
+        self.active_gen = self.active_gen.wrapping_add(1).max(1);
+    }
 }
 
 /// The files of the chat with `peer`, on shelves by their sort, which their contents tell as
@@ -276,29 +433,110 @@ fn group_by_month(items: &[Arc<FileItemModel>], shelf: Shelf) -> Vec<MonthGroup>
 /// the rest as a list. Each opens in the viewer.
 #[component]
 pub(super) fn FileBrowser(peer: AccountId) -> impl IntoView {
-    // Closing Files invalidates any in-flight local-file or stream setup started from it.
-    on_cleanup(cancel_pending_previews);
     let ui = ui();
     let label = ui
         .contact(&peer)
         .map(|contact| contact.label())
         .unwrap_or_default();
     let files = RwSignal::new(None::<Result<Vec<FileView>, String>>);
-    let load_seq = StoredValue::new(0u64);
-    Effect::new(move |_| {
+    let here = StoredValue::new(());
+    // Tag the active cancellation handle with its `scan_gen` so an invalidated scan completing
+    // late can never clear a successor scan's cancel signal (`Round 8a diff #10`).
+    let active_scan_cancel = StoredValue::new_local(None::<(u64, CancelSignal)>);
+    let scheduler = StoredValue::new_local(FileScanScheduler::default());
+    let current_conv_gen = Memo::new(move |_| ui.contact(&peer).map(|c| c.conversation_gen));
+
+    // Coalesce bursty `files_revision` bumps without starving: let the active paginated scan
+    // complete and publish its snapshot, then run one follow-up pass for any accumulated revisions
+    // (`P2-12`, `Round 8a #7`). Cancel immediately ONLY on teardown or conversation invalidation.
+    Effect::new(move |prev_conv: Option<Option<u64>>| {
         let _rev = ui.files_revision.get();
-        let seq = load_seq.get_value().wrapping_add(1);
-        load_seq.set_value(seq);
+        let next_conv = current_conv_gen.get();
+        let conversation_changed = prev_conv.is_some_and(|prev| prev != next_conv);
+        if conversation_changed {
+            if let Some(Some((_, sig))) = active_scan_cancel.try_update_value(Option::take) {
+                sig.cancel();
+            }
+            let _ = scheduler.try_update_value(FileScanScheduler::invalidate);
+        }
+        let Some(first_gen) = scheduler
+            .try_update_value(FileScanScheduler::on_revision)
+            .flatten()
+        else {
+            return next_conv;
+        };
         spawn_local(async move {
-            let listed = engine().files(peer).await;
-            if load_seq.try_get_value() == Some(seq) {
-                files.try_set(Some(listed));
+            let mut scan_gen = first_gen;
+            loop {
+                if here.try_get_value().is_none() {
+                    let _ = scheduler.try_update_value(FileScanScheduler::invalidate);
+                    break;
+                }
+                let still_owner = scheduler
+                    .try_with_value(|s| s.should_publish(scan_gen, false))
+                    .unwrap_or(false);
+                if !still_owner {
+                    break;
+                }
+                let cancel = CancelSignal::default();
+                let _ = active_scan_cancel.try_set_value(Some((scan_gen, cancel.clone())));
+                match engine().files_cancellable(peer, Some(&cancel)).await {
+                    Ok(Some(listed)) => {
+                        let publish = here.try_get_value().is_some()
+                            && scheduler
+                                .try_with_value(|s| {
+                                    s.should_publish(scan_gen, cancel.is_cancelled())
+                                })
+                                .unwrap_or(false);
+                        if publish {
+                            let _ = files.try_set(Some(Ok(listed)));
+                        }
+                    }
+                    Ok(None) => {
+                        // Scan cancelled by cleanup or conversation invalidation.
+                    }
+                    Err(err) => {
+                        let publish = here.try_get_value().is_some()
+                            && scheduler
+                                .try_with_value(|s| {
+                                    s.should_publish(scan_gen, cancel.is_cancelled())
+                                })
+                                .unwrap_or(false);
+                        if publish {
+                            let _ = files.try_set(Some(Err(err)));
+                        }
+                    }
+                }
+                let Some(next_gen) = scheduler
+                    .try_update_value(|s| s.finish_iteration(scan_gen))
+                    .flatten()
+                else {
+                    let _ = active_scan_cancel.try_update_value(|slot| {
+                        if slot.as_ref().is_some_and(|(gen_id, _)| *gen_id == scan_gen) {
+                            *slot = None;
+                        }
+                    });
+                    break;
+                };
+                scan_gen = next_gen;
             }
         });
+        next_conv
     });
-    // What was deleted from the server since, by history entry, which `files` does not say:
-    // listed again, as the shelf changes, it stays deleted.
-    let deleted = RwSignal::new(HashSet::<u64>::new());
+
+    // Closing Files invalidates any in-flight history scan or preview setup started from it.
+    on_cleanup(move || {
+        let _ = scheduler.try_update_value(FileScanScheduler::invalidate);
+        if let Some(Some((_, sig))) = active_scan_cancel.try_update_value(Option::take) {
+            sig.cancel();
+        }
+        cancel_pending_previews();
+    });
+
+    // What was deleted from the server since, keyed by `(conversation_gen, index)`, plus active
+    // in-flight deletions preserved across shelf switches and unrelated file updates (`Round 8a #6`).
+    let deleted = RwSignal::new(HashSet::<(u64, u64)>::new());
+    let deleting = RwSignal::new(HashSet::<(u64, u64)>::new());
     let shelf = RwSignal::new(Shelf::All);
     let from = label.clone();
 
@@ -319,6 +557,27 @@ pub(super) fn FileBrowser(peer: AccountId) -> impl IntoView {
             _ => ShelfCounts::default(),
         })
     });
+    let listed_gone = Memo::new(move |_| {
+        models.with(|listed| match listed {
+            Some(Ok(items)) => items
+                .iter()
+                .filter(|item| item.listed_gone)
+                .map(|item| (item.conversation_gen, item.index))
+                .collect::<HashSet<_>>(),
+            _ => HashSet::new(),
+        })
+    });
+
+    // Reset an unavailable shelf back to `All` if its entries disappear (`P3-06`).
+    Effect::new(move || {
+        let counts = shelf_counts.get();
+        let cur = shelf.get_untracked();
+        let next = effective_selected_shelf(cur, counts);
+        if next != cur {
+            let _ = shelf.try_set(next);
+        }
+    });
+
     let month_groups = Memo::new(move |_| {
         let current_shelf = shelf.get();
         models.with(|listed| {
@@ -330,6 +589,23 @@ pub(super) fn FileBrowser(peer: AccountId) -> impl IntoView {
                     })
                     .map_err(Clone::clone)
             })
+        })
+    });
+    let list_status = Memo::new(move |_| {
+        month_groups.with(|state| match state {
+            None => FilesListStatus::Loading,
+            Some(Err(e)) => FilesListStatus::Error(e.clone()),
+            Some(Ok(ShelfGroups { groups, .. })) if groups.is_empty() => FilesListStatus::Empty,
+            Some(Ok(_)) => FilesListStatus::Ready,
+        })
+    });
+    let month_keys = Memo::new(move |_| {
+        month_groups.with(|state| match state {
+            Some(Ok(ShelfGroups { shelf, groups })) => groups
+                .iter()
+                .map(|g| (*shelf, g.month.clone()))
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
         })
     });
 
@@ -345,6 +621,7 @@ pub(super) fn FileBrowser(peer: AccountId) -> impl IntoView {
                         type="button"
                         class="btn small toggle"
                         class:on=move || shelf.get() == of
+                        aria-pressed=move || (shelf.get() == of).to_string()
                         on:click=move |_| shelf.set(of)
                     >
                         {format!("{} {count}", of.label())}
@@ -353,43 +630,69 @@ pub(super) fn FileBrowser(peer: AccountId) -> impl IntoView {
             })
             .collect_view()
     };
-    let months = move || match month_groups.get() {
-        None => view! { <p class="empty">"Reading the chat…"</p> }.into_any(),
-        Some(Err(e)) => view! { <p class="error">{e}</p> }.into_any(),
-        Some(Ok(ShelfGroups { groups, .. })) if groups.is_empty() => {
-            view! { <p class="empty">"No files here yet."</p> }.into_any()
-        }
-        Some(Ok(ShelfGroups { shelf, groups })) => groups
-            .into_iter()
-            .map(|group| {
-                let files = if shelf == Shelf::Media {
-                    let tiles = group
-                        .items
-                        .into_iter()
-                        .map(|item| file_tile(peer, item, deleted))
-                        .collect_view();
-                    view! { <div class="file-grid">{tiles}</div> }.into_any()
-                } else {
-                    let rows = group
-                        .items
-                        .into_iter()
-                        .map(|item| file_row(peer, item, deleted))
-                        .collect_view();
-                    view! { <div class="file-list">{rows}</div> }.into_any()
-                };
-                view! {
-                    <section>
-                        <h3>{group.month}</h3>
-                        {files}
-                    </section>
+    let months = move || match list_status.get() {
+        FilesListStatus::Loading => view! { <p class="empty">"Reading the chat…"</p> }.into_any(),
+        FilesListStatus::Error(e) => view! { <p class="error">{e}</p> }.into_any(),
+        FilesListStatus::Empty => view! { <p class="empty">"No files here yet."</p> }.into_any(),
+        FilesListStatus::Ready => view! {
+            <For
+                each=move || month_keys.get()
+                key=|pair: &(Shelf, String)| pair.clone()
+                children=move |(active_shelf, month_name)| {
+                    let heading = month_name.clone();
+                    let month_items = Memo::new(move |_| {
+                        month_groups.with(|state| match state {
+                            Some(Ok(ShelfGroups { shelf: s, groups })) if *s == active_shelf => {
+                                groups
+                                    .iter()
+                                    .find(|g| g.month == month_name)
+                                    .map(|g| g.items.clone())
+                                    .unwrap_or_default()
+                            }
+                            _ => Vec::new(),
+                        })
+                    });
+                    let body = if active_shelf == Shelf::Media {
+                        view! {
+                            <div class="file-grid">
+                                <For
+                                    each=move || month_items.get()
+                                    key=|item| item.item_key()
+                                    children=move |item| {
+                                        file_tile(peer, item, deleted, deleting, listed_gone)
+                                    }
+                                />
+                            </div>
+                        }
+                        .into_any()
+                    } else {
+                        view! {
+                            <div class="file-list">
+                                <For
+                                    each=move || month_items.get()
+                                    key=|item| item.item_key()
+                                    children=move |item| {
+                                        file_row(peer, item, deleted, deleting, listed_gone)
+                                    }
+                                />
+                            </div>
+                        }
+                        .into_any()
+                    };
+                    view! {
+                        <section>
+                            <h3>{heading}</h3>
+                            {body}
+                        </section>
+                    }
                 }
-            })
-            .collect_view()
-            .into_any(),
+            />
+        }
+        .into_any(),
     };
     view! {
         <div class="files">
-            <h2>"Files"</h2>
+            <h2 id=super::common::MODAL_HEADING_ID tabindex="-1">"Files"</h2>
             <p>
                 {format!(
                     "What you and {label} sent each other, newest first, sorted by what they are."
@@ -400,7 +703,7 @@ pub(super) fn FileBrowser(peer: AccountId) -> impl IntoView {
                  server, cached locally once downloaded, and deletable from the server by either \
                  peer."
             </p>
-            <div class="shelves">{shelves}</div>
+            <div class="shelves" role="group" aria-label="Filter files by type">{shelves}</div>
             <div class="file-months">{months}</div>
             <div class="actions">
                 <button type="button" class="btn" on:click=move |_| close_dialog()>
@@ -436,24 +739,32 @@ pub(super) fn file_status_suffix(
 
 fn delete_button(
     target: Option<DeleteTarget>,
-    gone: Signal<bool>,
-    deleted: RwSignal<HashSet<u64>>,
-) -> Option<impl Fn() -> Option<AnyView> + 'static> {
+    gone: Memo<bool>,
+    deleted: RwSignal<HashSet<(u64, u64)>>,
+    deleting: RwSignal<HashSet<(u64, u64)>>,
+    described_by: String,
+    return_focus_to: NodeRef<html::Button>,
+    restore_focus_raf: RafSlot,
+) -> Option<AnyView> {
     target.map(|target| {
-        move || {
-            (!gone.get()).then(|| {
-                view! {
-                    <DeleteFromServer
-                        peer=target.peer
-                        index=target.index
-                        conversation_gen=target.conversation_gen
-                        pointer=target.pointer.clone()
-                        deleted
-                    />
-                }
-                .into_any()
-            })
+        let pointer = StoredValue::new(target.pointer);
+        let described_by = StoredValue::new(described_by);
+        view! {
+            <Show when=move || !gone.get()>
+                <DeleteFromServer
+                    peer=target.peer
+                    index=target.index
+                    conversation_gen=target.conversation_gen
+                    pointer=pointer.get_value()
+                    deleted
+                    deleting
+                    described_by=described_by.get_value()
+                    return_focus_to
+                    restore_focus_raf
+                />
+            </Show>
         }
+        .into_any()
     })
 }
 
@@ -463,29 +774,48 @@ fn delete_button(
 fn file_tile(
     peer: AccountId,
     item: Arc<FileItemModel>,
-    deleted: RwSignal<HashSet<u64>>,
+    deleted: RwSignal<HashSet<(u64, u64)>>,
+    deleting: RwSignal<HashSet<(u64, u64)>>,
+    listed_gone: Memo<HashSet<(u64, u64)>>,
 ) -> AnyView {
-    let state = item.reactive_state(peer, deleted, ui());
+    let state = item.reactive_state(peer, deleted, listed_gone, ui());
+    let open_btn = NodeRef::<html::Button>::new();
+    let restore_focus_raf = RafSlot::new();
     let source = item.source.clone();
     let is_local = item.is_local;
     let failed = item.failed;
     let base_name = item.display_name.clone();
     let tile_name = base_name.clone();
+    let sr_name = base_name.clone();
+    let name_id = format!("file-tile-name-{}-{}", item.conversation_gen, item.index);
     let title = move || match state.status.get() {
         Some(status) => format!("{base_name} ({status})"),
         None => base_name.clone(),
     };
-    let delete = delete_button(item.delete_target.clone(), state.gone, deleted);
+    let delete = delete_button(
+        item.delete_target.clone(),
+        state.gone,
+        deleted,
+        deleting,
+        name_id.clone(),
+        open_btn,
+        restore_focus_raf,
+    );
     view! {
         <div class="tile" class:gone=move || state.gone.get() || failed>
             <button
                 type="button"
                 class="tile-open"
+                node_ref=open_btn
                 title=title
                 on:click=move |_| source.open()
             >
                 <MediaThumb source=item.preview_source.clone() sort=item.sort />
-                {(item.sort == Sort::Audio).then(|| view! { <span class="tile-name">{tile_name}</span> })}
+                {if item.sort == Sort::Audio {
+                    view! { <span class="tile-name" id=name_id.clone()>{tile_name}</span> }.into_any()
+                } else {
+                    view! { <span class="sr-only" id=name_id.clone()>{sr_name}</span> }.into_any()
+                }}
             </button>
             {move || {
                 if state.gone.get() {
@@ -516,8 +846,16 @@ fn file_tile(
 
 /// `item` as a row of the file browser's list: its extension, name, size and day, and who sent
 /// it; whether it is stored locally or on the server (or gone/cancelled).
-fn file_row(peer: AccountId, item: Arc<FileItemModel>, deleted: RwSignal<HashSet<u64>>) -> AnyView {
-    let state = item.reactive_state(peer, deleted, ui());
+fn file_row(
+    peer: AccountId,
+    item: Arc<FileItemModel>,
+    deleted: RwSignal<HashSet<(u64, u64)>>,
+    deleting: RwSignal<HashSet<(u64, u64)>>,
+    listed_gone: Memo<HashSet<(u64, u64)>>,
+) -> AnyView {
+    let state = item.reactive_state(peer, deleted, listed_gone, ui());
+    let open_btn = NodeRef::<html::Button>::new();
+    let restore_focus_raf = RafSlot::new();
     let source = item.source.clone();
     let details_base = item.details_base();
     let details = move || match state.status.get() {
@@ -526,6 +864,7 @@ fn file_row(peer: AccountId, item: Arc<FileItemModel>, deleted: RwSignal<HashSet
     };
     let display_name = item.display_name.clone();
     let title = display_name.clone();
+    let name_id = format!("file-row-name-{}-{}", item.conversation_gen, item.index);
     // Media shows its preview, the rest its extension.
     let mark = if item.shelf == Shelf::Media {
         view! {
@@ -538,13 +877,27 @@ fn file_row(peer: AccountId, item: Arc<FileItemModel>, deleted: RwSignal<HashSet
         view! { <span class="file-icon">{item.extension.clone()}</span> }.into_any()
     };
     // An attachment on the server, sent or received, which either peer can delete, until it is.
-    let delete = delete_button(item.delete_target.clone(), state.gone, deleted);
+    let delete = delete_button(
+        item.delete_target.clone(),
+        state.gone,
+        deleted,
+        deleting,
+        name_id.clone(),
+        open_btn,
+        restore_focus_raf,
+    );
     view! {
         <div class="file-entry">
-            <button class="file-row" title=title on:click=move |_| source.open()>
+            <button
+                type="button"
+                class="file-row"
+                node_ref=open_btn
+                title=title
+                on:click=move |_| source.open()
+            >
                 {mark}
                 <span>
-                    <strong>{display_name}</strong>
+                    <strong id=name_id>{display_name}</strong>
                     <span>{details}</span>
                 </span>
             </button>
@@ -564,17 +917,23 @@ fn DeleteFromServer(
     index: u64,
     conversation_gen: u64,
     pointer: content::AttachmentPointer,
-    deleted: RwSignal<HashSet<u64>>,
+    deleted: RwSignal<HashSet<(u64, u64)>>,
+    deleting: RwSignal<HashSet<(u64, u64)>>,
+    described_by: String,
+    return_focus_to: NodeRef<html::Button>,
+    restore_focus_raf: RafSlot,
 ) -> impl IntoView {
+    let delete_key = (conversation_gen, index);
     let confirm = ConfirmGuard::new();
-    let deleting = RwSignal::new(false);
+    let is_deleting = Memo::new(move |_| deleting.with(|set| set.contains(&delete_key)));
+    let btn_ref = NodeRef::<html::Button>::new();
     let safe_name = sanitize_filename(&pointer.name);
     let label = ui()
         .contact(&peer)
         .map(|contact| contact.label())
         .unwrap_or_default();
     let what = move || {
-        if deleting.get() {
+        if is_deleting.get() {
             "Deleting it from the server…".to_string()
         } else if confirm.is_armed() {
             format!("Delete it from the server, for you and {label}?")
@@ -582,8 +941,12 @@ fn DeleteFromServer(
             "Delete from the server".to_string()
         }
     };
-    let click = move |_| {
-        if deleting.get_untracked() {
+    let click = move |event: ev::MouseEvent| {
+        if is_deleting.get_untracked() {
+            return;
+        }
+        // Ignore the second click of an accidental double-click while already armed (`P3-07`).
+        if should_ignore_delete_click(confirm.is_armed_untracked(), event.detail()) {
             return;
         }
         if !confirm.confirm_or_arm() {
@@ -593,20 +956,56 @@ fn DeleteFromServer(
             ));
             return;
         }
-        deleting.set(true);
+        let had_focus = document().active_element().is_some_and(|active| {
+            btn_ref
+                .try_get_untracked()
+                .flatten()
+                .is_some_and(|btn| active.is_same_node(Some(btn.as_ref())))
+        });
+        let inserted = deleting
+            .try_update(|set| set.insert(delete_key))
+            .unwrap_or(false);
+        if !inserted {
+            return;
+        }
         let pointer = pointer.clone();
         let safe_name = safe_name.clone();
         spawn_local(async move {
-            match engine()
+            let result = engine()
                 .delete_attachment_for_gen(peer, index, conversation_gen, &pointer)
-                .await
-            {
+                .await;
+            let _ = deleting.try_update(|set| {
+                set.remove(&delete_key);
+            });
+            match result {
                 Ok(()) => {
-                    deleted.try_update(|deleted| deleted.insert(index));
+                    let _ = deleted.try_update(|deleted| deleted.insert(delete_key));
                     ui().notify(format!("{safe_name} is deleted from the server"));
+                    // Recover focus onto the surviving sibling row/tile trigger via the row's
+                    // `RafSlot` when removing this button would otherwise drop focus to `<body>`,
+                    // without stealing focus if the user already moved elsewhere (`P2-13`).
+                    if had_focus {
+                        restore_focus_raf.schedule(move || {
+                            let active = document().active_element();
+                            let active_tag = active.as_ref().map(|el| el.tag_name());
+                            let active_is_btn = active.as_ref().is_some_and(|el| {
+                                btn_ref
+                                    .try_get_untracked()
+                                    .flatten()
+                                    .is_some_and(|btn| el.is_same_node(Some(btn.as_ref())))
+                            });
+                            if active_element_allows_focus_restore(
+                                active_tag.as_deref(),
+                                active_is_btn,
+                            ) && let Some(target) = return_focus_to.try_get_untracked().flatten()
+                                && target.is_connected()
+                            {
+                                let _ = target.focus();
+                            }
+                        });
+                    }
                 }
                 Err(e) => {
-                    deleting.try_set(false);
                     ui().notify(e);
                 }
             }
@@ -615,11 +1014,14 @@ fn DeleteFromServer(
     view! {
         <button
             type="button"
+            node_ref=btn_ref
             class="btn icon small quiet delete-remote"
             class:asked=move || confirm.is_armed()
             title=what.clone()
             aria-label=what
-            disabled=move || deleting.get()
+            aria-describedby=described_by
+            disabled=move || is_deleting.get()
+            on:keydown=ignore_repeated_activation
             on:click=click
         >
             {icon(Icon::Delete)}
@@ -697,6 +1099,7 @@ mod tests {
             sort,
             body: Body::Remote(RemoteFile {
                 peer,
+                conversation_gen: 1,
                 index,
                 pointer,
                 clock: index,
@@ -867,5 +1270,135 @@ mod tests {
 
         // Empty shelf returns zero month sections.
         assert!(group_by_month(&models, Shelf::Other).is_empty());
+    }
+
+    #[test]
+    fn selected_shelf_resets_to_all_when_empty_and_delete_ignores_double_click_bursts() {
+        let counts = ShelfCounts {
+            all: 2,
+            media: 2,
+            documents: 0,
+            code: 0,
+            archives: 0,
+            other: 0,
+        };
+        assert_eq!(effective_selected_shelf(Shelf::Media, counts), Shelf::Media);
+        assert_eq!(
+            effective_selected_shelf(Shelf::Documents, counts),
+            Shelf::All
+        );
+        assert_eq!(
+            effective_selected_shelf(Shelf::All, ShelfCounts::default()),
+            Shelf::All
+        );
+
+        // First click arms even on any detail; when already armed, keyboard (`0`) and deliberate
+        // single click (`1`) confirm while multi-click bursts (`>= 2`) are ignored (`P3-07`).
+        assert!(!should_ignore_delete_click(false, 2));
+        assert!(!should_ignore_delete_click(true, 0));
+        assert!(!should_ignore_delete_click(true, 1));
+        assert!(should_ignore_delete_click(true, 2));
+        assert!(should_ignore_delete_click(true, 3));
+    }
+
+    #[test]
+    fn item_key_tracks_upload_completion_while_preserving_identity_across_delete() {
+        let mut pending = remote_file_view(
+            7,
+            315,
+            "photo.png",
+            "image/png",
+            120_000,
+            Sort::Image,
+            false,
+        );
+        if let Body::Remote(ref mut remote) = pending.body {
+            remote.pointer.id.clear();
+        }
+        let pending_model =
+            FileItemModel::from_view(&pending, "Alice", &stub_month, &stub_day).unwrap();
+
+        let uploaded =
+            remote_file_view(7, 315, "photo.png", "image/png", 120_000, Sort::Image, true);
+        let uploaded_model =
+            FileItemModel::from_view(&uploaded, "Alice", &stub_month, &stub_day).unwrap();
+        assert_ne!(pending_model.item_key(), uploaded_model.item_key());
+
+        // Marking an uploaded item `gone` (`deletable: true -> false`, `gone: false -> true`)
+        // keeps the same key so reactive `listed_gone` updates without unmounting the row or
+        // dropping restored keyboard focus.
+        let mut gone = uploaded.clone();
+        gone.deletable = false;
+        gone.gone = true;
+        let gone_model = FileItemModel::from_view(&gone, "Alice", &stub_month, &stub_day).unwrap();
+        assert_eq!(uploaded_model.item_key(), gone_model.item_key());
+
+        // Failing a pending upload changes the key so error UI updates cleanly.
+        let mut failed = pending;
+        failed.failed = true;
+        let failed_model =
+            FileItemModel::from_view(&failed, "Alice", &stub_month, &stub_day).unwrap();
+        assert_ne!(pending_model.item_key(), failed_model.item_key());
+    }
+
+    #[test]
+    fn noncontiguous_repeated_months_consolidate_without_losing_entries() {
+        let views = vec![
+            local_file_view(50, 325, "nov-new.rs", Sort::Code, None),
+            local_file_view(40, 220, "oct.rs", Sort::Code, None),
+            local_file_view(30, 310, "nov-skewed.rs", Sort::Code, None),
+        ];
+        let models = build_file_models(&views, "Alice", stub_month, stub_day);
+        let groups = group_by_month(&models, Shelf::All);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].month, "November 2026");
+        assert_eq!(
+            groups[0].items.iter().map(|i| i.index).collect::<Vec<_>>(),
+            vec![50, 30]
+        );
+        assert_eq!(groups[1].month, "October 2026");
+        assert_eq!(
+            groups[1].items.iter().map(|i| i.index).collect::<Vec<_>>(),
+            vec![40]
+        );
+    }
+
+    #[test]
+    fn focus_restore_predicate_only_recovers_when_focus_was_not_moved_elsewhere() {
+        assert!(active_element_allows_focus_restore(None, false));
+        assert!(active_element_allows_focus_restore(Some("BODY"), false));
+        assert!(active_element_allows_focus_restore(Some("html"), false));
+        assert!(active_element_allows_focus_restore(Some("BUTTON"), true));
+        assert!(!active_element_allows_focus_restore(Some("BUTTON"), false));
+        assert!(!active_element_allows_focus_restore(Some("INPUT"), false));
+    }
+
+    #[test]
+    fn file_scan_scheduler_publishes_without_starvation_and_coalesces_followups() {
+        let mut sched = FileScanScheduler::default();
+        let gen1 = sched
+            .on_revision()
+            .expect("first revision starts active scan");
+
+        // Continuous revisions arriving mid-scan must NOT start overlapping scans or suppress
+        // publishing the completed snapshot (`Round 8a #7`).
+        assert_eq!(sched.on_revision(), None);
+        assert_eq!(sched.on_revision(), None);
+        assert!(sched.should_publish(gen1, false));
+        assert!(!sched.should_publish(gen1, true));
+
+        // Finishing gen1 transitions to exactly one coalesced follow-up scan (`gen2`).
+        let gen2 = sched
+            .finish_iteration(gen1)
+            .expect("coalesced follow-up scan scheduled");
+        assert_ne!(gen2, gen1);
+        assert!(sched.should_publish(gen2, false));
+        assert_eq!(sched.finish_iteration(gen2), None);
+
+        // Teardown / conversation invalidation immediately suppresses publishing stale results.
+        let gen3 = sched.on_revision().expect("new scan after idle");
+        sched.invalidate();
+        assert!(!sched.should_publish(gen3, false));
+        assert_eq!(sched.finish_iteration(gen3), None);
     }
 }

@@ -36,23 +36,21 @@ fn is_all_zero(view: &Uint8Array) -> bool {
 fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
     // 1. `"slh_keygen"` returns `[id, true, root_sk[128], root_pk[64]]` + 2 transfer buffers.
     let keygen_req = Array::of2(&JsValue::from(1u32), &JsValue::from_str(OP_SLH_KEYGEN));
-    let keygen_reply = wire::process_request(keygen_req.into());
-    assert_eq!(keygen_reply.frame.length(), 4);
-    assert_eq!(keygen_reply.frame.get(0).as_f64(), Some(1.0));
-    assert_eq!(keygen_reply.frame.get(1).as_bool(), Some(true));
-    let sk_u8 = keygen_reply
-        .frame
+    let (keygen_frame, keygen_transfer) = wire::process_request(keygen_req.into()).into_parts();
+    assert_eq!(keygen_frame.length(), 4);
+    assert_eq!(keygen_frame.get(0).as_f64(), Some(1.0));
+    assert_eq!(keygen_frame.get(1).as_bool(), Some(true));
+    let sk_u8 = keygen_frame
         .get(2)
         .dyn_into::<Uint8Array>()
         .expect("root_sk Uint8Array");
-    let pk_u8 = keygen_reply
-        .frame
+    let pk_u8 = keygen_frame
         .get(3)
         .dyn_into::<Uint8Array>()
         .expect("root_pk Uint8Array");
     assert_eq!(sk_u8.length() as usize, ROOT_SECRET_KEY_LENGTH);
     assert_eq!(pk_u8.length() as usize, ROOT_PUBLIC_KEY_LENGTH);
-    let transfer = keygen_reply.transfer.expect("keygen transfer list");
+    let transfer = keygen_transfer.expect("keygen transfer list");
     assert_eq!(transfer.length(), 2);
 
     let mut pk_bytes = [0u8; ROOT_PUBLIC_KEY_LENGTH];
@@ -69,13 +67,12 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
             &e2ee_chat_signer::OP_SLH_VALIDATE_ROOT.into(),
             &candidate,
         );
-        let reply = wire::process_request(request.into());
+        let (reply_frame, _) = wire::process_request(request.into()).into_parts();
         assert!(is_all_zero(&candidate));
-        assert_eq!(reply.frame.get(1).as_bool(), Some(!corrupt));
+        assert_eq!(reply_frame.get(1).as_bool(), Some(!corrupt));
         if !corrupt {
             assert_eq!(
-                reply
-                    .frame
+                reply_frame
                     .get(2)
                     .dyn_into::<Uint8Array>()
                     .unwrap()
@@ -100,21 +97,20 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
         &sk_u8,
         &body_u8,
     );
-    let sign_reply = wire::process_request(sign_req.into());
+    let (sign_frame, sign_transfer) = wire::process_request(sign_req.into()).into_parts();
     // Both transferred JS input buffers MUST be wiped immediately.
     assert!(is_all_zero(&sk_u8), "root_sk JS view was not zeroed");
     assert!(is_all_zero(&body_u8), "cert_body JS view was not zeroed");
 
-    assert_eq!(sign_reply.frame.length(), 3);
-    assert_eq!(sign_reply.frame.get(0).as_f64(), Some(2.0));
-    assert_eq!(sign_reply.frame.get(1).as_bool(), Some(true));
-    let sig_u8 = sign_reply
-        .frame
+    assert_eq!(sign_frame.length(), 3);
+    assert_eq!(sign_frame.get(0).as_f64(), Some(2.0));
+    assert_eq!(sign_frame.get(1).as_bool(), Some(true));
+    let sig_u8 = sign_frame
         .get(2)
         .dyn_into::<Uint8Array>()
         .expect("sig Uint8Array");
     assert_eq!(sig_u8.length() as usize, ROOT_SIGNATURE_LENGTH);
-    let sig_transfer = sign_reply.transfer.expect("sign transfer list");
+    let sig_transfer = sign_transfer.expect("sign transfer list");
     assert_eq!(sig_transfer.length(), 1);
 
     let mut sig_vec = vec![0u8; ROOT_SIGNATURE_LENGTH];
@@ -138,8 +134,8 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
         &JsValue::from_str("sign_arbitrary"),
         &bad_op_secret,
     );
-    let bad_op_reply = wire::process_request(bad_op_req.into());
-    assert_eq!(bad_op_reply.frame.get(1).as_bool(), Some(false));
+    let (bad_op_frame, _) = wire::process_request(bad_op_req.into()).into_parts();
+    assert_eq!(bad_op_frame.get(1).as_bool(), Some(false));
     assert!(
         is_all_zero(&bad_op_secret),
         "secret buffer was not zeroed on unknown op"
@@ -161,8 +157,8 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
         &ab,
         &dv,
     );
-    let bad_type_reply = wire::process_request(bad_type_req.into());
-    assert_eq!(bad_type_reply.frame.get(1).as_bool(), Some(false));
+    let (bad_type_frame, _) = wire::process_request(bad_type_req.into()).into_parts();
+    assert_eq!(bad_type_frame.get(1).as_bool(), Some(false));
     assert!(is_all_zero(&ab_view), "ArrayBuffer was not zeroed");
     assert!(
         is_all_zero(&dv_all),
@@ -173,12 +169,11 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
     let slice = backing.subarray(8, 8 + ROOT_SECRET_KEY_LENGTH as u32);
     backing.fill(0xAB, 0, 256);
     let req = Array::of4(&7.into(), &OP_SLH_SIGN_CERT.into(), &slice, &body_u8);
-    let rejected = wire::process_request(req.into());
-    assert_eq!(rejected.frame.get(0).as_f64(), Some(7.0));
-    assert_eq!(rejected.frame.get(1).as_bool(), Some(false));
+    let (rejected_frame, _) = wire::process_request(req.into()).into_parts();
+    assert_eq!(rejected_frame.get(0).as_f64(), Some(7.0));
+    assert_eq!(rejected_frame.get(1).as_bool(), Some(false));
     assert!(
-        rejected
-            .frame
+        rejected_frame
             .get(2)
             .as_string()
             .unwrap()
@@ -196,12 +191,12 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
     ] {
         backing.fill(0xAB, 0, 256);
         let req = Array::of4(&bad_id, &OP_SLH_KEYGEN.into(), &backing.buffer(), &dv);
-        let reply = wire::process_request(req.into());
+        let (reply_frame, _) = wire::process_request(req.into()).into_parts();
         assert_eq!(
-            reply.frame.get(0).as_f64(),
+            reply_frame.get(0).as_f64(),
             Some(f64::from(wire::INVALID_REQUEST_ID))
         );
-        assert_eq!(reply.frame.get(1).as_bool(), Some(false));
+        assert_eq!(reply_frame.get(1).as_bool(), Some(false));
         assert!(is_all_zero(&backing));
     }
 
@@ -209,21 +204,93 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
         .unwrap()
         .is_function()
     {
+        // Full shared view is rejected and wiped across its range.
         let shared = js_sys::SharedArrayBuffer::new(ROOT_SECRET_KEY_LENGTH as u32);
         let shared_view = Uint8Array::new(&shared);
         shared_view.fill(0x55, 0, shared_view.length());
         let req = Array::of4(&9.into(), &OP_SLH_SIGN_CERT.into(), &shared_view, &body_u8);
-        let reply = wire::process_request(req.into());
+        let (reply_frame, _) = wire::process_request(req.into()).into_parts();
         assert!(
-            reply
-                .frame
+            reply_frame
                 .get(2)
                 .as_string()
                 .unwrap()
                 .contains("dedicated")
         );
         assert!(is_all_zero(&shared_view));
+
+        // Shared subview with sentinel bytes before and after MUST wipe only the supplied subview
+        // range and never disturb unrelated caller-owned shared memory outside the subview.
+        let padded = js_sys::SharedArrayBuffer::new(ROOT_SECRET_KEY_LENGTH as u32 + 32);
+        let padded_all = Uint8Array::new(&padded);
+        padded_all.fill(0x7E, 0, 16);
+        padded_all.fill(0x55, 16, 16 + ROOT_SECRET_KEY_LENGTH as u32);
+        padded_all.fill(
+            0xE7,
+            16 + ROOT_SECRET_KEY_LENGTH as u32,
+            padded_all.length(),
+        );
+        let shared_sub =
+            Uint8Array::new_with_byte_offset_and_length(&padded, 16, ROOT_SECRET_KEY_LENGTH as u32);
+        let sub_req = Array::of4(&10.into(), &OP_SLH_SIGN_CERT.into(), &shared_sub, &body_u8);
+        let (sub_reply, _) = wire::process_request(sub_req.into()).into_parts();
+        assert_eq!(sub_reply.get(1).as_bool(), Some(false));
+        assert!(is_all_zero(&shared_sub), "shared subview must be wiped");
+        assert!(
+            padded_all
+                .subarray(0, 16)
+                .to_vec()
+                .iter()
+                .all(|&b| b == 0x7E),
+            "leading shared sentinel bytes outside subview must stay intact"
+        );
+        assert!(
+            padded_all
+                .subarray(16 + ROOT_SECRET_KEY_LENGTH as u32, padded_all.length())
+                .to_vec()
+                .iter()
+                .all(|&b| b == 0xE7),
+            "trailing shared sentinel bytes outside subview must stay intact"
+        );
     }
+
+    // 4. Dropping an unsent `WireReply` (or failing `post_to`) must wipe its secret JS buffers.
+    let drop_req = Array::of2(&JsValue::from(11u32), &JsValue::from_str(OP_SLH_KEYGEN));
+    let unsent = wire::process_request(drop_req.into());
+    assert_eq!(unsent.id().as_f64(), Some(11.0));
+    drop(unsent);
+
+    // Failed `post_to` against a throwing mock scope drops `WireReply` and wipes attached buffers.
+    let fail_req = Array::of2(&JsValue::from(12u32), &JsValue::from_str(OP_SLH_KEYGEN));
+    let failing_reply = wire::process_request(fail_req.into());
+    let captured_sk = std::rc::Rc::new(std::cell::RefCell::new(None::<Uint8Array>));
+    let captured_ref = captured_sk.clone();
+    let throwing_post = wasm_bindgen::closure::Closure::<
+        dyn FnMut(JsValue, JsValue) -> Result<(), JsValue>,
+    >::new(move |frame: JsValue, _transfer: JsValue| {
+        if let Some(arr) = frame.dyn_ref::<Array>()
+            && let Ok(sk_view) = arr.get(2).dyn_into::<Uint8Array>()
+        {
+            *captured_ref.borrow_mut() = Some(sk_view);
+        }
+        Err(JsValue::from_str("simulated transfer failure"))
+    });
+    let fake_scope = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(
+        &fake_scope,
+        &JsValue::from_str("postMessage"),
+        throwing_post.as_ref(),
+    );
+    let fake_worker_scope: web_sys::DedicatedWorkerGlobalScope = fake_scope.unchecked_into();
+    assert!(failing_reply.post_to(&fake_worker_scope).is_err());
+    let leaked_sk = captured_sk
+        .borrow_mut()
+        .take()
+        .expect("throwing mock must have captured sk view");
+    assert!(
+        is_all_zero(&leaked_sk),
+        "failed post_to must wipe secret reply buffers via WireReply::drop"
+    );
 }
 
 #[wasm_bindgen_test]
@@ -344,4 +411,90 @@ fn wasm_deterministic_kat_matches_native() {
         const_hex::encode(tree.root()),
         "c13ab2227db3a275fd89555af95119360277a452e30ff4e93d1e047e4b98b0ded6ff9c342cfae181f6fddb76521903f98d381ae8174939449e04ffae31dfa18b"
     );
+}
+
+#[wasm_bindgen_test]
+fn wire_deliver_reply_wipes_outputs_and_reports_double_delivery_failure() {
+    use std::{cell::RefCell, rc::Rc};
+    use wasm_bindgen::closure::Closure;
+
+    // 1. First transfer fails, second fallback succeeds: root_sk is wiped, fallback frame carries
+    //    exact request ID, ok=false, sanitized error string, and no transfer list.
+    {
+        let keygen_req = Array::of2(&JsValue::from(98u32), &JsValue::from_str(OP_SLH_KEYGEN));
+        let reply = wire::process_request(keygen_req.into());
+
+        let captured_sk = Rc::new(RefCell::new(None::<Uint8Array>));
+        let captured_sk_ref = captured_sk.clone();
+        let fallback_seen = Rc::new(RefCell::new(None::<(Array, JsValue)>));
+        let fallback_ref = fallback_seen.clone();
+        let calls = Rc::new(RefCell::new(0u32));
+        let calls_ref = calls.clone();
+        let mock = Closure::<dyn FnMut(JsValue, JsValue) -> Result<(), JsValue>>::new(
+            move |f: JsValue, t: JsValue| {
+                let n = {
+                    let mut c = calls_ref.borrow_mut();
+                    *c += 1;
+                    *c
+                };
+                if n == 1 {
+                    if let Some(arr) = f.dyn_ref::<Array>()
+                        && let Ok(sk) = arr.get(2).dyn_into::<Uint8Array>()
+                    {
+                        *captured_sk_ref.borrow_mut() = Some(sk);
+                    }
+                    Err(JsValue::from_str("transfer failed"))
+                } else {
+                    let arr = f.dyn_into::<Array>().expect("fallback error array");
+                    *fallback_ref.borrow_mut() = Some((arr, t));
+                    Ok(())
+                }
+            },
+        );
+        let scope_obj = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&scope_obj, &"postMessage".into(), mock.as_ref());
+        let scope: web_sys::DedicatedWorkerGlobalScope = scope_obj.unchecked_into();
+        let fallback_msg = "failed to transfer signer output";
+        assert!(wire::deliver_reply(&scope, reply, fallback_msg).is_ok());
+        assert_eq!(*calls.borrow(), 2);
+        let sk_view = captured_sk.borrow_mut().take().expect("captured root_sk");
+        assert!(is_all_zero(&sk_view));
+        let (fb_frame, fb_transfer) = fallback_seen
+            .borrow_mut()
+            .take()
+            .expect("captured fallback frame");
+        assert_eq!(fb_frame.get(0).as_f64(), Some(98.0));
+        assert_eq!(fb_frame.get(1).as_bool(), Some(false));
+        assert_eq!(fb_frame.get(2).as_string().as_deref(), Some(fallback_msg));
+        assert!(fb_transfer.is_undefined());
+    }
+
+    // 2. Both primary transfer and fallback postMessage fail: root_sk is wiped and Err returned.
+    {
+        let keygen_req = Array::of2(&JsValue::from(99u32), &JsValue::from_str(OP_SLH_KEYGEN));
+        let reply = wire::process_request(keygen_req.into());
+
+        let captured_sk = Rc::new(RefCell::new(None::<Uint8Array>));
+        let captured_sk_ref = captured_sk.clone();
+        let calls = Rc::new(RefCell::new(0u32));
+        let calls_ref = calls.clone();
+        let throwing = Closure::<dyn FnMut(JsValue, JsValue) -> Result<(), JsValue>>::new(
+            move |f: JsValue, _t: JsValue| {
+                *calls_ref.borrow_mut() += 1;
+                if let Some(arr) = f.dyn_ref::<Array>()
+                    && let Ok(sk) = arr.get(2).dyn_into::<Uint8Array>()
+                {
+                    *captured_sk_ref.borrow_mut() = Some(sk);
+                }
+                Err(JsValue::from_str("postMessage failed"))
+            },
+        );
+        let scope_obj = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&scope_obj, &"postMessage".into(), throwing.as_ref());
+        let scope: web_sys::DedicatedWorkerGlobalScope = scope_obj.unchecked_into();
+        assert!(wire::deliver_reply(&scope, reply, "failed to transfer signer output").is_err());
+        assert_eq!(*calls.borrow(), 2);
+        let sk_view = captured_sk.borrow_mut().take().expect("captured root_sk");
+        assert!(is_all_zero(&sk_view));
+    }
 }

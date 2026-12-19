@@ -400,7 +400,9 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
   test('mocked-clock day-50 automatic cert renewal and reactive CertExpired recovery', async ({
     browser,
   }) => {
-    const aliceCtx = await browser.newContext();
+    // Block service workers on Alice's isolated context so `vault_kdf-*_loader.js` route
+    // interception is strictly deterministic and never raced by SW cache claims (`Round 8g diff P2-10`).
+    const aliceCtx = await browser.newContext({ serviceWorkers: 'block' });
     const bobCtx = await browser.newContext();
     const alicePage = await aliceCtx.newPage();
     const bobPage = await bobCtx.newPage();
@@ -419,8 +421,6 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
       await alicePage.clock.setFixedTime(renewalAt - 50 * DAY_MS);
       let advancedClockOnKdf = false;
       const advanceClockOnKdf = async (route: import('@playwright/test').Route) => {
-        // Ignore the Service Worker's `install` app-shell precache fetch on page load and advance
-        // the mocked clock only once vault creation is in progress and spawns `vault_kdf`.
         if (
           !advancedClockOnKdf &&
           (await alicePage.locator('dialog.modal .error.working').isVisible().catch(() => false))
@@ -439,6 +439,10 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
       };
       await alicePage.route(rpcPath, alignRelayDate);
       await createVault(alicePage, 'AliceClock');
+      expect(
+        advancedClockOnKdf,
+        'M9: mocked clock must advance deterministically on the dedicated vault_kdf worker load',
+      ).toBe(true);
       const aliceIdentity = await readIdentityInfo(alicePage);
       expect(await fetchRelayManifestMeta(alicePage, aliceIdentity.accountId))
         .toEqual({ certSeq: 1, revokedBeforeSeq: 0 });

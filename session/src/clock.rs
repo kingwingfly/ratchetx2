@@ -124,36 +124,62 @@ impl ServerClock {
         Ok((local, server))
     }
 
-    /// Learn that the server's time is `server_time`, in milliseconds since the Unix epoch.
+    /// Learn that the server's time was `server_time` when the local clock read `local_time`
+    /// (both in milliseconds since the Unix epoch).
     ///
-    /// Ignores values exceeding [`protocol::MAX_SAFE_INTEGER`] so an attacker-controlled or
-    /// corrupted clock observation cannot poison future signed timestamps.
-    pub fn observe(&self, server_time: u64) {
-        if server_time > protocol::MAX_SAFE_INTEGER {
-            return;
+    /// Ignores invalid server or local timestamps (`0` or above [`protocol::MAX_SAFE_INTEGER`])
+    /// so a corrupted observation or broken local clock reading never overwrites a valid offset.
+    pub fn observe_at(&self, server_time: u64, local_time: u64) -> bool {
+        if server_time == 0 || server_time > protocol::MAX_SAFE_INTEGER {
+            return false;
+        }
+        if local_time == 0 || local_time > protocol::MAX_SAFE_INTEGER {
+            return false;
         }
         let offset = i64::try_from(server_time)
-            .unwrap_or(i64::MAX)
-            .saturating_sub(i64::try_from(self.local_now()).unwrap_or(i64::MAX));
+            .expect("bounded by MAX_SAFE_INTEGER")
+            .saturating_sub(i64::try_from(local_time).expect("bounded by MAX_SAFE_INTEGER"));
         self.offset.store(offset, Ordering::Relaxed);
+        true
+    }
+
+    /// Learn that the server's time is `server_time`, in milliseconds since the Unix epoch.
+    ///
+    /// Ignores invalid server or local timestamps (`0` or above [`protocol::MAX_SAFE_INTEGER`])
+    /// so a corrupted observation or broken local clock reading never overwrites a valid offset.
+    pub fn observe(&self, server_time: u64) {
+        let _ = self.observe_at(server_time, self.local_now());
+    }
+
+    /// Learn the server's time from the `Date` header of a response observed at `local_time`
+    /// (in milliseconds since the Unix epoch), excluding any subsequent response-body download
+    /// latency. Returns whether `date` was a valid HTTP date and applied.
+    pub fn observe_date_at(&self, date: &str, local_time: u64) -> bool {
+        match parse_http_date_millis(date) {
+            // To the second: half of one went by in it, on average.
+            Some(millis) => {
+                let midpoint = millis.saturating_add(500);
+                if midpoint > protocol::MAX_SAFE_INTEGER {
+                    return false;
+                }
+                self.observe_at(midpoint, local_time)
+            }
+            None => false,
+        }
     }
 
     /// Learn the server's time from the `Date` header of a response it just gave, an HTTP date
     /// such as `Sun, 06 Nov 1994 08:49:37 GMT`. Returns whether it was one.
     pub fn observe_date(&self, date: &str) -> bool {
-        match parse_http_date(date) {
-            // To the second: half of one went by in it, on average.
-            Some(seconds) => {
-                let millis = seconds.saturating_mul(1000).saturating_add(500);
-                if millis > protocol::MAX_SAFE_INTEGER {
-                    return false;
-                }
-                self.observe(millis);
-                true
-            }
-            None => false,
-        }
+        self.observe_date_at(date, self.local_now())
     }
+}
+
+/// Parse an IMF-fixdate HTTP date (e.g. `Sun, 06 Nov 1994 08:49:37 GMT`) into milliseconds since
+/// the Unix epoch, bounded by [`protocol::MAX_SAFE_INTEGER`].
+pub fn parse_http_date_millis(date: &str) -> Option<u64> {
+    let millis = parse_http_date(date)?.checked_mul(1000)?;
+    (millis <= protocol::MAX_SAFE_INTEGER).then_some(millis)
 }
 
 /// Parses an exact-width unsigned ASCII decimal field (rejecting `+`, `-`, whitespace, or wrong
@@ -188,7 +214,7 @@ fn parse_http_date(date: &str) -> Option<u64> {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let (weekday, date) = date.trim().split_once(", ")?;
+    let (weekday, date) = date.trim_matches([' ', '\t']).split_once(", ")?;
     let weekday_idx = WEEKDAYS.iter().position(|name| *name == weekday)? as u64;
     let mut parts = date.split(' ');
     let day = parse_fixed_digits(parts.next()?, 2)?;
@@ -209,7 +235,7 @@ fn parse_http_date(date: &str) -> Option<u64> {
         || !(1..=days_in_month(year, month)).contains(&day)
         || hours > 23
         || minutes > 59
-        || seconds > 60
+        || seconds > 59
     {
         return None;
     }
@@ -250,6 +276,12 @@ mod test {
             ("Thu, 1 Jan 1970 00:00:00 GMT", None),
             ("Mon, 01 Jan 1970 00:00:00 GMT", None),
             ("Sun, 06 Nov 1994 08:49:37:99 GMT", None),
+            // Reject unsupported leap seconds (`:60`) and non-OWS control/Unicode whitespace.
+            ("Sun, 06 Nov 1994 08:49:60 GMT", None),
+            ("Tue, 31 Dec 2024 23:59:60 GMT", None),
+            ("\nSun, 06 Nov 1994 08:49:37 GMT", None),
+            ("Sun, 06 Nov 1994 08:49:37 GMT\r\n", None),
+            (" \tSun, 06 Nov 1994 08:49:37 GMT\t ", Some(784_111_777)),
             ("", None),
         ] {
             assert_eq!(parse_http_date(date), seconds, "{date}");
@@ -265,13 +297,27 @@ mod test {
         // Its clones learn it too.
         shared.observe(now + 10 * 60 * 1000);
         assert!(clock.now().abs_diff(now + 10 * 60 * 1000) < 1000);
-        // Out-of-range observation above MAX_SAFE_INTEGER is ignored rather than poisoning offset.
+        // Invalid observations (`0` or above `MAX_SAFE_INTEGER`) are ignored rather than poisoning offset.
+        shared.observe(0);
         shared.observe(u64::MAX);
         shared.observe(protocol::MAX_SAFE_INTEGER + 1);
         assert!(clock.now().abs_diff(now + 10 * 60 * 1000) < 1000);
         assert!(clock.observe_date("Thu, 01 Jan 1970 00:00:10 GMT"));
         assert!(clock.now().abs_diff(10_500) < 1000);
         assert!(!clock.observe_date("yesterday"));
+
+        // Invalid local-clock readings (`0` or above `MAX_SAFE_INTEGER`) preserve the prior valid offset.
+        let local_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1_750_000_000_000));
+        let local_ref = std::sync::Arc::clone(&local_ms);
+        let custom = ServerClock::with_local_clock(move || local_ref.load(Ordering::Relaxed));
+        custom.observe(1_750_000_005_000);
+        assert_eq!(custom.offset_ms(), 5_000);
+        local_ms.store(0, Ordering::Relaxed);
+        custom.observe(1_750_000_010_000);
+        assert_eq!(custom.offset_ms(), 5_000);
+        local_ms.store(protocol::MAX_SAFE_INTEGER + 1, Ordering::Relaxed);
+        custom.observe(1_750_000_010_000);
+        assert_eq!(custom.offset_ms(), 5_000);
     }
 
     #[test]

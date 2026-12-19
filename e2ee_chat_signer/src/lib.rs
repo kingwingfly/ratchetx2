@@ -107,12 +107,84 @@ pub mod wire {
     };
 
     /// Encoded worker reply frame ready for `DedicatedWorkerGlobalScope::post_message[_with_transfer]`.
+    ///
+    /// Owns any generated secret JS buffers until [`Self::post_to`] succeeds or
+    /// [`Self::into_parts`] transfers ownership explicitly; dropping an unsent reply wipes every
+    /// attached buffer in the frame.
     pub struct WireReply {
-        /// Reply array: `[id, true, ...]` or `[id, false, error_message]`.
-        pub frame: Array,
-        /// Optional transfer list of `ArrayBuffer`s to move zero-copy to the caller.
-        pub transfer: Option<Array>,
+        frame: Array,
+        transfer: Option<Array>,
+        disarmed: bool,
     }
+
+    impl WireReply {
+        fn new(frame: Array, transfer: Option<Array>) -> Self {
+            Self {
+                frame,
+                transfer,
+                disarmed: false,
+            }
+        }
+
+        /// Request identifier stored in slot 0 of the reply frame.
+        #[must_use]
+        pub fn id(&self) -> JsValue {
+            self.frame.get(0)
+        }
+
+        /// Post this reply to `scope`, transferring ownership of any `ArrayBuffer`s.
+        ///
+        /// If posting fails, `Drop` immediately wipes every still-attached buffer in the frame.
+        pub fn post_to(
+            mut self,
+            scope: &web_sys::DedicatedWorkerGlobalScope,
+        ) -> Result<(), JsValue> {
+            let res = match &self.transfer {
+                Some(transfer) => scope.post_message_with_transfer(&self.frame, transfer),
+                None => scope.post_message(&self.frame),
+            };
+            if res.is_ok() {
+                self.disarmed = true;
+            }
+            res
+        }
+
+        /// Consume this reply and take ownership of `(frame, transfer)` without wiping on drop.
+        #[must_use]
+        pub fn into_parts(mut self) -> (Array, Option<Array>) {
+            self.disarmed = true;
+            (self.frame.clone(), self.transfer.clone())
+        }
+    }
+
+    /// Deliver `reply` to `scope`, falling back to a sanitized error frame if transfer fails, and
+    /// returning `Err` if both primary and fallback `postMessage` calls fail so the worker can
+    /// surface a terminal error immediately instead of forcing caller timeout (`Round 8d L8`).
+    pub fn deliver_reply(
+        scope: &web_sys::DedicatedWorkerGlobalScope,
+        reply: WireReply,
+        fallback_error: &str,
+    ) -> Result<(), &'static str> {
+        let id = reply.id();
+        if reply.post_to(scope).is_ok() {
+            return Ok(());
+        }
+        let err = Array::of3(&id, &JsValue::FALSE, &JsValue::from_str(fallback_error));
+        scope
+            .post_message(&err)
+            .map_err(|_| "failed to deliver signer worker reply")
+    }
+
+    impl Drop for WireReply {
+        fn drop(&mut self) {
+            if !self.disarmed {
+                wipe_frame(self.frame.as_ref());
+            }
+        }
+    }
+
+    /// Maximum number of top-level frame slots scanned by [`wipe_frame`].
+    const MAX_WIPE_SLOTS: u32 = 16;
 
     /// Request ID for malformed frames whose first slot is not a scalar u32.
     pub const INVALID_REQUEST_ID: u32 = 0;
@@ -147,11 +219,10 @@ pub mod wire {
         Ok(view)
     }
 
-    fn take_bytes(value: JsValue, len: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+    fn copy_exact_bytes(value: JsValue, len: usize) -> Result<Zeroizing<Vec<u8>>, String> {
         let view = exact_view(value, len)?;
         let mut bytes = Zeroizing::new(vec![0; len]);
         view.copy_to(&mut bytes);
-        wipe_js_buffer(view.into());
         Ok(bytes)
     }
 
@@ -165,31 +236,59 @@ pub mod wire {
 
     /// Best-effort wipe of any JS buffer or `ArrayBufferView` (`Uint8Array`, `ArrayBuffer`,
     /// `SharedArrayBuffer`, `DataView`, `Int8Array`, etc.) before rejecting malformed frames.
+    ///
+    /// For exclusively owned `ArrayBuffer`s (including views over them), wipes the full backing
+    /// buffer. For views over a `SharedArrayBuffer`, restricts wiping strictly to the supplied
+    /// `[byteOffset, byteOffset + byteLength)` range so unrelated caller-owned memory outside the
+    /// view is never modified.
     pub fn wipe_js_buffer(value: JsValue) {
-        let backing = if js_sys::ArrayBuffer::is_view(&value) {
-            let Ok(buf) = js_sys::Reflect::get(&value, &JsValue::from_str("buffer")) else {
+        if js_sys::ArrayBuffer::is_view(&value) {
+            let Ok(backing) = js_sys::Reflect::get(&value, &JsValue::from_str("buffer")) else {
                 return;
             };
-            buf
-        } else {
-            value
-        };
-        if let Some(buf) = backing.dyn_ref::<js_sys::ArrayBuffer>()
-            && buf.byte_length() == 0
-        {
+            if let Some(buf) = backing.dyn_ref::<js_sys::ArrayBuffer>() {
+                if buf.byte_length() > 0 {
+                    let all = Uint8Array::new(&backing);
+                    all.fill(0, 0, all.length());
+                }
+            } else if is_shared_array_buffer(&backing) {
+                let offset = js_sys::Reflect::get(&value, &JsValue::from_str("byteOffset"))
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .filter(|n| n.is_finite() && *n >= 0.0 && *n <= f64::from(u32::MAX))
+                    .map(|n| n as u32);
+                let len = js_sys::Reflect::get(&value, &JsValue::from_str("byteLength"))
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .filter(|n| n.is_finite() && *n >= 0.0 && *n <= f64::from(u32::MAX))
+                    .map(|n| n as u32);
+                if let (Some(offset), Some(len)) = (offset, len)
+                    && len > 0
+                {
+                    let subview =
+                        Uint8Array::new_with_byte_offset_and_length(&backing, offset, len);
+                    subview.fill(0, 0, subview.length());
+                }
+            }
             return;
         }
-        if backing.is_instance_of::<js_sys::ArrayBuffer>() || is_shared_array_buffer(&backing) {
-            let all = Uint8Array::new(&backing);
+        if let Some(buf) = value.dyn_ref::<js_sys::ArrayBuffer>() {
+            if buf.byte_length() > 0 {
+                let all = Uint8Array::new(&value);
+                all.fill(0, 0, all.length());
+            }
+        } else if is_shared_array_buffer(&value) {
+            let all = Uint8Array::new(&value);
             all.fill(0, 0, all.length());
         }
     }
 
-    /// Scrub a raw top-level buffer or every buffer in a frame, including its ID and status.
+    /// Scrub a raw top-level buffer or up to 16 slots in a frame, including its ID and status.
     pub fn wipe_frame(value: &JsValue) {
         if let Some(array) = value.dyn_ref::<Array>() {
-            for slot in array.iter() {
-                wipe_js_buffer(slot);
+            let count = array.length().min(MAX_WIPE_SLOTS);
+            for idx in 0..count {
+                wipe_js_buffer(array.get(idx));
             }
         } else {
             wipe_js_buffer(value.clone());
@@ -226,13 +325,36 @@ pub mod wire {
     }
 
     fn error_reply(id: u32, message: &str) -> WireReply {
-        WireReply {
-            frame: Array::of3(
+        WireReply::new(
+            Array::of3(
                 &JsValue::from(id),
                 &JsValue::FALSE,
                 &JsValue::from_str(message),
             ),
-            transfer: None,
+            None,
+        )
+    }
+
+    enum SignerOp {
+        Keygen,
+        ValidateRoot,
+        SignCert,
+    }
+
+    fn parse_op(value: &JsValue) -> Result<SignerOp, &'static str> {
+        if !value.is_string() {
+            return Err("missing op-code in signer request");
+        }
+        // Compare against static known op-codes without copying arbitrarily large JS strings into
+        // WASM linear memory.
+        if *value == JsValue::from_str(OP_SLH_KEYGEN) {
+            Ok(SignerOp::Keygen)
+        } else if *value == JsValue::from_str(OP_SLH_VALIDATE_ROOT) {
+            Ok(SignerOp::ValidateRoot)
+        } else if *value == JsValue::from_str(OP_SLH_SIGN_CERT) {
+            Ok(SignerOp::SignCert)
+        } else {
+            Err("unsupported signer op-code")
         }
     }
 
@@ -249,12 +371,13 @@ pub mod wire {
         };
         let id = frame.id;
         let array = &frame.slots;
-        let Some(op) = array.get(1).as_string() else {
-            return error_reply(id, "missing op-code in signer request");
+        let op = match parse_op(&array.get(1)) {
+            Ok(op) => op,
+            Err(msg) => return error_reply(id, msg),
         };
 
-        match op.as_str() {
-            OP_SLH_KEYGEN => {
+        match op {
+            SignerOp::Keygen => {
                 if array.length() != 2 {
                     return error_reply(id, "malformed slh_keygen request frame");
                 }
@@ -270,43 +393,46 @@ pub mod wire {
                         let transfer = Array::of2(&sk_out.buffer(), &pk_out.buffer());
                         let frame =
                             Array::of4(&JsValue::from(id), &JsValue::TRUE, &sk_out, &pk_out);
-                        WireReply {
-                            frame,
-                            transfer: Some(transfer),
-                        }
+                        WireReply::new(frame, Some(transfer))
                     }
                     Err(err) => error_reply(id, &err),
                 }
             }
-            OP_SLH_VALIDATE_ROOT => {
+            SignerOp::ValidateRoot => {
                 if array.length() != 3 {
                     return error_reply(id, "malformed slh_validate_root request frame");
                 }
-                match take_bytes(array.get(2), ROOT_SECRET_KEY_LENGTH)
-                    .and_then(|bytes| slh_validate_root(&bytes))
-                {
+                let root_bytes = match copy_exact_bytes(array.get(2), ROOT_SECRET_KEY_LENGTH) {
+                    Ok(bytes) => bytes,
+                    Err(err) => return error_reply(id, &err),
+                };
+                // Drop `frame` immediately so JS input buffers are wiped once before computation.
+                drop(frame);
+                match slh_validate_root(&root_bytes) {
                     Ok(pk) => {
                         let out = Uint8Array::from(pk.as_slice());
-                        WireReply {
-                            frame: Array::of3(&JsValue::from(id), &JsValue::TRUE, &out),
-                            transfer: Some(Array::of1(&out.buffer())),
-                        }
+                        WireReply::new(
+                            Array::of3(&JsValue::from(id), &JsValue::TRUE, &out),
+                            Some(Array::of1(&out.buffer())),
+                        )
                     }
                     Err(err) => error_reply(id, &err),
                 }
             }
-            OP_SLH_SIGN_CERT => {
+            SignerOp::SignCert => {
                 if array.length() != 4 {
                     return error_reply(id, "malformed slh_sign_cert request frame");
                 }
-                let root_sk = match take_bytes(array.get(2), ROOT_SECRET_KEY_LENGTH) {
+                let root_sk = match copy_exact_bytes(array.get(2), ROOT_SECRET_KEY_LENGTH) {
                     Ok(bytes) => bytes,
                     Err(err) => return error_reply(id, &err),
                 };
-                let cert_body = match take_bytes(array.get(3), CERT_BODY_LENGTH) {
+                let cert_body = match copy_exact_bytes(array.get(3), CERT_BODY_LENGTH) {
                     Ok(bytes) => bytes,
                     Err(err) => return error_reply(id, &err),
                 };
+                // Drop `frame` before signing so JS inputs are wiped once before the ~150 ms sign.
+                drop(frame);
                 let signed = slh_sign_cert(&root_sk, &cert_body);
                 drop(root_sk);
                 drop(cert_body);
@@ -319,15 +445,11 @@ pub mod wire {
 
                         let transfer = Array::of1(&sig_out.buffer());
                         let frame = Array::of3(&JsValue::from(id), &JsValue::TRUE, &sig_out);
-                        WireReply {
-                            frame,
-                            transfer: Some(transfer),
-                        }
+                        WireReply::new(frame, Some(transfer))
                     }
                     Err(err) => error_reply(id, &err),
                 }
             }
-            _ => error_reply(id, "unsupported signer op-code"),
         }
     }
 }

@@ -1,4 +1,4 @@
-//! Rows returned by canonical `SCHEMA_V7` identity SQLite queries.
+//! Rows returned by canonical `SCHEMA_V8` identity SQLite queries.
 
 use pq_identity::{
     AccountId, DelegationCert, MERKLE_HASH_LENGTH, OpPublicKey, OpSignature, RootPublicKey,
@@ -10,9 +10,8 @@ use storage::{
     StoredInitialMessageV3, StoredMessageV3, StoredSpkV3,
 };
 use worker::{Error, Result};
-use zeroize::Zeroize;
 
-use crate::objects::sql::Blob;
+use crate::objects::sql::{Blob, SecretBlob};
 
 pub(super) fn fixed_blob<const N: usize>(blob: Blob, name: &str) -> Result<[u8; N]> {
     blob.into_vec()
@@ -62,31 +61,19 @@ pub(super) struct IdentityCertRow {
     pub(super) cert_body_digest: Blob,
     pub(super) cert_blob: Blob,
     pub(super) revoked_before_seq: u64,
-    pub(super) notify_key: Blob,
+    pub(super) notify_key: SecretBlob,
     pub(super) notify_key_gen: u64,
     pub(super) max_batch_id: u64,
-}
-
-impl Drop for IdentityCertRow {
-    fn drop(&mut self) {
-        self.notify_key.0.zeroize();
-    }
 }
 
 impl TryFrom<IdentityCertRow> for IdentityCertRecord {
     type Error = Error;
 
-    fn try_from(mut row: IdentityCertRow) -> Result<Self> {
-        let root_pk = RootPublicKey::from_bytes(fixed_blob(
-            std::mem::replace(&mut row.root_pk, Blob(Vec::new())),
-            "root_pk",
-        )?);
+    fn try_from(row: IdentityCertRow) -> Result<Self> {
+        let root_pk = RootPublicKey::from_bytes(fixed_blob(row.root_pk, "root_pk")?);
         let op_pk = OpPublicKey::from_slice(&row.op_pk)
             .map_err(|_| Error::RustError("corrupt stored op_pk length".into()))?;
-        let cert_body_digest = fixed_blob(
-            std::mem::replace(&mut row.cert_body_digest, Blob(Vec::new())),
-            "cert_body_digest",
-        )?;
+        let cert_body_digest = fixed_blob(row.cert_body_digest, "cert_body_digest")?;
         let cert = decode_cert_blob(&row.cert_blob)?;
         let mut notify_key = [0u8; storage::NOTIFY_KEY_LENGTH];
         if row.notify_key.len() != storage::NOTIFY_KEY_LENGTH {
@@ -111,14 +98,8 @@ impl TryFrom<IdentityCertRow> for IdentityCertRecord {
 
 #[derive(Deserialize)]
 pub(super) struct NotifyAuthRow {
-    pub(super) notify_key: Blob,
+    pub(super) notify_key: SecretBlob,
     pub(super) notify_key_gen: u64,
-}
-
-impl Drop for NotifyAuthRow {
-    fn drop(&mut self) {
-        self.notify_key.0.zeroize();
-    }
 }
 
 impl TryFrom<NotifyAuthRow> for NotifyAuthRecord {
@@ -138,10 +119,30 @@ impl TryFrom<NotifyAuthRow> for NotifyAuthRecord {
 }
 
 #[derive(Deserialize)]
+pub(super) struct NotifyKeyGenRow {
+    pub(super) notify_key_gen: u64,
+}
+
+#[derive(Deserialize)]
 pub(super) struct CertHeaderRow {
     pub(super) cert_seq: u64,
     pub(super) revoked_before_seq: u64,
     pub(super) cert_blob: Blob,
+    #[allow(dead_code)]
+    pub(super) max_batch_id: u64,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CertManifestHeaderRow {
+    pub(super) cert_seq: u64,
+    pub(super) revoked_before_seq: u64,
+    pub(super) cert_blob: Option<Blob>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct CertMetaRow {
+    pub(super) cert_seq: u64,
+    pub(super) revoked_before_seq: u64,
     pub(super) max_batch_id: u64,
 }
 
@@ -277,7 +278,8 @@ pub(super) fn decode_receipt(blob: &[u8]) -> Result<storage::owner::MutationRece
     storage::owner::MutationReceipt::decode(blob).map_err(|e| Error::RustError(e.to_string()))
 }
 #[derive(Deserialize)]
-pub(super) struct LeafIndexRow {
+pub(super) struct BatchLeafIndexRow {
+    pub(super) batch_id: u64,
     pub(super) leaf_index: u32,
 }
 #[derive(Deserialize)]
@@ -360,20 +362,62 @@ pub(super) struct AckedInitialRow {
 }
 
 #[derive(Deserialize)]
-pub(super) struct ExpiresAtRow {
+pub(super) struct EvictedAckRow {
+    pub(super) sender_account_id: Blob,
+    pub(super) handshake_id: Blob,
     pub(super) expires_at: u64,
 }
 
 #[derive(Deserialize)]
-pub(super) struct EvictedUntilRow {
-    pub(super) acked_initial_evicted_until: u64,
+pub(super) struct EvictedBucketRow {
+    pub(super) bucket_id: u64,
+    pub(super) expires_at: u64,
+    pub(super) insertions: u64,
+    pub(super) saturated: u64,
+    pub(super) bits: Blob,
+}
+
+#[derive(Deserialize)]
+pub(super) struct RevokedFloorRow {
+    pub(super) floor: u64,
+    pub(super) captured_target: Option<u64>,
 }
 
 #[derive(Deserialize)]
 pub(super) struct RecipientStatsRow {
+    pub(super) last_sequence: i64,
+    pub(super) message_count: i64,
+    pub(super) total_bytes: i64,
+    pub(super) authorized_peer_count: i64,
+}
+
+pub(super) struct ValidRecipientStats {
     pub(super) last_sequence: u64,
+    pub(super) message_count: u64,
     pub(super) total_bytes: u64,
     pub(super) authorized_peer_count: u64,
+}
+
+impl RecipientStatsRow {
+    pub(super) fn try_into_valid(self) -> std::result::Result<ValidRecipientStats, storage::Error> {
+        let (Ok(last_sequence), Ok(message_count), Ok(total_bytes), Ok(authorized_peer_count)) = (
+            u64::try_from(self.last_sequence),
+            u64::try_from(self.message_count),
+            u64::try_from(self.total_bytes),
+            u64::try_from(self.authorized_peer_count),
+        ) else {
+            return Err(storage::Error::new(
+                storage::ErrorKind::Corrupt,
+                "negative recipient_stats mailbox counters",
+            ));
+        };
+        Ok(ValidRecipientStats {
+            last_sequence,
+            message_count,
+            total_bytes,
+            authorized_peer_count,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -383,11 +427,42 @@ pub(super) struct LastSequenceRow {
 
 #[derive(Deserialize)]
 pub(super) struct PeerGrantRow {
+    pub(super) max_version: i64,
+    pub(super) revoked_below_version: i64,
+    pub(super) active_token_hash: Option<Blob>,
+    pub(super) message_count: i64,
+    pub(super) total_bytes: i64,
+}
+
+pub(super) struct ValidPeerGrant {
     pub(super) max_version: u64,
     pub(super) revoked_below_version: u64,
     pub(super) active_token_hash: Option<Blob>,
     pub(super) message_count: u64,
     pub(super) total_bytes: u64,
+}
+
+impl PeerGrantRow {
+    pub(super) fn try_into_valid(self) -> std::result::Result<ValidPeerGrant, storage::Error> {
+        let (Ok(max_version), Ok(revoked_below_version), Ok(message_count), Ok(total_bytes)) = (
+            u64::try_from(self.max_version),
+            u64::try_from(self.revoked_below_version),
+            u64::try_from(self.message_count),
+            u64::try_from(self.total_bytes),
+        ) else {
+            return Err(storage::Error::new(
+                storage::ErrorKind::Corrupt,
+                "negative peer_grants mailbox counters",
+            ));
+        };
+        Ok(ValidPeerGrant {
+            max_version,
+            revoked_below_version,
+            active_token_hash: self.active_token_hash,
+            message_count,
+            total_bytes,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -414,21 +489,17 @@ pub(super) struct DedupRow {
 }
 
 #[derive(Deserialize)]
-pub(super) struct TokenCountRow {
-    pub(super) token_hash: Blob,
-    pub(super) count: u64,
-}
-
-#[derive(Deserialize)]
 pub(super) struct DeletedPeerBytesRow {
     pub(super) peer_slot_id: Blob,
-    pub(super) bytes: u64,
+    pub(super) bytes: i64,
+    pub(super) actual_bytes: i64,
 }
 
 #[derive(Deserialize)]
 pub(super) struct MessageMetaRow {
     pub(super) sequence: u64,
-    pub(super) bytes: u64,
+    pub(super) bytes: i64,
+    pub(super) actual_bytes: i64,
 }
 
 #[derive(Deserialize)]
@@ -445,12 +516,28 @@ pub(super) struct MailboxRow {
     pub(super) header: Blob,
     pub(super) content: Blob,
     pub(super) carried_initial: Option<Blob>,
+    pub(super) bytes: i64,
 }
 
 impl TryFrom<MailboxRow> for StoredMessageV3 {
     type Error = Error;
 
     fn try_from(row: MailboxRow) -> Result<Self> {
+        let recorded_bytes = u64::try_from(row.bytes).map_err(|_| {
+            Error::RustError(format!(
+                "corrupt stored mailbox negative bytes: {}",
+                row.bytes
+            ))
+        })?;
+        let actual_bytes = (row.header.len() as u64)
+            .checked_add(row.content.len() as u64)
+            .and_then(|n| n.checked_add(row.carried_initial.as_ref().map_or(0, |b| b.len() as u64)))
+            .ok_or_else(|| Error::RustError("corrupt stored mailbox bytes overflow".into()))?;
+        if recorded_bytes != actual_bytes {
+            return Err(Error::RustError(format!(
+                "corrupt stored mailbox bytes mismatch: recorded {recorded_bytes}, actual {actual_bytes}"
+            )));
+        }
         Ok(Self {
             enqueued_at: row.created_at,
             sequence: row.sequence,

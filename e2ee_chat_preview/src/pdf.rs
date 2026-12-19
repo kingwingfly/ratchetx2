@@ -1,5 +1,6 @@
 //! PDF pages as pixels, drawn by hayro, a page at a time.
 
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use hayro::hayro_interpret::InterpreterSettings;
@@ -10,7 +11,10 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 
 use crate::Worker;
-use crate::rpc::{Method, PagePixels, PdfOpened, RenderedPage, Request, Response, WorkerService};
+use crate::rpc::{
+    Method, PDF_NO_SUCH_DOCUMENT_ERROR, PagePixels, PdfOpened, RenderedPage, Request, Response,
+    WorkerService,
+};
 
 /// Maximum number of pages accepted in one PDF document.
 pub use crate::rpc::MAX_PAGES;
@@ -23,6 +27,54 @@ pub use crate::rpc::MAX_PDF_SIDE as MAX_SIDE;
 
 /// Maximum number of PDF documents kept open simultaneously by [`PdfService`] (LRU eviction).
 pub const MAX_OPEN_DOCS: usize = 4;
+/// Maximum distinct rendering scales kept in a single document's [`RenderCache`] before resetting
+/// it, bounding rasterized glyph-cache growth across continuous window resizes without churning
+/// when alternating between a small set of widths (e.g. viewport vs. prefetch DPR).
+const MAX_CACHED_SCALES: usize = 4;
+/// Maximum page renders served from one [`RenderCache`] instance before rotating it, ensuring
+/// long same-scale multipage documents with varying glyph transforms cannot accumulate unbounded
+/// glyph-cache memory (`Round 8b #8`).
+const MAX_CACHED_RENDERS: usize = 32;
+
+/// Tracks up to [`MAX_CACHED_SCALES`] distinct `f32::to_bits` rendering scales and up to
+/// [`MAX_CACHED_RENDERS`] total renders seen in a single [`RenderCache`]. Returns `true` when
+/// either budget is exceeded and the cache should be reset.
+#[derive(Default)]
+struct ScaleCacheTracker {
+    scales: Cell<[u32; MAX_CACHED_SCALES]>,
+    count: Cell<usize>,
+    renders: Cell<usize>,
+}
+
+impl ScaleCacheTracker {
+    fn record(&self, scale_bits: u32) -> bool {
+        let next_renders = self.renders.get().saturating_add(1);
+        let mut scales = self.scales.get();
+        let count = self.count.get();
+        let reset = if next_renders > MAX_CACHED_RENDERS {
+            true
+        } else if scales[..count].contains(&scale_bits) {
+            false
+        } else if count < MAX_CACHED_SCALES {
+            scales[count] = scale_bits;
+            self.scales.set(scales);
+            self.count.set(count + 1);
+            false
+        } else {
+            true
+        };
+        if reset {
+            scales[0] = scale_bits;
+            self.scales.set(scales);
+            self.count.set(1);
+            self.renders.set(1);
+            true
+        } else {
+            self.renders.set(next_renders);
+            false
+        }
+    }
+}
 
 /// A PDF document with a per-document [`RenderCache`] reused across page renders.
 pub struct Document {
@@ -30,7 +82,8 @@ pub struct Document {
     // struct fields in declaration order, so `cache` is always dropped strictly before `pdf`.
     // `pdf` is stored behind `Arc<Pdf>` and never mutated or replaced, so moving `Document`
     // never invalidates heap pointers referenced by `cache`.
-    cache: RenderCache<'static>,
+    cache: RefCell<RenderCache<'static>>,
+    scale_tracker: ScaleCacheTracker,
     pdf: Arc<Pdf>,
 }
 
@@ -53,7 +106,8 @@ impl Document {
             return Err(format!("the PDF has too many pages (maximum {MAX_PAGES})"));
         }
         Ok(Self {
-            cache: RenderCache::new(),
+            cache: RefCell::new(RenderCache::new()),
+            scale_tracker: ScaleCacheTracker::default(),
             pdf: Arc::new(pdf),
         })
     }
@@ -72,13 +126,17 @@ impl Document {
         let pages = self.pdf.pages();
         let page = pages.get(index).ok_or("no such page")?;
         let scale = scale(width, page.render_dimensions()).ok_or("the page has no size")?;
+        if self.scale_tracker.record(scale.to_bits()) {
+            *self.cache.borrow_mut() = RenderCache::new();
+        }
         // SAFETY: `page` borrows from `self.pdf` (behind `Arc<Pdf>`, immutable for the life of
         // `Document`). `self.cache` is declared before `self.pdf`, so any cached references
         // derived from `page` are dropped strictly before `self.pdf`.
         let page: &'static SyntaxPage<'static> = unsafe { std::mem::transmute(page) };
+        let cache = self.cache.borrow();
         Ok(hayro::render(
             page,
-            &self.cache,
+            &cache,
             &InterpreterSettings::default(),
             &RenderSettings::default(),
             &PixmapSettings {
@@ -106,6 +164,10 @@ impl Document {
 pub struct PdfService {
     /// Open documents ordered least-recently-used at index 0, most-recently-used at the back.
     documents: Vec<(u32, Document)>,
+    /// Newly opened document ID plus any LRU entry displaced during `Request::Open`, retained
+    /// until the worker confirms reply transfer so a failed `postMessage` transfer can roll back
+    /// the unclaimed document and restore the evicted entry.
+    pending_open: Option<(u32, Option<(u32, Document)>)>,
     next_id: u32,
     max_open: usize,
 }
@@ -124,6 +186,7 @@ impl PdfService {
     pub fn with_max_open(max_open: usize) -> Self {
         Self {
             documents: Vec::new(),
+            pending_open: None,
             next_id: 0,
             max_open: max_open.max(1),
         }
@@ -141,6 +204,8 @@ impl WorkerService for PdfService {
     }
 
     fn handle(&mut self, req: Request) -> Result<Response, String> {
+        // Any subsequent request commits a prior unconfirmed open and drops its stashed LRU entry.
+        self.pending_open = None;
         match req {
             Request::Open(bytes) => {
                 let document = Document::open(bytes)?;
@@ -151,10 +216,10 @@ impl WorkerService for PdfService {
                     .collect();
                 let doc_id = self.next_id.checked_add(1).ok_or("no more document IDs")?;
                 self.next_id = doc_id;
-                if self.documents.len() >= self.max_open {
-                    self.documents.remove(0);
-                }
+                let evicted =
+                    (self.documents.len() >= self.max_open).then(|| self.documents.remove(0));
                 self.documents.push((doc_id, document));
+                self.pending_open = Some((doc_id, evicted));
                 Ok(Response::Opened(PdfOpened { doc_id, sizes }))
             }
             Request::Render {
@@ -166,7 +231,7 @@ impl WorkerService for PdfService {
                     .documents
                     .iter()
                     .position(|(id, _)| *id == doc_id)
-                    .ok_or("no such document")?;
+                    .ok_or(PDF_NO_SUCH_DOCUMENT_ERROR)?;
                 // Touch LRU order: move the active document to the MRU back slot.
                 let last = self.documents.len() - 1;
                 if pos != last {
@@ -188,6 +253,18 @@ impl WorkerService for PdfService {
             other => Err(format!("no method {}", other.method().as_str())),
         }
     }
+
+    fn on_reply_posted(&mut self, delivered: bool) {
+        let Some((doc_id, evicted)) = self.pending_open.take() else {
+            return;
+        };
+        if !delivered {
+            self.documents.retain(|(id, _)| *id != doc_id);
+            if let Some(restored) = evicted {
+                self.documents.insert(0, restored);
+            }
+        }
+    }
 }
 
 /// Choose one scale for both axes before hayro allocates its render context and pixmap.
@@ -201,23 +278,42 @@ fn scale(width: u32, (page_width, page_height): (f32, f32)) -> Option<f32> {
         return None;
     }
     let max_width = width.min(MAX_SIDE);
+    let fits = |candidate: f32| -> Option<(u32, u32)> {
+        if !candidate.is_finite() || candidate <= 0.0 {
+            return None;
+        }
+        let rw = (page_width * candidate) as u32;
+        let rh = (page_height * candidate) as u32;
+        if rw >= 1
+            && rh >= 1
+            && rw <= max_width
+            && rh <= MAX_SIDE
+            && u64::from(rw) * u64::from(rh) <= u64::from(MAX_PIXELS)
+        {
+            Some((rw, rh))
+        } else {
+            None
+        }
+    };
     let (pw, ph) = (f64::from(page_width), f64::from(page_height));
     let limit = (f64::from(max_width) / pw)
         .min(f64::from(MAX_SIDE) / ph)
         .min((f64::from(MAX_PIXELS) / (pw * ph)).sqrt());
     // Tiny dimensions can yield a limit larger than the largest finite f32 scale.
     let mut scale = (limit as f32).min(f32::MAX);
+    // Converting `limit` from `f64` to `f32` can round slightly down so `page_width * scale`
+    // truncates 1 px short (or to 0 px on a 1 px request like 41x41 -> 1). Check one ULP up first.
+    let up = scale.next_up();
+    if fits(up).is_some() {
+        return Some(up);
+    }
     loop {
-        // Converting the limit to f32 can round up. Check hayro's products before its u16 cast.
         let rw = (page_width * scale) as u32;
         let rh = (page_height * scale) as u32;
         if rw == 0 || rh == 0 {
             return None;
         }
-        if rw <= max_width
-            && rh <= MAX_SIDE
-            && u64::from(rw) * u64::from(rh) <= u64::from(MAX_PIXELS)
-        {
+        if fits(scale).is_some() {
             return Some(scale);
         }
         scale = scale.next_down();
@@ -425,6 +521,10 @@ mod tests {
         assert_eq!(raster_size(u32::MAX, (8000.0, 100.0)), (MAX_SIDE, 102));
         assert_eq!(raster_size(400, (100.0, 8000.0)), (102, MAX_SIDE));
         assert_eq!(raster_size(1, (1.0, 1.0)), (1, 1));
+        // Rounding down from f64 -> f32 must not lose 1 px or reject a valid 1 px render.
+        assert_eq!(raster_size(705, (612.0, 792.0)), (705, 912));
+        assert_eq!(raster_size(794, (792.0, 612.0)), (794, 613));
+        assert_eq!(raster_size(1, (41.0, 41.0)), (1, 1));
     }
 
     #[test]
@@ -485,5 +585,139 @@ mod tests {
     #[test]
     fn refuses_what_is_not_a_pdf() {
         assert!(Document::open(b"not a pdf".to_vec()).is_err());
+    }
+
+    #[test]
+    fn scale_cache_tracker_avoids_churn_on_alternating_scales() {
+        let tracker = ScaleCacheTracker::default();
+        let a = 1.0f32.to_bits();
+        let b = 2.0f32.to_bits();
+        let c = 1.25f32.to_bits();
+        let d = 1.5f32.to_bits();
+        let e = 3.0f32.to_bits();
+        for _ in 0..10 {
+            assert!(!tracker.record(a));
+            assert!(!tracker.record(b));
+        }
+        assert!(!tracker.record(c));
+        assert!(!tracker.record(d));
+        assert!(!tracker.record(a));
+        assert!(!tracker.record(b));
+        // A 5th distinct scale resets the cache and retains the new scale.
+        assert!(tracker.record(e));
+        assert!(!tracker.record(e));
+    }
+
+    #[test]
+    fn failed_open_reply_transfer_rolls_back_document_and_restores_evicted_lru() {
+        let mut service = PdfService::with_max_open(2);
+        let Response::Opened(first) = service.handle(Request::Open(square(100, 100))).unwrap()
+        else {
+            panic!("expected Opened");
+        };
+        service.on_reply_posted(true);
+
+        // Under-cap transfer failure rolls back the newly opened doc completely.
+        let Response::Opened(aborted) = service.handle(Request::Open(square(120, 120))).unwrap()
+        else {
+            panic!("expected Opened");
+        };
+        assert_eq!(service.open_count(), 2);
+        service.on_reply_posted(false);
+        assert_eq!(service.open_count(), 1);
+        assert_eq!(
+            service
+                .handle(Request::Render {
+                    doc_id: aborted.doc_id,
+                    page: 0,
+                    width: 64,
+                })
+                .unwrap_err(),
+            PDF_NO_SUCH_DOCUMENT_ERROR
+        );
+
+        // Fill capacity with a second confirmed doc.
+        let Response::Opened(second) = service.handle(Request::Open(square(140, 140))).unwrap()
+        else {
+            panic!("expected Opened");
+        };
+        service.on_reply_posted(true);
+        assert_eq!(service.open_count(), 2);
+
+        // At-cap open whose reply transfer fails must roll back the 3rd doc AND restore `first`
+        // strictly at LRU index 0 (verified before touching either surviving document).
+        let Response::Opened(third) = service.handle(Request::Open(square(160, 160))).unwrap()
+        else {
+            panic!("expected Opened");
+        };
+        service.on_reply_posted(false);
+        assert_eq!(service.open_count(), 2);
+        assert_eq!(
+            service
+                .documents
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![first.doc_id, second.doc_id]
+        );
+        assert_eq!(
+            service
+                .handle(Request::Render {
+                    doc_id: third.doc_id,
+                    page: 0,
+                    width: 64,
+                })
+                .unwrap_err(),
+            PDF_NO_SUCH_DOCUMENT_ERROR
+        );
+
+        // Next confirmed at-cap open immediately evicts `first` (still at LRU slot 0), while
+        // `second` remains renderable.
+        let Response::Opened(_fourth) = service.handle(Request::Open(square(180, 180))).unwrap()
+        else {
+            panic!("expected Opened");
+        };
+        service.on_reply_posted(true);
+        assert_eq!(service.open_count(), 2);
+        assert_eq!(
+            service
+                .handle(Request::Render {
+                    doc_id: first.doc_id,
+                    page: 0,
+                    width: 64,
+                })
+                .unwrap_err(),
+            PDF_NO_SUCH_DOCUMENT_ERROR
+        );
+        assert!(
+            service
+                .handle(Request::Render {
+                    doc_id: second.doc_id,
+                    page: 0,
+                    width: 64,
+                })
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn round8b_scale_cache_tracker_rotates_after_bounded_renders_at_constant_scale() {
+        let tracker = ScaleCacheTracker::default();
+        let fixed_scale = 1.5_f32.to_bits();
+        for _ in 0..MAX_CACHED_RENDERS {
+            assert!(
+                !tracker.record(fixed_scale),
+                "renders within MAX_CACHED_RENDERS should reuse cache"
+            );
+        }
+        assert!(
+            tracker.record(fixed_scale),
+            "render MAX_CACHED_RENDERS + 1 must rotate cache even at identical scale"
+        );
+        // Subsequent renders start a fresh window of MAX_CACHED_RENDERS - 1 before next rotation.
+        for _ in 1..MAX_CACHED_RENDERS {
+            assert!(!tracker.record(fixed_scale));
+        }
+        assert!(tracker.record(fixed_scale));
     }
 }

@@ -61,8 +61,15 @@ pub const V3_PROTOCOL_VERSION: u32 = 3;
 
 /// Maximum encoded size of an `InitialMessageV3` (standalone inbox or carried in mailbox): 24 KiB.
 pub const MAX_INITIAL_MESSAGE_SIZE: usize = 24 * 1024;
+/// Maximum encrypted ratchet header size in an initial or mailbox message: 8 KiB.
+pub const MAX_HEADER_SIZE: usize = 8 * 1024;
+/// Minimum response byte budget for `list_initial_messages_v3` covering `has_more` (2 bytes) +
+/// `required_bytes` (tag + at most 3-byte varint for a 24 KiB initial message = 4 bytes).
+pub const MIN_LIST_INITIAL_BYTES: usize = 6;
 /// Maximum encoded response byte budget for `list_initial_messages_v3`: 1 MiB.
 pub const MAX_LIST_INITIAL_BYTES: usize = 1024 * 1024;
+/// Minimum response byte budget for `fetch_signed_v3` covering the `has_more` flag.
+pub const MIN_FETCH_BYTES: usize = 2;
 /// Inbox TTL for pending `InitialMessageV3` rows: 30 days.
 pub const INBOX_TTL_MS: u64 = 30 * MS_PER_DAY;
 /// Retention TTL for `(sender_account_id, handshake_id)` ACK tombstones: 35 days (exceeding
@@ -80,6 +87,8 @@ pub const MAX_OPK_CLAIMS_PER_HOUR: u64 = 32;
 pub const MAX_INLINE_MESSAGE_SIZE: usize = 64 * 1024;
 /// Maximum messages queued per peer slot in a recipient's mailbox.
 pub const MAX_QUEUE_MESSAGES: usize = 2000;
+/// Maximum total queued messages across all peers (including revoked peers) for one recipient.
+pub const MAX_RECIPIENT_MESSAGES: usize = 16_384;
 /// Maximum total bytes (`header + content + carried_initial`) per peer slot in a recipient's
 /// mailbox: 64 MiB.
 pub const MAX_QUEUE_BYTES: u64 = 64 << 20;
@@ -696,8 +705,22 @@ mod serde_tests {
         let json = serde_json::to_string(&oversized).expect("json oversized");
         assert!(serde_json::from_str::<OpkBatchInputV3>(&json).is_err());
 
-        // Short 64-byte token hash in JSON must fail.
-        let bad_msg_json = r#"{"sequence":1,"token_hash":[1,2,3],"header":[],"content":[],"carried_initial":null}"#;
-        assert!(serde_json::from_str::<StoredMessageV3>(bad_msg_json).is_err());
+        // Mutate a known-valid JSON representation one field at a time so the failure proves
+        // `token_hash` length validation rather than a missing required field.
+        let valid_msg = StoredMessageV3 {
+            enqueued_at: 1_700_000_000_000,
+            sequence: 1,
+            token_hash: [0x11; 64],
+            header: Bytes::from_static(b"hdr"),
+            content: Bytes::from_static(b"body"),
+            carried_initial: None,
+        };
+        let mut msg_val = serde_json::to_value(&valid_msg).expect("serialize valid message");
+        assert_eq!(
+            serde_json::from_value::<StoredMessageV3>(msg_val.clone()).unwrap(),
+            valid_msg
+        );
+        msg_val["token_hash"] = serde_json::json!([1, 2, 3]);
+        assert!(serde_json::from_value::<StoredMessageV3>(msg_val).is_err());
     }
 }

@@ -76,13 +76,26 @@ test.describe('bfcache restoration and synchronous pagehide scrub (chromium-bfca
         }>,
     );
 
-    expect(events, `notRestored: ${JSON.stringify(notRestoredEvents)}`).toEqual(
-      expect.arrayContaining([
-        { type: 'pagehide', persisted: true },
-        { type: 'pageshow', persisted: true },
-        { type: 'pagehide', persisted: false },
-      ]),
-    );
+    // Assert the required ordered lifecycle event subsequence (`Round 8d L10`).
+    const required = [
+      { type: 'pagehide', persisted: true },
+      { type: 'pageshow', persisted: true },
+      { type: 'pagehide', persisted: false },
+    ];
+    let cursor = 0;
+    for (const ev of events) {
+      if (
+        cursor < required.length &&
+        ev.type === required[cursor].type &&
+        ev.persisted === required[cursor].persisted
+      ) {
+        cursor += 1;
+      }
+    }
+    expect(
+      cursor,
+      `expected ordered lifecycle subsequence ${JSON.stringify(required)} in ${JSON.stringify(events)} (notRestored: ${JSON.stringify(notRestoredEvents)})`,
+    ).toBe(required.length);
   });
 
   test('synchronous pagehide scrubs unlocked DOM, messages, contacts, and unread document.title', async ({

@@ -517,15 +517,22 @@ pub fn os_prefers_dark() -> bool {
 }
 
 /// Apply `resolved` to `document.documentElement[data-theme]` and `<meta name="theme-color">`
-/// without touching inline styles.
+/// without touching inline styles, skipping redundant DOM writes when the attribute already
+/// matches (`Round 8d L6`).
 pub fn apply_to_document(resolved: ResolvedTheme) {
     #[cfg(target_arch = "wasm32")]
     if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-        if let Some(root) = doc.document_element() {
-            let _ = root.set_attribute("data-theme", resolved.as_slug());
+        let slug = resolved.as_slug();
+        if let Some(root) = doc.document_element()
+            && root.get_attribute("data-theme").as_deref() != Some(slug)
+        {
+            let _ = root.set_attribute("data-theme", slug);
         }
-        if let Ok(Some(meta)) = doc.query_selector("meta[name='theme-color']") {
-            let _ = meta.set_attribute("content", resolved.theme_color());
+        let color = resolved.theme_color();
+        if let Ok(Some(meta)) = doc.query_selector("meta[name='theme-color']")
+            && meta.get_attribute("content").as_deref() != Some(color)
+        {
+            let _ = meta.set_attribute("content", color);
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -813,5 +820,41 @@ mod tests {
             fixed_terminal.mode_hint_text(false),
             "Always uses Terminal Forest regardless of OS appearance."
         );
+    }
+
+    #[test]
+    fn init_js_boot_themes_match_rust_definitions() {
+        let init_js = include_str!("../init.js");
+        assert!(
+            init_js.contains(&format!(
+                "const THEME_STORAGE_KEY = \"{THEME_STORAGE_KEY}\";"
+            )),
+            "init.js THEME_STORAGE_KEY drifted from theme::THEME_STORAGE_KEY"
+        );
+        for theme in ResolvedTheme::ALL {
+            let entry = format!("\"{}\": \"{}\"", theme.as_slug(), theme.theme_color());
+            assert!(
+                init_js.contains(&entry),
+                "init.js THEME_COLORS missing or mismatched for {}: expected `{entry}`",
+                theme.as_slug()
+            );
+            let set_marker = if theme.is_dark() {
+                "const DARK_THEMES = new Set(["
+            } else {
+                "const LIGHT_THEMES = new Set(["
+            };
+            let start = init_js
+                .find(set_marker)
+                .expect("init.js theme polarity set");
+            let end = init_js[start..]
+                .find("]);")
+                .expect("init.js theme polarity set closing");
+            let block = &init_js[start..start + end];
+            assert!(
+                block.contains(&format!("\"{}\"", theme.as_slug())),
+                "init.js polarity set missing `{}`",
+                theme.as_slug()
+            );
+        }
     }
 }

@@ -1,19 +1,19 @@
 //! `MailboxStoreV3` implementation for [`MemoryStore`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 
 use bytes::Bytes;
 use pq_identity::{AccountId, MAX_CLOCK_SKEW_MS, MAX_SAFE_INTEGER};
 use subtle::ConstantTimeEq;
 
 use crate::{
-    ErrorKind, MAX_GRANTS_PER_PEER, MAX_INITIAL_MESSAGE_SIZE, MailboxPageV3, MailboxStoreV3,
+    ErrorKind, MAX_GRANTS_PER_PEER, MIN_FETCH_BYTES, MailboxPageV3, MailboxStoreV3,
     RegisterWriteTokenV3Record, Result, RevokeWriteTokenV3Record, StoredMessageV3, WriteTokenHash,
 };
 
 use super::{
-    DedupBucket, Inner, MemoryStore, QueuedMessage, Tombstone, WriteTokenEntry,
-    check_positive_safe_int, check_safe_int, message_bytes, prune_expired_peer_grants,
+    DedupBucket, Inner, MemoryStore, QueuedMessage, WriteTokenEntry, check_positive_safe_int,
+    check_safe_int, message_bytes, prune_expired_peer_grants,
 };
 
 impl MailboxStoreV3 for MemoryStore {
@@ -28,11 +28,11 @@ impl MailboxStoreV3 for MemoryStore {
         now_ms: u64,
     ) -> Result<u64> {
         check_positive_safe_int(now_ms)?;
-        if let Some(ref init) = carried_initial
-            && init.len() > MAX_INITIAL_MESSAGE_SIZE
-        {
-            return Err(ErrorKind::InvalidArgument.into());
-        }
+        crate::rules::validate_mailbox_push_payload(
+            header.as_ref(),
+            content.as_ref(),
+            carried_initial.as_deref(),
+        )?;
 
         let mut inner = self.inner.lock();
 
@@ -58,22 +58,24 @@ impl MailboxStoreV3 for MemoryStore {
         };
 
         // 2. Deduplication lookup scoped to `(recipient, token_hash, client_message_id)`.
+        //    Check for a live duplicate BEFORE mutating dedup state so a subsequent `MailboxFull`
+        //    or `LimitExceeded` leaves dedup untouched (matching SQLite transaction rollback).
         let dedup_enabled =
             self.dedup.ttl_ms > 0 && self.dedup.max_per_token > 0 && self.dedup.max_buckets > 0;
         let dedup_key = (*recipient, *token_hash);
-        if dedup_enabled {
-            inner.sweep_dedup(now_ms, self.dedup.ttl_ms);
-            inner.prune_dedup(&dedup_key, now_ms, self.dedup.ttl_ms);
-            if let Some(cid) = client_message_id
-                && let Some(bucket) = inner.mailbox_dedup.get(&dedup_key)
-                && let Some(&seq) = bucket.index.get(&cid)
-            {
-                return Ok(seq);
-            }
+        if dedup_enabled
+            && let Some(cid) = client_message_id
+            && let Some(bucket) = inner.mailbox_dedup.get(&dedup_key)
+            && let Some(&(seq, expires_at_ms)) = bucket.index.get(&cid)
+            && now_ms < expires_at_ms
+        {
+            inner.prune_dedup(&dedup_key, now_ms);
+            inner.sweep_dedup_for_recipient(recipient, now_ms);
+            return Ok(seq);
         }
 
-        // 3. Enforce per-peer and recipient-wide quotas charging full
-        //    `header + content + carried_initial` bytes, allocate sequence, and insert.
+        // 3. Enforce per-peer and recipient-wide quotas (both row counts and full
+        //    `header + content + carried_initial` bytes), allocate sequence, and insert.
         let incoming_bytes = message_bytes(&header, &content, carried_initial.as_ref());
         let seq = {
             let mailbox = inner
@@ -85,6 +87,7 @@ impl MailboxStoreV3 for MemoryStore {
                 .get(&peer_slot_id)
                 .ok_or(ErrorKind::WriteTokenRejected)?;
             if peer.message_count >= self.quotas.max_queue_messages
+                || mailbox.message_count >= self.quotas.max_recipient_messages
                 || peer.total_bytes.saturating_add(incoming_bytes) > self.quotas.max_queue_bytes
                 || mailbox.total_bytes.saturating_add(incoming_bytes)
                     > self.quotas.max_recipient_bytes
@@ -105,7 +108,7 @@ impl MailboxStoreV3 for MemoryStore {
                 .expect("checked above");
             peer_mut.message_count += 1;
             peer_mut.total_bytes = peer_mut.total_bytes.saturating_add(incoming_bytes);
-            mailbox.messages.push(QueuedMessage {
+            mailbox.messages.push_back(QueuedMessage {
                 peer_slot_id,
                 bytes: incoming_bytes,
                 message: StoredMessageV3 {
@@ -120,7 +123,14 @@ impl MailboxStoreV3 for MemoryStore {
             next
         };
 
-        // 4. Record dedup tombstone (preferring eviction of already-ACKed messages).
+        // 4. Commit dedup pruning & record expiry-ordered dedup tombstone. Because ACKs delete
+        //    monotonic prefixes, the smallest-sequence entry is always an ACKed victim whenever
+        //    any entry has been ACKed, so O(log N) smallest-sequence eviction avoids scanning the
+        //    mailbox.
+        if dedup_enabled {
+            inner.prune_dedup(&dedup_key, now_ms);
+            inner.sweep_dedup_for_recipient(recipient, now_ms);
+        }
         if dedup_enabled && let Some(cid) = client_message_id {
             if !inner.mailbox_dedup.contains_key(&dedup_key)
                 && inner.mailbox_dedup.len() >= self.dedup.max_buckets
@@ -133,37 +143,39 @@ impl MailboxStoreV3 for MemoryStore {
             let Inner {
                 mailbox_dedup,
                 dedup_keys,
-                mailboxes,
                 ..
             } = &mut *inner;
             let bucket = mailbox_dedup.entry(dedup_key).or_insert_with(|| {
                 let sweep_index = dedup_keys.len();
                 dedup_keys.push(dedup_key);
                 DedupBucket {
-                    entries: VecDeque::new(),
+                    by_expiry: BTreeMap::new(),
+                    by_sequence: BTreeMap::new(),
                     index: HashMap::new(),
+                    indexed_earliest_expiry: None,
                     sweep_index,
                 }
             });
-            if bucket.entries.len() == self.dedup.max_per_token {
-                let oldest_acked = mailboxes.get(recipient).map_or(Some(0), |mailbox| {
-                    bucket.entries.iter().position(|entry| {
-                        mailbox
-                            .messages
-                            .binary_search_by_key(&entry.sequence, |row| row.message.sequence)
-                            .is_err()
-                    })
-                });
-                if let Some(evicted) = bucket.entries.remove(oldest_acked.unwrap_or(0)) {
-                    bucket.index.remove(&evicted.id);
+            // If `cid` previously had an expired tombstone not yet evicted, remove that stale
+            // mapping before capacity enforcement so we do not double-count it.
+            if let Some((old_seq, old_exp)) = bucket.index.remove(&cid) {
+                bucket.by_sequence.remove(&old_seq);
+                bucket.by_expiry.remove(&(old_exp, old_seq));
+            }
+            if bucket.by_sequence.len() >= self.dedup.max_per_token
+                && let Some((evicted_seq, (evicted_cid, evicted_exp))) =
+                    bucket.by_sequence.pop_first()
+            {
+                bucket.by_expiry.remove(&(evicted_exp, evicted_seq));
+                if bucket.index.get(&evicted_cid) == Some(&(evicted_seq, evicted_exp)) {
+                    bucket.index.remove(&evicted_cid);
                 }
             }
-            bucket.index.insert(cid, seq);
-            bucket.entries.push_back(Tombstone {
-                id: cid,
-                sequence: seq,
-                inserted_ms: now_ms,
-            });
+            let expires_at_ms = now_ms.saturating_add(self.dedup.ttl_ms);
+            bucket.index.insert(cid, (seq, expires_at_ms));
+            bucket.by_sequence.insert(seq, (cid, expires_at_ms));
+            bucket.by_expiry.insert((expires_at_ms, seq), cid);
+            inner.refresh_dedup_expiry_index(&dedup_key);
         }
 
         Ok(seq)
@@ -179,6 +191,9 @@ impl MailboxStoreV3 for MemoryStore {
     ) -> Result<MailboxPageV3> {
         check_safe_int(after_sequence)?;
         check_safe_int(ack_up_to_sequence)?;
+        if max_size < MIN_FETCH_BYTES {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
         let mut inner = self.inner.lock();
         if ack_up_to_sequence > 0 {
             inner.ack_messages_inner(recipient, ack_up_to_sequence)?;
@@ -199,13 +214,13 @@ impl MailboxStoreV3 for MemoryStore {
         let mut messages = Vec::new();
         let mut bytes = 0u64;
         let mut has_more = false;
-        for queued in &mailbox.messages[start..] {
+        for queued in mailbox.messages.range(start..) {
             if messages.len() >= limit as usize {
                 has_more = true;
                 break;
             }
             let next_bytes = bytes.saturating_add(queued.bytes);
-            if !messages.is_empty() && next_bytes > max_bytes {
+            if next_bytes > max_bytes {
                 has_more = true;
                 break;
             }
@@ -297,15 +312,15 @@ impl MailboxStoreV3 for MemoryStore {
                         t.peer_slot_id == record.peer_slot_id
                             && (pin_new || Some(t.token_hash) != peer.active_token_hash)
                     })
-                    .min_by_key(|t| (t.grant_version, t.created_at_ms, t.insert_order))
+                    .min_by_key(|t| (t.grant_version, t.insert_order))
                     .expect("a full slot has an unpinned grant");
-                if !pin_new
-                    && (record.grant_version, now_ms) < (victim.grant_version, victim.created_at_ms)
-                {
+                if !pin_new && record.grant_version < victim.grant_version {
                     return Err(ErrorKind::StaleVersion.into());
                 }
                 evict = Some(victim.token_hash);
             }
+        } else if self.quotas.max_authorized_peers == 0 {
+            return Err(ErrorKind::LimitExceeded.into());
         }
 
         let mailbox = inner.mailboxes.entry(record.recipient).or_default();
@@ -334,7 +349,6 @@ impl MailboxStoreV3 for MemoryStore {
                 token_hash: record.token_hash,
                 peer_slot_id: record.peer_slot_id,
                 grant_version: record.grant_version,
-                created_at_ms: now_ms,
                 insert_order,
             },
         );
@@ -361,12 +375,27 @@ impl MailboxStoreV3 for MemoryStore {
             .token_hash
             .and_then(|h| prior?.1.get(&h).copied())
             .unwrap_or(0);
+        let prior_captured = record.token_hash.and_then(|h| {
+            mailbox?
+                .captured_target_floors
+                .get(&record.peer_slot_id)?
+                .get(&h)
+                .copied()
+        });
         let current = record
             .token_hash
             .and_then(|h| mailbox?.write_tokens.get(&h))
             .filter(|t| t.peer_slot_id == record.peer_slot_id)
             .map(|t| t.grant_version);
-        let (slot, target) = crate::rules::revoke_floors(&record, old_slot, old_target, current)?;
+        let plan = crate::rules::revoke_floors_with_capture(
+            &record,
+            old_slot,
+            old_target,
+            prior_captured,
+            current,
+        )?;
+        let slot = plan.slot_floor;
+        let target = plan.target_floor;
 
         let mailbox = inner.mailboxes.entry(record.recipient).or_default();
         prune_expired_peer_grants(mailbox, now_ms, self.revocation_tombstone_ttl_ms);
@@ -382,6 +411,13 @@ impl MailboxStoreV3 for MemoryStore {
         floors.1.retain(|_, floor| *floor > slot);
         if let Some((hash, floor)) = record.token_hash.zip(target) {
             floors.1.insert(hash, floor);
+        }
+        if let Some((hash, captured)) = record.token_hash.zip(plan.captured_target) {
+            mailbox
+                .captured_target_floors
+                .entry(record.peer_slot_id)
+                .or_default()
+                .insert(hash, captured);
         }
 
         let to_remove: Vec<WriteTokenHash> = mailbox
@@ -428,5 +464,94 @@ impl MailboxStoreV3 for MemoryStore {
         }
 
         Ok(revoked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::executor::block_on;
+    use pq_identity::{
+        DEFAULT_CERT_TTL_MS, DelegationCert, ML_KEM_1024_EK_LENGTH, OP_PUBLIC_KEY_LENGTH,
+        OP_SIGNATURE_LENGTH, OpSignature, ROOT_PUBLIC_KEY_LENGTH, ROOT_SIGNATURE_LENGTH,
+        RootPublicKey, spk_id,
+    };
+
+    use super::*;
+    use crate::{
+        HandshakeStoreV3, PublishV3Record, SpkPublishV3, StoredCapabilityManifestV3, StoredSpkV3,
+        V3_PROTOCOL_VERSION, hash_write_token,
+    };
+
+    #[test]
+    fn zero_max_authorized_peers_rejects_first_registration_without_allocating_mailbox() {
+        let store = MemoryStore::with_mailbox_quotas(16, 1024 * 1024, 1024 * 1024, 0);
+        let now = 1_750_000_000_000;
+        let root = RootPublicKey::from_bytes([0x51; ROOT_PUBLIC_KEY_LENGTH]);
+        let bob = root.account_id();
+        let cert = DelegationCert::from_raw_parts(
+            V3_PROTOCOL_VERSION,
+            root.as_bytes(),
+            &vec![0x11; OP_PUBLIC_KEY_LENGTH],
+            1,
+            now,
+            now + DEFAULT_CERT_TTL_MS,
+            &vec![0x22; ROOT_SIGNATURE_LENGTH],
+        )
+        .unwrap();
+        let ek = Bytes::from(vec![0x33; ML_KEM_1024_EK_LENGTH]);
+        let id = spk_id(&ek).unwrap();
+        let sig = OpSignature::from_slice(&vec![0x44; OP_SIGNATURE_LENGTH]).unwrap();
+        block_on(store.publish_v3(
+            PublishV3Record {
+                mutation: crate::owner::MutationStamp {
+                    operation_id: [0x11; 16],
+                    expected_base: crate::owner::OwnerBase::genesis(),
+                    effect_digest: [0x22; 64],
+                },
+                cert,
+                manifest: StoredCapabilityManifestV3 {
+                    version: V3_PROTOCOL_VERSION,
+                    audience: "relay.example".into(),
+                    account_id: bob,
+                    cert_seq: 1,
+                    manifest_seq: 1,
+                    generation: 1,
+                    issued_at: now,
+                    expires_at: now + DEFAULT_CERT_TTL_MS,
+                    spk_id: id,
+                    signature: sig.clone(),
+                    manifest_blob: Bytes::from_static(b"m"),
+                },
+                spk_update: SpkPublishV3::Install {
+                    spk: StoredSpkV3 {
+                        generation: 1,
+                        spk_id: id,
+                        spk_ek: ek,
+                        spk_sig: sig,
+                    },
+                    initial_opk_batch: None,
+                },
+                compromise_revoke: false,
+                notify_key: [0x55; 32].into(),
+                timestamp: now,
+            },
+            now,
+        ))
+        .unwrap();
+
+        let err = block_on(store.register_write_token_v3(
+            RegisterWriteTokenV3Record {
+                recipient: bob,
+                peer_slot_id: [0xAA; 32],
+                token_hash: hash_write_token(&[0xBB; 32]),
+                grant_version: 1,
+                pin_active: true,
+                timestamp: now,
+            },
+            now,
+        ))
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+        assert!(!store.inner.lock().mailboxes.contains_key(&bob));
     }
 }

@@ -25,7 +25,7 @@ use core::fmt;
 use std::collections::VecDeque;
 
 use subtle::{Choice, ConstantTimeEq};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[cfg(any(feature = "serde", feature = "prost"))]
 use crate::error::MalformedState;
@@ -33,8 +33,8 @@ use crate::{
     error::{CryptoError, RatchetError},
     key::{
         ChainKey, Digest512, EkId, EpochId, HeaderKey, KEM_CT_LENGTH, KEM_EK_LENGTH,
-        KemEncapsulationKey, KemSeed, MessageKey, RootKey, chain_step_kdf, epoch_id,
-        initial_epoch_id, root_step_kdf, sha512_digest,
+        KemEncapsulationKey, KemSeed, MessageKey, RootKey, chain_step_kdf, encapsulate_ek_bytes,
+        epoch_id, initial_epoch_id, root_step_kdf, sha512_digest,
     },
 };
 
@@ -127,9 +127,8 @@ impl RatchetHeader {
         if self.message_number == u32::MAX {
             return Err(RatchetError::CounterOverflow);
         }
-        let parsed_ek = KemEncapsulationKey::from_bytes(&self.kem_ek)
+        let sender_ek_id = KemEncapsulationKey::validate_and_id(&self.kem_ek)
             .map_err(|_| RatchetError::InvalidHeader)?;
-        let sender_ek_id = parsed_ek.id();
         match (self.target_ek_id, self.kem_ct.as_deref()) {
             (None, None) => {
                 if self.previous_chain_length != 0 {
@@ -196,31 +195,37 @@ impl fmt::Debug for SkippedChainKeys {
 
 impl SkippedChainKeys {
     /// The 16-byte epoch identifier for these skipped message keys.
+    #[must_use]
     pub fn epoch_id(&self) -> EpochId {
         self.epoch_id
     }
 
     /// The 32-byte header key associated with this skipped epoch.
+    #[must_use]
     pub fn header_key(&self) -> &HeaderKey {
         &self.header_key
     }
 
     /// The skipped `(message_number, message_key)` entries in ascending message-number order.
+    #[must_use]
     pub fn keys(&self) -> &[(u32, MessageKey)] {
         &self.keys
     }
 
     /// Number of skipped message keys in this batch.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.keys.len()
     }
 
     /// Whether this batch contains no skipped message keys.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.keys.is_empty()
     }
 
     /// Move the header key and skipped message keys into storage.
+    #[must_use]
     pub fn into_parts(self) -> (EpochId, HeaderKey, Vec<(u32, MessageKey)>) {
         (self.epoch_id, self.header_key, self.keys)
     }
@@ -262,25 +267,43 @@ impl fmt::Debug for SendStep {
 
 impl SendStep {
     /// 32-byte header key to encrypt [`Self::header`].
+    #[must_use]
     pub fn header_key(&self) -> &HeaderKey {
         &self.header_key
     }
 
     /// 32-byte message key to encrypt the message payload.
+    #[must_use]
     pub fn message_key(&self) -> &MessageKey {
         &self.message_key
     }
 
     /// Plaintext [`RatchetHeader`] for this message.
+    #[must_use]
     pub fn header(&self) -> &RatchetHeader {
         &self.header
     }
 
     /// Whether this send performed a causal `ML-KEM-1024` root-ratchet step.
+    #[must_use]
     pub fn did_kem_step(&self) -> bool {
         self.did_kem_step
     }
 }
+
+/// Staged mutation for [`PendingSend`], avoiding a full [`Ratchet`] snapshot on steady-state
+/// symmetric sends while remaining strictly transactional on drop.
+enum PendingSendChange {
+    SymmetricStep {
+        next_chain_key: ChainKey,
+        next_message_number: u32,
+        /// Populated only when `SendingChain::cached_kem_ek` was previously `None`.
+        new_cached_kem_ek: Option<Zeroizing<Vec<u8>>>,
+    },
+    FullTransition(Box<Ratchet>),
+}
+
+impl ZeroizeOnDrop for PendingSendChange {}
 
 /// Provisional outbound step returned by [`Ratchet::prepare_send`].
 ///
@@ -300,7 +323,7 @@ impl SendStep {
 #[must_use]
 pub struct PendingSend<'a> {
     ratchet: &'a mut Ratchet,
-    next_state: Ratchet,
+    change: PendingSendChange,
     step: SendStep,
 }
 
@@ -316,18 +339,22 @@ impl fmt::Debug for PendingSend<'_> {
 
 impl PendingSend<'_> {
     /// Key for encrypting the staged header.
+    #[must_use]
     pub fn header_key(&self) -> &HeaderKey {
         self.step.header_key()
     }
     /// Key for encrypting the message content.
+    #[must_use]
     pub fn message_key(&self) -> &MessageKey {
         self.step.message_key()
     }
     /// Plaintext header for this message.
+    #[must_use]
     pub fn header(&self) -> &RatchetHeader {
         self.step.header()
     }
     /// Whether this send advances the root key.
+    #[must_use]
     pub fn did_kem_step(&self) -> bool {
         self.step.did_kem_step()
     }
@@ -338,7 +365,28 @@ impl PendingSend<'_> {
     }
 
     fn finish(self) -> SendStep {
-        *self.ratchet = self.next_state;
+        match self.change {
+            PendingSendChange::SymmetricStep {
+                next_chain_key,
+                next_message_number,
+                new_cached_kem_ek,
+            } => {
+                let sc = self
+                    .ratchet
+                    .sending_chain
+                    .as_mut()
+                    .expect("sending chain checked Some");
+                sc.chain_key.zeroize();
+                sc.chain_key = next_chain_key;
+                sc.message_number = next_message_number;
+                if let Some(mut ek) = new_cached_kem_ek {
+                    sc.cached_kem_ek = Some(core::mem::take(&mut *ek));
+                }
+            }
+            PendingSendChange::FullTransition(next_state) => {
+                *self.ratchet = *next_state;
+            }
+        }
         self.step
     }
 }
@@ -392,6 +440,18 @@ impl fmt::Debug for ReceiveCommit {
     }
 }
 
+/// Staged mutation for [`PendingReceive`], avoiding a full [`Ratchet`] snapshot on steady-state
+/// current-chain receives while remaining strictly transactional on drop.
+enum PendingReceiveChange {
+    CurrentChainStep {
+        next_chain_key: ChainKey,
+        next_message_number: u32,
+    },
+    FullTransition(Box<Ratchet>),
+}
+
+impl ZeroizeOnDrop for PendingReceiveChange {}
+
 /// Provisional inbound step returned by [`Ratchet::prepare_receive_current`] or
 /// [`Ratchet::prepare_receive_next`].
 ///
@@ -425,7 +485,7 @@ pub struct PendingReceive<'a> {
     skipped_previous: Option<SkippedChainKeys>,
     skipped_current: Option<SkippedChainKeys>,
     stepped_turn: bool,
-    next_state: Ratchet,
+    change: PendingReceiveChange,
 }
 
 impl ZeroizeOnDrop for PendingReceive<'_> {}
@@ -442,28 +502,49 @@ impl fmt::Debug for PendingReceive<'_> {
 
 impl PendingReceive<'_> {
     /// 32-byte provisional message key for authenticating and decrypting message content.
+    #[must_use]
     pub fn message_key(&self) -> &MessageKey {
         &self.message_key
     }
 
     /// Skipped keys from the previous receiving epoch, if any.
+    #[must_use]
     pub fn skipped_previous(&self) -> Option<&SkippedChainKeys> {
         self.skipped_previous.as_ref()
     }
 
     /// Skipped keys from the active receiving epoch, if any.
+    #[must_use]
     pub fn skipped_current(&self) -> Option<&SkippedChainKeys> {
         self.skipped_current.as_ref()
     }
 
     /// Whether this receive transitions to a new peer turn (`RK` advances on commit).
+    #[must_use]
     pub fn stepped_turn(&self) -> bool {
         self.stepped_turn
     }
 
     /// Commit to the originating ratchet and return the skipped message keys for storage.
     pub fn commit(self) -> ReceiveCommit {
-        *self.ratchet = self.next_state;
+        match self.change {
+            PendingReceiveChange::CurrentChainStep {
+                next_chain_key,
+                next_message_number,
+            } => {
+                let rc = self
+                    .ratchet
+                    .receiving_chain
+                    .as_mut()
+                    .expect("receiving chain checked Some");
+                rc.chain_key.zeroize();
+                rc.chain_key = next_chain_key;
+                rc.message_number = next_message_number;
+            }
+            PendingReceiveChange::FullTransition(next_state) => {
+                *self.ratchet = *next_state;
+            }
+        }
         ReceiveCommit {
             skipped_previous: self.skipped_previous,
             skipped_current: self.skipped_current,
@@ -818,6 +899,42 @@ impl PartialEq for Ratchet {
 impl Eq for Ratchet {}
 
 impl Ratchet {
+    // Construct an outbound KEM-step candidate without cloning the old `sending_chain`
+    // (`kem_ct`, `cached_kem_ek`) or `phase.peer_ek` that are immediately replaced.
+    fn snapshot_for_outbound_transition(
+        &self,
+        root_key: RootKey,
+        new_seed: RetainedDkSeed,
+        sending_chain: SendingChain,
+        next_header_key_recv: HeaderKey,
+    ) -> Self {
+        let mut retained_dk_seeds = self.retained_dk_seeds.clone();
+        while retained_dk_seeds.len() >= MAX_RETAINED_DK_SEEDS {
+            retained_dk_seeds.pop_front();
+        }
+        retained_dk_seeds.push_back(new_seed);
+        Self {
+            root_key,
+            sending_chain: Some(sending_chain),
+            receiving_chain: self.receiving_chain.as_ref().map(|rc| ReceivingChain {
+                chain_key: (*rc.chain_key.as_bytes()).into(),
+                header_key: (*rc.header_key.as_bytes()).into(),
+                message_number: rc.message_number,
+                previous_chain_length: rc.previous_chain_length,
+                epoch_id: rc.epoch_id,
+                target_ek_id: rc.target_ek_id,
+                sender_ek_id: rc.sender_ek_id,
+                sender_ek_digest: rc.sender_ek_digest.clone(),
+                ct_digest: rc.ct_digest.clone(),
+            }),
+            phase: TurnPhase::AwaitPeerTurn {
+                next_header_key_recv,
+            },
+            retained_dk_seeds,
+            recent_peer_ek_ids: self.recent_peer_ek_ids.clone(),
+        }
+    }
+
     // A staged transition owns its candidate, which is never exposed as a live ratchet.
     fn snapshot(&self) -> Self {
         Self {
@@ -957,17 +1074,20 @@ impl Ratchet {
     }
 
     /// Whether the next outbound send will perform a causal `ML-KEM-1024` root step.
+    #[must_use]
     pub fn pending_kem_step(&self) -> bool {
         matches!(self.phase, TurnPhase::PendingKemStep { .. })
     }
 
     /// Active sending chain header key, or `None` on the responder before its first send.
+    #[must_use]
     pub fn header_key_sender(&self) -> Option<&HeaderKey> {
         self.sending_chain.as_ref().map(|sc| &sc.header_key)
     }
 
     /// Queued header key for our next sending turn (`Some` iff [`Self::pending_kem_step`] is
     /// `true`).
+    #[must_use]
     pub fn next_header_key_sender(&self) -> Option<&HeaderKey> {
         match &self.phase {
             TurnPhase::PendingKemStep {
@@ -979,12 +1099,14 @@ impl Ratchet {
     }
 
     /// Active receiving chain header key, or `None` on the initiator before receiving Turn 2.
+    #[must_use]
     pub fn header_key_receiver(&self) -> Option<&HeaderKey> {
         self.receiving_chain.as_ref().map(|rc| &rc.header_key)
     }
 
     /// Queued header key to open the peer's next turn header BEFORE running ML-KEM decapsulation
     /// (`Some` iff [`Self::pending_kem_step`] is `false`).
+    #[must_use]
     pub fn next_header_key_receiver(&self) -> Option<&HeaderKey> {
         match &self.phase {
             TurnPhase::AwaitPeerTurn {
@@ -995,26 +1117,31 @@ impl Ratchet {
     }
 
     /// Active sending turn's 16-byte `epoch_id`, if a sending chain is established.
+    #[must_use]
     pub fn sending_epoch_id(&self) -> Option<EpochId> {
         self.sending_chain.as_ref().map(|sc| sc.epoch_id)
     }
 
     /// Active receiving turn's 16-byte `epoch_id`, if a receiving chain is established.
+    #[must_use]
     pub fn receiving_epoch_id(&self) -> Option<EpochId> {
         self.receiving_chain.as_ref().map(|rc| rc.epoch_id)
     }
 
     /// Next message number to send on the active sending turn, if established.
+    #[must_use]
     pub fn sending_message_number(&self) -> Option<u32> {
         self.sending_chain.as_ref().map(|sc| sc.message_number)
     }
 
     /// Next message number expected on the active receiving turn, if established.
+    #[must_use]
     pub fn receiving_message_number(&self) -> Option<u32> {
         self.receiving_chain.as_ref().map(|rc| rc.message_number)
     }
 
     /// `previous_chain_length` recorded on the active sending turn (`0` before any turn switch).
+    #[must_use]
     pub fn previous_chain_length(&self) -> u32 {
         self.sending_chain
             .as_ref()
@@ -1023,11 +1150,13 @@ impl Ratchet {
 
     /// Number of retained local `ML-KEM-1024` receiving decapsulation seeds
     /// (`<= MAX_RETAINED_DK_SEEDS`).
+    #[must_use]
     pub fn retained_dk_seed_count(&self) -> usize {
         self.retained_dk_seeds.len()
     }
 
     /// 16-byte `ek_id` of the newest local receiving keypair, if generated.
+    #[must_use]
     pub fn active_local_ek_id(&self) -> Option<EkId> {
         self.retained_dk_seeds.back().map(|entry| entry.id)
     }
@@ -1035,6 +1164,7 @@ impl Ratchet {
     /// Whether `self` and `peer` are synchronized complementary sides of the same session:
     /// matching root keys, opposite turn tokens, matching queued next-header keys, and matching
     /// active sending/receiving chains.
+    #[must_use]
     pub fn is_paired_with(&self, peer: &Self) -> bool {
         if self.pending_kem_step() == peer.pending_kem_step() {
             return false;
@@ -1085,9 +1215,8 @@ impl Ratchet {
                     .sending_chain
                     .as_ref()
                     .map_or(0, |sc| sc.message_number);
-                let parsed_peer_ek = KemEncapsulationKey::from_bytes(&peer_ek.ek)?;
                 let target_ek_id = peer_ek.id;
-                let (kem_ct, ss_kem) = parsed_peer_ek.encapsulate()?;
+                let (kem_ct, ss_kem) = encapsulate_ek_bytes(&peer_ek.ek)?;
                 let ct_arr: &[u8; KEM_CT_LENGTH] = kem_ct
                     .as_slice()
                     .try_into()
@@ -1120,30 +1249,25 @@ impl Ratchet {
                     message_number: 0,
                 };
 
-                let mut next_state = self.snapshot();
-                next_state.root_key.zeroize();
-                next_state.root_key = rk_next;
-                while next_state.retained_dk_seeds.len() >= MAX_RETAINED_DK_SEEDS {
-                    next_state.retained_dk_seeds.pop_front();
-                }
-                next_state.retained_dk_seeds.push_back(RetainedDkSeed {
-                    id: sender_ek_id,
-                    seed: new_seed,
-                });
-                next_state.sending_chain = Some(SendingChain {
-                    chain_key: ck_after_first,
-                    header_key: (*turn_hk.as_bytes()).into(),
-                    message_number: 1,
-                    previous_chain_length: prev_chain_len,
-                    epoch_id: new_epoch_id,
-                    target_ek_id: Some(target_ek_id),
-                    kem_ct: Some(kem_ct),
-                    kem_ek_id: sender_ek_id,
-                    cached_kem_ek: Some(ek_vec),
-                });
-                next_state.phase = TurnPhase::AwaitPeerTurn {
-                    next_header_key_recv: nhk_next,
-                };
+                let next_state = Box::new(self.snapshot_for_outbound_transition(
+                    rk_next,
+                    RetainedDkSeed {
+                        id: sender_ek_id,
+                        seed: new_seed,
+                    },
+                    SendingChain {
+                        chain_key: ck_after_first,
+                        header_key: (*turn_hk.as_bytes()).into(),
+                        message_number: 1,
+                        previous_chain_length: prev_chain_len,
+                        epoch_id: new_epoch_id,
+                        target_ek_id: Some(target_ek_id),
+                        kem_ct: Some(kem_ct),
+                        kem_ek_id: sender_ek_id,
+                        cached_kem_ek: Some(ek_vec),
+                    },
+                    nhk_next,
+                ));
 
                 Ok(PendingSend {
                     step: SendStep {
@@ -1152,7 +1276,7 @@ impl Ratchet {
                         header,
                         did_kem_step: true,
                     },
-                    next_state,
+                    change: PendingSendChange::FullTransition(next_state),
                     ratchet: self,
                 })
             }
@@ -1166,36 +1290,28 @@ impl Ratchet {
                     .checked_add(1)
                     .ok_or(RatchetError::CounterOverflow)?;
 
-                let kem_ek = if let Some(cached) = &sc.cached_kem_ek {
-                    cached.clone()
+                let (header_kem_ek, new_cached_kem_ek) = if let Some(cached) = &sc.cached_kem_ek {
+                    (cached.clone(), None)
                 } else {
                     let seed = self
                         .retained_dk_seeds
                         .iter()
                         .find(|entry| entry.id == sc.kem_ek_id)
                         .ok_or(RatchetError::InvalidHeader)?;
-                    seed.seed.encapsulation_key().as_slice().to_vec()
+                    let expanded = seed.seed.encapsulation_key().as_slice().to_vec();
+                    let for_cache = Zeroizing::new(expanded.clone());
+                    (expanded, Some(for_cache))
                 };
 
                 let (mk, ck_next) = chain_step_kdf(&sc.chain_key);
                 let header = RatchetHeader {
                     target_ek_id: sc.target_ek_id,
                     kem_ct: sc.kem_ct.clone(),
-                    kem_ek: kem_ek.clone(),
+                    kem_ek: header_kem_ek,
                     epoch_id: sc.epoch_id,
                     previous_chain_length: sc.previous_chain_length,
                     message_number: sc.message_number,
                 };
-
-                let mut next_state = self.snapshot();
-                let next_sc = next_state
-                    .sending_chain
-                    .as_mut()
-                    .expect("sending chain checked Some");
-                next_sc.chain_key.zeroize();
-                next_sc.chain_key = ck_next;
-                next_sc.message_number = next_msg_num;
-                next_sc.cached_kem_ek = Some(kem_ek);
 
                 Ok(PendingSend {
                     step: SendStep {
@@ -1204,7 +1320,11 @@ impl Ratchet {
                         header,
                         did_kem_step: false,
                     },
-                    next_state,
+                    change: PendingSendChange::SymmetricStep {
+                        next_chain_key: ck_next,
+                        next_message_number: next_msg_num,
+                        new_cached_kem_ek,
+                    },
                     ratchet: self,
                 })
             }
@@ -1271,14 +1391,25 @@ impl Ratchet {
             return Err(RatchetError::TooManySkipped);
         }
 
-        let mut next_state = self.snapshot();
-        let next_rc = next_state
-            .receiving_chain
-            .as_mut()
-            .expect("receiving chain checked Some");
-        let skipped_current = next_rc.skip_to(header.message_number);
-        let mk = next_rc.step();
-        next_rc.message_number = next_recv_num;
+        let mut ck = ChainKey::from(*rc.chain_key.as_bytes());
+        let skipped_current = if skip_count > 0 {
+            let mut keys = Vec::with_capacity(skip_count as usize);
+            for num in rc.message_number..header.message_number {
+                let (mk, ck_next) = chain_step_kdf(&ck);
+                ck.zeroize();
+                ck = ck_next;
+                keys.push((num, mk));
+            }
+            Some(SkippedChainKeys {
+                epoch_id: rc.epoch_id,
+                header_key: (*rc.header_key.as_bytes()).into(),
+                keys,
+            })
+        } else {
+            None
+        };
+        let (mk, ck_next) = chain_step_kdf(&ck);
+        ck.zeroize();
 
         Ok(PendingReceive {
             ratchet: self,
@@ -1286,7 +1417,10 @@ impl Ratchet {
             skipped_previous: None,
             skipped_current,
             stepped_turn: false,
-            next_state,
+            change: PendingReceiveChange::CurrentChainStep {
+                next_chain_key: ck_next,
+                next_message_number: next_recv_num,
+            },
         })
     }
 
@@ -1379,7 +1513,7 @@ impl Ratchet {
         let (rk_next, ck_next, nhk_next) =
             root_step_kdf(&self.root_key, &ss_kem, &target_ek_id, &sender_ek_id);
 
-        let mut next_state = self.snapshot();
+        let mut next_state = Box::new(self.snapshot());
         let skipped_previous = next_state
             .receiving_chain
             .as_mut()
@@ -1427,7 +1561,7 @@ impl Ratchet {
             skipped_previous,
             skipped_current,
             stepped_turn: true,
-            next_state,
+            change: PendingReceiveChange::FullTransition(next_state),
         })
     }
 
@@ -1612,6 +1746,10 @@ mod serde_impl {
 
     use serde::{Deserialize, Serialize};
 
+    #[derive(Serialize)]
+    #[serde(rename = "History")]
+    struct HistoryRef<'a>(&'a VecDeque<EkId>);
+
     #[derive(Serialize, Deserialize)]
     struct History(
         #[serde(
@@ -1622,12 +1760,29 @@ mod serde_impl {
 
     // Postcard encoded the old phase boolean as a single byte (0 or 1). Reserving
     // those discriminants also preserves alignment when a ratchet is nested in a Party.
+    #[derive(Serialize)]
+    #[serde(rename = "StoredPhase")]
+    #[allow(dead_code)]
+    enum StoredPhaseRef<'a> {
+        LegacyAwait,
+        LegacyPending,
+        AwaitPeerTurn(HistoryRef<'a>),
+        PendingKemStep(HistoryRef<'a>),
+    }
+
     #[derive(Serialize, Deserialize)]
     enum StoredPhase {
         LegacyAwait,
         LegacyPending,
         AwaitPeerTurn(History),
         PendingKemStep(History),
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename = "NamedPhase")]
+    struct NamedPhaseRef<'a> {
+        pending_kem_step: bool,
+        recent_peer_ek_ids: HistoryRef<'a>,
     }
 
     #[derive(Serialize, Deserialize)]
@@ -1639,9 +1794,19 @@ mod serde_impl {
 
     #[derive(Serialize)]
     #[serde(untagged)]
-    enum EncodedPhase {
-        Named(NamedPhase),
-        Binary(StoredPhase),
+    enum EncodedPhaseRef<'a> {
+        Named(NamedPhaseRef<'a>),
+        Binary(StoredPhaseRef<'a>),
+    }
+
+    impl<'a> StoredPhaseRef<'a> {
+        fn from_parts(pending: bool, history: HistoryRef<'a>) -> Self {
+            if pending {
+                Self::PendingKemStep(history)
+            } else {
+                Self::AwaitPeerTurn(history)
+            }
+        }
     }
 
     impl StoredPhase {
@@ -1701,7 +1866,7 @@ mod serde_impl {
         root_key: &'a RootKey,
         sending_chain: &'a Option<SendingChain>,
         receiving_chain: &'a Option<ReceivingChain>,
-        phase: EncodedPhase,
+        phase: EncodedPhaseRef<'a>,
         next_header_key_send: Option<&'a HeaderKey>,
         next_header_key_recv: Option<&'a HeaderKey>,
         peer_ek: Option<&'a PeerEk>,
@@ -1737,18 +1902,18 @@ mod serde_impl {
                         next_header_key_send,
                     } => (true, Some(next_header_key_send), None, Some(peer_ek)),
                 };
-            let history = History(self.recent_peer_ek_ids.clone());
+            let history = HistoryRef(&self.recent_peer_ek_ids);
             RatchetWireRef {
                 root_key: &self.root_key,
                 sending_chain: &self.sending_chain,
                 receiving_chain: &self.receiving_chain,
                 phase: if serializer.is_human_readable() {
-                    EncodedPhase::Named(NamedPhase {
+                    EncodedPhaseRef::Named(NamedPhaseRef {
                         pending_kem_step,
                         recent_peer_ek_ids: history,
                     })
                 } else {
-                    EncodedPhase::Binary(StoredPhase::from_parts(pending_kem_step, history))
+                    EncodedPhaseRef::Binary(StoredPhaseRef::from_parts(pending_kem_step, history))
                 },
                 next_header_key_send,
                 next_header_key_recv,

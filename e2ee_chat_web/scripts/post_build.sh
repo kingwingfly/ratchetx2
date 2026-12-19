@@ -23,23 +23,25 @@ set -eu
 LC_ALL=C
 export LC_ALL
 
+SCRIPT_DIR="$(
+    CDPATH= cd -- "$(dirname -- "$0")" &&
+    pwd -P
+)"
+JS_TOKENIZE_HELPER="$SCRIPT_DIR/js_tokenize.cjs"
+export JS_TOKENIZE_HELPER
+
 fail() {
     printf 'post_build.sh: %s\n' "$1" >&2
     exit 1
 }
 
+# Compute a 16-hex SHA-256 content hash via Node (avoids shell pipeline exit-code masking).
 hash_file_full() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print $1}'
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" | awk '{print $1}'
-    else
-        fail "neither sha256sum nor shasum is available"
-    fi
+    node -e 'const c=require("node:crypto"),f=require("node:fs");process.stdout.write(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex"));' "$1"
 }
 
 hash_file() {
-    hash_file_full "$1" | awk '{print substr($1, 1, 16)}'
+    node -e 'const c=require("node:crypto"),f=require("node:fs");process.stdout.write(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex").slice(0,16));' "$1"
 }
 
 is_hex_hash() {
@@ -56,29 +58,6 @@ is_hex_hash() {
 
 is_hex16() {
     [ "${#1}" -eq 16 ] && is_hex_hash "$1"
-}
-
-# Compute a deterministic 16-hex SHA-256 content hash over all files in a snippet directory
-# (sorted relative paths + full SHA-256 of each file's contents).
-hash_snippet_dir() {
-    _hsd_dir="$1"
-    _hsd_bad="$(find "$_hsd_dir" ! -type d ! -type f -print)"
-    [ -z "$_hsd_bad" ] || fail "unexpected non-regular entry in snippet directory $_hsd_dir: $_hsd_bad"
-    (
-        cd "$_hsd_dir"
-        find . -type f | sed 's|^\./||' | LC_ALL=C sort
-    ) > "$TMP_SNIPPET_FILES"
-    : > "$TMP_SNIPPET_MANIFEST"
-    _hsd_count=0
-    while IFS= read -r _hsd_rel; do
-        [ -n "$_hsd_rel" ] || continue
-        _hsd_sha="$(hash_file_full "$_hsd_dir/$_hsd_rel")"
-        [ -n "$_hsd_sha" ] || fail "failed to compute SHA-256 hash of $_hsd_dir/$_hsd_rel"
-        printf '%s  %s\n' "$_hsd_sha" "$_hsd_rel" >> "$TMP_SNIPPET_MANIFEST"
-        _hsd_count=$((_hsd_count + 1))
-    done < "$TMP_SNIPPET_FILES"
-    [ "$_hsd_count" -ge 1 ] || fail "empty snippet directory under immutable /assets/snippets/: $_hsd_dir"
-    hash_file "$TMP_SNIPPET_MANIFEST"
 }
 
 STAGE="${TRUNK_STAGING_DIR:-}"
@@ -101,12 +80,13 @@ SW="$STAGE/media-worker.js"
 [ -f "$SW" ] || fail "missing unhashed root media-worker.js"
 [ -f "$STAGE/_headers" ] || fail "missing root _headers"
 [ -d "$ASSETS" ] || fail "missing $ASSETS directory (expected data-target-path=\"assets\")"
+[ -f "$JS_TOKENIZE_HELPER" ] || fail "missing JS tokenizer helper: $JS_TOKENIZE_HELPER"
 command -v node >/dev/null 2>&1 || fail "node is required for snippet ESM import rewriting and WebAssembly import verification"
 
 PUBLIC_URL="${TRUNK_PUBLIC_URL:-/}"
 case "$PUBLIC_URL" in
-    */) ;;
-    *) PUBLIC_URL="${PUBLIC_URL}/" ;;
+    /) ;;
+    *) fail "unsupported TRUNK_PUBLIC_URL '$PUBLIC_URL': runtime service worker (/media-worker.js), /media/, and manifest.webmanifest require origin-root '/'" ;;
 esac
 
 # Relocate any worker bundles that Trunk may have emitted at staging root (defensive across
@@ -157,6 +137,17 @@ done
 [ ! -e "$ASSETS/e2ee_chat_web.js" ] || fail "unexpected unhashed assets/e2ee_chat_web.js"
 [ ! -e "$ASSETS/e2ee_chat_web_bg.wasm" ] || fail "unexpected unhashed assets/e2ee_chat_web_bg.wasm"
 
+# Rehash final post-`wasm-opt` main WASM bytes (Trunk derives its filename before running wasm-opt).
+OLD_MAIN_WASM="$MAIN_WASM"
+FINAL_MAIN_WASM_HASH="$(hash_file "$ASSETS/$MAIN_WASM")"
+is_hex16 "$FINAL_MAIN_WASM_HASH" || fail "failed to compute final SHA-256 hash of $MAIN_WASM"
+FINAL_MAIN_WASM="e2ee_chat_web-${FINAL_MAIN_WASM_HASH}_bg.wasm"
+if [ "$FINAL_MAIN_WASM" != "$MAIN_WASM" ]; then
+    [ ! -e "$ASSETS/$FINAL_MAIN_WASM" ] || fail "rehashed main WASM collides with existing file: $FINAL_MAIN_WASM"
+    mv "$ASSETS/$MAIN_WASM" "$ASSETS/$FINAL_MAIN_WASM"
+    MAIN_WASM="$FINAL_MAIN_WASM"
+fi
+
 MAIN_JS_URL="${PUBLIC_URL}assets/${MAIN_JS}"
 MAIN_WASM_URL="${PUBLIC_URL}assets/${MAIN_WASM}"
 MAIN_CSS_URL="${PUBLIC_URL}assets/${MAIN_CSS}"
@@ -164,14 +155,11 @@ MAIN_CSS_URL="${PUBLIC_URL}assets/${MAIN_CSS}"
 TMP_INIT="$STAGE/.init.rewritten.tmp"
 TMP_INDEX="$STAGE/.index.rewritten.tmp"
 TMP_LOADER="$STAGE/.loader.rewritten.tmp"
-TMP_MANIFEST="$STAGE/.manifest.rewritten.tmp"
-TMP_SW="$STAGE/.media-worker.rewritten.tmp"
-TMP_SHELL_HASH="$STAGE/.shell-version.tmp"
 TMP_SNIPPET_FILES="$STAGE/.snippet-files.tmp"
-TMP_SNIPPET_MANIFEST="$STAGE/.snippet-manifest.tmp"
 TMP_SNIPPET_TOOLS="$STAGE/.snippet-tools.tmp.cjs"
 TMP_RENAMED_SNIPPETS="$STAGE/.snippet-renamed.tmp"
-trap 'rm -f "$TMP_INIT" "$TMP_INDEX" "$TMP_LOADER" "$TMP_MANIFEST" "$TMP_SW" "$TMP_SHELL_HASH" "$TMP_SNIPPET_FILES" "$TMP_SNIPPET_MANIFEST" "$TMP_SNIPPET_TOOLS" "$TMP_RENAMED_SNIPPETS"' EXIT
+TMP_SHELL_URLS="$STAGE/.shell-urls.tmp"
+trap 'rm -f "$TMP_INIT" "$TMP_INDEX" "$TMP_LOADER" "$TMP_SNIPPET_FILES" "$TMP_SNIPPET_TOOLS" "$TMP_RENAMED_SNIPPETS" "$TMP_SHELL_URLS"' EXIT
 
 cat <<'EOF' > "$TMP_SNIPPET_TOOLS"
 'use strict';
@@ -179,6 +167,7 @@ cat <<'EOF' > "$TMP_SNIPPET_TOOLS"
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
+const { tokenizeJs: sharedTokenizeJs } = require(process.env.JS_TOKENIZE_HELPER);
 
 function fail(msg) {
   console.error(`post_build.sh: ${msg}`);
@@ -259,261 +248,7 @@ function collectSnippetJsFiles(snippetsRoot) {
 }
 
 function tokenizeJs(src, label) {
-  const tokens = [];
-  const len = src.length;
-  let i = 0;
-  let braceDepth = 0;
-  const templateBraceStack = [];
-  const parenControlStack = [];
-  const controlParenKeywords = new Set(['if', 'while', 'for', 'with']);
-  const regexAllowedKeywords = new Set([
-    'return', 'throw', 'case', 'default', 'delete', 'void', 'typeof',
-    'yield', 'await', 'in', 'instanceof', 'new', 'of', 'else', 'do',
-  ]);
-  const regexDisallowPunct = new Set([')', ']', '++', '--']);
-  const memberPunct = new Set(['.', '?.', '#']);
-  const punct3 = new Set(['===', '!==', '>>>', '...', '<<=', '>>=', '**=', '&&=', '||=', '??=']);
-  const punct2 = new Set([
-    '++', '--', '=>', '==', '!=', '<=', '>=', '&&', '||', '??', '**',
-    '<<', '>>', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=',
-  ]);
-
-  const lastToken = () => (tokens.length > 0 ? tokens[tokens.length - 1] : null);
-  const isIdentStart = (ch, code) =>
-    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '$' || code >= 0x80;
-  const isIdentPart = (ch, code) => isIdentStart(ch, code) || (ch >= '0' && ch <= '9');
-
-  function regexAllowed() {
-    const prev = lastToken();
-    if (!prev) return true;
-    if (prev.type === 'punct') {
-      return prev.value === ')' ? Boolean(prev.afterControl) : !regexDisallowPunct.has(prev.value);
-    }
-    if (prev.type === 'ident') {
-      const beforePrev = tokens.length >= 2 ? tokens[tokens.length - 2] : null;
-      if (beforePrev && beforePrev.type === 'punct' && memberPunct.has(beforePrev.value)) {
-        return false;
-      }
-      return regexAllowedKeywords.has(prev.value);
-    }
-    return prev.type === 'template_head';
-  }
-
-  function decodeStringLiteral(raw) {
-    const inner = raw.slice(1, -1);
-    const simpleEsc = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v' };
-    let out = '';
-    for (let k = 0; k < inner.length; k++) {
-      const ch = inner[k];
-      if (ch !== '\\') {
-        out += ch;
-        continue;
-      }
-      if (++k >= inner.length) break;
-      const esc = inner[k];
-      if (esc === '\r') {
-        if (inner[k + 1] === '\n') k++;
-      } else if (esc === '\n' || esc === '\u2028' || esc === '\u2029') {
-        // Line continuation
-      } else if (simpleEsc[esc]) {
-        out += simpleEsc[esc];
-      } else if (esc === '0' && !/[0-9]/.test(inner[k + 1] || '')) {
-        out += '\0';
-      } else if (esc === 'x' && /^[0-9a-fA-F]{2}$/.test(inner.slice(k + 1, k + 3))) {
-        out += String.fromCharCode(parseInt(inner.slice(k + 1, k + 3), 16));
-        k += 2;
-      } else if (esc === 'u' && inner[k + 1] === '{') {
-        const endBrace = inner.indexOf('}', k + 2);
-        if (endBrace !== -1) {
-          out += String.fromCodePoint(parseInt(inner.slice(k + 2, endBrace), 16));
-          k = endBrace;
-        }
-      } else if (esc === 'u' && /^[0-9a-fA-F]{4}$/.test(inner.slice(k + 1, k + 5))) {
-        out += String.fromCharCode(parseInt(inner.slice(k + 1, k + 5), 16));
-        k += 4;
-      } else {
-        out += esc;
-      }
-    }
-    return out;
-  }
-
-  function scanTemplateChunk(start) {
-    while (i < len) {
-      const ch = src[i];
-      if (ch === '\\') {
-        i += src[i + 1] === '\r' && src[i + 2] === '\n' ? 3 : 2;
-        continue;
-      }
-      if (ch === '`') {
-        i++;
-        tokens.push({ type: 'template_tail', start, end: i, braceDepth });
-        return;
-      }
-      if (ch === '$' && src[i + 1] === '{') {
-        i += 2;
-        tokens.push({ type: 'template_head', start, end: i, braceDepth });
-        braceDepth++;
-        templateBraceStack.push(braceDepth);
-        return;
-      }
-      i++;
-    }
-    fail(`unterminated template literal in ${label} at offset ${start}`);
-  }
-
-  if (src.startsWith('#!')) {
-    while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
-  }
-
-  while (i < len) {
-    const ch = src[i];
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v' || ch === '\ufeff') {
-      i++;
-      continue;
-    }
-    if (ch === '/') {
-      if (src[i + 1] === '/') {
-        i += 2;
-        while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
-        continue;
-      }
-      if (src[i + 1] === '*') {
-        i += 2;
-        while (i < len && !(src[i] === '*' && src[i + 1] === '/')) i++;
-        if (i >= len) fail(`unterminated block comment in ${label}`);
-        i += 2;
-        continue;
-      }
-      if (regexAllowed()) {
-        const start = i++;
-        let inClass = false;
-        let closed = false;
-        while (i < len) {
-          const rc = src[i];
-          if (rc === '\\') {
-            i += 2;
-            continue;
-          }
-          if (rc === '[') inClass = true;
-          else if (rc === ']') inClass = false;
-          else if (rc === '/' && !inClass) {
-            i++;
-            while (i < len && /[a-zA-Z]/.test(src[i])) i++;
-            closed = true;
-            break;
-          } else if (rc === '\n' || rc === '\r') {
-            fail(`unterminated regex literal in ${label} at offset ${start}`);
-          }
-          i++;
-        }
-        if (!closed) fail(`unterminated regex literal in ${label} at offset ${start}`);
-        tokens.push({ type: 'regex', start, end: i, braceDepth });
-        continue;
-      }
-    }
-    if (ch === "'" || ch === '"') {
-      const start = i++;
-      let closed = false;
-      while (i < len) {
-        const sc = src[i];
-        if (sc === '\\') {
-          i += src[i + 1] === '\r' && src[i + 2] === '\n' ? 3 : 2;
-          continue;
-        }
-        if (sc === ch) {
-          i++;
-          closed = true;
-          break;
-        }
-        if (sc === '\n' || sc === '\r') fail(`unterminated string literal in ${label} at offset ${start}`);
-        i++;
-      }
-      if (!closed) fail(`unterminated string literal in ${label} at offset ${start}`);
-      tokens.push({
-        type: 'string',
-        quote: ch,
-        value: decodeStringLiteral(src.slice(start, i)),
-        start,
-        end: i,
-        braceDepth,
-      });
-      continue;
-    }
-    if (ch === '`') {
-      scanTemplateChunk(i++);
-      continue;
-    }
-    if (ch === '{') {
-      tokens.push({ type: 'punct', value: '{', start: i, end: i + 1, braceDepth });
-      braceDepth++;
-      i++;
-      continue;
-    }
-    if (ch === '}') {
-      const start = i++;
-      if (templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === braceDepth) {
-        templateBraceStack.pop();
-        braceDepth--;
-        scanTemplateChunk(start);
-        continue;
-      }
-      braceDepth--;
-      tokens.push({ type: 'punct', value: '}', start, end: i, braceDepth });
-      continue;
-    }
-    if (ch === '(') {
-      const prev = lastToken();
-      const beforePrev = tokens.length >= 2 ? tokens[tokens.length - 2] : null;
-      const prevIsMember = beforePrev && beforePrev.type === 'punct' && memberPunct.has(beforePrev.value);
-      const isControl = !prevIsMember && Boolean(
-        prev && prev.type === 'ident' && (
-          controlParenKeywords.has(prev.value) ||
-          (prev.value === 'await' && beforePrev && beforePrev.type === 'ident' && beforePrev.value === 'for')
-        ),
-      );
-      parenControlStack.push(isControl);
-      tokens.push({ type: 'punct', value: '(', start: i, end: i + 1, braceDepth });
-      i++;
-      continue;
-    }
-    if (ch === ')') {
-      const afterControl = parenControlStack.length > 0 ? parenControlStack.pop() : false;
-      tokens.push({ type: 'punct', value: ')', start: i, end: i + 1, braceDepth, afterControl });
-      i++;
-      continue;
-    }
-    if ((ch >= '0' && ch <= '9') || (ch === '.' && src[i + 1] >= '0' && src[i + 1] <= '9')) {
-      const start = i++;
-      while (i < len) {
-        const nc = src[i];
-        if ((nc === 'e' || nc === 'E') && (src[i + 1] === '+' || src[i + 1] === '-')) i += 2;
-        else if (/[0-9a-zA-Z_.]/.test(nc)) i++;
-        else break;
-      }
-      tokens.push({ type: 'number', start, end: i, braceDepth });
-      continue;
-    }
-    if (isIdentStart(ch, src.charCodeAt(i))) {
-      const start = i++;
-      while (i < len && isIdentPart(src[i], src.charCodeAt(i))) i++;
-      tokens.push({ type: 'ident', value: src.slice(start, i), start, end: i, braceDepth });
-      continue;
-    }
-    const two = src.slice(i, i + 2);
-    let p = ch;
-    if (src.slice(i, i + 4) === '>>>=') p = '>>>=';
-    else if (punct3.has(src.slice(i, i + 3))) p = src.slice(i, i + 3);
-    else if (two === '?.' && !(src[i + 2] >= '0' && src[i + 2] <= '9')) p = '?.';
-    else if (punct2.has(two)) p = two;
-    tokens.push({ type: 'punct', value: p, start: i, end: i + p.length, braceDepth });
-    i += p.length;
-  }
-
-  if (braceDepth !== 0) {
-    fail(`unbalanced braces while parsing ${label} (braceDepth=${braceDepth})`);
-  }
-  return tokens;
+  return sharedTokenizeJs(src, label, fail);
 }
 
 function extractEsmSpecifiers(tokens) {
@@ -532,12 +267,12 @@ function extractEsmSpecifiers(tokens) {
       continue;
     }
 
-    // Dynamic `import('spec')` / `import('spec', options)` at any brace depth
+    // Dynamic `import('spec')` / `import(\`spec\`)` / `import('spec', options)` at any brace depth
     if (
       tok.value === 'import' &&
       isPunct(i + 1, '(') &&
       i + 2 < n &&
-      tokens[i + 2].type === 'string' &&
+      (tokens[i + 2].type === 'string' || tokens[i + 2].type === 'template_nosub') &&
       (isPunct(i + 3, ')') || isPunct(i + 3, ','))
     ) {
       specs.push({ kind: 'dynamic-import', token: tokens[i + 2] });
@@ -748,9 +483,11 @@ function extractWbgGetImportsKeys(tokens) {
 
 function escapeForQuote(value, quote) {
   let out = '';
-  for (const ch of value) {
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i];
     if (ch === '\\') out += '\\\\';
     else if (ch === quote) out += `\\${quote}`;
+    else if (quote === '`' && ch === '$' && value[i + 1] === '{') out += '\\$';
     else if (ch === '\n') out += '\\n';
     else if (ch === '\r') out += '\\r';
     else if (ch === '\u2028') out += '\\u2028';
@@ -758,6 +495,345 @@ function escapeForQuote(value, quote) {
     else out += ch;
   }
   return out;
+}
+
+function sha256HexFile(filePath) {
+  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+function sha384SriFile(filePath) {
+  return `sha384-${crypto.createHash('sha384').update(fs.readFileSync(filePath)).digest('base64')}`;
+}
+
+function replaceExactOnce(src, needle, replacement, label) {
+  const first = src.indexOf(needle);
+  if (first === -1) {
+    fail(`${label}: missing expected literal '${needle}'`);
+  }
+  if (src.indexOf(needle, first + needle.length) !== -1) {
+    fail(`${label}: expected exactly 1 occurrence of '${needle}', found multiple`);
+  }
+  return src.slice(0, first) + replacement + src.slice(first + needle.length);
+}
+
+function cmdRewriteInit(rawInitPath, outInitPath, mainJsUrl, mainWasmUrl, mainWasmSri) {
+  let src = fs.readFileSync(rawInitPath, 'utf8');
+  src = replaceExactOnce(src, '"./e2ee_chat_web.js"', JSON.stringify(mainJsUrl), 'init.js JS URL');
+  src = replaceExactOnce(
+    src,
+    '"./e2ee_chat_web_bg.wasm"',
+    JSON.stringify(mainWasmUrl),
+    'init.js WASM URL',
+  );
+  src = replaceExactOnce(src, '"__MAIN_WASM_SRI__"', JSON.stringify(mainWasmSri), 'init.js WASM SRI');
+  fs.writeFileSync(outInitPath, src, 'utf8');
+}
+
+function cmdRewriteManifest(manifestPath, icon192, icon512, mask192, mask512) {
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  if (!Array.isArray(manifest.icons)) {
+    fail('manifest.webmanifest missing icons array');
+  }
+  const replacements = new Map([
+    ['/icons/icon-192.png', icon192],
+    ['/icons/icon-512.png', icon512],
+    ['/icons/icon-maskable-192.png', mask192],
+    ['/icons/icon-maskable-512.png', mask512],
+  ]);
+  const counts = new Map([...replacements.keys()].map((k) => [k, 0]));
+  for (const icon of manifest.icons) {
+    if (!icon || typeof icon.src !== 'string') {
+      fail('manifest.webmanifest icon missing string src');
+    }
+    if (replacements.has(icon.src)) {
+      counts.set(icon.src, counts.get(icon.src) + 1);
+      icon.src = replacements.get(icon.src);
+    } else if (icon.src.startsWith('/icons/')) {
+      fail(`unexpected unhashed icon path in manifest.webmanifest: ${icon.src}`);
+    }
+  }
+  for (const [orig, count] of counts.entries()) {
+    if (count !== 1) {
+      fail(`expected 1 occurrence of ${orig} in manifest.webmanifest, found ${count}`);
+    }
+  }
+  fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+}
+
+function cmdBuildAppShellJson(urlListPath, expectedCountStr) {
+  const expectedCount = Number(expectedCountStr);
+  if (!Number.isInteger(expectedCount) || expectedCount < 1) {
+    fail(`invalid expected app-shell count: ${String(expectedCountStr)}`);
+  }
+  const raw = fs.readFileSync(urlListPath, 'utf8');
+  const urls = raw
+    .split(/\r?\n/)
+    .filter((line) => line.length > 0)
+    .sort(compareUtf8);
+  const seen = new Set();
+  for (const url of urls) {
+    if (url.includes('preview_')) {
+      fail(`preview worker must not be included in core app-shell cache: ${url}`);
+    }
+    if (seen.has(url)) {
+      fail(`duplicate URL in core app-shell cache list: ${url}`);
+    }
+    seen.add(url);
+  }
+  if (urls.length !== expectedCount) {
+    fail(`expected ${expectedCount} core app-shell assets, found ${urls.length}`);
+  }
+  process.stdout.write(JSON.stringify(urls));
+}
+
+function cmdListSnippetJs(assetsDir) {
+  const snippetFiles = collectSnippetJsFiles(path.join(assetsDir, 'snippets'));
+  for (const item of snippetFiles) {
+    process.stdout.write(`${item.dirName}\t${item.relInDir}\n`);
+  }
+}
+
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripAttrs(attrs, names) {
+  let out = attrs;
+  for (const name of names) {
+    out = out.replace(new RegExp(`\\s+${name}\\s*=\\s*(?:"[^"]*"|'[^']*'|[^\\s"'>]+)`, 'gi'), '');
+  }
+  return out;
+}
+
+function extractTagAttrValues(tag, attrName) {
+  const values = [];
+  const re = new RegExp(`(?:^|[\\s/])${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'gi');
+  let m;
+  while ((m = re.exec(tag)) !== null) {
+    values.push(m[1] !== undefined ? m[1] : m[2]);
+  }
+  return values;
+}
+
+function cmdRewriteWasmRefInJs(jsPath, oldMainWasm, newMainWasm) {
+  if (!oldMainWasm || !newMainWasm || oldMainWasm === newMainWasm) {
+    process.stdout.write('0\n');
+    return;
+  }
+  const src = fs.readFileSync(jsPath, 'utf8');
+  if (!src.includes(oldMainWasm)) {
+    process.stdout.write('0\n');
+    return;
+  }
+  const tokens = tokenizeJs(src, path.basename(jsPath));
+  const replacements = [];
+  for (const tok of tokens) {
+    if ((tok.type === 'string' || tok.type === 'template_nosub') && tok.value.includes(oldMainWasm)) {
+      const nextVal = tok.value.split(oldMainWasm).join(newMainWasm);
+      replacements.push({
+        start: tok.start,
+        end: tok.end,
+        text: `${tok.quote}${escapeForQuote(nextVal, tok.quote)}${tok.quote}`,
+      });
+    }
+  }
+  if (replacements.length > 0) {
+    fs.writeFileSync(jsPath, applyTokenRewrites(src, replacements), 'utf8');
+  }
+  process.stdout.write(`${replacements.length}\n`);
+}
+
+function cmdRewriteIndex(
+  indexPath,
+  mainCssUrl,
+  mainCssSri,
+  mainJsUrl,
+  mainJsSri,
+  initUrl,
+  initSri,
+  appleIconUrl,
+  manifestJson,
+  oldMainWasm,
+  newMainWasm,
+) {
+  let html = fs.readFileSync(indexPath, 'utf8');
+  if (oldMainWasm && newMainWasm && oldMainWasm !== newMainWasm) {
+    html = html.split(oldMainWasm).join(newMainWasm);
+  }
+  // Reject any pre-existing `<meta name="e2ee-worker-manifest">` before injecting ours so a
+  // preceding tag can never shadow the generated worker manifest in `document.querySelector()`.
+  const existingWorkerMetas = (html.match(/<meta\b[^>]*>/gi) || []).filter((tag) =>
+    extractTagAttrValues(tag, 'name').includes('e2ee-worker-manifest'),
+  );
+  if (existingWorkerMetas.length > 0) {
+    fail(`index.html already contains ${existingWorkerMetas.length} e2ee-worker-manifest meta tag(s)`);
+  }
+
+  // Update apple-touch-icon independently of attribute order/whitespace/quote style.
+  const appleMatches = [];
+  html = html.replace(/<link\b[^>]*>/gi, (tag) => {
+    const rels = extractTagAttrValues(tag, 'rel');
+    const hrefs = extractTagAttrValues(tag, 'href');
+    if (rels.includes('apple-touch-icon') && hrefs.includes('/icons/apple-touch-icon.png')) {
+      appleMatches.push(tag);
+      const rewritten = tag.replace(
+        /(^|[\s/])href\s*=\s*(?:"\/icons\/apple-touch-icon\.png"|'\/icons\/apple-touch-icon\.png')/i,
+        `$1href="${appleIconUrl}"`,
+      );
+      if (rewritten === tag) {
+        fail(`index.html apple-touch-icon href rewrite did not modify matched tag: ${tag}`);
+      }
+      return rewritten;
+    }
+    return tag;
+  });
+  if (appleMatches.length !== 1) {
+    fail(`index.html apple-touch-icon rewrite mismatch (found ${appleMatches.length})`);
+  }
+
+  // Replace any existing `integrity`/`crossorigin` on the Trunk stylesheet link so we never emit
+  // duplicate `integrity` attributes (Trunk 0.22.2 may already emit stylesheet integrity).
+  const cssMatches = [];
+  html = html.replace(/<link\b[^>]*>/gi, (tag) => {
+    const rels = extractTagAttrValues(tag, 'rel');
+    const hrefs = extractTagAttrValues(tag, 'href');
+    if (rels.includes('stylesheet') && hrefs.includes(mainCssUrl)) {
+      cssMatches.push(tag);
+      const selfClose = /\/\s*>$/.test(tag) ? ' /' : '';
+      let inner = tag.slice('<link'.length, tag.length - (selfClose ? 2 : 1)).replace(/\/$/, '').trimEnd();
+      inner = stripAttrs(inner, ['integrity', 'crossorigin']).trimEnd();
+      return `<link${inner} integrity="${mainCssSri}" crossorigin="anonymous"${selfClose}>`;
+    }
+    return tag;
+  });
+  if (cssMatches.length !== 1) {
+    fail(`index.html stylesheet rewrite mismatch for ${mainCssUrl} (found ${cssMatches.length})`);
+  }
+
+  // Rewrite modulepreload independently of leading whitespace, attribute order, or self-closing.
+  const preloadMatches = [];
+  const metaTag = `<meta name="e2ee-worker-manifest" content='${manifestJson}' />`;
+  html = html.replace(/([ \t]*)<link\b[^>]*>/gi, (full, indent) => {
+    const tag = full.slice(indent.length);
+    const rels = extractTagAttrValues(tag, 'rel');
+    const hrefs = extractTagAttrValues(tag, 'href');
+    if (rels.includes('modulepreload') && hrefs.includes('/e2ee_chat_web.js')) {
+      preloadMatches.push(tag);
+      return `${indent}${metaTag}\n${indent}<link rel="modulepreload" href="${mainJsUrl}" integrity="${mainJsSri}" crossorigin="anonymous" />`;
+    }
+    return full;
+  });
+  if (preloadMatches.length !== 1) {
+    fail(`index.html modulepreload rewrite mismatch (found ${preloadMatches.length})`);
+  }
+
+  // Rewrite external init.js <script> independently of attribute order or whitespace.
+  const scriptMatches = [];
+  html = html.replace(/<script\b[^>]*>\s*<\/script>/gi, (tag) => {
+    const openEnd = tag.indexOf('>');
+    const openTag = tag.slice(0, openEnd + 1);
+    const srcs = extractTagAttrValues(openTag, 'src');
+    if (srcs.includes('/init.js')) {
+      scriptMatches.push(tag);
+      return `<script src="${initUrl}" integrity="${initSri}" crossorigin="anonymous"></script>`;
+    }
+    return tag;
+  });
+  if (scriptMatches.length !== 1) {
+    fail(`index.html init script rewrite mismatch (found ${scriptMatches.length})`);
+  }
+
+  fs.writeFileSync(indexPath, html, 'utf8');
+}
+
+function inferAssetKind(assetUrl) {
+  if (assetUrl.endsWith('.wasm')) return 'wasm';
+  if (assetUrl.endsWith('.js') || assetUrl.endsWith('.mjs')) return 'js';
+  if (assetUrl.endsWith('.css')) return 'css';
+  if (assetUrl.endsWith('.png')) return 'png';
+  if (assetUrl.endsWith('.svg')) return 'svg';
+  if (assetUrl.endsWith('.json') || assetUrl.endsWith('.webmanifest')) return 'json';
+  return 'other';
+}
+
+function cmdStampSw(swPath, indexPath, manifestPath, shellAssetsJson, distDir) {
+  const swOrig = fs.readFileSync(swPath, 'utf8');
+  const indexBytes = fs.readFileSync(indexPath);
+  const manifestBytes = fs.readFileSync(manifestPath);
+  const indexSha = crypto.createHash('sha256').update(indexBytes).digest('hex');
+  const manifestSha = crypto.createHash('sha256').update(manifestBytes).digest('hex');
+  const entrypointHashesJson = JSON.stringify({
+    '/': indexSha,
+    '/manifest.webmanifest': manifestSha,
+  });
+
+  // Round 8f M10: Stamp expected SHA-256 digests and resource kinds for every precached shell
+  // asset so `media-worker.js` verifies newly fetched AND reused cache entries and repairs any
+  // corrupt/SPA-fallback cached responses.
+  const shellAssets = JSON.parse(shellAssetsJson);
+  const assetMeta = {};
+  if (distDir) {
+    const resolvedDist = path.resolve(distDir);
+    for (const assetUrl of shellAssets) {
+      if (typeof assetUrl !== 'string' || !assetUrl.startsWith('/')) {
+        fail(`unexpected non-root shell asset URL: ${assetUrl}`);
+      }
+      const rel = assetUrl.slice(1);
+      const fullPath = path.resolve(resolvedDist, rel);
+      if (!fullPath.startsWith(resolvedDist + path.sep) || !fs.existsSync(fullPath)) {
+        fail(`shell asset missing from staging directory: ${assetUrl}`);
+      }
+      const assetBytes = fs.readFileSync(fullPath);
+      assetMeta[assetUrl] = {
+        sha256: crypto.createHash('sha256').update(assetBytes).digest('hex'),
+        kind: inferAssetKind(assetUrl),
+      };
+    }
+  }
+  const assetMetaJson = JSON.stringify(assetMeta);
+
+  // Include the unstamped `media-worker.js` source bytes so Service-Worker-only updates ALWAYS
+  // receive a fresh `APP_SHELL_VERSION` cache name and never reuse/delete an active cache.
+  const versionHash = crypto
+    .createHash('sha256')
+    .update(indexBytes)
+    .update('\n')
+    .update(manifestBytes)
+    .update('\n')
+    .update(shellAssetsJson, 'utf8')
+    .update('\n')
+    .update(assetMetaJson, 'utf8')
+    .update('\n')
+    .update(swOrig, 'utf8')
+    .digest('hex')
+    .slice(0, 16);
+
+  let swOut = replaceExactOnce(
+    swOrig,
+    "const APP_SHELL_VERSION = '__APP_SHELL_VERSION__';",
+    `const APP_SHELL_VERSION = '${versionHash}';`,
+    'media-worker.js APP_SHELL_VERSION',
+  );
+  swOut = replaceExactOnce(
+    swOut,
+    'const APP_SHELL_ASSETS = [];',
+    `const APP_SHELL_ASSETS = ${shellAssetsJson};`,
+    'media-worker.js APP_SHELL_ASSETS',
+  );
+  swOut = replaceExactOnce(
+    swOut,
+    'const APP_SHELL_ENTRYPOINT_HASHES = {};',
+    `const APP_SHELL_ENTRYPOINT_HASHES = ${entrypointHashesJson};`,
+    'media-worker.js APP_SHELL_ENTRYPOINT_HASHES',
+  );
+  swOut = replaceExactOnce(
+    swOut,
+    'const APP_SHELL_ASSET_META = {};',
+    `const APP_SHELL_ASSET_META = ${assetMetaJson};`,
+    'media-worker.js APP_SHELL_ASSET_META',
+  );
+  fs.writeFileSync(swPath, swOut, 'utf8');
+  process.stdout.write(`${versionHash}\n`);
 }
 
 function applyTokenRewrites(src, replacements) {
@@ -969,18 +1045,429 @@ function cmdRewrite(assetsDir, mainJsFile, renamedOutFile) {
   process.stdout.write(`${origToCurrent.size}\n`);
 }
 
-function cmdVerify(stageDir, publicUrl, mainJsFile, mainWasmFile, swPath, renamedFile) {
+function cmdVerify(
+  stageDir,
+  publicUrl,
+  mainJsFile,
+  mainWasmFile,
+  mainCssFile,
+  initFile,
+  swPath,
+  renamedFile,
+  oldMainWasm,
+  expectedLoaderCountStr,
+  expectedAppShellCountStr,
+  oldMainJs,
+) {
   const assetsDir = path.join(stageDir, 'assets');
   const snippetsRoot = path.join(assetsDir, 'snippets');
   const mainJsPath = path.join(assetsDir, mainJsFile);
   const mainWasmPath = path.join(assetsDir, mainWasmFile);
+  const mainCssPath = path.join(assetsDir, mainCssFile);
+  const initPath = path.join(assetsDir, initFile);
+  const indexPath = path.join(stageDir, 'index.html');
+  const manifestPath = path.join(stageDir, 'manifest.webmanifest');
+
+  // Strict asset filename & directory scan (includes hidden files and subdirectories).
+  const strictAssetNameRe =
+    /^[A-Za-z0-9_.-]+-[0-9a-f]{8,}(?:_bg\.wasm|_loader\.js|\.(?:js|css|png))$/;
+  for (const entry of fs.readdirSync(assetsDir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (entry.name !== 'snippets') {
+        fail(`unexpected subdirectory under immutable /assets/: ${entry.name}`);
+      }
+      continue;
+    }
+    if (!entry.isFile()) {
+      fail(`unexpected non-regular entry under immutable /assets/: ${entry.name}`);
+    }
+    if (!strictAssetNameRe.test(entry.name)) {
+      fail(`unhashed or malformed asset filename under immutable /assets/: ${entry.name}`);
+    }
+  }
+
+  // Verify every snippet directory suffix matches its actual SHA-256 content hash.
+  if (fs.existsSync(snippetsRoot)) {
+    for (const entry of fs.readdirSync(snippetsRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) {
+        fail(`unexpected non-directory entry in ${snippetsRoot}: ${entry.name}`);
+      }
+      const dash = entry.name.lastIndexOf('-');
+      if (dash <= 0) {
+        fail(`snippet directory missing content hash suffix: ${entry.name}`);
+      }
+      const actualHash = entry.name.slice(dash + 1);
+      if (!isHex16(actualHash)) {
+        fail(`snippet directory hash is not 16 lowercase hex chars: ${entry.name}`);
+      }
+      const expectedHash = hashSnippetDir(path.join(snippetsRoot, entry.name));
+      if (actualHash !== expectedHash) {
+        fail(`snippet directory content hash mismatch for ${entry.name} (expected ${expectedHash})`);
+      }
+    }
+  }
+
+  // Verify final post-wasm-opt main WASM hash matches its filename.
+  const mainWasmHashMatch = mainWasmFile.match(/^e2ee_chat_web-([0-9a-f]{16})_bg\.wasm$/);
+  if (!mainWasmHashMatch) {
+    fail(`unexpected main WASM filename: ${mainWasmFile}`);
+  }
+  const expectedMainWasmHash = sha256HexFile(mainWasmPath).slice(0, 16);
+  if (mainWasmHashMatch[1] !== expectedMainWasmHash) {
+    fail(`main WASM hash mismatch: ${mainWasmFile} (expected ${expectedMainWasmHash})`);
+  }
+
+  // Verify boot SRI integrity attributes in index.html (strictly 1 integrity attribute per tag,
+  // preventing duplicate-attribute bypasses) and init-*.js match on-disk bytes.
+  const html = fs.readFileSync(indexPath, 'utf8');
+  const expectedCssSri = sha384SriFile(mainCssPath);
+  const expectedJsSri = sha384SriFile(mainJsPath);
+  const expectedWasmSri = sha384SriFile(mainWasmPath);
+  const expectedInitSri = sha384SriFile(initPath);
+
+  const linkTags = html.match(/<link\b[^>]*>/gi) || [];
+  const cssLinks = linkTags.filter(
+    (tag) =>
+      extractTagAttrValues(tag, 'rel').includes('stylesheet') &&
+      extractTagAttrValues(tag, 'href').includes(`${publicUrl}assets/${mainCssFile}`),
+  );
+  if (cssLinks.length !== 1) {
+    fail(`expected exactly 1 stylesheet link for ${mainCssFile}, found ${cssLinks.length}`);
+  }
+  const cssIntegrities = extractTagAttrValues(cssLinks[0], 'integrity');
+  if (cssIntegrities.length !== 1 || cssIntegrities[0] !== expectedCssSri) {
+    fail(`index.html stylesheet SRI mismatch for ${mainCssFile} (found ${JSON.stringify(cssIntegrities)})`);
+  }
+
+  const preloadLinks = linkTags.filter(
+    (tag) =>
+      extractTagAttrValues(tag, 'rel').includes('modulepreload') &&
+      extractTagAttrValues(tag, 'href').includes(`${publicUrl}assets/${mainJsFile}`),
+  );
+  if (preloadLinks.length !== 1) {
+    fail(`expected exactly 1 modulepreload link for ${mainJsFile}, found ${preloadLinks.length}`);
+  }
+  const preloadIntegrities = extractTagAttrValues(preloadLinks[0], 'integrity');
+  if (preloadIntegrities.length !== 1 || preloadIntegrities[0] !== expectedJsSri) {
+    fail(`index.html modulepreload SRI mismatch for ${mainJsFile} (found ${JSON.stringify(preloadIntegrities)})`);
+  }
+
+  const scriptOpenTags = (html.match(/<script\b[^>]*>/gi) || []).filter((tag) =>
+    extractTagAttrValues(tag, 'src').includes(`${publicUrl}assets/${initFile}`),
+  );
+  if (scriptOpenTags.length !== 1) {
+    fail(`expected exactly 1 init script tag for ${initFile}, found ${scriptOpenTags.length}`);
+  }
+  const initIntegrities = extractTagAttrValues(scriptOpenTags[0], 'integrity');
+  if (initIntegrities.length !== 1 || initIntegrities[0] !== expectedInitSri) {
+    fail(`index.html init script SRI mismatch for ${initFile} (found ${JSON.stringify(initIntegrities)})`);
+  }
+  if (
+    extractTagAttrValues(scriptOpenTags[0], 'type').includes('module') ||
+    /\b(?:defer|async)\b/i.test(scriptOpenTags[0])
+  ) {
+    fail(`index.html init script must remain parser-blocking for zero-flash theme boot: ${scriptOpenTags[0]}`);
+  }
+
+  const initSrc = fs.readFileSync(initPath, 'utf8');
+  if (initSrc.includes('__MAIN_WASM_SRI__') || !initSrc.includes(JSON.stringify(expectedWasmSri))) {
+    fail(`init script WASM SRI mismatch in ${initFile}`);
+  }
 
   const swSrc = fs.readFileSync(swPath, 'utf8');
   const swAssetsMatch = swSrc.match(/^const APP_SHELL_ASSETS = (\[.*\]);$/m);
   if (!swAssetsMatch) {
     fail('missing stamped APP_SHELL_ASSETS array in media-worker.js');
   }
-  const shellAssets = new Set(JSON.parse(swAssetsMatch[1]));
+  const shellAssetsList = JSON.parse(swAssetsMatch[1]);
+  const expectedAppShellCount = Number(expectedAppShellCountStr);
+  if (!Array.isArray(shellAssetsList) || shellAssetsList.length !== expectedAppShellCount) {
+    fail(
+      `expected ${expectedAppShellCount} URLs in media-worker APP_SHELL_ASSETS, found ${
+        Array.isArray(shellAssetsList) ? shellAssetsList.length : 'non-array'
+      }`,
+    );
+  }
+  const assetPrefix = `${publicUrl}assets/`;
+  const shellAssets = new Set();
+  for (const shellUrl of shellAssetsList) {
+    if (typeof shellUrl !== 'string' || !shellUrl.startsWith(assetPrefix)) {
+      fail(`invalid URL in media-worker APP_SHELL_ASSETS: ${String(shellUrl)}`);
+    }
+    if (shellAssets.has(shellUrl)) {
+      fail(`duplicate URL in media-worker APP_SHELL_ASSETS: ${shellUrl}`);
+    }
+    if (shellUrl.includes('preview_')) {
+      fail(`preview worker leaked into media-worker APP_SHELL_ASSETS: ${shellUrl}`);
+    }
+    const rel = shellUrl.slice(publicUrl.length);
+    if (!fs.existsSync(path.join(stageDir, rel))) {
+      fail(`media-worker APP_SHELL_ASSETS target does not exist on disk: ${shellUrl}`);
+    }
+    const seg = shellUrl.slice(assetPrefix.length).split('/')[0];
+    if (seg === 'snippets') {
+      const snipDir = shellUrl.slice(assetPrefix.length).split('/')[1] || '';
+      if (!/-[0-9a-f]{16}$/.test(snipDir)) {
+        fail(`unhashed snippet directory in media-worker APP_SHELL_ASSETS: ${shellUrl}`);
+      }
+    } else if (!/-[0-9a-f]{8,}/.test(seg)) {
+      fail(`unhashed URL in media-worker APP_SHELL_ASSETS: ${shellUrl}`);
+    }
+    shellAssets.add(shellUrl);
+  }
+
+  // Independently construct the exact expected core app-shell URL set and require exact equality
+  // so duplicates or swapped entries can never mask a missing required core asset.
+  const expectedCoreShellUrls = new Set([
+    `${assetPrefix}${mainCssFile}`,
+    `${assetPrefix}${initFile}`,
+    `${assetPrefix}${mainJsFile}`,
+    `${assetPrefix}${mainWasmFile}`,
+  ]);
+  for (const snip of collectSnippetJsFiles(snippetsRoot)) {
+    expectedCoreShellUrls.add(`${assetPrefix}snippets/${snip.dirName}/${snip.relInDir}`);
+  }
+
+  // Verify apple-touch-icon link directly in rewritten index.html and match its SHA-256 digest.
+  const appleLinks = linkTags.filter((tag) =>
+    extractTagAttrValues(tag, 'rel').includes('apple-touch-icon'),
+  );
+  if (appleLinks.length !== 1) {
+    fail(`expected exactly 1 apple-touch-icon link in index.html, found ${appleLinks.length}`);
+  }
+  const appleHrefs = extractTagAttrValues(appleLinks[0], 'href');
+  const appleHrefMatch =
+    appleHrefs.length === 1 && appleHrefs[0].startsWith(assetPrefix)
+      ? appleHrefs[0].slice(assetPrefix.length).match(/^apple-touch-icon-([0-9a-f]{16})\.png$/)
+      : null;
+  if (!appleHrefMatch) {
+    fail(`invalid or unhashed apple-touch-icon href in index.html: ${JSON.stringify(appleHrefs)}`);
+  }
+  const appleDiskPath = path.join(stageDir, appleHrefs[0].slice(publicUrl.length));
+  if (!fs.existsSync(appleDiskPath)) {
+    fail(`apple-touch-icon target missing on disk: ${appleHrefs[0]}`);
+  }
+  const expectedAppleHash = sha256HexFile(appleDiskPath).slice(0, 16);
+  if (appleHrefMatch[1] !== expectedAppleHash) {
+    fail(`apple-touch-icon hash mismatch: ${appleHrefs[0]} (expected ${expectedAppleHash})`);
+  }
+  expectedCoreShellUrls.add(appleHrefs[0]);
+
+  // Verify manifest.webmanifest via JSON.parse and verify each hashed icon's SHA-256 digest.
+  const webManifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  if (!Array.isArray(webManifest.icons) || webManifest.icons.length !== 4) {
+    fail(
+      `expected 4 icon entries in manifest.webmanifest, found ${
+        Array.isArray(webManifest.icons) ? webManifest.icons.length : 'non-array'
+      }`,
+    );
+  }
+  for (const icon of webManifest.icons) {
+    const src = icon && icon.src;
+    const iconMatch =
+      typeof src === 'string' && src.startsWith(assetPrefix)
+        ? src.slice(assetPrefix.length).match(/^[a-z0-9_-]+-([0-9a-f]{16})\.png$/)
+        : null;
+    if (!iconMatch) {
+      fail(`manifest icon URL is not a hashed /assets/*.png path: ${String(src)}`);
+    }
+    const iconDiskPath = path.join(stageDir, src.slice(publicUrl.length));
+    if (!fs.existsSync(iconDiskPath)) {
+      fail(`manifest icon missing on disk: ${src}`);
+    }
+    const expectedIconHash = sha256HexFile(iconDiskPath).slice(0, 16);
+    if (iconMatch[1] !== expectedIconHash) {
+      fail(`manifest icon hash mismatch: ${src} (expected ${expectedIconHash})`);
+    }
+    expectedCoreShellUrls.add(src);
+  }
+
+  // Verify strictly 1 `<meta name="e2ee-worker-manifest">` regardless of attribute order/quoting,
+  // and verify every worker loader (exact generated structure), JS, WASM, and call-crypto-worker
+  // filename matches its actual SHA-256 digest.
+  const workerMetaTags = (html.match(/<meta\b[^>]*>/gi) || []).filter((tag) =>
+    extractTagAttrValues(tag, 'name').includes('e2ee-worker-manifest'),
+  );
+  if (workerMetaTags.length !== 1) {
+    fail(`expected strictly 1 <meta name="e2ee-worker-manifest"> in index.html, found ${workerMetaTags.length}`);
+  }
+  const workerMetaContents = extractTagAttrValues(workerMetaTags[0], 'content');
+  if (workerMetaContents.length !== 1) {
+    fail(`expected strictly 1 content attribute on e2ee-worker-manifest meta tag, found ${workerMetaContents.length}`);
+  }
+  const workerManifest = JSON.parse(workerMetaContents[0]);
+  const expectedLoaderCount = Number(expectedLoaderCountStr);
+  const exactLoaderRe =
+    /^importScripts\("([^"]+)"\);wasm_bindgen\(\{module_or_path:"([^"]+)"\}\)\.catch\(function\(e\)\{setTimeout\(function\(\)\{throw e;\},0\);\}\);\r?\n?$/;
+  let verifiedWasmLoaders = 0;
+  let verifiedJsWorkers = 0;
+  for (const [key, entryUrl] of Object.entries(workerManifest)) {
+    if (typeof entryUrl !== 'string' || !entryUrl.startsWith(assetPrefix)) {
+      fail(`manifest worker URL for "${key}" is invalid: ${String(entryUrl)}`);
+    }
+    const fileName = entryUrl.slice(assetPrefix.length);
+    const entryDiskPath = path.join(stageDir, entryUrl.slice(publicUrl.length));
+    if (!fs.existsSync(entryDiskPath)) {
+      fail(`manifest worker target missing on disk for "${key}": ${entryUrl}`);
+    }
+    if (key === 'call-crypto') {
+      const m = fileName.match(/^call-crypto-worker-([0-9a-f]{16})\.js$/);
+      if (!m) {
+        fail(`invalid call-crypto-worker filename: ${entryUrl}`);
+      }
+      const actualHash = sha256HexFile(entryDiskPath).slice(0, 16);
+      if (m[1] !== actualHash) {
+        fail(`call-crypto-worker hash mismatch: ${entryUrl} (expected ${actualHash})`);
+      }
+      expectedCoreShellUrls.add(entryUrl);
+      verifiedJsWorkers += 1;
+    } else {
+      const expectedPrefix = key === 'vault_kdf' || key === 'slh_signer' ? key : `preview_${key}`;
+      const loaderMatch = fileName.match(new RegExp(`^${escapeRegExp(expectedPrefix)}-([0-9a-f]{16})_loader\\.js$`));
+      if (!loaderMatch) {
+        fail(`invalid worker loader filename for "${key}": ${entryUrl}`);
+      }
+      const actualLoaderHash = sha256HexFile(entryDiskPath).slice(0, 16);
+      if (loaderMatch[1] !== actualLoaderHash) {
+        fail(`worker loader hash mismatch for "${key}": ${entryUrl} (expected ${actualLoaderHash})`);
+      }
+      const loaderSrc = fs.readFileSync(entryDiskPath, 'utf8');
+      const loaderStruct = loaderSrc.match(exactLoaderRe);
+      if (!loaderStruct) {
+        fail(`worker loader does not match expected single-importScripts/wasm_bindgen structure: ${entryUrl}`);
+      }
+      const jsUrl = loaderStruct[1];
+      const wasmUrl = loaderStruct[2];
+      if (!jsUrl.startsWith(assetPrefix) || !wasmUrl.startsWith(assetPrefix)) {
+        fail(`worker loader references non-/assets/ URLs in ${entryUrl}`);
+      }
+      const jsMatch = jsUrl
+        .slice(assetPrefix.length)
+        .match(new RegExp(`^${escapeRegExp(expectedPrefix)}-([0-9a-f]{16})\\.js$`));
+      const wasmMatch = wasmUrl
+        .slice(assetPrefix.length)
+        .match(new RegExp(`^${escapeRegExp(expectedPrefix)}-([0-9a-f]{16})_bg\\.wasm$`));
+      if (!jsMatch || !wasmMatch) {
+        fail(`invalid worker JS/WASM asset filenames in ${entryUrl}: ${jsUrl}, ${wasmUrl}`);
+      }
+      const jsDiskPath = path.join(stageDir, jsUrl.slice(publicUrl.length));
+      const wasmDiskPath = path.join(stageDir, wasmUrl.slice(publicUrl.length));
+      if (!fs.existsSync(jsDiskPath) || !fs.existsSync(wasmDiskPath)) {
+        fail(`worker JS/WASM missing on disk for ${entryUrl}`);
+      }
+      const actualJsHash = sha256HexFile(jsDiskPath).slice(0, 16);
+      if (jsMatch[1] !== actualJsHash) {
+        fail(`worker JS hash mismatch for "${key}": ${jsUrl} (expected ${actualJsHash})`);
+      }
+      const actualWasmHash = sha256HexFile(wasmDiskPath).slice(0, 16);
+      if (wasmMatch[1] !== actualWasmHash) {
+        fail(`worker WASM hash mismatch for "${key}": ${wasmUrl} (expected ${actualWasmHash})`);
+      }
+      if (key === 'vault_kdf' || key === 'slh_signer') {
+        expectedCoreShellUrls.add(entryUrl);
+        expectedCoreShellUrls.add(jsUrl);
+        expectedCoreShellUrls.add(wasmUrl);
+      }
+      verifiedWasmLoaders += 1;
+    }
+  }
+  if (verifiedWasmLoaders !== expectedLoaderCount) {
+    fail(`manifest WASM loader count mismatch: expected ${expectedLoaderCount}, verified ${verifiedWasmLoaders}`);
+  }
+  if (verifiedJsWorkers !== 1) {
+    fail(`expected 1 standalone JS worker (call-crypto) in manifest, verified ${verifiedJsWorkers}`);
+  }
+  for (const expectedUrl of expectedCoreShellUrls) {
+    if (!shellAssets.has(expectedUrl)) {
+      fail(`required core asset missing from media-worker APP_SHELL_ASSETS: ${expectedUrl}`);
+    }
+  }
+  for (const actualUrl of shellAssets) {
+    if (!expectedCoreShellUrls.has(actualUrl)) {
+      fail(`unexpected extra asset in media-worker APP_SHELL_ASSETS: ${actualUrl}`);
+    }
+  }
+
+  const swEntryHashMatch = swSrc.match(/^const APP_SHELL_ENTRYPOINT_HASHES = (\{.*\});$/m);
+  if (!swEntryHashMatch) {
+    fail('missing stamped APP_SHELL_ENTRYPOINT_HASHES object in media-worker.js');
+  }
+  const swEntryHashes = JSON.parse(swEntryHashMatch[1]);
+  if (
+    swEntryHashes['/'] !== sha256HexFile(indexPath) ||
+    swEntryHashes['/manifest.webmanifest'] !== sha256HexFile(manifestPath)
+  ) {
+    fail('media-worker.js APP_SHELL_ENTRYPOINT_HASHES does not match staged index.html/manifest.webmanifest');
+  }
+
+  // Round 8f P3-5: Independently verify stamped `APP_SHELL_ASSET_META` key coverage, resource
+  // kinds, and staged-file SHA-256 digests against every entry in `APP_SHELL_ASSETS`.
+  const swAssetMetaMatch = swSrc.match(/^const APP_SHELL_ASSET_META = (\{.*\});$/m);
+  if (!swAssetMetaMatch) {
+    fail('missing stamped APP_SHELL_ASSET_META object in media-worker.js');
+  }
+  const swAssetMeta = JSON.parse(swAssetMetaMatch[1]);
+  const metaKeys = Object.keys(swAssetMeta);
+  if (metaKeys.length !== shellAssets.size) {
+    fail(`media-worker.js APP_SHELL_ASSET_META key count mismatch (${metaKeys.length} vs ${shellAssets.size})`);
+  }
+  const resolvedStage = path.resolve(stageDir);
+  for (const url of shellAssets) {
+    const entry = swAssetMeta[url];
+    if (!entry || typeof entry !== 'object') {
+      fail(`missing APP_SHELL_ASSET_META entry for ${url}`);
+    }
+    const expectedKind = inferAssetKind(url);
+    if (entry.kind !== expectedKind) {
+      fail(`APP_SHELL_ASSET_META kind mismatch for ${url}: expected ${expectedKind}, got ${entry.kind}`);
+    }
+    const stagedPath = path.resolve(resolvedStage, url.slice(1));
+    if (!stagedPath.startsWith(resolvedStage + path.sep) || !fs.existsSync(stagedPath)) {
+      fail(`staged file missing for APP_SHELL_ASSET_META entry ${url}`);
+    }
+    const actualSha = sha256HexFile(stagedPath);
+    if (entry.sha256 !== actualSha) {
+      fail(`APP_SHELL_ASSET_META sha256 mismatch for ${url}`);
+    }
+  }
+
+  if (oldMainJs && oldMainJs !== mainJsFile) {
+    if (fs.existsSync(path.join(assetsDir, oldMainJs))) {
+      fail(`old main JS file still exists: ${oldMainJs}`);
+    }
+    const textExts = new Set(['.html', '.js', '.css', '.webmanifest']);
+    (function scanOldJs(cur) {
+      for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+        const full = path.join(cur, entry.name);
+        if (entry.isDirectory()) {
+          scanOldJs(full);
+        } else if (entry.isFile() && (entry.name === '_headers' || textExts.has(path.extname(entry.name)))) {
+          if (fs.readFileSync(full, 'utf8').includes(oldMainJs)) {
+            fail(`stale reference to old main JS '${oldMainJs}' left in ${full}`);
+          }
+        }
+      }
+    })(stageDir);
+  }
+
+  if (oldMainWasm && oldMainWasm !== mainWasmFile) {
+    if (fs.existsSync(path.join(assetsDir, oldMainWasm))) {
+      fail(`old main WASM file still exists: ${oldMainWasm}`);
+    }
+    const textExts = new Set(['.html', '.js', '.css', '.webmanifest']);
+    (function scanOldWasm(cur) {
+      for (const entry of fs.readdirSync(cur, { withFileTypes: true })) {
+        const full = path.join(cur, entry.name);
+        if (entry.isDirectory()) {
+          scanOldWasm(full);
+        } else if (entry.isFile() && (entry.name === '_headers' || textExts.has(path.extname(entry.name)))) {
+          if (fs.readFileSync(full, 'utf8').includes(oldMainWasm)) {
+            fail(`stale reference to old main WASM '${oldMainWasm}' left in ${full}`);
+          }
+        }
+      }
+    })(stageDir);
+  }
 
   const renamedOrigDirs = new Set();
   const renamedFinalDirs = new Set();
@@ -1237,6 +1724,34 @@ function cmdVerify(stageDir, publicUrl, mainJsFile, mainWasmFile, swPath, rename
 const cmd = process.argv[2];
 if (cmd === 'rewrite') {
   cmdRewrite(process.argv[3], process.argv[4], process.argv[5]);
+} else if (cmd === 'rewrite-wasm-ref') {
+  cmdRewriteWasmRefInJs(process.argv[3], process.argv[4], process.argv[5]);
+} else if (cmd === 'sri') {
+  process.stdout.write(`${sha384SriFile(process.argv[3])}\n`);
+} else if (cmd === 'rewrite-init') {
+  cmdRewriteInit(process.argv[3], process.argv[4], process.argv[5], process.argv[6], process.argv[7]);
+} else if (cmd === 'rewrite-manifest') {
+  cmdRewriteManifest(process.argv[3], process.argv[4], process.argv[5], process.argv[6], process.argv[7]);
+} else if (cmd === 'rewrite-index') {
+  cmdRewriteIndex(
+    process.argv[3],
+    process.argv[4],
+    process.argv[5],
+    process.argv[6],
+    process.argv[7],
+    process.argv[8],
+    process.argv[9],
+    process.argv[10],
+    process.argv[11],
+    process.argv[12],
+    process.argv[13],
+  );
+} else if (cmd === 'build-app-shell-json') {
+  cmdBuildAppShellJson(process.argv[3], process.argv[4]);
+} else if (cmd === 'list-snippet-js') {
+  cmdListSnippetJs(process.argv[3]);
+} else if (cmd === 'stamp-sw') {
+  cmdStampSw(process.argv[3], process.argv[4], process.argv[5], process.argv[6], process.argv[7]);
 } else if (cmd === 'verify') {
   cmdVerify(
     process.argv[3],
@@ -1245,6 +1760,12 @@ if (cmd === 'rewrite') {
     process.argv[6],
     process.argv[7],
     process.argv[8],
+    process.argv[9],
+    process.argv[10],
+    process.argv[11],
+    process.argv[12],
+    process.argv[13],
+    process.argv[14],
   );
 } else {
   fail(`unknown snippet-tools subcommand: ${String(cmd)}`);
@@ -1261,8 +1782,12 @@ SNIPPET_DIR_COUNT="$(node "$TMP_SNIPPET_TOOLS" rewrite "$ASSETS" "$MAIN_JS" "$TM
 case "$SNIPPET_DIR_COUNT" in
     ""|*[!0-9]*) fail "invalid snippet directory count from rewrite helper: '$SNIPPET_DIR_COUNT'" ;;
 esac
+WASM_REF_REWRITES="$(node "$TMP_SNIPPET_TOOLS" rewrite-wasm-ref "$ASSETS/$MAIN_JS" "$OLD_MAIN_WASM" "$MAIN_WASM")"
+case "$WASM_REF_REWRITES" in
+    ""|*[!0-9]*) fail "invalid WASM ref rewrite count: '$WASM_REF_REWRITES'" ;;
+esac
 
-if [ "$SNIPPET_DIR_COUNT" -ge 1 ]; then
+if [ "$SNIPPET_DIR_COUNT" -ge 1 ] || [ "$WASM_REF_REWRITES" -ge 1 ]; then
     NEW_MAIN_JS_HASH="$(hash_file "$ASSETS/$MAIN_JS")"
     is_hex16 "$NEW_MAIN_JS_HASH" || fail "failed to compute SHA-256 hash of rewritten main JS"
     NEW_MAIN_JS="e2ee_chat_web-${NEW_MAIN_JS_HASH}.js"
@@ -1289,28 +1814,13 @@ if [ "$SNIPPET_DIR_COUNT" -ge 1 ]; then
     fi
 fi
 
-# 2. Rewrite `init.js` with hashed main JS & WASM URLs BEFORE hashing `init.js`.
+# 2. Compute SRI digests for final main CSS/JS/WASM, then rewrite `init.js` with hashed URLs
+#    and WASM SRI BEFORE hashing `init.js` itself.
+MAIN_CSS_SRI="$(node "$TMP_SNIPPET_TOOLS" sri "$ASSETS/$MAIN_CSS")"
+MAIN_JS_SRI="$(node "$TMP_SNIPPET_TOOLS" sri "$ASSETS/$MAIN_JS")"
+MAIN_WASM_SRI="$(node "$TMP_SNIPPET_TOOLS" sri "$ASSETS/$MAIN_WASM")"
 
-awk -v js_url="$MAIN_JS_URL" -v wasm_url="$MAIN_WASM_URL" '
-BEGIN { js_hits = 0; wasm_hits = 0 }
-{
-    if (index($0, "./e2ee_chat_web.js") > 0) {
-        gsub(/\.\/e2ee_chat_web\.js/, js_url)
-        js_hits++
-    }
-    if (index($0, "./e2ee_chat_web_bg.wasm") > 0) {
-        gsub(/\.\/e2ee_chat_web_bg\.wasm/, wasm_url)
-        wasm_hits++
-    }
-    print
-}
-END {
-    if (js_hits != 1 || wasm_hits != 1) {
-        printf("post_build.sh: expected 1 JS and 1 WASM substitution in init.js (got %d, %d)\n", js_hits, wasm_hits) > "/dev/stderr"
-        exit 1
-    }
-}
-' "$RAW_INIT" > "$TMP_INIT"
+node "$TMP_SNIPPET_TOOLS" rewrite-init "$RAW_INIT" "$TMP_INIT" "$MAIN_JS_URL" "$MAIN_WASM_URL" "$MAIN_WASM_SRI"
 
 INIT_HASH="$(hash_file "$TMP_INIT")"
 [ -n "$INIT_HASH" ] || fail "failed to compute SHA-256 hash of rewritten init.js"
@@ -1319,6 +1829,7 @@ INIT_FILE="init-${INIT_HASH}.js"
 INIT_URL="${PUBLIC_URL}assets/${INIT_FILE}"
 mv "$TMP_INIT" "$ASSETS/$INIT_FILE"
 rm -f "$RAW_INIT"
+INIT_SRI="$(node "$TMP_SNIPPET_TOOLS" sri "$ASSETS/$INIT_FILE")"
 
 # 3. Auto-discover every `*_loader.js` worker in `$ASSETS`, content-hash its JS, WASM, and
 # rewritten loader shim (Trunk's `data-type="worker"` omits filehash and emits `./assets/...`
@@ -1359,41 +1870,24 @@ for loader_path in "$ASSETS"/*_loader.js; do
     [ -f "$ASSETS/$js_base" ] || fail "missing worker JS for $loader_file: $ASSETS/$js_base"
     [ -f "$ASSETS/$wasm_base" ] || fail "missing worker WASM for $loader_file: $ASSETS/$wasm_base"
 
-    # Content-hash worker JS if not already hashed.
-    js_stem="${js_base%.js}"
-    js_final="$js_base"
-    case "$js_stem" in
-        "${bin_name}-"*)
-            if ! is_hex_hash "${js_stem#"${bin_name}-"}"; then
-                js_hash="$(hash_file "$ASSETS/$js_base")"
-                js_final="${bin_name}-${js_hash}.js"
-                mv "$ASSETS/$js_base" "$ASSETS/$js_final"
-            fi
-            ;;
-        *)
-            js_hash="$(hash_file "$ASSETS/$js_base")"
-            js_final="${bin_name}-${js_hash}.js"
-            mv "$ASSETS/$js_base" "$ASSETS/$js_final"
-            ;;
-    esac
+    # Always content-hash final worker JS bytes (even if Trunk already emitted a hex suffix)
+    # so post-processing or staging changes can never publish modified bytes under a stale URL.
+    js_hash="$(hash_file "$ASSETS/$js_base")"
+    is_hex16 "$js_hash" || fail "failed to compute SHA-256 hash of $js_base"
+    js_final="${bin_name}-${js_hash}.js"
+    if [ "$js_base" != "$js_final" ]; then
+        [ ! -e "$ASSETS/$js_final" ] || fail "rehashed worker JS collides with existing file: $js_final"
+        mv "$ASSETS/$js_base" "$ASSETS/$js_final"
+    fi
 
-    # Content-hash worker WASM if not already hashed.
-    wasm_stem="${wasm_base%_bg.wasm}"
-    wasm_final="$wasm_base"
-    case "$wasm_stem" in
-        "${bin_name}-"*)
-            if ! is_hex_hash "${wasm_stem#"${bin_name}-"}"; then
-                wasm_hash="$(hash_file "$ASSETS/$wasm_base")"
-                wasm_final="${bin_name}-${wasm_hash}_bg.wasm"
-                mv "$ASSETS/$wasm_base" "$ASSETS/$wasm_final"
-            fi
-            ;;
-        *)
-            wasm_hash="$(hash_file "$ASSETS/$wasm_base")"
-            wasm_final="${bin_name}-${wasm_hash}_bg.wasm"
-            mv "$ASSETS/$wasm_base" "$ASSETS/$wasm_final"
-            ;;
-    esac
+    # Always content-hash final worker WASM bytes (same post-wasm-opt guarantee as main WASM).
+    wasm_hash="$(hash_file "$ASSETS/$wasm_base")"
+    is_hex16 "$wasm_hash" || fail "failed to compute SHA-256 hash of $wasm_base"
+    wasm_final="${bin_name}-${wasm_hash}_bg.wasm"
+    if [ "$wasm_base" != "$wasm_final" ]; then
+        [ ! -e "$ASSETS/$wasm_final" ] || fail "rehashed worker WASM collides with existing file: $wasm_final"
+        mv "$ASSETS/$wasm_base" "$ASSETS/$wasm_final"
+    fi
 
     # Rewrite loader with rooted `/assets/` URLs BEFORE hashing the loader itself, and convert
     # async wasm_bindgen init rejection (e.g. 404 WASM on deploy skew) into a worker error event.
@@ -1465,6 +1959,16 @@ MANIFEST_JSON="${MANIFEST_JSON}}"
 [ "$LOADER_COUNT" -ge 1 ] || fail "no *_loader.js workers found in $ASSETS"
 [ "$CORE_WORKER_COUNT" -eq 2 ] || fail "expected 2 core workers (vault_kdf, slh_signer), found $CORE_WORKER_COUNT"
 
+# Independently verify all required core and preview worker manifest keys are present so omitting
+# any preview worker from staging fails the build instead of matching an incomplete loader count.
+REQUIRED_WORKER_KEYS="vault_kdf slh_signer call-crypto pdf audio search diagram markdown code_web code_systems code_apps code_scripts"
+for req_key in $REQUIRED_WORKER_KEYS; do
+    case " $MANIFEST_KEYS " in
+        *" $req_key "*) ;;
+        *) fail "required worker '$req_key' missing from generated worker manifest (found:$MANIFEST_KEYS)" ;;
+    esac
+done
+
 # 3b. Content-hash PWA icons into `$ASSETS`, rewrite `manifest.webmanifest`, and remove `icons/`.
 ICON_192_URL=""
 ICON_512_URL=""
@@ -1497,69 +2001,27 @@ done
 [ "$ICON_COUNT" -eq 5 ] || fail "expected 5 PWA icons, found $ICON_COUNT"
 rmdir "$ICONS_DIR" || fail "unexpected unhashed files left in $ICONS_DIR"
 
-awk \
-    -v icon192="$ICON_192_URL" \
-    -v icon512="$ICON_512_URL" \
-    -v mask192="$ICON_MASKABLE_192_URL" \
-    -v mask512="$ICON_MASKABLE_512_URL" '
-BEGIN { h192 = 0; h512 = 0; hm192 = 0; hm512 = 0 }
-{
-    if (index($0, "\"/icons/icon-192.png\"") > 0) {
-        sub(/"\/icons\/icon-192\.png"/, "\"" icon192 "\"")
-        h192++
-    }
-    if (index($0, "\"/icons/icon-512.png\"") > 0) {
-        sub(/"\/icons\/icon-512\.png"/, "\"" icon512 "\"")
-        h512++
-    }
-    if (index($0, "\"/icons/icon-maskable-192.png\"") > 0) {
-        sub(/"\/icons\/icon-maskable-192\.png"/, "\"" mask192 "\"")
-        hm192++
-    }
-    if (index($0, "\"/icons/icon-maskable-512.png\"") > 0) {
-        sub(/"\/icons\/icon-maskable-512\.png"/, "\"" mask512 "\"")
-        hm512++
-    }
-    print
-}
-END {
-    if (h192 != 1 || h512 != 1 || hm192 != 1 || hm512 != 1) {
-        printf("post_build.sh: manifest.webmanifest icon rewrite mismatch (%d,%d,%d,%d)\n", h192, h512, hm192, hm512) > "/dev/stderr"
-        exit 1
-    }
-}
-' "$MANIFEST" > "$TMP_MANIFEST"
-mv "$TMP_MANIFEST" "$MANIFEST"
+node "$TMP_SNIPPET_TOOLS" rewrite-manifest \
+    "$MANIFEST" \
+    "$ICON_192_URL" \
+    "$ICON_512_URL" \
+    "$ICON_MASKABLE_192_URL" \
+    "$ICON_MASKABLE_512_URL"
 
-# 4. Rewrite `index.html`: update `apple-touch-icon`, `modulepreload` & `init-<hash>.js`, and inject `<meta>`.
-META_TAG="    <meta name=\"e2ee-worker-manifest\" content='${MANIFEST_JSON}' />"
-awk -v preload_url="$MAIN_JS_URL" -v init_url="$INIT_URL" -v apple_icon_url="$APPLE_TOUCH_ICON_URL" -v meta_tag="$META_TAG" '
-BEGIN { preload_hits = 0; init_hits = 0; meta_inserted = 0; apple_icon_hits = 0 }
-{
-    if (index($0, "href=\"/icons/apple-touch-icon.png\"") > 0) {
-        sub(/href="\/icons\/apple-touch-icon\.png"/, "href=\"" apple_icon_url "\"")
-        apple_icon_hits++
-    }
-    if (index($0, "href=\"/e2ee_chat_web.js\"") > 0) {
-        print meta_tag
-        meta_inserted++
-        sub(/href="\/e2ee_chat_web\.js"/, "href=\"" preload_url "\"")
-        preload_hits++
-    }
-    if (index($0, "src=\"/init.js\"") > 0) {
-        sub(/src="\/init\.js"/, "src=\"" init_url "\"")
-        init_hits++
-    }
-    print
-}
-END {
-    if (preload_hits != 1 || init_hits != 1 || meta_inserted != 1 || apple_icon_hits != 1) {
-        printf("post_build.sh: index.html rewrite mismatch (preload=%d, init=%d, meta=%d, apple_icon=%d)\n", preload_hits, init_hits, meta_inserted, apple_icon_hits) > "/dev/stderr"
-        exit 1
-    }
-}
-' "$INDEX" > "$TMP_INDEX"
-mv "$TMP_INDEX" "$INDEX"
+# 4. Rewrite `index.html`: update `apple-touch-icon`, inject CSS/JS/init SRI attributes, update
+#    `modulepreload` & `init-<hash>.js`, and inject `<meta name="e2ee-worker-manifest">`.
+node "$TMP_SNIPPET_TOOLS" rewrite-index \
+    "$INDEX" \
+    "$MAIN_CSS_URL" \
+    "$MAIN_CSS_SRI" \
+    "$MAIN_JS_URL" \
+    "$MAIN_JS_SRI" \
+    "$INIT_URL" \
+    "$INIT_SRI" \
+    "$APPLE_TOUCH_ICON_URL" \
+    "$MANIFEST_JSON" \
+    "$OLD_MAIN_WASM" \
+    "$MAIN_WASM"
 
 # 4b. Stamp core app-shell cache manifest & version into `media-worker.js` (excluding `preview_*`).
 # Include every `wasm-bindgen` inline JS snippet under `/assets/snippets/*-<hash>/**/*.js` so
@@ -1567,6 +2029,7 @@ mv "$TMP_INDEX" "$INDEX"
 # work offline when launched from the PWA app-shell cache.
 CORE_SNIPPET_URLS=""
 CORE_SNIPPET_COUNT=0
+E2EE_CHAT_WEB_SNIPPET_COUNT=0
 if [ -d "$ASSETS/snippets" ]; then
     for snippet_dir in "$ASSETS/snippets"/*; do
         [ -e "$snippet_dir" ] || continue
@@ -1576,80 +2039,41 @@ if [ -d "$ASSETS/snippets" ]; then
             *-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
             *) fail "unhashed or non-16-hex snippet directory under immutable /assets/snippets/: $snippet_dir_name" ;;
         esac
-        (
-            cd "$snippet_dir"
-            find . -type f -name '*.js' | sed 's|^\./||' | LC_ALL=C sort
-        ) > "$TMP_SNIPPET_FILES"
-        while IFS= read -r snippet_rel; do
-            [ -n "$snippet_rel" ] || continue
-            snippet_url="${PUBLIC_URL}assets/snippets/${snippet_dir_name}/${snippet_rel}"
-            CORE_SNIPPET_URLS="${CORE_SNIPPET_URLS}
-${snippet_url}"
-            CORE_SNIPPET_COUNT=$((CORE_SNIPPET_COUNT + 1))
-        done < "$TMP_SNIPPET_FILES"
     done
+    node "$TMP_SNIPPET_TOOLS" list-snippet-js "$ASSETS" > "$TMP_SNIPPET_FILES"
+    while IFS="$(printf '\t')" read -r snippet_dir_name snippet_rel; do
+        [ -n "$snippet_dir_name" ] || continue
+        [ -n "$snippet_rel" ] || continue
+        case "$snippet_dir_name" in
+            e2ee_chat_web-*)
+                E2EE_CHAT_WEB_SNIPPET_COUNT=$((E2EE_CHAT_WEB_SNIPPET_COUNT + 1))
+                [ "$snippet_rel" = "inline0.js" ] || fail "expected strictly inline0.js inside $snippet_dir_name (keep a single #[wasm_bindgen(inline_js = ...)] in call/bridge.rs), found $snippet_rel"
+                ;;
+        esac
+        snippet_url="${PUBLIC_URL}assets/snippets/${snippet_dir_name}/${snippet_rel}"
+        CORE_SNIPPET_URLS="${CORE_SNIPPET_URLS}
+${snippet_url}"
+        CORE_SNIPPET_COUNT=$((CORE_SNIPPET_COUNT + 1))
+    done < "$TMP_SNIPPET_FILES"
 fi
+[ "$E2EE_CHAT_WEB_SNIPPET_COUNT" -eq 1 ] || fail "expected strictly 1 e2ee_chat_web-*/inline0.js snippet under $ASSETS/snippets, found $E2EE_CHAT_WEB_SNIPPET_COUNT"
 
-APP_SHELL_LIST="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
+# Derive expected core app-shell asset count from declared groups:
+# 4 core entry assets (CSS + init + main JS + main WASM) + 3 files per core WASM worker +
+# 1 standalone JS call worker + PWA icons + wasm-bindgen inline snippets.
+EXPECTED_APP_SHELL_COUNT=$((4 + CORE_WORKER_COUNT * 3 + 1 + ICON_COUNT + CORE_SNIPPET_COUNT))
+printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \
     "$MAIN_CSS_URL" \
     "$INIT_URL" \
     "$MAIN_JS_URL" \
     "$MAIN_WASM_URL" \
     "$CORE_WORKER_URLS" \
     "$CORE_ICON_URLS" \
-    "$CORE_SNIPPET_URLS" | awk 'NF > 0' | LC_ALL=C sort)"
+    "$CORE_SNIPPET_URLS" > "$TMP_SHELL_URLS"
+APP_SHELL_JSON="$(node "$TMP_SNIPPET_TOOLS" build-app-shell-json "$TMP_SHELL_URLS" "$EXPECTED_APP_SHELL_COUNT")"
 
-APP_SHELL_JSON="["
-APP_SHELL_FIRST=1
-APP_SHELL_COUNT=0
-for shell_url in $APP_SHELL_LIST; do
-    case "$shell_url" in
-        *preview_*) fail "preview worker must not be included in core app-shell cache: $shell_url" ;;
-    esac
-    if [ "$APP_SHELL_FIRST" -eq 1 ]; then
-        APP_SHELL_FIRST=0
-    else
-        APP_SHELL_JSON="${APP_SHELL_JSON},"
-    fi
-    APP_SHELL_JSON="${APP_SHELL_JSON}\"${shell_url}\""
-    APP_SHELL_COUNT=$((APP_SHELL_COUNT + 1))
-done
-APP_SHELL_JSON="${APP_SHELL_JSON}]"
-EXPECTED_APP_SHELL_COUNT=$((16 + CORE_SNIPPET_COUNT))
-[ "$APP_SHELL_COUNT" -eq "$EXPECTED_APP_SHELL_COUNT" ] || fail "expected $EXPECTED_APP_SHELL_COUNT core app-shell assets, found $APP_SHELL_COUNT"
-
-{
-    cat "$INDEX"
-    printf '\n'
-    cat "$MANIFEST"
-    printf '\n%s\n' "$APP_SHELL_JSON"
-} > "$TMP_SHELL_HASH"
-APP_SHELL_VERSION="$(hash_file "$TMP_SHELL_HASH")"
-[ -n "$APP_SHELL_VERSION" ] || fail "failed to compute APP_SHELL_VERSION"
-
-awk -v shell_ver="$APP_SHELL_VERSION" -v shell_assets="$APP_SHELL_JSON" '
-BEGIN { ver_hits = 0; assets_hits = 0 }
-{
-    if ($0 == "const APP_SHELL_VERSION = '\''__APP_SHELL_VERSION__'\'';") {
-        printf("const APP_SHELL_VERSION = '\''%s'\'';\n", shell_ver)
-        ver_hits++
-        next
-    }
-    if ($0 == "const APP_SHELL_ASSETS = [];") {
-        printf("const APP_SHELL_ASSETS = %s;\n", shell_assets)
-        assets_hits++
-        next
-    }
-    print
-}
-END {
-    if (ver_hits != 1 || assets_hits != 1) {
-        printf("post_build.sh: media-worker.js shell injection mismatch (ver=%d, assets=%d)\n", ver_hits, assets_hits) > "/dev/stderr"
-        exit 1
-    }
-}
-' "$SW" > "$TMP_SW"
-mv "$TMP_SW" "$SW"
+APP_SHELL_VERSION="$(node "$TMP_SNIPPET_TOOLS" stamp-sw "$SW" "$INDEX" "$MANIFEST" "$APP_SHELL_JSON" "$STAGE")"
+is_hex16 "$APP_SHELL_VERSION" || fail "failed to compute APP_SHELL_VERSION"
 
 # 5. Loud post-build verification assertions against the written staging output.
 
@@ -1713,44 +2137,9 @@ assert_stage_url() {
     [ -f "$STAGE/$rel" ] || fail "$label target does not exist on disk: $STAGE/$rel (from $url)"
 }
 
-# (b) Verify every URL in `<meta name="e2ee-worker-manifest">`, every worker loader, `index.html`,
-# and `init-*.js` exists on disk under `$TRUNK_STAGING_DIR`, and every file in `assets/` is hashed.
-MANIFEST_FROM_HTML="$(awk '
-/name="e2ee-worker-manifest"/ {
-    if (match($0, /content='\''[^'\'']+'\''/)) {
-        s = substr($0, RSTART + 9, RLENGTH - 10)
-        print s
-    }
-}
-' "$INDEX")"
-[ -n "$MANIFEST_FROM_HTML" ] || fail "failed to extract <meta name=\"e2ee-worker-manifest\"> from index.html"
-
-VERIFIED_WASM_LOADERS=0
-VERIFIED_JS_WORKERS=0
-for entry_url in $(printf '%s\n' "$MANIFEST_FROM_HTML" | awk -F'"' '{ for (i = 4; i <= NF; i += 4) print $i }'); do
-    assert_stage_url "$entry_url" "manifest worker"
-    case "$entry_url" in
-        "${PUBLIC_URL}assets/call-crypto-worker-"[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*.js)
-            VERIFIED_JS_WORKERS=$((VERIFIED_JS_WORKERS + 1))
-            ;;
-        "${PUBLIC_URL}assets/"*-[0-9a-f]*_loader.js)
-            loader_rel="${entry_url#"$PUBLIC_URL"}"
-            loader_refs="$(awk -F'"' '{ for (i = 2; i <= NF; i += 2) if ($i ~ /\.(js|wasm)$/) print $i }' "$STAGE/$loader_rel")"
-            loader_ref_count=0
-            for ref in $loader_refs; do
-                assert_stage_url "$ref" "worker loader ($loader_rel)"
-                loader_ref_count=$((loader_ref_count + 1))
-            done
-            [ "$loader_ref_count" -eq 2 ] || fail "expected 2 asset URLs (JS + WASM) in $loader_rel, found $loader_ref_count"
-            VERIFIED_WASM_LOADERS=$((VERIFIED_WASM_LOADERS + 1))
-            ;;
-        *)
-            fail "manifest worker URL is neither a hashed /assets/*_loader.js nor call-crypto-worker: $entry_url"
-            ;;
-    esac
-done
-[ "$VERIFIED_WASM_LOADERS" -eq "$LOADER_COUNT" ] || fail "manifest WASM loader count mismatch: expected $LOADER_COUNT, verified $VERIFIED_WASM_LOADERS"
-[ "$VERIFIED_JS_WORKERS" -eq 1 ] || fail "expected 1 standalone JS worker (call-crypto) in manifest, verified $VERIFIED_JS_WORKERS"
+# (b) Verify core entry assets and unhashed source cleanup; worker manifest, worker SHA-256
+#     digests, PWA manifest icons, apple-touch-icon, and APP_SHELL_ASSETS are verified via Node
+#     `JSON.parse` inside `verify` below (handling arbitrary JSON formatting and spaces safely).
 [ ! -e "$STAGE/call-crypto-worker.js" ] || fail "unhashed root call-crypto-worker.js was not removed"
 
 assert_stage_url "$MAIN_JS_URL" "main JS"
@@ -1777,9 +2166,7 @@ for asset_path in "$ASSETS"/*; do
     esac
 done
 
-# (c) Verify `media-worker.js` and `manifest.webmanifest` remain unhashed at root, all PWA icon
-#     references resolve to hashed PNGs in `/assets/`, and the stamped `APP_SHELL_ASSETS` list
-#     is valid and excludes every `preview_*` worker.
+# (c) Verify `media-worker.js` and `manifest.webmanifest` remain unhashed at root.
 [ -f "$SW" ] || fail "media-worker.js missing at staging root"
 for bad_sw in "$STAGE"/media-worker-*.js "$ASSETS"/media-worker*.js; do
     [ ! -e "$bad_sw" ] || fail "media-worker.js must remain unhashed at root; found $bad_sw"
@@ -1791,18 +2178,6 @@ for bad_manifest in "$STAGE"/manifest-*.webmanifest "$ASSETS"/manifest*.webmanif
     [ ! -e "$bad_manifest" ] || fail "manifest.webmanifest must remain unhashed at root; found $bad_manifest"
 done
 
-MANIFEST_ICON_URLS="$(awk -F'"' '/"src"[ \t]*:/ { print $4 }' "$MANIFEST")"
-MANIFEST_ICON_COUNT=0
-for icon_url in $MANIFEST_ICON_URLS; do
-    assert_stage_url "$icon_url" "manifest icon"
-    case "$icon_url" in
-        "${PUBLIC_URL}assets/"*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*.png) ;;
-        *) fail "manifest icon URL is not a hashed /assets/*.png path: $icon_url" ;;
-    esac
-    MANIFEST_ICON_COUNT=$((MANIFEST_ICON_COUNT + 1))
-done
-[ "$MANIFEST_ICON_COUNT" -eq 4 ] || fail "expected 4 icon URLs in manifest.webmanifest, found $MANIFEST_ICON_COUNT"
-
 assert_stage_url "$APPLE_TOUCH_ICON_URL" "apple-touch-icon"
 
 if grep -q '__APP_SHELL_VERSION__' "$SW"; then
@@ -1811,64 +2186,27 @@ fi
 SW_SHELL_VER="$(awk -F"'" '/^const APP_SHELL_VERSION = /{ print $2; exit }' "$SW")"
 is_hex_hash "$SW_SHELL_VER" || fail "invalid APP_SHELL_VERSION in media-worker.js: '$SW_SHELL_VER'"
 
-SW_SHELL_LINE="$(awk '/^const APP_SHELL_ASSETS = \[/{ print; exit }' "$SW")"
-[ -n "$SW_SHELL_LINE" ] || fail "missing stamped APP_SHELL_ASSETS array in media-worker.js"
-SW_SHELL_COUNT=0
-for shell_url in $(printf '%s\n' "$SW_SHELL_LINE" | awk -F'"' '{ for (i = 2; i <= NF; i += 2) print $i }'); do
-    assert_stage_url "$shell_url" "media-worker APP_SHELL_ASSETS"
-    case "$shell_url" in
-        *preview_*) fail "preview worker leaked into media-worker APP_SHELL_ASSETS: $shell_url" ;;
-        "${PUBLIC_URL}assets/"*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
-        *) fail "unhashed URL in media-worker APP_SHELL_ASSETS: $shell_url" ;;
-    esac
-    SW_SHELL_COUNT=$((SW_SHELL_COUNT + 1))
-done
-[ "$SW_SHELL_COUNT" -eq "$EXPECTED_APP_SHELL_COUNT" ] || fail "expected $EXPECTED_APP_SHELL_COUNT URLs in media-worker APP_SHELL_ASSETS, found $SW_SHELL_COUNT"
+# (d) Verify asset filenames (strict), snippet directory hashes, ESM/WASM snippet consistency,
+#     final main & worker asset hashes, manifest icons, apple-touch-icon, APP_SHELL_ASSETS, boot
+#     SRI attributes, entrypoint hashes in `media-worker.js`, and zero stale references.
+node "$TMP_SNIPPET_TOOLS" verify \
+    "$STAGE" \
+    "$PUBLIC_URL" \
+    "$MAIN_JS" \
+    "$MAIN_WASM" \
+    "$MAIN_CSS" \
+    "$INIT_FILE" \
+    "$SW" \
+    "$TMP_RENAMED_SNIPPETS" \
+    "$OLD_MAIN_WASM" \
+    "$LOADER_COUNT" \
+    "$EXPECTED_APP_SHELL_COUNT" \
+    "$OLD_MAIN_JS"
 
-# (d) Verify every snippet directory's 16-hex suffix equals its actual SHA-256 content prefix,
-#     every ESM `./snippets/...` import/export specifier resolves on disk and is precached in
-#     `APP_SHELL_ASSETS`, every WASM `./snippets/...` import module in `$MAIN_WASM` still has a
-#     matching literal `importObject` key in `__wbg_get_imports()` of `$MAIN_JS`, the rewritten
-#     main JS hash matches its actual SHA-256 prefix, and zero stale references to any renamed
-#     old snippet directory/hash (outside `__wbg_get_imports()` keys) or old main JS filename
-#     remain anywhere in `$STAGE`.
-if [ -d "$ASSETS/snippets" ]; then
-    for snippet_dir in "$ASSETS/snippets"/*; do
-        [ -e "$snippet_dir" ] || continue
-        [ -d "$snippet_dir" ] || fail "unexpected non-directory entry in $ASSETS/snippets: $(basename "$snippet_dir")"
-        snippet_dir_name="$(basename "$snippet_dir")"
-        case "$snippet_dir_name" in
-            *-*)
-                actual_snippet_hash="${snippet_dir_name##*-}"
-                ;;
-            *)
-                fail "snippet directory missing content hash suffix: $snippet_dir_name"
-                ;;
-        esac
-        is_hex16 "$actual_snippet_hash" || fail "snippet directory hash is not 16 lowercase hex chars: $snippet_dir_name"
-        expected_snippet_hash="$(hash_snippet_dir "$snippet_dir")"
-        [ "$actual_snippet_hash" = "$expected_snippet_hash" ] || \
-            fail "snippet directory content hash mismatch for $snippet_dir_name (expected $expected_snippet_hash)"
-    done
-fi
-
-node "$TMP_SNIPPET_TOOLS" verify "$STAGE" "$PUBLIC_URL" "$MAIN_JS" "$MAIN_WASM" "$SW" "$TMP_RENAMED_SNIPPETS"
-
-if [ "$SNIPPET_DIR_COUNT" -ge 1 ]; then
+if [ "$SNIPPET_DIR_COUNT" -ge 1 ] || [ "$WASM_REF_REWRITES" -ge 1 ]; then
     ACTUAL_MAIN_JS_HASH="${MAIN_JS#e2ee_chat_web-}"
     ACTUAL_MAIN_JS_HASH="${ACTUAL_MAIN_JS_HASH%.js}"
     EXPECTED_MAIN_JS_HASH="$(hash_file "$ASSETS/$MAIN_JS")"
     [ "$ACTUAL_MAIN_JS_HASH" = "$EXPECTED_MAIN_JS_HASH" ] || \
         fail "rewritten main JS hash mismatch: $MAIN_JS (expected $EXPECTED_MAIN_JS_HASH)"
-fi
-
-if [ "$OLD_MAIN_JS" != "$MAIN_JS" ]; then
-    [ ! -e "$ASSETS/$OLD_MAIN_JS" ] || fail "old main JS file still exists: $ASSETS/$OLD_MAIN_JS"
-    find "$STAGE" -type f \( -name '*.html' -o -name '*.js' -o -name '*.css' -o -name '*.webmanifest' -o -name '_headers' \) | LC_ALL=C sort > "$TMP_SNIPPET_FILES"
-    while IFS= read -r text_file; do
-        [ -n "$text_file" ] || continue
-        if grep -Fq "$OLD_MAIN_JS" "$text_file"; then
-            fail "stale reference to old main JS '$OLD_MAIN_JS' left in $text_file"
-        fi
-    done < "$TMP_SNIPPET_FILES"
 fi

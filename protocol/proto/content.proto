@@ -196,6 +196,8 @@ message CallIceCandidate {
   string sdp_mid = 2;
   // Zero-based media description index in the SDP, if present.
   optional uint32 sdp_mline_index = 3;
+  // ICE generation username fragment (`a=ice-ufrag`, at most 128 bytes), if present.
+  optional string username_fragment = 4;
 }
 
 // One or more WebRTC ICE candidates, or an end-of-candidates notice.
@@ -204,6 +206,8 @@ message CallIce {
   repeated CallIceCandidate candidates = 1;
   // Whether ICE gathering has finished.
   bool end_of_candidates = 2;
+  // Optional ICE generation username fragment scoping an end-of-candidates notice (at most 128 bytes).
+  optional string username_fragment = 3;
 }
 
 // Callee ringing acknowledgement.
@@ -254,6 +258,9 @@ message CallRenegotiate {
   bool video = 3;
   // Whether screen sharing is active.
   bool screen_sharing = 4;
+  // Monotonic per-call local SDP offer generation echoed in answers so delayed answers from
+  // superseded offers cannot disarm a newer negotiation or ICE restart watchdog.
+  optional uint64 offer_gen = 5;
 }
 
 // Advisory peer media state indicator.

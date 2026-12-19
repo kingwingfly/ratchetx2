@@ -1,11 +1,12 @@
 //! Lightweight SQLite binding, parameter, and query helpers for Durable Object storage.
 
-use std::ops::Deref;
+use std::{fmt, ops::Deref};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use storage::MAX_SAFE_INTEGER;
 use wasm_bindgen::{JsCast, JsValue, prelude::wasm_bindgen};
 use worker::{Error, Result, SqlStorage, SqlStorageValue, State};
+use zeroize::Zeroize;
 
 /// A BLOB column wrapper that deserializes via `serde_bytes`, removing per-field
 /// `#[serde(with = "serde_bytes")]` attributes across SQLite row types.
@@ -33,6 +34,41 @@ impl Deref for Blob {
     }
 }
 
+/// Sensitive BLOB column wrapper (e.g. `notify_key`) that wipes its Rust backing buffer on drop
+/// and redacts contents in [`fmt::Debug`].
+///
+/// Note: Cloudflare's JS SQLite cursor materializes JS `ArrayBuffer` values before copying into
+/// Rust linear memory; JavaScript heap copies are outside Rust's deterministic zeroization reach.
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub(super) struct SecretBlob(#[serde(with = "serde_bytes")] Vec<u8>);
+
+impl Deref for SecretBlob {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for SecretBlob {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for SecretBlob {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl fmt::Debug for SecretBlob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<redacted: {} bytes>", self.0.len())
+    }
+}
+
 /// Bind an integer, rejecting any value above [`MAX_SAFE_INTEGER`] (`2^53 - 1`) instead of
 /// silently clamping it.
 pub(super) fn checked_integer(value: u64) -> Result<SqlStorageValue> {
@@ -43,6 +79,11 @@ pub(super) fn checked_integer(value: u64) -> Result<SqlStorageValue> {
 }
 
 /// Converts a Rust parameter into a checked [`SqlStorageValue`].
+///
+/// Note: `worker::SqlStorageValue::Blob(Vec<u8>)` is owned by the `worker` crate and converted to
+/// a JS `Uint8Array` before the temporary `Vec<u8>` is dropped inside `worker` without zeroizing;
+/// sensitive blobs read back from SQLite should still use [`SecretBlob`] so Rust-side copies are
+/// zeroized on drop.
 pub(super) trait ToSql {
     fn to_sql(self) -> Result<SqlStorageValue>;
 }
@@ -109,6 +150,13 @@ impl ToSql for bool {
 
 impl ToSql for SqlStorageValue {
     fn to_sql(self) -> Result<SqlStorageValue> {
+        if let SqlStorageValue::Integer(value) = self
+            && value.unsigned_abs() > MAX_SAFE_INTEGER
+        {
+            return Err(Error::RustError(
+                "integer exceeds safe JS integer range".into(),
+            ));
+        }
         Ok(self)
     }
 }
@@ -156,13 +204,27 @@ pub(crate) trait SqlExec {
         &self,
         statement: &str,
         bindings: Vec<SqlStorageValue>,
-    ) -> Result<T>;
+    ) -> Result<T> {
+        let mut rows = self.query::<T>(statement, bindings)?;
+        match rows.len() {
+            1 => Ok(rows.pop().expect("len checked")),
+            0 => Err(Error::RustError("expected 1 row, got 0".into())),
+            n => Err(Error::RustError(format!("expected 1 row, got {n}"))),
+        }
+    }
 
     fn query_opt<T: DeserializeOwned>(
         &self,
         statement: &str,
         bindings: Vec<SqlStorageValue>,
-    ) -> Result<Option<T>>;
+    ) -> Result<Option<T>> {
+        let mut rows = self.query::<T>(statement, bindings)?;
+        match rows.len() {
+            0 => Ok(None),
+            1 => Ok(rows.pop()),
+            n => Err(Error::RustError(format!("expected at most 1 row, got {n}"))),
+        }
+    }
 
     /// Executes `f` atomically inside one synchronous SQLite transaction, rolling back every
     /// statement when `f` panics, returns `Err(worker::Error)`, or returns `Ok(Err(_))`.
@@ -220,23 +282,6 @@ impl SqlExec for WorkerSql<'_> {
     ) -> Result<Vec<T>> {
         let bindings = (!bindings.is_empty()).then_some(bindings);
         self.1.exec(statement, bindings)?.to_array()
-    }
-
-    fn query_one<T: DeserializeOwned>(
-        &self,
-        statement: &str,
-        bindings: Vec<SqlStorageValue>,
-    ) -> Result<T> {
-        let bindings = (!bindings.is_empty()).then_some(bindings);
-        self.1.exec(statement, bindings)?.one()
-    }
-
-    fn query_opt<T: DeserializeOwned>(
-        &self,
-        statement: &str,
-        bindings: Vec<SqlStorageValue>,
-    ) -> Result<Option<T>> {
-        Ok(self.query::<T>(statement, bindings)?.into_iter().next())
     }
 
     fn transaction_sync_result<T, E>(
@@ -364,27 +409,6 @@ mod native_test {
             Ok(out)
         }
 
-        fn query_one<T: DeserializeOwned>(
-            &self,
-            statement: &str,
-            bindings: Vec<SqlStorageValue>,
-        ) -> Result<T> {
-            let mut rows = self.query::<T>(statement, bindings)?;
-            match rows.len() {
-                1 => Ok(rows.pop().expect("len checked")),
-                0 => Err(Error::RustError("expected 1 row, got 0".into())),
-                n => Err(Error::RustError(format!("expected 1 row, got {n}"))),
-            }
-        }
-
-        fn query_opt<T: DeserializeOwned>(
-            &self,
-            statement: &str,
-            bindings: Vec<SqlStorageValue>,
-        ) -> Result<Option<T>> {
-            Ok(self.query::<T>(statement, bindings)?.into_iter().next())
-        }
-
         fn transaction_sync_result<T, E>(
             &self,
             f: impl FnOnce(&Self) -> Result<std::result::Result<T, E>>,
@@ -446,19 +470,27 @@ mod native_test {
                     }
                 }
                 Ok(Err(domain_err)) => {
-                    let _ = self.conn.borrow().execute_batch(&format!(
+                    let rollback = self.conn.borrow().execute_batch(&format!(
                         "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"
                     ));
                     guard.armed = false;
                     self.savepoint_depth.set(prev_depth);
+                    if let Err(rb_err) = rollback {
+                        return Err(sqlite_err(rb_err));
+                    }
                     Ok(Err(domain_err))
                 }
                 Err(err) => {
-                    let _ = self.conn.borrow().execute_batch(&format!(
+                    let rollback = self.conn.borrow().execute_batch(&format!(
                         "ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp};"
                     ));
                     guard.armed = false;
                     self.savepoint_depth.set(prev_depth);
+                    if let Err(rb_err) = rollback {
+                        return Err(Error::RustError(format!(
+                            "{err}; rollback also failed: {rb_err}"
+                        )));
+                    }
                     Err(err)
                 }
             }
@@ -623,9 +655,15 @@ mod native_test {
 
         fn deserialize_bool<V: Visitor<'de>>(
             self,
-            visitor: V,
+            _visitor: V,
         ) -> std::result::Result<V::Value, DeError> {
-            visitor.visit_bool(self.expect_integer()? != 0)
+            // Parity with Cloudflare DO SQLite + `serde-wasm-bindgen`: SQLite INTEGER columns
+            // arrive as JS numbers (`0`/`1`), which `serde-wasm-bindgen` rejects for `bool`.
+            // Row structs MUST use explicit numeric flag columns (`i64`/`u8`) instead.
+            Err(DeError(
+                "SQLite INTEGER columns cannot deserialize into bool in workerd; use an integer flag column"
+                    .into(),
+            ))
         }
 
         fn deserialize_i8<V: Visitor<'de>>(
@@ -659,7 +697,14 @@ mod native_test {
             self,
             visitor: V,
         ) -> std::result::Result<V::Value, DeError> {
-            visitor.visit_i64(self.expect_integer()?)
+            let v = self.expect_integer()?;
+            if v.unsigned_abs() > super::MAX_SAFE_INTEGER {
+                return Err(DeError(format!(
+                    "i64 {v} exceeds JS safe integer range (±{})",
+                    super::MAX_SAFE_INTEGER
+                )));
+            }
+            visitor.visit_i64(v)
         }
 
         fn deserialize_u8<V: Visitor<'de>>(
@@ -695,6 +740,12 @@ mod native_test {
         ) -> std::result::Result<V::Value, DeError> {
             let v = u64::try_from(self.expect_integer()?)
                 .map_err(|e| DeError(format!("u64 out of range: {e}")))?;
+            if v > super::MAX_SAFE_INTEGER {
+                return Err(DeError(format!(
+                    "u64 {v} exceeds JS safe integer range ({})",
+                    super::MAX_SAFE_INTEGER
+                )));
+            }
             visitor.visit_u64(v)
         }
 
@@ -843,6 +894,27 @@ mod tests {
             Some([1u8, 2].as_slice()).to_sql().unwrap(),
             SqlStorageValue::Blob(vec![1, 2])
         );
+        // Raw `SqlStorageValue::Integer` bindings via `ToSql` enforce JS safe-integer bounds.
+        assert!(
+            SqlStorageValue::Integer(MAX_SAFE_INTEGER as i64)
+                .to_sql()
+                .is_ok()
+        );
+        assert!(
+            SqlStorageValue::Integer(-(MAX_SAFE_INTEGER as i64))
+                .to_sql()
+                .is_ok()
+        );
+        assert!(
+            SqlStorageValue::Integer((MAX_SAFE_INTEGER + 1) as i64)
+                .to_sql()
+                .is_err()
+        );
+        assert!(
+            SqlStorageValue::Integer(-((MAX_SAFE_INTEGER + 1) as i64))
+                .to_sql()
+                .is_err()
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -856,7 +928,7 @@ mod tests {
                 id: u64,
                 signed: i64,
                 small: u32,
-                flag: bool,
+                flag: i64,
                 ratio: f64,
                 label: String,
                 opt_text: Option<String>,
@@ -910,7 +982,7 @@ mod tests {
                     id: 42,
                     signed: -7,
                     small: 9,
-                    flag: true,
+                    flag: 1,
                     ratio: 3.5,
                     label: "hello".into(),
                     opt_text: Some("present".into()),
@@ -919,6 +991,45 @@ mod tests {
                     opt_blob: Some(Blob(vec![0xde, 0xad])),
                     missing_blob: None,
                 }
+            );
+
+            // Parity checks matching workerd's `serde-wasm-bindgen`:
+            // 1. `bool` row fields are rejected on SQLite INTEGER columns.
+            #[derive(Debug, Deserialize)]
+            struct BoolRow {
+                #[allow(dead_code)]
+                flag: bool,
+            }
+            assert!(
+                sql.query_one::<BoolRow>("SELECT flag FROM t", vec![])
+                    .is_err()
+            );
+
+            // 2. Full-width 64-bit integers beyond JS `MAX_SAFE_INTEGER` are rejected for i64/u64.
+            sql.exec_batch("CREATE TABLE big (v INTEGER NOT NULL);")
+                .unwrap();
+            sql.exec(
+                "INSERT INTO big VALUES (?)",
+                vec![SqlStorageValue::Integer((MAX_SAFE_INTEGER + 1) as i64)],
+            )
+            .unwrap();
+            #[derive(Debug, Deserialize)]
+            struct BigU64 {
+                #[allow(dead_code)]
+                v: u64,
+            }
+            #[derive(Debug, Deserialize)]
+            struct BigI64 {
+                #[allow(dead_code)]
+                v: i64,
+            }
+            assert!(
+                sql.query_one::<BigU64>("SELECT v FROM big", vec![])
+                    .is_err()
+            );
+            assert!(
+                sql.query_one::<BigI64>("SELECT v FROM big", vec![])
+                    .is_err()
             );
         }
 
@@ -1105,6 +1216,41 @@ mod tests {
                     .count,
                 3
             );
+        }
+
+        #[test]
+        fn query_opt_enforces_at_most_one_row_and_secret_blob_redacts_debug() {
+            #[derive(Deserialize)]
+            struct IdRow {
+                #[allow(dead_code)]
+                id: u64,
+            }
+
+            let sql = TestSql::in_memory();
+            sql.exec_batch("CREATE TABLE items (id INTEGER PRIMARY KEY);")
+                .unwrap();
+            assert!(
+                sql.query_opt::<IdRow>("SELECT id FROM items", vec![])
+                    .unwrap()
+                    .is_none()
+            );
+            sql.exec("INSERT INTO items VALUES (1)", vec![]).unwrap();
+            assert!(
+                sql.query_opt::<IdRow>("SELECT id FROM items", vec![])
+                    .unwrap()
+                    .is_some()
+            );
+            sql.exec("INSERT INTO items VALUES (2)", vec![]).unwrap();
+            let err = sql
+                .query_opt::<IdRow>("SELECT id FROM items", vec![])
+                .err()
+                .expect("query_opt must reject multiple rows");
+            assert!(err.to_string().contains("expected at most 1 row, got 2"));
+
+            let secret = super::SecretBlob(b"super-secret-notify-key".to_vec());
+            let dbg = format!("{secret:?}");
+            assert!(!dbg.contains("super-secret"));
+            assert!(dbg.contains("redacted"));
         }
     }
 }

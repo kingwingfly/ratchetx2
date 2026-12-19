@@ -269,6 +269,54 @@ export async function sendFiles(
   page: Page,
   files: string | string[] | { name: string; mimeType: string; buffer: Buffer }[],
 ): Promise<void> {
-  const input = page.locator('.composer input[type="file"]');
-  await input.setInputFiles(files);
+  const [chooser] = await Promise.all([
+    page.waitForEvent('filechooser'),
+    page.getByRole('button', { name: 'Attach files', exact: true }).click(),
+  ]);
+  await chooser.setFiles(files);
+}
+
+/**
+ * Attach and send files, waiting for positive attachment `StartUpload` + `PushV3` completion
+ * responses for each file BEFORE checking that `.uploads .upload` has drained so the assertion
+ * can never pass prematurely before asynchronous upload enqueue begins (`Round 8g L2 + diff P1-2`).
+ */
+export async function sendFilesAndWaitUploaded(
+  page: Page,
+  files: string | string[] | { name: string; mimeType: string; buffer: Buffer }[],
+): Promise<void> {
+  const count = Array.isArray(files) ? files.length : 1;
+  let startedUploads = 0;
+  let completedPushes = 0;
+  const onResponse = (res: import('@playwright/test').Response) => {
+    if (!res.ok()) return;
+    let pathname = '';
+    try {
+      pathname = new URL(res.url()).pathname;
+    } catch {
+      return;
+    }
+    if (pathname === '/attachment.v1.AttachmentService/StartUpload') {
+      startedUploads += 1;
+    } else if (pathname === '/mailbox.v3.MailboxService/PushV3') {
+      completedPushes += 1;
+    }
+  };
+  page.on('response', onResponse);
+  try {
+    await sendFiles(page, files);
+    await expect
+      .poll(() => startedUploads, {
+        message: `expected ${count} attachment StartUpload completion(s)`,
+      })
+      .toBeGreaterThanOrEqual(count);
+    await expect
+      .poll(() => completedPushes, {
+        message: `expected ${count} MailboxService/PushV3 completion(s) before upload drain`,
+      })
+      .toBeGreaterThanOrEqual(count);
+    await expect(page.locator('.uploads .upload')).toHaveCount(0);
+  } finally {
+    page.off('response', onResponse);
+  }
 }

@@ -1,5 +1,6 @@
 //! Ephemeral `O3`-compiled dedicated Web Worker binary (`slh_signer`) running `SLH-DSA-SHA2-256f`
-//! root key generation and v3 `DelegationCert` signing off the main UI thread.
+//! root key generation, root key consistency validation, and v3 `DelegationCert` signing off the
+//! main UI thread.
 //!
 //! Wire protocol:
 //! - On boot, posts `"ready"`.
@@ -7,11 +8,17 @@
 //!   - Success: `[id, true, root_sk_u8, root_pk_u8]` transferring both `ArrayBuffer`s (128 B + 64 B).
 //! - Request `"slh_sign_cert"`: `[id, "slh_sign_cert", root_sk_u8, cert_body_u8]` with both
 //!   `Uint8Array` buffers transferred from the caller.
-//!   - Immediately copies both views into `Zeroizing<Vec<u8>>` and zeroes the transferred JS views.
+//!   - Immediately copies both views into `Zeroizing<Vec<u8>>` and zeroes the transferred JS views
+//!     (scanning up to 16 top-level frame slots on cleanup).
 //!   - Strictly validates exact v3 `cert_body_bytes` structure (`2,684 B`, `version == 3`,
 //!     `MAX_SAFE_INTEGER` & `<= 95`-day TTL bounds, and `root_pk` matching `root_sk`) before signing
 //!     with hedged FIPS 205 `SLH-DSA-SHA2-256f` (`ctx = b"ratchetx2.delegation.v3"`).
 //!   - Success: `[id, true, sig_u8]` transferring `sig_u8.buffer()` (49,856 B).
+//! - Request `"slh_validate_root"`: `[id, "slh_validate_root", root_sk_u8]` with `root_sk_u8`
+//!   transferred from the caller.
+//!   - Verifies that `root_sk_u8` (128 B) is a consistent `SLH-DSA-SHA2-256f` root keypair,
+//!     wipes the transferred JS input buffer, and returns `[id, true, root_pk_u8]` transferring
+//!     `root_pk_u8.buffer()` (64 B).
 //! - On error: `[id, false, error_message]`.
 
 #![forbid(unsafe_code)]
@@ -27,25 +34,13 @@ fn main() {
 #[cfg(target_arch = "wasm32")]
 mod worker {
     use e2ee_chat_signer::{READY, wire};
-    use js_sys::Array;
     use wasm_bindgen::{JsCast, JsValue, closure::Closure};
     use web_sys::{DedicatedWorkerGlobalScope, MessageEvent};
 
     fn handle_message(scope: &DedicatedWorkerGlobalScope, data: JsValue) {
         let reply = wire::process_request(data);
-        let send_res = match &reply.transfer {
-            Some(transfer) => scope.post_message_with_transfer(&reply.frame, transfer),
-            None => scope.post_message(&reply.frame),
-        };
-        if send_res.is_err() {
-            wire::wipe_frame(reply.frame.as_ref());
-            let id = reply.frame.get(0);
-            let err = Array::of3(
-                &id,
-                &JsValue::FALSE,
-                &JsValue::from_str("failed to transfer signer output"),
-            );
-            let _ = scope.post_message(&err);
+        if let Err(err) = wire::deliver_reply(scope, reply, "failed to transfer signer output") {
+            wasm_bindgen::throw_str(err);
         }
     }
 
@@ -60,6 +55,8 @@ mod worker {
         });
         scope.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         on_message.forget();
-        let _ = scope.post_message(&JsValue::from_str(READY));
+        if scope.post_message(&JsValue::from_str(READY)).is_err() {
+            wasm_bindgen::throw_str("failed to post signer worker ready signal");
+        }
     }
 }

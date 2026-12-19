@@ -544,7 +544,7 @@ impl SkippedKeys {
     #[cfg(any(feature = "serde", feature = "prost"))]
     pub(super) fn validate(
         &self,
-        current_receiver: Option<(EpochId, &HeaderKey, u32)>,
+        current_receiver: Option<(EpochId, &HeaderKey, u32, &EvictedSet)>,
         next_receiver: Option<&HeaderKey>,
     ) -> Result<()> {
         if self.chains.len() > MAX_SKIPPED_CHAINS {
@@ -575,33 +575,36 @@ impl SkippedKeys {
             previous_age = chain.age;
             remaining -= count;
 
-            let bound = if let Some((cur_epoch, cur_hk, cur_next)) = current_receiver {
-                if bool::from(chain.epoch_id.ct_eq(&cur_epoch)) {
-                    if chain.age != 0 || !bool::from(chain.header_key.ct_eq(cur_hk)) {
-                        return Err(ErrorKind::MalformedState.into());
+            let (bound, current_evicted) =
+                if let Some((cur_epoch, cur_hk, cur_next, cur_evicted)) = current_receiver {
+                    if bool::from(chain.epoch_id.ct_eq(&cur_epoch)) {
+                        if chain.age != 0 || !bool::from(chain.header_key.ct_eq(cur_hk)) {
+                            return Err(ErrorKind::MalformedState.into());
+                        }
+                        (Some(cur_next), Some(cur_evicted))
+                    } else {
+                        if chain.age == 0 || bool::from(chain.header_key.ct_eq(cur_hk)) {
+                            return Err(ErrorKind::MalformedState.into());
+                        }
+                        (None, None)
                     }
-                    Some(cur_next)
                 } else {
-                    if chain.age == 0 || bool::from(chain.header_key.ct_eq(cur_hk)) {
-                        return Err(ErrorKind::MalformedState.into());
-                    }
-                    None
-                }
-            } else {
-                None
-            };
+                    (None, None)
+                };
 
+            chain.evicted.validate(bound)?;
             let mut prev_number: Option<u32> = None;
             for &number in chain.keys.keys() {
                 if number == u32::MAX
                     || prev_number.is_some_and(|prev| number <= prev)
                     || bound.is_some_and(|next| number >= next)
+                    || chain.evicted.contains(number)
+                    || current_evicted.is_some_and(|ev| ev.contains(number))
                 {
                     return Err(ErrorKind::MalformedState.into());
                 }
                 prev_number = Some(number);
             }
-            chain.evicted.validate(bound)?;
         }
         Ok(())
     }

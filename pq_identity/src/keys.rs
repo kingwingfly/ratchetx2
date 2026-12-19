@@ -3,6 +3,7 @@
 
 use core::convert::Infallible;
 use core::fmt;
+use std::sync::Arc;
 
 use getrandom::rand_core::{TryCryptoRng, TryRng};
 use hkdf::Hkdf;
@@ -275,32 +276,32 @@ impl fmt::Debug for RootPublicKey {
     }
 }
 
-/// Heap-boxed 49,856-byte FIPS 205 `SLH-DSA-SHA2-256f` signature.
+/// Heap-shared 49,856-byte FIPS 205 `SLH-DSA-SHA2-256f` signature.
 ///
-/// Storing the signature in a `Box<[u8; 49_856]>` keeps moves and [`crate::DelegationCert`] values
-/// small on the stack (critical on `wasm32-unknown-unknown`'s 1 MiB default stack) while retaining
-/// exact compile-time length guarantees.
+/// Storing the signature in an `Arc<[u8; 49_856]>` keeps moves and [`crate::DelegationCert`]
+/// values small on the stack (critical on `wasm32-unknown-unknown`'s 1 MiB default stack), makes
+/// [`Clone`] O(1) with zero 49,856-byte heap copies on certificate cache hits, and retains exact
+/// compile-time length guarantees.
 #[derive(Clone, PartialEq, Eq)]
-pub struct RootSignature(Box<[u8; ROOT_SIGNATURE_LENGTH]>);
+pub struct RootSignature(Arc<[u8; ROOT_SIGNATURE_LENGTH]>);
 
 impl RootSignature {
     /// Construct a [`RootSignature`] from an already heap-boxed 49,856-byte array.
     #[must_use]
     pub fn from_boxed(bytes: Box<[u8; ROOT_SIGNATURE_LENGTH]>) -> Self {
-        Self(bytes)
+        Self(Arc::from(bytes))
     }
 
-    /// Construct a [`RootSignature`] from a byte slice without placing 49,856 bytes on the stack.
+    /// Construct a [`RootSignature`] from a byte slice without placing 49,856 bytes on the stack
+    /// or allocating intermediate `Vec`/`Box` copies.
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != ROOT_SIGNATURE_LENGTH {
             return Err(Error::InvalidSignature);
         }
-        let boxed: Box<[u8; ROOT_SIGNATURE_LENGTH]> = bytes
-            .to_vec()
-            .into_boxed_slice()
+        let arc: Arc<[u8; ROOT_SIGNATURE_LENGTH]> = Arc::<[u8]>::from(bytes)
             .try_into()
             .map_err(|_| Error::InvalidSignature)?;
-        Ok(Self(boxed))
+        Ok(Self(arc))
     }
 
     /// Construct a [`RootSignature`] from a heap `Vec<u8>`, requiring exact length
@@ -313,7 +314,7 @@ impl RootSignature {
             .into_boxed_slice()
             .try_into()
             .map_err(|_| Error::InvalidSignature)?;
-        Ok(Self(boxed))
+        Ok(Self(Arc::from(boxed)))
     }
 
     /// Borrow the raw 49,856-byte signature array.
@@ -328,10 +329,16 @@ impl RootSignature {
         self.0.as_slice()
     }
 
-    /// Consume the signature and return its heap-boxed 49,856-byte array.
+    /// Return an owned heap-boxed copy of the 49,856-byte signature array without touching the
+    /// stack.
     #[must_use]
     pub fn into_boxed_bytes(self) -> Box<[u8; ROOT_SIGNATURE_LENGTH]> {
         self.0
+            .as_slice()
+            .to_vec()
+            .into_boxed_slice()
+            .try_into()
+            .expect("RootSignature is always ROOT_SIGNATURE_LENGTH bytes")
     }
 
     /// Copy the signature bytes into a newly allocated `Vec<u8>`.
@@ -557,20 +564,28 @@ impl OpPublicKey {
         Self { raw, verifying_key }
     }
 
+    /// Construct an [`OpPublicKey`] from a heap `Vec<u8>`, requiring exact length
+    /// [`OP_PUBLIC_KEY_LENGTH`], without copying the key bytes a second time.
+    pub fn from_vec(bytes: Vec<u8>) -> Result<Self> {
+        if bytes.len() != OP_PUBLIC_KEY_LENGTH {
+            return Err(Error::InvalidOpPublicKey);
+        }
+        let verifying_key = ml_dsa::VerifyingKey::<MlDsa87>::new_from_slice(&bytes)
+            .map_err(|_| Error::InvalidOpPublicKey)?;
+        let raw: Box<[u8; OP_PUBLIC_KEY_LENGTH]> = bytes
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| Error::InvalidOpPublicKey)?;
+        Ok(Self { raw, verifying_key })
+    }
+
     /// Construct an [`OpPublicKey`] from a byte slice, requiring exact length
     /// [`OP_PUBLIC_KEY_LENGTH`].
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != OP_PUBLIC_KEY_LENGTH {
             return Err(Error::InvalidOpPublicKey);
         }
-        let verifying_key = ml_dsa::VerifyingKey::<MlDsa87>::new_from_slice(bytes)
-            .map_err(|_| Error::InvalidOpPublicKey)?;
-        let raw: Box<[u8; OP_PUBLIC_KEY_LENGTH]> = bytes
-            .to_vec()
-            .into_boxed_slice()
-            .try_into()
-            .map_err(|_| Error::InvalidOpPublicKey)?;
-        Ok(Self { raw, verifying_key })
+        Self::from_vec(bytes.to_vec())
     }
 
     /// Borrow the raw 2,592-byte verifying key array.
@@ -656,18 +671,26 @@ impl OpSignature {
         Self(bytes)
     }
 
+    /// Construct an [`OpSignature`] from a heap `Vec<u8>`, requiring exact length
+    /// [`OP_SIGNATURE_LENGTH`], without copying the signature bytes a second time.
+    pub fn from_vec(bytes: Vec<u8>) -> Result<Self> {
+        if bytes.len() != OP_SIGNATURE_LENGTH {
+            return Err(Error::InvalidSignature);
+        }
+        let boxed: Box<[u8; OP_SIGNATURE_LENGTH]> = bytes
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| Error::InvalidSignature)?;
+        Ok(Self(boxed))
+    }
+
     /// Construct an [`OpSignature`] from a byte slice, requiring exact length
     /// [`OP_SIGNATURE_LENGTH`].
     pub fn from_slice(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != OP_SIGNATURE_LENGTH {
             return Err(Error::InvalidSignature);
         }
-        let boxed: Box<[u8; OP_SIGNATURE_LENGTH]> = bytes
-            .to_vec()
-            .into_boxed_slice()
-            .try_into()
-            .map_err(|_| Error::InvalidSignature)?;
-        Ok(Self(boxed))
+        Self::from_vec(bytes.to_vec())
     }
 
     /// Borrow the raw 4,627-byte signature array.

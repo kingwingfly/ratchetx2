@@ -8,6 +8,7 @@ keywords = ["E2EE", "double-ratchet", "post-quantum", "ML-KEM", "ML-DSA", "SLH-D
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
+include = ["src/**", "build.rs", "Cargo.toml"]
 
 [lib]
 crate-type = ["cdylib"]

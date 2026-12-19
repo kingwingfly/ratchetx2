@@ -103,7 +103,9 @@ pub enum ErrorKind {
     /// An `ML-KEM-1024` ciphertext has an invalid length or inconsistent OPK pairing.
     #[error("invalid ML-KEM-1024 ciphertext")]
     InvalidCiphertext,
-    /// `InitialInnerPayload` is malformed, truncated, has trailing bytes, or exceeds `8 KiB`.
+    /// `InitialInnerPayload` is malformed, truncated, has trailing bytes, has a `user_payload`
+    /// exceeding [`crate::MAX_USER_PAYLOAD_LEN`] (`8 KiB`), or exceeds
+    /// [`crate::MAX_INITIAL_INNER_ENCODED_LEN`] (`12,895` bytes).
     #[error("invalid initial inner payload")]
     InvalidPayload,
     /// The handshake message carries an unsupported protocol version (expected `3`).

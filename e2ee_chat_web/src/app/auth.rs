@@ -1,6 +1,6 @@
 use std::{cell::Cell, rc::Rc};
 
-use leptos::{ev, prelude::*, task::spawn_local};
+use leptos::{ev, html, prelude::*, task::spawn_local};
 
 use crate::{
     engine::{StartChatError, VaultOpenError, origin, same_server},
@@ -10,7 +10,10 @@ use crate::{
 };
 
 use super::{
-    common::{ConfirmGuard, Progress, SecretInput, invited_server, lock},
+    common::{
+        ConfirmGuard, DestructiveConfirm, MODAL_HEADING_ID, ModalControls, Progress, SecretInput,
+        ignore_repeated_activation, invited_server, lock,
+    },
     engine, history,
 };
 
@@ -20,11 +23,17 @@ use super::{
 pub(super) fn SignInDialog() -> impl IntoView {
     let password_input = SecretInput::new();
     let active_submit = StoredValue::new(None::<(u64, history::Reservation)>);
+    let busy_token = StoredValue::new(0u64);
     // Bind async sign-in completions strictly to this mounted form instance so dismissing a
     // password-only SignInDialog never allows its late completion to adopt a newer auto-start draft.
     let alive = StoredValue::new_local(Rc::new(Cell::new(true)));
     on_cleanup(move || {
         let _ = alive.try_with_value(|flag| flag.set(false));
+        if let Some(tok) = busy_token.try_update_value(|slot| std::mem::replace(slot, 0))
+            && tok != 0
+        {
+            engine().ui().end_sign_in_busy(tok);
+        }
         password_input.clear();
         if let Some((auto_start_id, reservation)) =
             active_submit.try_update_value(Option::take).flatten()
@@ -61,10 +70,20 @@ pub(super) fn SignInDialog() -> impl IntoView {
             active_submit.set_value(Some((id, res)));
         }
         let alive = alive.get_value();
+        let my_busy_token = engine.ui().begin_sign_in_busy();
+        busy_token.set_value(my_busy_token);
         progress.start("Signing in…");
         spawn_local(async move {
             let result = engine.sign_in(&secret).await;
             drop(secret);
+            if alive.get() {
+                let _ = busy_token.try_update_value(|slot| {
+                    if *slot == my_busy_token {
+                        *slot = 0;
+                    }
+                });
+            }
+            engine.ui().end_sign_in_busy(my_busy_token);
             let clear_active = |target_id: Option<u64>| {
                 if let Some(target_id) = target_id {
                     let _ = active_submit.try_update_value(|slot| {
@@ -89,7 +108,7 @@ pub(super) fn SignInDialog() -> impl IntoView {
                         clear_active(auto_start_id);
                         let _ = history::cancel_reservation(reservation);
                         if let Some(id) = auto_start_id {
-                            engine.finish_auto_start_chat(id, None);
+                            engine.clear_pending_new_chat(id);
                             engine.finish_submission(id);
                         }
                         progress.clear();
@@ -151,13 +170,13 @@ pub(super) fn SignInDialog() -> impl IntoView {
                             match outcome {
                                 Ok(peer) => {
                                     if cancelled || !history::is_reservation_owned(reservation) {
-                                        engine.finish_auto_start_chat(id, None);
+                                        engine.clear_pending_new_chat(id);
                                         progress.clear();
                                         return;
                                     }
-                                    engine.finish_auto_start_chat(id, None);
-                                    engine.close_dialog_if_new_chat();
+                                    let queued = engine.complete_auto_start_chat_succeeded(id);
                                     history::commit_reservation(reservation, peer).await;
+                                    engine.open_queued_invitation_if_idle(queued);
                                     // If sending the initial greeting hit a secondary
                                     // `SignInRequired` after persisting the chat, `SignInDialog`
                                     // intentionally stayed open — reset `progress` so buttons are
@@ -233,7 +252,7 @@ pub(super) fn SignInDialog() -> impl IntoView {
     };
     view! {
         <form on:submit=submit>
-            <h2>"Sign in to this server"</h2>
+            <h2 id=MODAL_HEADING_ID tabindex="-1">"Sign in to this server"</h2>
             <p>
                 "This server is only for those signed in to it, as all that goes through it "
                 "costs it storage. Enter the password its owner gave you; this browser stays "
@@ -249,6 +268,7 @@ pub(super) fn SignInDialog() -> impl IntoView {
                 autocomplete="current-password"
                 required
                 autofocus
+                disabled=move || progress.working.get()
             />
             {progress.view()}
             <div class="actions">
@@ -290,17 +310,24 @@ pub(super) fn CreateVault() -> impl IntoView {
     });
     let page_origin = origin();
     let invited = invited_server();
-    let cross_origin_invited = invited
-        .as_ref()
-        .is_some_and(|inv| !same_server(inv, &page_origin));
+    let invited_third_party = StoredValue::new(
+        invited
+            .as_ref()
+            .filter(|inv| !same_server(inv, &page_origin))
+            .cloned(),
+    );
     let server = RwSignal::new(invited.unwrap_or_else(|| page_origin.clone()));
     let progress = Progress::new();
-    let cancel_kdf = move |_| {
+    let cancel_kdf = move || {
         if let Some(token) = cancel_token.try_update_value(Option::take).flatten() {
             token.cancel();
         }
         crate::signer::cancel_active();
     };
+    if let Some(controls) = use_context::<ModalControls>() {
+        let reg_id = controls.register_auth_cancel(cancel_kdf);
+        on_cleanup(move || controls.clear_auth_cancel(reg_id));
+    }
     let submit = move |event: ev::SubmitEvent| {
         event.prevent_default();
         if progress.working.get_untracked() {
@@ -360,7 +387,7 @@ pub(super) fn CreateVault() -> impl IntoView {
     };
     view! {
         <form on:submit=submit>
-            <h2>"Create your vault"</h2>
+            <h2 id=MODAL_HEADING_ID tabindex="-1">"Create your vault"</h2>
             <p>
                 "A new identity key is made here and kept in this browser with your chats, "
                 "sealed by a passphrase. There is no recovery: forget the passphrase, and the "
@@ -379,10 +406,13 @@ pub(super) fn CreateVault() -> impl IntoView {
                 id="password"
                 type="password"
                 autocomplete="new-password"
+                minlength="8"
+                aria-describedby="create-passphrase-hint"
                 required
                 disabled=move || progress.working.get()
                 node_ref=passphrase_input.node
             />
+            <p id="create-passphrase-hint" class="hint">"At least 8 characters."</p>
             <label for="repeat">"Passphrase, again"</label>
             <input
                 id="repeat"
@@ -401,14 +431,22 @@ pub(super) fn CreateVault() -> impl IntoView {
                 bind:value=server
             />
             <Show when=is_third_party>
-                <p class="warning" role="alert">
-                    {if cross_origin_invited {
-                        "Warning: this invitation link pre-filled a third-party relay server ("
-                    } else {
-                        "Warning: this is a third-party relay server ("
-                    }}
-                    {move || server.get()}
-                    "). Creating your vault permanently binds your identity to that relay and cannot be changed later. "
+                <p class="warning">
+                    <span role="alert">
+                        {move || {
+                            let cur = server.get();
+                            if invited_third_party.with_value(|inv| {
+                                inv.as_ref().is_some_and(|inv| same_server(&cur, inv))
+                            }) {
+                                "Warning: this invitation link pre-filled a third-party relay server."
+                            } else {
+                                "Warning: this is a third-party relay server."
+                            }
+                        }}
+                    </span>
+                    " ("
+                    <span aria-live="off">{move || server.get()}</span>
+                    ") Creating your vault permanently binds your identity to that relay and cannot be changed later. "
                     <button
                         type="button"
                         class="link"
@@ -425,7 +463,7 @@ pub(super) fn CreateVault() -> impl IntoView {
             {progress.view()}
             <div class="actions">
                 <Show when=move || progress.working.get()>
-                    <button type="button" class="btn" on:click=cancel_kdf>
+                    <button type="button" class="btn" on:click=move |_| cancel_kdf()>
                         "Cancel"
                     </button>
                 </Show>
@@ -450,11 +488,16 @@ pub(super) fn UnlockVault() -> impl IntoView {
     });
     let progress = Progress::new();
     let confirm_reset = ConfirmGuard::new();
-    let cancel_kdf = move |_| {
+    let reset_trigger_ref = NodeRef::<html::Button>::new();
+    let cancel_kdf = move || {
         if let Some(token) = cancel_token.try_update_value(Option::take).flatten() {
             token.cancel();
         }
     };
+    if let Some(controls) = use_context::<ModalControls>() {
+        let reg_id = controls.register_auth_cancel(cancel_kdf);
+        on_cleanup(move || controls.clear_auth_cancel(reg_id));
+    }
     let submit = move |event: ev::SubmitEvent| {
         event.prevent_default();
         if progress.working.get_untracked() {
@@ -488,11 +531,14 @@ pub(super) fn UnlockVault() -> impl IntoView {
             }
         });
     };
-    let reset = move |_| {
+    let arm_reset = move |_| {
         if progress.working.get_untracked() {
             return;
         }
-        if !confirm_reset.confirm_or_arm() {
+        let _ = confirm_reset.arm();
+    };
+    let execute_reset = Callback::new(move |()| {
+        if progress.working.get_untracked() {
             return;
         }
         passphrase_input.clear();
@@ -503,10 +549,10 @@ pub(super) fn UnlockVault() -> impl IntoView {
                 Err(e) => progress.try_fail(e.to_string()),
             }
         });
-    };
+    });
     view! {
         <form on:submit=submit>
-            <h2>"Unlock your vault"</h2>
+            <h2 id=MODAL_HEADING_ID tabindex="-1">"Unlock your vault"</h2>
             <p>"Your identity key and chats are sealed in this browser by your passphrase."</p>
             <label for="password">"Passphrase"</label>
             <input
@@ -519,29 +565,40 @@ pub(super) fn UnlockVault() -> impl IntoView {
                 node_ref=passphrase_input.node
             />
             {progress.view()}
+            <DestructiveConfirm
+                guard=confirm_reset
+                desc_id="unlock-reset-confirm-desc"
+                description=Signal::stored(
+                    "Starting over permanently deletes your local vault, identity keys, and chat \
+                     history from this browser. This cannot be undone."
+                        .to_string(),
+                )
+                confirm_label=Signal::stored("Delete it all, for good?")
+                disabled=progress.working.into()
+                on_confirm=execute_reset
+                return_focus_to=reset_trigger_ref
+            />
             <div class="actions">
                 <Show
                     when=move || deriving.get()
                     fallback=move || {
                         view! {
-                            <button
-                                type="button"
-                                class="btn danger"
-                                disabled=move || progress.working.get()
-                                on:click=reset
-                            >
-                                {move || {
-                                    if confirm_reset.is_armed() {
-                                        "Delete it all, for good?"
-                                    } else {
-                                        "Forgot it: start over"
-                                    }
-                                }}
-                            </button>
+                            <Show when=move || !confirm_reset.is_armed()>
+                                <button
+                                    type="button"
+                                    class="btn danger"
+                                    node_ref=reset_trigger_ref
+                                    disabled=move || progress.working.get()
+                                    on:keydown=ignore_repeated_activation
+                                    on:click=arm_reset
+                                >
+                                    "Forgot it: start over"
+                                </button>
+                            </Show>
                         }
                     }
                 >
-                    <button type="button" class="btn" on:click=cancel_kdf>
+                    <button type="button" class="btn" on:click=move |_| cancel_kdf()>
                         "Cancel"
                     </button>
                 </Show>
@@ -557,11 +614,15 @@ pub(super) fn UnlockVault() -> impl IntoView {
 pub(super) fn IncompatibleVault(version: u32) -> impl IntoView {
     let progress = Progress::new();
     let confirm_reset = ConfirmGuard::new();
-    let reset = move |_| {
+    let reset_trigger_ref = NodeRef::<html::Button>::new();
+    let arm_reset = move |_| {
         if progress.working.get_untracked() {
             return;
         }
-        if !confirm_reset.confirm_or_arm() {
+        let _ = confirm_reset.arm();
+    };
+    let execute_reset = Callback::new(move |()| {
+        if progress.working.get_untracked() {
             return;
         }
         progress.start("Deleting incompatible vault…");
@@ -571,10 +632,10 @@ pub(super) fn IncompatibleVault(version: u32) -> impl IntoView {
                 Err(e) => progress.try_fail(e.to_string()),
             }
         });
-    };
+    });
     view! {
         <div>
-            <h2>"Incompatible vault format"</h2>
+            <h2 id=MODAL_HEADING_ID tabindex="-1">"Incompatible vault format"</h2>
             <p>
                 {format!(
                     "This browser holds a vault from format version {version}, which is \
@@ -588,22 +649,33 @@ pub(super) fn IncompatibleVault(version: u32) -> impl IntoView {
                  history from this browser."
             </p>
             {progress.view()}
-            <div class="actions">
-                <button
-                    type="button"
-                    class="btn danger"
-                    disabled=move || progress.working.get()
-                    on:click=reset
-                >
-                    {move || {
-                        if confirm_reset.is_armed() {
-                            "Delete old vault, for good?"
-                        } else {
-                            "Reset vault and start over"
-                        }
-                    }}
-                </button>
-            </div>
+            <DestructiveConfirm
+                guard=confirm_reset
+                desc_id="incompatible-reset-confirm-desc"
+                description=Signal::stored(
+                    "Confirm permanent deletion of the incompatible local vault, keys, and chat \
+                     history from this browser."
+                        .to_string(),
+                )
+                confirm_label=Signal::stored("Delete old vault, for good?")
+                disabled=progress.working.into()
+                on_confirm=execute_reset
+                return_focus_to=reset_trigger_ref
+            />
+            <Show when=move || !confirm_reset.is_armed()>
+                <div class="actions">
+                    <button
+                        type="button"
+                        class="btn danger"
+                        node_ref=reset_trigger_ref
+                        disabled=move || progress.working.get()
+                        on:keydown=ignore_repeated_activation
+                        on:click=arm_reset
+                    >
+                        "Reset vault and start over"
+                    </button>
+                </div>
+            </Show>
         </div>
     }
 }
@@ -612,7 +684,7 @@ pub(super) fn IncompatibleVault(version: u32) -> impl IntoView {
 pub(super) fn Elsewhere() -> impl IntoView {
     view! {
         <div>
-            <h2>"Open in another tab"</h2>
+            <h2 id=MODAL_HEADING_ID tabindex="-1">"Open in another tab"</h2>
             <p>
                 "The vault is open in another tab or window of this browser. Two pages on one "
                 "vault would tangle its sessions, so close the other one — this page will "
@@ -631,12 +703,16 @@ pub(super) fn Elsewhere() -> impl IntoView {
 pub(super) fn Unavailable(reason: UnavailableReason, error: String) -> impl IntoView {
     let progress = Progress::new();
     let confirm_reset = ConfirmGuard::new();
+    let reset_trigger_ref = NodeRef::<html::Button>::new();
     let allow_reset = reason == UnavailableReason::CorruptVault;
-    let reset = move |_| {
+    let arm_reset = move |_| {
         if progress.working.get_untracked() {
             return;
         }
-        if !confirm_reset.confirm_or_arm() {
+        let _ = confirm_reset.arm();
+    };
+    let execute_reset = Callback::new(move |()| {
+        if progress.working.get_untracked() {
             return;
         }
         progress.start("Deleting incomplete vault…");
@@ -646,7 +722,7 @@ pub(super) fn Unavailable(reason: UnavailableReason, error: String) -> impl Into
                 Err(e) => progress.try_fail(e.to_string()),
             }
         });
-    };
+    });
     let (heading, copy) = match reason {
         UnavailableReason::InsecureContext => (
             "Secure context required",
@@ -672,25 +748,36 @@ pub(super) fn Unavailable(reason: UnavailableReason, error: String) -> impl Into
     };
     view! {
         <div>
-            <h2>{heading}</h2>
+            <h2 id=MODAL_HEADING_ID tabindex="-1">{heading}</h2>
             <p>{copy}</p>
             <p class="error">{error}</p>
             {progress.view()}
+            <Show when=move || allow_reset>
+                <DestructiveConfirm
+                    guard=confirm_reset
+                    desc_id="corrupt-reset-confirm-desc"
+                    description=Signal::stored(
+                        "Resetting permanently discards the remaining local vault records and \
+                         rollback metadata from this browser so you can create a fresh vault."
+                            .to_string(),
+                    )
+                    confirm_label=Signal::stored("Delete incomplete vault, for good?")
+                    disabled=progress.working.into()
+                    on_confirm=execute_reset
+                    return_focus_to=reset_trigger_ref
+                />
+            </Show>
             <div class="actions">
-                <Show when=move || allow_reset>
+                <Show when=move || allow_reset && !confirm_reset.is_armed()>
                     <button
                         type="button"
                         class="btn danger"
+                        node_ref=reset_trigger_ref
                         disabled=move || progress.working.get()
-                        on:click=reset
+                        on:keydown=ignore_repeated_activation
+                        on:click=arm_reset
                     >
-                        {move || {
-                            if confirm_reset.is_armed() {
-                                "Delete incomplete vault, for good?"
-                            } else {
-                                "Reset vault and start over"
-                            }
-                        }}
+                        "Reset vault and start over"
                     </button>
                 </Show>
                 <button

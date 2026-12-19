@@ -488,10 +488,25 @@ fn markdown_and_sanitizer_block_html_injection_and_unsafe_attributes() {
     );
     assert_eq!(sanitize_html(&mxss), mxss);
 
-    // The aligned table must also satisfy the content security policy.
-    let gfm_table = markdown("| a | b |\n| :--- | ---: |\n| 1 | 2 |\n");
+    // The aligned table preserves GFM column alignment via allowlisted classes (no inline styles).
+    let gfm_table = markdown("| a | b | c |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |\n");
     assert!(gfm_table.contains("<table>"), "{gfm_table}");
-    assert!(gfm_table.contains("<th>a</th>"), "{gfm_table}");
+    assert!(
+        gfm_table.contains(r#"<th class="align-left">a</th>"#),
+        "{gfm_table}"
+    );
+    assert!(
+        gfm_table.contains(r#"<th class="align-center">b</th>"#),
+        "{gfm_table}"
+    );
+    assert!(
+        gfm_table.contains(r#"<th class="align-right">c</th>"#),
+        "{gfm_table}"
+    );
+    assert!(
+        gfm_table.contains(r#"<td class="align-right">3</td>"#),
+        "{gfm_table}"
+    );
     assert_no_inline_style(&gfm_table);
 
     // Tasklists keep disabled checkbox inputs while arbitrary <input> is dropped.
@@ -1046,8 +1061,7 @@ fn mathml_preflight_blocks_known_parser_bypasses() {
     );
     let many_fracs = format!("$${}$$", vec![r"\frac{1}{2}"; 40].join(" + "));
     assert!(markdown(&many_fracs).contains("<math"));
-    let many_unbraced_leaves =
-        format!("$${}$$", vec![r"\frac12 + \vec x + \sqrt2"; 20].join(" + "));
+    let many_unbraced_leaves = format!("$${}$$", [r"\frac12 + \vec x + \sqrt2"; 20].join(" + "));
     assert!(markdown(&many_unbraced_leaves).contains("<math"));
 }
 
@@ -1167,4 +1181,488 @@ fn markdown_service_dispatches_and_enforces_source_caps() {
     let oversized = "a".repeat(MARKDOWN_SOURCE_MAX + 1);
     assert!(render_markdown(&oversized).is_err());
     assert!(render_slides(&oversized).is_err());
+}
+
+#[test]
+fn slides_preserve_list_contained_and_indented_code_blocks_with_notes_and_separators() {
+    let deck = slides("- ~~~yaml\n  Note: keep this\n  ~~~\n---\n# Second slide\n");
+    assert_eq!(deck.len(), 2, "{deck:?}");
+    assert!(deck[0][0].contains("Note: keep this"), "{deck:?}");
+    assert!(deck[1][0].contains("<h1>Second slide</h1>"), "{deck:?}");
+
+    let indented = slides("    Note: code sample\n    ---\n    still code\n\nNote: real note\n");
+    assert_eq!(indented.len(), 1, "{indented:?}");
+    assert!(indented[0][0].contains("Note: code sample"), "{indented:?}");
+    assert!(!indented[0][0].contains("real note"), "{indented:?}");
+}
+
+#[test]
+fn internal_heading_links_and_distinct_fn_prefixed_footnotes_resolve_correctly() {
+    let md = "[Intro](#intro)\n\n# Intro\n\nFirst[^a] and second[^fn-a].\n\n[^a]: body a\n[^fn-a]: body fn-a\n";
+    let html = markdown(md);
+    assert!(
+        html.contains(r##"<a href="#hd-intro">Intro</a>"##),
+        "{html}"
+    );
+    assert!(html.contains(r#"<h1 id="hd-intro">Intro</h1>"#), "{html}");
+    assert!(html.contains(r#"id="fn-a""#), "{html}");
+    assert!(html.contains(r#"id="fn-fn-a""#), "{html}");
+    assert!(html.contains(r##"href="#fn-a""##), "{html}");
+    assert!(html.contains(r##"href="#fn-fn-a""##), "{html}");
+    assert_eq!(sanitize_html(&html), html);
+}
+
+#[test]
+fn math_in_image_alt_renders_as_readable_text_and_non_ascii_closing_tag_never_panics() {
+    let img_math = markdown(
+        "![a $x + y$ b](data:image/png;base64,AAAA) ![c $$z^2$$ d](data:image/png;base64,AAAA)",
+    );
+    assert!(img_math.contains(r#"alt="a x + y b""#), "{img_math}");
+    assert!(img_math.contains(r#"alt="c z^2 d""#), "{img_math}");
+    assert!(!img_math.contains("&lt;math"), "{img_math}");
+
+    // Multibyte closing-tag candidate inside an opaque container must not slice mid-codepoint.
+    let multibyte = format!(
+        "<script>x</{}script>{}</script><p>ok</p>",
+        "é",
+        "&".repeat(600)
+    );
+    let cleaned = sanitize_html(&multibyte);
+    assert!(cleaned.contains("<p>ok</p>"), "{cleaned}");
+}
+
+#[test]
+fn heading_children_dedup_footnotes_percent_fragments_and_preflight_limits() {
+    // Heading children go through full link/image/footnote sanitization, duplicate slugs
+    // (`Foo`, `Foo`, `Foo-1`) never collide, manual `#note` links to footnotes are not rewritten
+    // to `#hd-note`, and percent-encoded `#caf%C3%A9` links resolve to `#hd-café`.
+    let md = concat!(
+        "[Intro](#intro) [Second](#foo-1) [Third](#foo-1-1) [Cafe](#caf%C3%A9) [JumpNote](#note)\n\n",
+        "# [Jump](#intro) ![alt $x$](data:image/png;base64,AAAA)[^ref]\n\n",
+        "# Intro\n\n",
+        "# Foo\n\n# Foo\n\n# Foo-1\n\n",
+        "# Café\n\n",
+        "[^note]: footnote body\n",
+        "[^ref]: heading footnote\n",
+    );
+    let html = markdown(md);
+    // Link inside buffered heading is rewritten to `#hd-intro`, not `#fn-intro`.
+    assert!(html.contains(r##"<a href="#hd-intro">Jump</a>"##), "{html}");
+    // Math inside image alt inside buffered heading stays plain text.
+    assert!(html.contains(r#"alt="alt x""#), "{html}");
+    // Footnote reference inside buffered heading gets `fn-` prefix.
+    assert!(html.contains(r##"href="#fn-ref""##), "{html}");
+    // No duplicate `hd-foo-1`; third heading gets `hd-foo-1-1`.
+    assert_eq!(html.matches(r#"id="hd-foo-1""#).count(), 1, "{html}");
+    assert_eq!(html.matches(r#"id="hd-foo-1-1""#).count(), 1, "{html}");
+    // Percent-decoded fragment matches `# Café` (`pulldown-cmark` percent-encodes non-ASCII `href`).
+    assert!(
+        html.contains(r##"<a href="#hd-caf%C3%A9">Cafe</a>"##),
+        "{html}"
+    );
+    assert!(html.contains(r#"<h1 id="hd-café">Café</h1>"#), "{html}");
+    // Manual link to footnote `#note` (no `# Note` heading) preserves `#fn-note`, not `#hd-note`.
+    assert!(
+        html.contains(r##"<a href="#fn-note">JumpNote</a>"##),
+        "{html}"
+    );
+    assert!(!html.contains("#hd-note"), "{html}");
+    assert_eq!(sanitize_html(&html), html);
+
+    // Preflight bounds bare `\r` line endings and `]` bracket runs before `pulldown-cmark`.
+    let cr_lines = "- a\r".repeat(super::MARKDOWN_PREFLIGHT_LINES_MAX + 5_000);
+    let (cr_prefix, cr_trunc) = super::preflight_markdown_source(&cr_lines);
+    assert!(cr_trunc);
+    assert!(cr_prefix.len() < cr_lines.len());
+
+    let close_brackets = "]".repeat(super::MARKDOWN_PREFLIGHT_BRACKETS_MAX + 5_000);
+    let (br_prefix, br_trunc) = super::preflight_markdown_source(&close_brackets);
+    assert!(br_trunc);
+    assert!(br_prefix.len() <= super::MARKDOWN_PREFLIGHT_BRACKETS_MAX);
+
+    // Slide splitting stops at the code-block scan boundary so an uncovered fenced `---` is never
+    // mistaken for a slide separator.
+    let mut huge_deck = "a\n".repeat(super::MARKDOWN_PREFLIGHT_LINES_MAX + 100);
+    huge_deck.push_str("```\n---\n```\n");
+    let deck = slides(&huge_deck);
+    assert_eq!(deck.len(), 1);
+    assert!(deck[0][0].contains("Preview truncated"));
+}
+
+#[test]
+fn mathml_groups_compound_root_indices_and_preserves_scripted_function_arity() {
+    // Compound root index `\sqrt[n+1]{x}` must stay grouped as the second child of `<mroot>`.
+    let compound_root = markdown(r"$$\sqrt[n+1]{x}$$");
+    assert!(
+        compound_root.contains(
+            "<mroot><mrow><mi>x</mi></mrow><mrow><mi>n</mi><mo>+</mo><mn>1</mn></mrow></mroot>"
+        ),
+        "{compound_root}"
+    );
+    assert_eq!(sanitize_html(&compound_root), compound_root);
+
+    // Nested compound root indices also group cleanly.
+    let nested_root = markdown(r"$$\sqrt[\sqrt[a+b]{c}+1]{x}$$");
+    assert!(
+        nested_root.contains("<mroot><mrow><mi>x</mi></mrow><mrow><mroot><mrow><mi>c</mi></mrow><mrow><mi>a</mi><mo>+</mo><mi>b</mi></mrow></mroot><mo>+</mo><mn>1</mn></mrow></mroot>"),
+        "{nested_root}"
+    );
+
+    // Literal `\text{\sqrt[n+1]{x}}` and `\mathop{\sqrt[n+1]{x}}` must not rewrite `\sqrt[...]`.
+    let literal_text = markdown(r"$$\text{\sqrt[n+1]{x}}$$");
+    assert!(
+        literal_text.contains(r"<mtext>\sqrt[n+1]{x}</mtext>"),
+        "{literal_text}"
+    );
+    let literal_mathop = markdown(r"$$\mathop{\sqrt[n+1]{x}}$$");
+    assert!(
+        literal_mathop.contains(r"<mi>\sqrt[n+1]{x}</mi>"),
+        "{literal_mathop}"
+    );
+
+    // Valid TeX `%` comment inside a root index renders as grouped `<mroot>` instead of falling back.
+    let commented_root = markdown("$$\\sqrt[n+1% comment\n]{x}$$");
+    assert!(
+        commented_root.contains(
+            "<mroot><mrow><mi>x</mi></mrow><mrow><mi>n</mi><mo>+</mo><mn>1</mn></mrow></mroot>"
+        ),
+        "{commented_root}"
+    );
+
+    // Unbalanced braces inside `\sqrt[...]` fall back safely to escaped raw TeX.
+    let unbalanced_root = markdown(r"$$\sqrt[a{b]{x}$$");
+    assert!(!unbalanced_root.contains("<mroot"), "{unbalanced_root}");
+
+    // Scripted functions after ordinary/close atoms must emit thin space BEFORE `<msup>`/`<msubsup>`,
+    // never adding a third child inside `<msup>`.
+    let sin_sq = markdown(r"$$2\sin^2 x$$");
+    assert!(
+        sin_sq.contains(
+            "<mn>2</mn><mspace width=\"0.1667em\" /><msup><mi>sin</mi><mn>2</mn></msup><mo>\u{2061}</mo><mspace width=\"0.1667em\" /><mi>x</mi>"
+        ),
+        "{sin_sq}"
+    );
+    assert!(!sin_sq.contains("<msup><mspace"), "{sin_sq}");
+
+    let sin_subsup = markdown(r"$$2\sin_k^2 x$$");
+    assert!(
+        sin_subsup.contains(
+            r#"<mn>2</mn><mspace width="0.1667em" /><msubsup><mi>sin</mi><mi>k</mi><mn>2</mn></msubsup>"#
+        ),
+        "{sin_subsup}"
+    );
+    assert!(!sin_subsup.contains("<msubsup><mspace"), "{sin_subsup}");
+
+    // Nested scripted function (`2\hat\sin^2 x`) propagates `fn_application` to the outer script.
+    let nested_fn = markdown(r"$$2\hat\sin^2 x$$");
+    assert!(
+        nested_fn.contains("<mn>2</mn><mspace width=\"0.1667em\" /><msup><mover><mi>sin</mi>"),
+        "{nested_fn}"
+    );
+    assert!(
+        nested_fn.contains("</msup><mo>\u{2061}</mo><mspace width=\"0.1667em\" /><mi>x</mi>"),
+        "{nested_fn}"
+    );
+
+    // Adjacent scripted functions with braced or unbraced exponents must not emit duplicate spaces.
+    for expr in [r"$$\sin^{2}\cos^2 x$$", r"$$\sin^2\cos^2 x$$"] {
+        let out = markdown(expr);
+        assert!(
+            !out.contains(r#"<mspace width="0.1667em" /><mspace width="0.1667em" />"#),
+            "duplicate thin space for {expr}: {out}"
+        );
+        assert!(
+            out.contains("</msup><mo>\u{2061}</mo><mspace width=\"0.1667em\" /><msup><mi>cos</mi>"),
+            "missing single space for {expr}: {out}"
+        );
+    }
+
+    // Function inside braced exponent still works normally and never leaks space into `<msup>`.
+    let exp_sin = markdown(r"$$x^{\sin y}$$");
+    assert!(
+        exp_sin.contains("<msup><mi>x</mi><mrow><mi>sin</mi>"),
+        "{exp_sin}"
+    );
+    assert!(!exp_sin.contains("<msup><mspace"), "{exp_sin}");
+}
+
+#[test]
+fn markdown_and_slides_handle_crlf_and_bare_cr_equivalently_and_stop_cleanly_on_byte_budget() {
+    // Standalone Markdown normalizes CR-only, CRLF, and LF equivalently (including fenced code).
+    let md_lf = "~~~rust\nlet x = 1;\n~~~\n# After\n";
+    let md_crlf = md_lf.replace('\n', "\r\n");
+    let md_cr = md_lf.replace('\n', "\r");
+    let html_lf = markdown(md_lf);
+    assert!(html_lf.contains("data-lang=\"rust\""), "{html_lf}");
+    assert!(html_lf.contains("<h1>After</h1>"), "{html_lf}");
+    assert_eq!(markdown(&md_crlf), html_lf);
+    assert_eq!(markdown(&md_cr), html_lf);
+
+    let lf = "# One\n\n```\n---\nNote: code\n```\n\nNote: hidden one\n---\n# Two\n\n--\n\n# Sub\n\nNotes: hidden two\n";
+    let crlf = lf.replace('\n', "\r\n");
+    let cr_only = lf.replace('\n', "\r");
+
+    let deck_lf = slides(lf);
+    let deck_crlf = slides(&crlf);
+    let deck_cr = slides(&cr_only);
+
+    assert_eq!(deck_lf.len(), 2);
+    assert_eq!(deck_lf[0].len(), 1);
+    assert_eq!(deck_lf[1].len(), 2);
+    assert!(!deck_lf[0][0].contains("hidden one"));
+    assert!(deck_lf[0][0].contains("Note: code"));
+    assert!(!deck_lf[1][1].contains("hidden two"));
+    assert_eq!(deck_crlf, deck_lf);
+    assert_eq!(deck_cr, deck_lf);
+
+    // Remaining budget inside the 81..=337 byte headroom zone must stop immediately rather than
+    // emitting notice-only subsequent slides.
+    let tight = super::slides_with_limits("A\n---\nB\n---\nC", 50, 500, 474);
+    assert_eq!(tight.len(), 1, "{tight:?}");
+    assert_eq!(tight[0].len(), 1, "{tight:?}");
+    assert!(tight[0][0].contains("<p>A</p>"), "{tight:?}");
+    assert!(
+        tight[0][0].contains("Remaining slides omitted"),
+        "{tight:?}"
+    );
+    assert!(tight[0][0].len() <= 474);
+
+    // Exhausting the cumulative byte budget stops emitting slides (no blank or notice-only
+    // trailing slides or empty columns) and attaches a size-limit notice on the last retained slide.
+    let body = "word ".repeat(60);
+    let big_deck = (0..8)
+        .map(|i| format!("# Slide {i}\n\n{body}\n"))
+        .collect::<Vec<_>>()
+        .join("---\n");
+    let max_deck = 1_100usize;
+    let limited = super::slides_with_limits(&big_deck, 50, 800, max_deck);
+    assert!(
+        (1..8).contains(&limited.len()),
+        "expected early stop, got {}",
+        limited.len()
+    );
+    assert!(limited.iter().all(|col| !col.is_empty()));
+    let all_slides: Vec<&String> = limited.iter().flatten().collect();
+    for (idx, slide) in all_slides.iter().enumerate() {
+        assert!(
+            slide.contains(&format!("<h1>Slide {idx}</h1>")),
+            "slide {idx} missing content (notice-only?): {slide}"
+        );
+    }
+    assert!(
+        all_slides
+            .last()
+            .unwrap()
+            .contains("Remaining slides omitted"),
+        "{limited:?}"
+    );
+    let total_bytes: usize = all_slides.iter().map(|s| s.len()).sum();
+    assert!(
+        total_bytes <= max_deck,
+        "total {total_bytes} exceeded {max_deck}"
+    );
+}
+
+#[test]
+fn reserved_prefix_heading_links_and_footnote_collision_precedence() {
+    // Ordinary headings whose slugs begin with `hd-` or `fn-` resolve cleanly via `#hd-<slug>`,
+    // while genuine footnote definitions take precedence (preserving exact case-sensitive IDs
+    // across uppercase prefixes, mixed-case labels, and percent-encoded fragments).
+    let md = concat!(
+        "[Video](#hd-video) [Notes](#fn-notes) [RealFn](#fn-1) [UpperFn](#FN-1) [EncodedFn](#%66n-1) [MixedFn](#fn-mynote)\n\n",
+        "# HD Video\n\n",
+        "# FN Notes\n\n",
+        "# FN 1\n\n",
+        "# FN MyNote\n\n",
+        "Body[^1][^MyNote].\n\n",
+        "[^1]: Footnote one.\n",
+        "[^MyNote]: Mixed case footnote.\n",
+    );
+    let html = markdown(md);
+    assert!(
+        html.contains(r##"<a href="#hd-hd-video">Video</a>"##),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<h1 id="hd-hd-video">HD Video</h1>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r##"<a href="#hd-fn-notes">Notes</a>"##),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<h1 id="hd-fn-notes">FN Notes</h1>"#),
+        "{html}"
+    );
+    // `#fn-1`, `#FN-1`, and `#%66n-1` all resolve to exact footnote ID `fn-1`.
+    assert!(html.contains(r##"<a href="#fn-1">RealFn</a>"##), "{html}");
+    assert!(html.contains(r##"<a href="#fn-1">UpperFn</a>"##), "{html}");
+    assert!(
+        html.contains(r##"<a href="#fn-1">EncodedFn</a>"##),
+        "{html}"
+    );
+    assert!(html.contains(r#"id="fn-1""#), "{html}");
+    assert!(!html.contains(r#"id="hd-fn-1""#), "{html}");
+    // `#fn-mynote` resolves to exact case-sensitive footnote ID `fn-MyNote`.
+    assert!(
+        html.contains(r##"<a href="#fn-MyNote">MixedFn</a>"##),
+        "{html}"
+    );
+    assert!(html.contains(r#"id="fn-MyNote""#), "{html}");
+    assert!(!html.contains(r#"id="hd-fn-mynote""#), "{html}");
+    assert_eq!(sanitize_html(&html), html);
+}
+
+#[test]
+fn duplicate_heading_slugs_scale_linearly_and_preserve_collision_sequence() {
+    // Collision sequence `Foo`, `Foo`, `Foo-1`, `Foo` yields distinct IDs `foo`, `foo-1`,
+    // `foo-1-1`, `foo-2` both in the allocator and in end-to-end rendered HTML + fragment links.
+    let mut alloc = super::HeadingSlugAllocator::default();
+    assert_eq!(alloc.allocate("foo"), "foo");
+    assert_eq!(alloc.allocate("foo"), "foo-1");
+    assert_eq!(alloc.allocate("foo-1"), "foo-1-1");
+    assert_eq!(alloc.allocate("foo"), "foo-2");
+
+    let rendered = markdown(
+        "[a](#foo) [b](#foo-1) [c](#foo-1-1) [d](#foo-2)\n\n\
+         # Foo\n\n# Foo\n\n# Foo-1\n\n# Foo\n",
+    );
+    assert!(
+        rendered.contains(r#"<h1 id="hd-foo">Foo</h1>"#),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(r#"<h1 id="hd-foo-1">Foo</h1>"#),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(r#"<h1 id="hd-foo-1-1">Foo-1</h1>"#),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(r#"<h1 id="hd-foo-2">Foo</h1>"#),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(r##"<a href="#hd-foo-2">d</a>"##),
+        "{rendered}"
+    );
+
+    // 10,000 duplicate headings MUST allocate in linear time (not ~50M quadratic probes).
+    let mut doc = String::from("[jump](#dup-9999)\n\n");
+    for _ in 0..10_000 {
+        doc.push_str("# Dup\n");
+    }
+    let started = std::time::Instant::now();
+    let targets = super::collect_internal_targets(&doc);
+    assert!(
+        started.elapsed().as_secs() < 2,
+        "collect_internal_targets took too long: {:?}",
+        started.elapsed()
+    );
+    assert!(targets.headings.contains("dup-9999"));
+}
+
+#[test]
+fn round8b_preflight_bounds_deep_containers_and_canonicalizes_mixed_case_footnotes() {
+    // 1. Round 8b #1: Pathological blockquote and mixed list/blockquote prefixes truncate BEFORE
+    //    `pulldown-cmark` allocates millions of eager first-pass syntax-tree nodes, for both
+    //    Markdown and slides, with zero inline styles.
+    let deep_quotes = format!("{}hello", ">".repeat(200_000));
+    let started = std::time::Instant::now();
+    let html = markdown(&deep_quotes);
+    assert!(started.elapsed().as_secs() < 2);
+    assert!(html.contains("Preview truncated"), "{html}");
+    assert!(!html.contains("style="), "{html}");
+
+    let slide_deck = slides(&deep_quotes);
+    assert!(
+        slide_deck
+            .iter()
+            .flatten()
+            .any(|s| s.contains("Preview truncated")),
+        "{slide_deck:?}"
+    );
+    assert!(
+        slide_deck.iter().flatten().all(|s| !s.contains("style=")),
+        "{slide_deck:?}"
+    );
+
+    let mixed_prefix = format!("{}{}", "> - 1. ".repeat(30), "leaf");
+    let mixed_html = markdown(&mixed_prefix);
+    assert!(mixed_html.contains("Preview truncated"), "{mixed_html}");
+    assert!(!mixed_html.contains("style="), "{mixed_html}");
+
+    // 2. Round 8b #15: Mixed-case ASCII, Unicode case-folding, and `fn-`-prefixed footnote labels
+    //    resolve cleanly to matching `href="#fn-..."` / `id="fn-..."` pairs even with no `#` link.
+    let doc = concat!(
+        "See[^mynote], German[^straße], and prefixed[^fn-alpha].\n\n",
+        "[^MyNote]: Mixed case body.\n",
+        "[^STRASSE]: Unicode case-fold body.\n",
+        "[^FN-ALPHA]: Prefixed body.\n",
+    );
+    let rendered = markdown(doc);
+    assert!(
+        rendered.contains(r##"href="#fn-MyNote""##) && rendered.contains(r#"id="fn-MyNote""#),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(r##"href="#fn-STRASSE""##) && rendered.contains(r#"id="fn-STRASSE""#),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(r##"href="#fn-FN-ALPHA""##) && rendered.contains(r#"id="fn-FN-ALPHA""#),
+        "{rendered}"
+    );
+    // Reference numbers must align with definition order (1, 2, 3), never drifting to 4/5/6.
+    assert!(!rendered.contains(">4<"), "{rendered}");
+
+    // 3. Round 8b diff-review #1: Deep blockquote markers after a footnote definition prefix
+    //    `[^a]: >>>...` are bounded by preflight in both Markdown and slides.
+    let fn_deep_quotes = format!("Ref[^a]\n\n[^a]: {}leaf", ">".repeat(200));
+    let fn_html = markdown(&fn_deep_quotes);
+    assert!(fn_html.contains("Preview truncated"), "{fn_html}");
+    assert!(!fn_html.contains("style="), "{fn_html}");
+    let fn_slides = slides(&fn_deep_quotes);
+    assert!(
+        fn_slides
+            .iter()
+            .flatten()
+            .any(|s| s.contains("Preview truncated")),
+        "{fn_slides:?}"
+    );
+
+    // 4. Round 8b diff-review #6: Heading links keep `to_lowercase()` parity with `heading_slug()`
+    //    (preserving `#straße` -> `#hd-straße`), while footnote folding handles capital `ẞ`
+    //    and keeps dotless `ı` distinct from ASCII `i`.
+    let heading_doc = "[Jump](#straße)\n\n# Straße\n";
+    let heading_html = markdown(heading_doc);
+    assert!(
+        heading_html.contains(r##"href="#hd-stra%C3%9Fe""##)
+            && heading_html.contains(r#"id="hd-straße""#),
+        "{heading_html}"
+    );
+
+    let unicode_fn_doc = concat!(
+        "Cap[^ẞ] and dotless[^ı] vs ascii[^I].\n\n",
+        "[^SS]: Sharp S body.\n",
+        "[^ı]: Dotless i body.\n",
+        "[^i]: ASCII i body.\n",
+    );
+    let unicode_fn_html = markdown(unicode_fn_doc);
+    assert!(
+        unicode_fn_html.contains(r##"href="#fn-SS""##) && unicode_fn_html.contains(r#"id="fn-SS""#),
+        "{unicode_fn_html}"
+    );
+    assert!(
+        (unicode_fn_html.contains(r##"href="#fn-ı""##)
+            || unicode_fn_html.contains(r##"href="#fn-%C4%B1""##))
+            && unicode_fn_html.contains(r#"id="fn-ı""#),
+        "{unicode_fn_html}"
+    );
+    assert!(
+        unicode_fn_html.contains(r##"href="#fn-i""##) && unicode_fn_html.contains(r#"id="fn-i""#),
+        "{unicode_fn_html}"
+    );
 }

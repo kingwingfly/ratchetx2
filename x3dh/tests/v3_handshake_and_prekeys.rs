@@ -1046,6 +1046,41 @@ fn serde_roundtrips_and_malformed_rejection() {
     assert_eq!(restored.spk_only_replay_count(1), Some(1));
     assert_eq!(restored.next_batch_id(), prekeys.next_batch_id());
 
+    // Exact maximum-length `InitialInnerPayload` (8,192-byte user payload -> 12,895-byte encoded
+    // inner payload) round-trips cleanly while 8,193 bytes is rejected.
+    let max_user_payload = vec![0x5Au8; x3dh::MAX_USER_PAYLOAD_LEN];
+    let max_init = verify_claim(&bob, "relay.example", bundle.clone())
+        .unwrap()
+        .initiate(
+            &alice.cert,
+            &alice.op_sk,
+            &bob_root_pk,
+            "relay.example",
+            &max_user_payload,
+        )
+        .unwrap();
+    let encoded_max = max_init.inner_payload.encode().unwrap();
+    assert_eq!(encoded_max.len(), x3dh::MAX_INITIAL_INNER_ENCODED_LEN);
+    assert_eq!(
+        x3dh::InitialInnerPayload::decode(&encoded_max).unwrap(),
+        max_init.inner_payload
+    );
+    let oversized_user_payload = vec![0x5Au8; x3dh::MAX_USER_PAYLOAD_LEN + 1];
+    assert_eq!(
+        verify_claim(&bob, "relay.example", bundle.clone())
+            .unwrap()
+            .initiate(
+                &alice.cert,
+                &alice.op_sk,
+                &bob_root_pk,
+                "relay.example",
+                &oversized_user_payload,
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidPayload
+    );
+
     assert_eq!(
         postcard::from_bytes::<RawPrekeyBundle>(&postcard::to_allocvec(&bundle).unwrap()).unwrap(),
         bundle
@@ -1369,4 +1404,170 @@ fn prost_roundtrip_validation_and_secret_redaction() {
     assert!(proto_dbg.contains("LocalPrekeys"));
     assert!(proto_dbg.contains("PrekeySecret"));
     assert!(!proto_dbg.contains("seed:"));
+
+    // Malformed persisted account_id, signer key, and batch_sig lengths MUST map to
+    // `ErrorKind::MalformedState` (not `InvalidPublicKey`/`InvalidSignature`) while preserving source.
+    let mut bad_account = decoded_proto.clone();
+    bad_account.generations[0].account_id = vec![0x11; 5];
+    let err = LocalPrekeys::try_from(&bad_account).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::MalformedState);
+    assert!(std::error::Error::source(&err).is_some());
+
+    let mut bad_signer = decoded_proto.clone();
+    bad_signer.generations[0].opk_batches[0].signer = vec![0x22; 5];
+    let err = LocalPrekeys::try_from(&bad_signer).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::MalformedState);
+    assert!(std::error::Error::source(&err).is_some());
+
+    let mut bad_sig = decoded_proto.clone();
+    bad_sig.generations[0].opk_batches[0].batch_sig = vec![0x33; 5];
+    let err = LocalPrekeys::try_from(&bad_sig).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::MalformedState);
+    assert!(std::error::Error::source(&err).is_some());
+
+    // Repeated `merge` and `merge_length_delimited` enforce the cumulative 8 MiB budget.
+    let mut big_entry = x3dh::proto::Generation::default();
+    big_entry.generation = 1;
+    big_entry
+        .spk_only_replay_digests
+        .resize(70_000, vec![0xAB; 64]);
+    let big_gen = x3dh::proto::LocalPrekeys::new(vec![big_entry], 0);
+    let big_bytes = big_gen.encode_to_vec();
+    assert!(big_bytes.len() > x3dh::proto::MAX_STATE_BYTES / 2);
+    assert!(big_bytes.len() <= x3dh::proto::MAX_STATE_BYTES);
+    let mut acc = x3dh::proto::LocalPrekeys::default();
+    acc.merge(big_bytes.as_slice()).unwrap();
+    assert!(acc.merge(big_bytes.as_slice()).is_err());
+
+    let delimited = big_gen.encode_length_delimited_to_vec();
+    let mut acc2 = x3dh::proto::LocalPrekeys::default();
+    acc2.merge_length_delimited(delimited.as_slice()).unwrap();
+    assert!(acc2.merge_length_delimited(delimited.as_slice()).is_err());
+
+    // Discarded unknown wire bytes also count toward the cumulative 8 MiB budget across repeated
+    // `merge` calls and embedded `merge_field` decoding.
+    let mut unknown_chunk = Vec::new();
+    prost::encoding::bytes::encode(999, &vec![0xCD; 5 * 1024 * 1024], &mut unknown_chunk);
+    let mut acc3 = x3dh::proto::LocalPrekeys::default();
+    acc3.merge(unknown_chunk.as_slice()).unwrap();
+    assert_eq!(acc3.encoded_len(), 0);
+    assert!(acc3.merge(unknown_chunk.as_slice()).is_err());
+
+    let mut embedded = Vec::new();
+    let mut payload = unknown_chunk.clone();
+    payload.extend_from_slice(&unknown_chunk);
+    prost::encoding::bytes::encode(1, &payload, &mut embedded);
+    assert!(Envelope::decode(embedded.as_slice()).is_err());
+}
+
+#[test]
+fn rollback_generation_atomically_rejects_incompatible_evictions() {
+    let bob = PeerIdentity::deterministic(10);
+    let alice = PeerIdentity::deterministic(20);
+    let bob_aid = bob.root_sk.public_key().account_id();
+    let alice_aid = alice.root_sk.public_key().account_id();
+
+    let mut prekeys = LocalPrekeys::new();
+    let (pub1, _) = prekeys.generate_pending(&bob_aid, &bob.op_sk, 2).unwrap();
+    let (pub2, _) = prekeys.generate_pending(&bob_aid, &bob.op_sk, 2).unwrap();
+    assert_eq!(pub1.spk.generation, 1);
+    assert_eq!(pub2.spk.generation, 2);
+
+    // 1. Out-of-order evicted generation (gen 5 >= remaining front gen 1) MUST be rejected atomically.
+    let mut higher = LocalPrekeys::new();
+    let (pub_hi, _) = higher
+        .generate_pending_with_generation(&bob_aid, &bob.op_sk, 5, 1)
+        .unwrap();
+    let incompatible_higher = higher
+        .pop_unconfirmed_latest_if_not_with_rollback(&[0xFF; 64])
+        .unwrap();
+    assert_eq!(pub_hi.spk.generation, 5);
+    assert!(!prekeys.rollback_generation(&pub2.spk.spk_id, Some(incompatible_higher)));
+    // Inventory MUST remain untouched (still [gen1, gen2]).
+    assert_eq!(prekeys.current_generation(), Some(2));
+    assert_eq!(prekeys.generation_count(), 2);
+
+    // 2. Evicted generation from a different account MUST be rejected atomically.
+    let mut other_acct = LocalPrekeys::new();
+    let _ = other_acct
+        .generate_pending_with_generation(&alice_aid, &alice.op_sk, 1, 1)
+        .unwrap();
+    let mut prekeys_gen2 = LocalPrekeys::new();
+    let _ = prekeys_gen2
+        .generate_pending_with_generation(&bob_aid, &bob.op_sk, 2, 1)
+        .unwrap();
+    let (pub3, _) = prekeys_gen2
+        .generate_pending_with_generation(&bob_aid, &bob.op_sk, 3, 1)
+        .unwrap();
+    let foreign_evicted = other_acct
+        .pop_unconfirmed_latest_if_not_with_rollback(&[0xEE; 64])
+        .unwrap();
+    assert!(!prekeys_gen2.rollback_generation(&pub3.spk.spk_id, Some(foreign_evicted)));
+    assert_eq!(prekeys_gen2.current_generation(), Some(3));
+    assert_eq!(prekeys_gen2.generation_count(), 2);
+
+    // 3. Evicted generation with colliding batch_id MUST be rejected atomically.
+    let mut colliding = LocalPrekeys::new();
+    let _ = colliding
+        .generate_pending_with_generation(&bob_aid, &bob.op_sk, 1, 1)
+        .unwrap(); // batch_id = 1 (collides with prekeys_gen2's gen 2 batch_id = 1!)
+    let colliding_evicted = colliding
+        .pop_unconfirmed_latest_if_not_with_rollback(&[0xDD; 64])
+        .unwrap();
+    assert!(!prekeys_gen2.rollback_generation(&pub3.spk.spk_id, Some(colliding_evicted)));
+    assert_eq!(prekeys_gen2.current_generation(), Some(3));
+    assert_eq!(prekeys_gen2.generation_count(), 2);
+
+    // 4. Single-generation rollback still validates account identity and generation ordering
+    //    against the removed generation, and rejects restoring batches when `next_batch_id == 0`.
+    let mut single_no_batches = LocalPrekeys::new();
+    let (single_pub, _) = single_no_batches
+        .generate_pending_with_generation(&bob_aid, &bob.op_sk, 2, 0)
+        .unwrap();
+    assert_eq!(single_no_batches.next_batch_id(), 1);
+
+    // 4a. Foreign account evicted generation (0 batches) rejected on single-gen rollback.
+    let mut foreign_no_batch = LocalPrekeys::new();
+    let _ = foreign_no_batch
+        .generate_pending_with_generation(&alice_aid, &alice.op_sk, 1, 0)
+        .unwrap();
+    let foreign_ev = foreign_no_batch
+        .pop_unconfirmed_latest_if_not_with_rollback(&[0xCC; 64])
+        .unwrap();
+    assert!(!single_no_batches.rollback_generation(&single_pub.spk.spk_id, Some(foreign_ev)));
+    assert_eq!(single_no_batches.current_generation(), Some(2));
+
+    // 4b. Newer evicted generation (gen 3 > removed gen 2) rejected on single-gen rollback.
+    let mut newer_no_batch = LocalPrekeys::new();
+    let _ = newer_no_batch
+        .generate_pending_with_generation(&bob_aid, &bob.op_sk, 3, 0)
+        .unwrap();
+    let newer_ev = newer_no_batch
+        .pop_unconfirmed_latest_if_not_with_rollback(&[0xBB; 64])
+        .unwrap();
+    assert!(!single_no_batches.rollback_generation(&single_pub.spk.spk_id, Some(newer_ev)));
+    assert_eq!(single_no_batches.current_generation(), Some(2));
+
+    // 4c. Evicted generation carrying batch_id=1 rejected when `next_batch_id == 0` (both
+    //     `rollback_generation` and `restore_unconfirmed_latest`), preventing duplicate batch IDs.
+    let mut with_batch = LocalPrekeys::new();
+    let _ = with_batch
+        .generate_pending_with_generation(&bob_aid, &bob.op_sk, 1, 1)
+        .unwrap();
+    let batch_ev = with_batch
+        .pop_unconfirmed_latest_if_not_with_rollback(&[0xAA; 64])
+        .unwrap();
+    assert!(!single_no_batches.rollback_generation(&single_pub.spk.spk_id, Some(batch_ev)));
+    assert_eq!(single_no_batches.current_generation(), Some(2));
+
+    let mut empty_unset = LocalPrekeys::new();
+    let mut with_batch2 = LocalPrekeys::new();
+    let _ = with_batch2
+        .generate_pending_with_generation(&bob_aid, &bob.op_sk, 1, 1)
+        .unwrap();
+    let batch_ev2 = with_batch2
+        .pop_unconfirmed_latest_if_not_with_rollback(&[0x99; 64])
+        .unwrap();
+    empty_unset.restore_unconfirmed_latest(batch_ev2);
+    assert_eq!(empty_unset.generation_count(), 0);
 }

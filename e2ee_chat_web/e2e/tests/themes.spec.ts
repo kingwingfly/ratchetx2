@@ -166,10 +166,13 @@ async function attachStrictGuards(page: Page): Promise<StrictGuard> {
 
   return {
     async assertClean() {
-      const violations = await page.evaluate(
-        () =>
-          (window as unknown as { __cspViolations?: CspViolation[] }).__cspViolations ?? [],
-      );
+      const violations = await page.evaluate(() => {
+        const list = (window as unknown as { __cspViolations?: CspViolation[] }).__cspViolations;
+        if (!Array.isArray(list)) {
+          throw new Error('CSP violation probe __cspViolations is missing');
+        }
+        return list;
+      });
       expect(violations, 'Expected zero CSP securitypolicyviolation events').toEqual([]);
       expect(pageErrors, 'Expected zero uncaught pageerror events').toEqual([]);
       expect(brokenAssets, 'Expected zero failed static asset or unexpected HTTP responses').toEqual(
@@ -1174,6 +1177,221 @@ test.describe('multi-theme appearance switcher (#42)', () => {
       } finally {
         await ctx.close();
       }
+    }
+  });
+
+  test('parser-blocking init.js paints saved dark theme under light OS before body exists or WASM loads (M1 + diff P2-13)', async ({
+    browser,
+  }) => {
+    const ctx = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      colorScheme: 'light',
+    });
+    // Record the exact document timing when `html[data-theme]` is stamped BEFORE `<body>` parses!
+    await ctx.addInitScript((storageKey: string) => {
+      try {
+        window.localStorage.setItem(
+          storageKey,
+          'v1|fixed|pure-oled-black|liquid-glass-light|liquid-glass-dark',
+        );
+      } catch {
+        // Ignore on about:blank before origin is established.
+      }
+      const events: Array<{ readyState: string; hasBody: boolean; theme: string | null }> = [];
+      (window as unknown as { __e2eThemeBootEvents?: typeof events }).__e2eThemeBootEvents =
+        events;
+      const obs = new MutationObserver(() => {
+        events.push({
+          readyState: document.readyState,
+          hasBody: Boolean(document.body),
+          theme: document.documentElement.getAttribute('data-theme'),
+        });
+      });
+      obs.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-theme'],
+      });
+    }, THEME_STORAGE_KEY);
+    const page = await ctx.newPage();
+    let releaseAppBundle: (() => void) | null = null;
+    const appBundleGate = new Promise<void>((resolve) => {
+      releaseAppBundle = resolve;
+    });
+    let heldAppBundle = false;
+    const holdAppBundle = async (route: import('@playwright/test').Route) => {
+      heldAppBundle = true;
+      await appBundleGate;
+      await route.continue().catch(() => {});
+    };
+
+    try {
+      // Hold the main JS bundle so Rust/WASM cannot mount yet; parser-blocking `init-*.js`
+      // MUST stamp `data-theme="pure-oled-black"` while `document.readyState === "loading"` and
+      // BEFORE `document.body` even exists!
+      await ctx.route('**/assets/e2ee_chat_web-*.js', holdAppBundle);
+      await page.goto('/', { waitUntil: 'domcontentloaded' });
+      await expect.poll(() => heldAppBundle).toBe(true);
+
+      const bootEvents = await page.evaluate(
+        () =>
+          (
+            window as unknown as {
+              __e2eThemeBootEvents?: Array<{
+                readyState: string;
+                hasBody: boolean;
+                theme: string | null;
+              }>;
+            }
+          ).__e2eThemeBootEvents ?? [],
+      );
+      expect(
+        bootEvents.some(
+          (e) => e.theme === 'pure-oled-black' && e.readyState === 'loading' && !e.hasBody,
+        ),
+        `M1: data-theme must be stamped while document is loading before <body> parses (got ${JSON.stringify(bootEvents)})`,
+      ).toBe(true);
+
+      // Confirm Rust has not mounted any modal yet (boot-fallback is still in DOM).
+      await expect(page.locator('#boot-fallback')).toBeAttached();
+      const earlyState = await readDomTheme(page);
+      expect(earlyState.dataTheme).toBe('pure-oled-black');
+      expect(earlyState.themeColor).toBe('#000000');
+      expect(earlyState.bodyBg).toBe('rgb(0, 0, 0)');
+
+      // Release main app bundle and verify clean mount.
+      await ctx.unroute('**/assets/e2ee_chat_web-*.js', holdAppBundle);
+      releaseAppBundle?.();
+      await expect(
+        page.locator('dialog.modal').getByRole('heading', { name: 'Create your vault' }),
+      ).toBeVisible();
+    } finally {
+      await ctx.unroute('**/assets/e2ee_chat_web-*.js', holdAppBundle).catch(() => {});
+      releaseAppBundle?.();
+      await ctx.close();
+    }
+  });
+
+  test('forced-colors high-contrast mode preserves system colors on privacy switch across hover and focus (M6 + diff P2-12)', async ({
+    browser,
+  }) => {
+    const ctx = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      colorScheme: 'dark',
+      forcedColors: 'active',
+      reducedMotion: 'reduce',
+    });
+    const page = await ctx.newPage();
+    try {
+      const guard = await attachStrictGuards(page);
+      await createVault(page, 'AliceHC', TEST_PASSPHRASE, { signIn: false });
+      const dialog = await openSettings(page);
+
+      const switchRow = dialog.locator('label.switch-row').first();
+      const checkbox = switchRow.locator('input[type="checkbox"]');
+      const track = switchRow.locator('.switch-track');
+      await expect(switchRow).toBeVisible();
+      await expect(checkbox).toBeEnabled();
+
+      const readTrackBg = () => track.evaluate((el) => getComputedStyle(el).backgroundColor);
+
+      await page.mouse.move(0, 0);
+      const uncheckedBg = await readTrackBg();
+      await switchRow.hover();
+      expect(await readTrackBg()).toBe(uncheckedBg);
+
+      await checkbox.focus();
+      await expect(checkbox).toBeFocused();
+      await switchRow.click();
+      await expect(checkbox).toBeChecked();
+      await expect(checkbox).toBeEnabled();
+
+      // Move pointer completely away before sampling unhovered checked state, then hover and verify
+      // hovering keeps the exact same system `Highlight` color (never leaking `--accent-fill-hover`,
+      // without touching inline styles under strict `style-src 'self'` CSP!).
+      await page.mouse.move(0, 0);
+      await expect.poll(readTrackBg).not.toBe(uncheckedBg);
+      const checkedUnhoveredBg = await readTrackBg();
+      await switchRow.hover();
+      expect(await readTrackBg()).toBe(checkedUnhoveredBg);
+
+      await dialog.getByTestId('settings-close').click();
+      await expect(dialog).not.toHaveAttribute('open', '');
+      await guard.assertClean();
+    } finally {
+      await ctx.close();
+    }
+  });
+
+  test('real mobile touch contexts enforce coarse pointer, no autofocus, Enter newline vs tap Send, and landscape ergonomics (M10)', async ({
+    browser,
+  }) => {
+    const mobileCtx = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      hasTouch: true,
+      isMobile: true,
+      colorScheme: 'light',
+    });
+    const peerCtx = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      colorScheme: 'light',
+    });
+    const mobilePage = await mobileCtx.newPage();
+    const peerPage = await peerCtx.newPage();
+
+    try {
+      const guard = await attachStrictGuards(mobilePage);
+      const isCoarse = await mobilePage.evaluate(
+        () => window.matchMedia('(hover: none) and (pointer: coarse)').matches,
+      );
+      expect(isCoarse, 'M10: touch mobile context must match coarse pointer media query').toBe(true);
+
+      await establishChat(mobilePage, peerPage, 'AliceTouch', 'BobPeer');
+
+      // Opening a chat on touch devices must NOT autofocus the composer textarea.
+      const composer = mobilePage.locator('.composer textarea');
+      await expect(composer).toBeVisible();
+      await expect(composer).toHaveAttribute('enterkeyhint', 'enter');
+      await expect(composer).not.toBeFocused();
+
+      // Plain Enter inserts a newline rather than submitting; tapping Send submits exactly once.
+      await composer.tap();
+      await composer.type('Line one');
+      await mobilePage.keyboard.press('Enter');
+      await composer.type('Line two');
+      expect(await composer.inputValue()).toBe('Line one\nLine two');
+      await expect(peerPage.locator('.messages .bubble', { hasText: 'Line one' })).toHaveCount(0);
+
+      await mobilePage.getByRole('button', { name: 'Send', exact: true }).tap();
+      await expect(
+        peerPage.locator('.messages .bubble', { hasText: 'Line one' }),
+      ).toHaveCount(1);
+
+      // Verify zero horizontal overflow across 320px portrait, 420px portrait, and 667x375 landscape.
+      for (const vp of [
+        { width: 320, height: 568 },
+        { width: 420, height: 844 },
+        { width: 667, height: 375 },
+      ]) {
+        await mobilePage.setViewportSize(vp);
+        const overflow = await mobilePage.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        expect(overflow, `zero horizontal overflow at ${vp.width}x${vp.height}`).toBeLessThanOrEqual(1);
+      }
+
+      // Navigate back to the chat list so the mobile sidebar Settings button is visible (`diff P1-5`),
+      // then open Settings in short landscape and verify pinned Close stays visible and tappable.
+      await mobilePage.getByRole('button', { name: 'Back to the chats' }).tap();
+      const dialog = await openSettings(mobilePage);
+      const closeBtn = dialog.getByTestId('settings-close');
+      await expect(closeBtn).toBeVisible();
+      await closeBtn.tap();
+      await expect(dialog).not.toHaveAttribute('open', '');
+
+      await guard.assertClean();
+    } finally {
+      await mobileCtx.close();
+      await peerCtx.close();
     }
   });
 });

@@ -12,7 +12,9 @@ pub struct Error {
     source: Option<Box<dyn StdError + Send + Sync>>,
     server_refusal: bool,
     connect_error: bool,
+    ambiguous_transport: bool,
     initial_revocation_floor: Option<u64>,
+    retry_after_ms: Option<u64>,
 }
 
 impl Error {
@@ -52,6 +54,11 @@ impl Error {
         self.connect_error
     }
 
+    /// Bounded HTTP `Retry-After` delay (in milliseconds) propagated from the transport, if any.
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        self.retry_after_ms
+    }
+
     /// Whether this error originated from [`x3dh::ErrorKind::Replayed`] (the SPK-only initial
     /// message's `SHA-512(ct_spk)` was already confirmed in a retained local prekey generation).
     pub fn is_replayed(&self) -> bool {
@@ -89,21 +96,30 @@ impl Error {
 
     /// Whether this error is a transient transport/server/clock failure during inbox processing
     /// (meaning the inbox item MUST NOT be acknowledged/deleted yet and should be retried later).
+    ///
+    /// Includes ambiguous non-Connect HTTP statuses (such as a proxy/gateway bare HTTP 401 or 404
+    /// without a decodable Connect JSON error body) and transport/response-decoding failures so
+    /// transient infrastructure errors during `GetManifestV3` never permanently discard valid
+    /// inbox items.
     pub fn is_transient_inbox_error(&self) -> bool {
-        matches!(
-            self.kind,
-            ErrorKind::Server
-                | ErrorKind::InvalidResponse
-                | ErrorKind::SignInRequired
-                | ErrorKind::ClockSkew
-                | ErrorKind::LimitExceeded
-        )
+        self.ambiguous_transport
+            || matches!(
+                self.kind,
+                ErrorKind::Server
+                    | ErrorKind::InvalidResponse
+                    | ErrorKind::SignInRequired
+                    | ErrorKind::ClockSkew
+                    | ErrorKind::LimitExceeded
+                    | ErrorKind::StaleVersion
+            )
     }
 
     pub(crate) fn from_protocol_with_kind(kind: ErrorKind, error: protocol::Error) -> Self {
         Self {
             server_refusal: error.is_server_refusal(),
             connect_error: error.is_connect_error(),
+            ambiguous_transport: !error.is_connect_error(),
+            retry_after_ms: error.retry_after_ms(),
             ..Self::new(kind, error)
         }
     }
@@ -116,7 +132,9 @@ impl From<ErrorKind> for Error {
             source: None,
             server_refusal: false,
             connect_error: false,
+            ambiguous_transport: false,
             initial_revocation_floor: None,
+            retry_after_ms: None,
         }
     }
 }
@@ -149,6 +167,7 @@ impl From<pq_identity::Error> for Error {
     fn from(error: pq_identity::Error) -> Self {
         use pq_identity::Error as E;
         let kind = match &error {
+            E::Rng => ErrorKind::RandomnessUnavailable,
             E::CertExpired | E::CertNotYetValid => ErrorKind::CertExpired,
             E::CertRevoked => ErrorKind::CertRevoked,
             E::CertSuperseded => ErrorKind::CertSuperseded,
@@ -174,6 +193,7 @@ impl From<x3dh::Error> for Error {
     fn from(error: x3dh::Error) -> Self {
         use x3dh::ErrorKind as Kind;
         let kind = match error.kind() {
+            Kind::Rng => ErrorKind::RandomnessUnavailable,
             Kind::InvalidPublicKey | Kind::InvalidSignature | Kind::InvalidMerkleProof => {
                 ErrorKind::InvalidKeys
             }
@@ -193,6 +213,7 @@ impl From<party::error::Error> for Error {
             Kind::Undecryptable => ErrorKind::Undecryptable,
             Kind::DuplicateMessage => ErrorKind::DuplicateMessage,
             Kind::EvictedMessage => ErrorKind::EvictedMessage,
+            Kind::CounterOverflow => ErrorKind::CounterExhausted,
             Kind::InvalidPublicKey => ErrorKind::InvalidKeys,
             Kind::MalformedState => ErrorKind::MalformedState,
             _ => ErrorKind::InvalidMessage,
@@ -279,8 +300,9 @@ pub enum ErrorKind {
     /// A received message was received already.
     #[error("duplicate message")]
     DuplicateMessage,
-    /// A received message's skipped decryption key was evicted before it arrived; the message is
-    /// permanently lost.
+    /// A received message's skipped decryption key was evicted before it arrived (or conservatively
+    /// falls below the compacted eviction watermark after more than 128 disjoint skipped-key
+    /// eviction ranges).
     #[error("message skipped key was evicted")]
     EvictedMessage,
     /// A received message is malformed.
@@ -316,6 +338,12 @@ pub enum ErrorKind {
     /// trusted drift threshold ([`crate::DEFAULT_MAX_TRUSTED_DRIFT_MS`]).
     #[error("device clock disagrees with server clock")]
     ClockSkew,
+    /// The operating system or runtime random number generator failed.
+    #[error("random number generator unavailable")]
+    RandomnessUnavailable,
+    /// A monotonic cryptographic frame or message counter reached its maximum value.
+    #[error("monotonic counter exhausted")]
+    CounterExhausted,
 }
 
 /// Result type with [`Error`].

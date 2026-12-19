@@ -134,6 +134,37 @@ impl<'a> MathmlRenderer<'a> {
         Some(event)
     }
 
+    /// Whether the innermost MathML container has fixed child arity (`<msup>`, `<msub>`,
+    /// `<msubsup>`, `<mover>`, `<munder>`, `<munderover>`, `<mroot>`, `<mfrac>`), where emitting
+    /// extra sibling `<mspace>` or `<mo>` elements would break MathML child counts.
+    fn in_fixed_arity_slot(&self) -> bool {
+        matches!(
+            self.env_stack.last(),
+            Some(
+                MathEnv::Script { .. }
+                    | MathEnv::Visual {
+                        ty: Visual::Root | Visual::Fraction(_),
+                        ..
+                    }
+            )
+        )
+    }
+
+    /// Look ahead past state changes or nested scripts to see whether the base of the script being
+    /// opened is a function name (`\sin`, `\cos`, `\operatorname{...}`), so any leading thin space
+    /// is emitted BEFORE opening `<msup>`/`<msub>`/... instead of adding an extra child inside it.
+    fn script_base_is_function(&self) -> bool {
+        let mut idx = self.cursor;
+        while let Some(ev) = self.events.get(idx) {
+            match ev {
+                LatexEvent::StateChange(_) | LatexEvent::Script { .. } => idx += 1,
+                LatexEvent::Content(Content::Function(_)) => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn open_tag(&mut self, tag: &'static str, classes: Option<&'static str>) {
         let state = self.state();
         self.out.push('<');
@@ -207,16 +238,36 @@ impl<'a> MathmlRenderer<'a> {
                 self.out.push_str("</");
                 self.out.push_str(tag);
                 self.out.push('>');
-                self.set_previous_atom(MathAtom::Inner);
                 self.env_stack.pop();
 
-                if fn_application.unwrap_or(false)
-                    && let Some(atom) = self.next_atom()
-                {
-                    self.out.push_str("<mo>\u{2061}</mo>");
-                    if !matches!(atom, MathAtom::Open | MathAtom::Punct | MathAtom::Close) {
-                        self.out.push_str("<mspace width=\"0.1667em\" />");
+                if fn_application.unwrap_or(false) {
+                    if let Some(MathEnv::Script {
+                        ty: outer_ty,
+                        count: outer_count,
+                        fn_application: outer_fn,
+                        ..
+                    }) = self.env_stack.last_mut()
+                        && matches!(
+                            (*outer_ty, *outer_count),
+                            (ScriptType::SubSuperscript, 2)
+                                | (ScriptType::Subscript | ScriptType::Superscript, 1)
+                        )
+                    {
+                        *outer_fn = true;
+                        self.set_previous_atom(MathAtom::Op);
+                    } else {
+                        self.set_previous_atom(MathAtom::Op);
+                        if !self.in_fixed_arity_slot()
+                            && let Some(atom) = self.next_atom()
+                        {
+                            self.out.push_str("<mo>\u{2061}</mo>");
+                            if !matches!(atom, MathAtom::Open | MathAtom::Punct | MathAtom::Close) {
+                                self.out.push_str("<mspace width=\"0.1667em\" />");
+                            }
+                        }
                     }
+                } else {
+                    self.set_previous_atom(MathAtom::Inner);
                 }
             }
             self.check_bounds()?;
@@ -266,267 +317,16 @@ impl<'a> MathmlRenderer<'a> {
     fn write_event(&mut self, event: &'a LatexEvent<'a>) -> Result<(), ()> {
         match event {
             LatexEvent::Content(content) => self.write_content(*content, false),
-            LatexEvent::Begin(grouping) => {
-                self.previous_atom = None;
-                let math_env = !matches!(grouping, Grouping::Normal | Grouping::LeftRight(_, _));
-                if math_env {
-                    self.state_stack.push(MathState::default());
-                } else {
-                    let last_state = self.state();
-                    self.state_stack.push(last_state);
-                    while let Some(LatexEvent::StateChange(state_change)) = self.peek() {
-                        let state_change = *state_change;
-                        self.handle_state_change(state_change);
-                        self.next_event();
-                    }
-                    self.open_tag("mrow", None);
-                    self.out.push('>');
-                    if let Some(top) = self.state_stack.last_mut() {
-                        *top = MathState {
-                            font: top.font,
-                            ..MathState::default()
-                        };
-                    }
-                }
-
-                let env_group = match grouping {
-                    Grouping::Normal => MathEnvGrouping::Normal,
-                    Grouping::LeftRight(opening, closing) => {
-                        if let Some(delim) = *opening {
-                            self.open_tag("mo", None);
-                            self.out.push_str(" stretchy=\"true\">");
-                            push_escaped_char(&mut self.out, delim);
-                            self.out.push_str("</mo>");
-                        }
-                        self.previous_atom = Some(MathAtom::Open);
-                        MathEnvGrouping::LeftRight { closing: *closing }
-                    }
-                    Grouping::Align { eq_numbers } => {
-                        self.begin_mtable(Some("ml-alignlike ml-align"), *eq_numbers, true, true)?;
-                        MathEnvGrouping::Align
-                    }
-                    Grouping::Matrix { alignment } => {
-                        let cls = match alignment {
-                            ColumnAlignment::Left => "ml-arraylike ml-cells-left",
-                            ColumnAlignment::Center => "ml-arraylike",
-                            ColumnAlignment::Right => "ml-arraylike ml-cells-right",
-                        };
-                        self.begin_mtable(Some(cls), false, true, true)?;
-                        MathEnvGrouping::Matrix
-                    }
-                    Grouping::Cases { left } => {
-                        self.out.push_str("<mrow>");
-                        if *left {
-                            self.out.push_str("<mo stretchy=\"true\">{</mo>");
-                        }
-                        self.begin_mtable(Some("ml-cells-left ml-cases"), false, true, true)?;
-                        MathEnvGrouping::Cases {
-                            left: *left,
-                            used_align: false,
-                        }
-                    }
-                    Grouping::Array(cols) => {
-                        if cols.len() > MATH_ARRAY_COLS_MAX {
-                            return Err(());
-                        }
-                        self.begin_mtable(Some("ml-arraylike"), false, true, false)?;
-                        let index = array_newline(&mut self.out, cols)?;
-                        MathEnvGrouping::Array {
-                            cols: cols.clone(),
-                            cols_index: index,
-                        }
-                    }
-                    Grouping::Aligned => {
-                        self.begin_mtable(Some("ml-alignlike ml-align"), false, true, true)?;
-                        MathEnvGrouping::Align
-                    }
-                    Grouping::SubArray { alignment } => {
-                        let cls = match alignment {
-                            ColumnAlignment::Left => Some("ml-cells-left"),
-                            ColumnAlignment::Center => None,
-                            ColumnAlignment::Right => Some("ml-cells-right"),
-                        };
-                        self.begin_mtable(cls, false, true, true)?;
-                        MathEnvGrouping::SubArray
-                    }
-                    Grouping::Alignat { pairs, eq_numbers } => {
-                        self.begin_mtable(Some("ml-alignlike"), *eq_numbers, true, true)?;
-                        MathEnvGrouping::Alignat {
-                            pairs: *pairs,
-                            columns_used: 0,
-                        }
-                    }
-                    Grouping::Alignedat { pairs } => {
-                        self.begin_mtable(Some("ml-alignlike"), false, true, true)?;
-                        MathEnvGrouping::Alignat {
-                            pairs: *pairs,
-                            columns_used: 0,
-                        }
-                    }
-                    Grouping::Gather { eq_numbers } => {
-                        self.begin_mtable(None, *eq_numbers, true, true)?;
-                        MathEnvGrouping::Gather
-                    }
-                    Grouping::Gathered => {
-                        self.begin_mtable(None, false, true, true)?;
-                        MathEnvGrouping::Gather
-                    }
-                    Grouping::Multline => {
-                        self.begin_mtable(Some("ml-multline"), false, true, true)?;
-                        MathEnvGrouping::Multline
-                    }
-                    Grouping::Split => {
-                        self.begin_mtable(Some("ml-alignlike"), false, true, true)?;
-                        MathEnvGrouping::Split { used_align: false }
-                    }
-                    Grouping::Equation { eq_numbers } => {
-                        self.begin_mtable(None, *eq_numbers, false, true)?;
-                        MathEnvGrouping::Equation
-                    }
-                };
-                self.env_stack.push(MathEnv::Group(env_group));
-                Ok(())
-            }
-            LatexEvent::End => {
-                let Some(MathEnv::Group(grouping)) = self.env_stack.pop() else {
-                    return Err(());
-                };
-                if self.state_stack.len() <= 1 {
-                    return Err(());
-                }
-                self.state_stack.pop();
-                self.previous_atom = Some(MathAtom::Inner);
-                match grouping {
-                    MathEnvGrouping::Normal => self.out.push_str("</mrow>"),
-                    MathEnvGrouping::LeftRight { closing } => {
-                        if let Some(delim) = closing {
-                            self.open_tag("mo", None);
-                            self.out.push_str(" stretchy=\"true\">");
-                            push_escaped_char(&mut self.out, delim);
-                            self.out.push_str("</mo>");
-                        }
-                        self.previous_atom = Some(MathAtom::Close);
-                        self.out.push_str("</mrow>");
-                    }
-                    MathEnvGrouping::Matrix
-                    | MathEnvGrouping::Align
-                    | MathEnvGrouping::SubArray
-                    | MathEnvGrouping::Gather
-                    | MathEnvGrouping::Multline
-                    | MathEnvGrouping::Equation
-                    | MathEnvGrouping::Split { .. }
-                    | MathEnvGrouping::Alignat { .. } => {
-                        self.out.push_str("</mtd></mtr></mtable>");
-                    }
-                    MathEnvGrouping::Array { cols, cols_index } => {
-                        self.out.push_str("</mtd>");
-                        if let Some(rest) = cols.get(cols_index..) {
-                            for col in rest {
-                                match col {
-                                    ArrayColumn::Separator(Line::Solid) => {
-                                        self.out.push_str(
-                                            "<mtd class=\"ml-right-solid ml-border-only\"></mtd>",
-                                        );
-                                    }
-                                    ArrayColumn::Separator(Line::Dashed) => {
-                                        self.out.push_str(
-                                            "<mtd class=\"ml-right-dashed ml-border-only\"></mtd>",
-                                        );
-                                    }
-                                    ArrayColumn::Column(_) => break,
-                                }
-                            }
-                        }
-                        self.out.push_str("</mtr></mtable>");
-                    }
-                    MathEnvGrouping::Cases { left, .. } => {
-                        self.out.push_str("</mtd></mtr></mtable>");
-                        if !left {
-                            self.out.push_str("<mo stretchy=\"true\">}</mo>");
-                        }
-                        self.out.push_str("</mrow>");
-                    }
-                }
-                Ok(())
-            }
-            LatexEvent::Visual(visual) => {
-                let visual = *visual;
-                if visual == Visual::Negation {
-                    if let Some(LatexEvent::Content(
-                        content @ (Content::Ordinary { .. }
-                        | Content::Relation { .. }
-                        | Content::BinaryOp { .. }
-                        | Content::LargeOp { .. }
-                        | Content::Delimiter { .. }
-                        | Content::Punctuation(_)),
-                    )) = self.peek()
-                    {
-                        let content = *content;
-                        self.next_event();
-                        return self.write_content(content, true);
-                    }
-                    self.open_tag("mrow", Some("ml-negated"));
-                    self.out.push('>');
-                    self.env_stack.push(MathEnv::Visual {
-                        ty: visual,
-                        count: 1,
-                    });
-                    return Ok(());
-                }
-                let count = match visual {
-                    Visual::SquareRoot | Visual::Negation => 1,
-                    Visual::Root | Visual::Fraction(_) => 2,
-                };
-                self.env_stack.push(MathEnv::Visual { ty: visual, count });
-                self.open_tag(visual_tag(visual), None);
-                if let Visual::Fraction(Some(dim)) = visual
-                    && let Some(thickness) = format_dimension(dim, false)
-                {
-                    let _ = write!(self.out, " linethickness=\"{thickness}\"");
-                }
-                self.out.push('>');
-                Ok(())
-            }
-            LatexEvent::Script { ty, position } => {
-                let state = self.state();
-                let above_below = match position {
-                    ScriptPosition::Right => false,
-                    ScriptPosition::AboveBelow => true,
-                    ScriptPosition::Movable => {
-                        state.style == Some(Style::Display)
-                            || (state.style.is_none() && self.display_mode == DisplayMode::Block)
-                    }
-                };
-                let count = match ty {
-                    ScriptType::Subscript | ScriptType::Superscript => 2,
-                    ScriptType::SubSuperscript => 3,
-                };
-                self.env_stack.push(MathEnv::Script {
-                    ty: *ty,
-                    above_below,
-                    count,
-                    fn_application: false,
-                });
-                self.open_tag(script_tag(*ty, above_below), None);
-                self.out.push('>');
-                Ok(())
-            }
+            LatexEvent::Begin(grouping) => self.write_begin(grouping),
+            LatexEvent::End => self.write_end(),
+            LatexEvent::Visual(visual) => self.write_visual(*visual),
+            LatexEvent::Script { ty, position } => self.write_script(*ty, *position),
             LatexEvent::Space {
                 width,
                 height,
                 depth,
             } => {
-                self.out.push_str("<mspace");
-                if let Some(width) = width.and_then(|d| format_dimension(d, true)) {
-                    let _ = write!(self.out, " width=\"{width}\"");
-                }
-                if let Some(height) = height.and_then(|d| format_dimension(d, false)) {
-                    let _ = write!(self.out, " height=\"{height}\"");
-                }
-                if let Some(depth) = depth.and_then(|d| format_dimension(d, false)) {
-                    let _ = write!(self.out, " depth=\"{depth}\"");
-                }
-                self.out.push_str(" />");
+                self.write_space(*width, *height, *depth);
                 Ok(())
             }
             LatexEvent::StateChange(state_change) => {
@@ -536,121 +336,405 @@ impl<'a> MathmlRenderer<'a> {
             LatexEvent::EnvironmentFlow(EnvironmentFlow::NewLine {
                 spacing,
                 horizontal_lines,
-            }) => {
-                if let Some(top) = self.state_stack.last_mut() {
-                    *top = MathState::default();
-                }
-                self.previous_atom = None;
+            }) => self.write_newline(*spacing, horizontal_lines),
+            LatexEvent::EnvironmentFlow(EnvironmentFlow::Alignment) => self.write_alignment(),
+            LatexEvent::EnvironmentFlow(EnvironmentFlow::StartLines { .. }) => Err(()),
+        }
+    }
 
-                if let Some(MathEnv::Group(MathEnvGrouping::Array { cols, cols_index })) =
-                    self.env_stack.last()
-                {
-                    let rest = cols.get(*cols_index..).unwrap_or(&[]);
-                    array_close_line(&mut self.out, rest)?;
-                } else if let Some(MathEnv::Group(MathEnvGrouping::Equation)) =
-                    self.env_stack.last()
-                {
-                    return Ok(());
-                } else if matches!(self.env_stack.last(), Some(MathEnv::Group(_))) {
-                    self.out.push_str("</mtd></mtr><mtr");
-                } else {
+    fn write_begin(&mut self, grouping: &Grouping) -> Result<(), ()> {
+        self.previous_atom = None;
+        let math_env = !matches!(grouping, Grouping::Normal | Grouping::LeftRight(_, _));
+        if math_env {
+            self.state_stack.push(MathState::default());
+        } else {
+            let last_state = self.state();
+            self.state_stack.push(last_state);
+            while let Some(LatexEvent::StateChange(state_change)) = self.peek() {
+                let state_change = *state_change;
+                self.handle_state_change(state_change);
+                self.next_event();
+            }
+            self.open_tag("mrow", None);
+            self.out.push('>');
+            if let Some(top) = self.state_stack.last_mut() {
+                *top = MathState {
+                    font: top.font,
+                    ..MathState::default()
+                };
+            }
+        }
+
+        let env_group = match grouping {
+            Grouping::Normal => MathEnvGrouping::Normal,
+            Grouping::LeftRight(opening, closing) => {
+                if let Some(delim) = *opening {
+                    self.open_tag("mo", None);
+                    self.out.push_str(" stretchy=\"true\">");
+                    push_escaped_char(&mut self.out, delim);
+                    self.out.push_str("</mo>");
+                }
+                self.previous_atom = Some(MathAtom::Open);
+                MathEnvGrouping::LeftRight { closing: *closing }
+            }
+            Grouping::Align { eq_numbers } => {
+                self.begin_mtable(Some("ml-alignlike ml-align"), *eq_numbers, true, true)?;
+                MathEnvGrouping::Align
+            }
+            Grouping::Matrix { alignment } => {
+                let cls = match alignment {
+                    ColumnAlignment::Left => "ml-arraylike ml-cells-left",
+                    ColumnAlignment::Center => "ml-arraylike",
+                    ColumnAlignment::Right => "ml-arraylike ml-cells-right",
+                };
+                self.begin_mtable(Some(cls), false, true, true)?;
+                MathEnvGrouping::Matrix
+            }
+            Grouping::Cases { left } => {
+                self.out.push_str("<mrow>");
+                if *left {
+                    self.out.push_str("<mo stretchy=\"true\">{</mo>");
+                }
+                self.begin_mtable(Some("ml-cells-left ml-cases"), false, true, true)?;
+                MathEnvGrouping::Cases {
+                    left: *left,
+                    used_align: false,
+                }
+            }
+            Grouping::Array(cols) => {
+                if cols.len() > MATH_ARRAY_COLS_MAX {
                     return Err(());
                 }
-
-                if let Some(spacing) = *spacing {
-                    self.out.push('>');
-                    if let Some(MathEnv::Group(MathEnvGrouping::Array { cols, cols_index })) =
-                        self.env_stack.last_mut()
-                    {
-                        let mut index = array_newline(&mut self.out, cols)?;
-                        if let Some(height) = format_dimension(spacing, false)
-                            && spacing.value > 0.0
-                        {
-                            let _ = write!(self.out, "<mspace height=\"{height}\" />");
-                        }
-                        while index < *cols_index {
-                            array_align(&mut self.out, cols, &mut index)?;
-                        }
-                        let rest = cols.get(index..).unwrap_or(&[]);
-                        array_close_line(&mut self.out, rest)?;
-                    } else {
-                        self.out.push_str("<mtd class=\"ml-nonumber\">");
-                        if let Some(height) = format_dimension(spacing, false)
-                            && spacing.value > 0.0
-                        {
-                            let _ = write!(self.out, "<mspace height=\"{height}\" />");
-                        }
-                        self.out.push_str("</mtd></mtr><mtr");
-                    }
-                }
-                write_env_horizontal_lines(&mut self.out, horizontal_lines)?;
-
-                match self.env_stack.last_mut() {
-                    Some(MathEnv::Group(
-                        MathEnvGrouping::Cases { used_align, .. }
-                        | MathEnvGrouping::Split { used_align },
-                    )) => {
-                        *used_align = false;
-                        self.out.push_str("><mtd>");
-                        Ok(())
-                    }
-                    Some(MathEnv::Group(
-                        MathEnvGrouping::Matrix
-                        | MathEnvGrouping::Align
-                        | MathEnvGrouping::Gather
-                        | MathEnvGrouping::SubArray
-                        | MathEnvGrouping::Multline,
-                    )) => {
-                        self.out.push_str("><mtd>");
-                        Ok(())
-                    }
-                    Some(MathEnv::Group(MathEnvGrouping::Array { cols, cols_index })) => {
-                        self.out.push('>');
-                        let new_index = array_newline(&mut self.out, cols)?;
-                        *cols_index = new_index;
-                        Ok(())
-                    }
-                    Some(MathEnv::Group(MathEnvGrouping::Alignat { columns_used, .. })) => {
-                        *columns_used = 0;
-                        self.out.push_str("><mtd>");
-                        Ok(())
-                    }
-                    _ => Err(()),
+                self.begin_mtable(Some("ml-arraylike"), false, true, false)?;
+                let index = array_newline(&mut self.out, cols)?;
+                MathEnvGrouping::Array {
+                    cols: cols.clone(),
+                    cols_index: index,
                 }
             }
-            LatexEvent::EnvironmentFlow(EnvironmentFlow::Alignment) => {
-                if let Some(top) = self.state_stack.last_mut() {
-                    *top = MathState::default();
-                }
-                self.previous_atom = None;
-                match self.env_stack.last_mut() {
-                    Some(MathEnv::Group(
-                        MathEnvGrouping::Cases { used_align, .. }
-                        | MathEnvGrouping::Split { used_align },
-                    )) if !*used_align => {
-                        *used_align = true;
-                        self.out.push_str("</mtd><mtd>");
-                        Ok(())
-                    }
-                    Some(MathEnv::Group(MathEnvGrouping::Align | MathEnvGrouping::Matrix)) => {
-                        self.out.push_str("</mtd><mtd>");
-                        Ok(())
-                    }
-                    Some(MathEnv::Group(MathEnvGrouping::Alignat {
-                        pairs,
-                        columns_used,
-                    })) if u32::from(*columns_used) + 1 < u32::from(*pairs) * 2 => {
-                        *columns_used += 1;
-                        self.out.push_str("</mtd><mtd>");
-                        Ok(())
-                    }
-                    Some(MathEnv::Group(MathEnvGrouping::Array { cols, cols_index })) => {
-                        array_align(&mut self.out, cols, cols_index)
-                    }
-                    _ => Err(()),
+            Grouping::Aligned => {
+                self.begin_mtable(Some("ml-alignlike ml-align"), false, true, true)?;
+                MathEnvGrouping::Align
+            }
+            Grouping::SubArray { alignment } => {
+                let cls = match alignment {
+                    ColumnAlignment::Left => Some("ml-cells-left"),
+                    ColumnAlignment::Center => None,
+                    ColumnAlignment::Right => Some("ml-cells-right"),
+                };
+                self.begin_mtable(cls, false, true, true)?;
+                MathEnvGrouping::SubArray
+            }
+            Grouping::Alignat { pairs, eq_numbers } => {
+                self.begin_mtable(Some("ml-alignlike"), *eq_numbers, true, true)?;
+                MathEnvGrouping::Alignat {
+                    pairs: *pairs,
+                    columns_used: 0,
                 }
             }
-            LatexEvent::EnvironmentFlow(EnvironmentFlow::StartLines { .. }) => Err(()),
+            Grouping::Alignedat { pairs } => {
+                self.begin_mtable(Some("ml-alignlike"), false, true, true)?;
+                MathEnvGrouping::Alignat {
+                    pairs: *pairs,
+                    columns_used: 0,
+                }
+            }
+            Grouping::Gather { eq_numbers } => {
+                self.begin_mtable(None, *eq_numbers, true, true)?;
+                MathEnvGrouping::Gather
+            }
+            Grouping::Gathered => {
+                self.begin_mtable(None, false, true, true)?;
+                MathEnvGrouping::Gather
+            }
+            Grouping::Multline => {
+                self.begin_mtable(Some("ml-multline"), false, true, true)?;
+                MathEnvGrouping::Multline
+            }
+            Grouping::Split => {
+                self.begin_mtable(Some("ml-alignlike"), false, true, true)?;
+                MathEnvGrouping::Split { used_align: false }
+            }
+            Grouping::Equation { eq_numbers } => {
+                self.begin_mtable(None, *eq_numbers, false, true)?;
+                MathEnvGrouping::Equation
+            }
+        };
+        self.env_stack.push(MathEnv::Group(env_group));
+        Ok(())
+    }
+
+    fn write_end(&mut self) -> Result<(), ()> {
+        let Some(MathEnv::Group(grouping)) = self.env_stack.pop() else {
+            return Err(());
+        };
+        if self.state_stack.len() <= 1 {
+            return Err(());
+        }
+        self.state_stack.pop();
+        self.previous_atom = Some(MathAtom::Inner);
+        match grouping {
+            MathEnvGrouping::Normal => self.out.push_str("</mrow>"),
+            MathEnvGrouping::LeftRight { closing } => {
+                if let Some(delim) = closing {
+                    self.open_tag("mo", None);
+                    self.out.push_str(" stretchy=\"true\">");
+                    push_escaped_char(&mut self.out, delim);
+                    self.out.push_str("</mo>");
+                }
+                self.previous_atom = Some(MathAtom::Close);
+                self.out.push_str("</mrow>");
+            }
+            MathEnvGrouping::Matrix
+            | MathEnvGrouping::Align
+            | MathEnvGrouping::SubArray
+            | MathEnvGrouping::Gather
+            | MathEnvGrouping::Multline
+            | MathEnvGrouping::Equation
+            | MathEnvGrouping::Split { .. }
+            | MathEnvGrouping::Alignat { .. } => {
+                self.out.push_str("</mtd></mtr></mtable>");
+            }
+            MathEnvGrouping::Array { cols, cols_index } => {
+                self.out.push_str("</mtd>");
+                if let Some(rest) = cols.get(cols_index..) {
+                    for col in rest {
+                        match col {
+                            ArrayColumn::Separator(Line::Solid) => {
+                                self.out.push_str(
+                                    "<mtd class=\"ml-right-solid ml-border-only\"></mtd>",
+                                );
+                            }
+                            ArrayColumn::Separator(Line::Dashed) => {
+                                self.out.push_str(
+                                    "<mtd class=\"ml-right-dashed ml-border-only\"></mtd>",
+                                );
+                            }
+                            ArrayColumn::Column(_) => break,
+                        }
+                    }
+                }
+                self.out.push_str("</mtr></mtable>");
+            }
+            MathEnvGrouping::Cases { left, .. } => {
+                self.out.push_str("</mtd></mtr></mtable>");
+                if !left {
+                    self.out.push_str("<mo stretchy=\"true\">}</mo>");
+                }
+                self.out.push_str("</mrow>");
+            }
+        }
+        Ok(())
+    }
+
+    fn write_visual(&mut self, visual: Visual) -> Result<(), ()> {
+        if visual == Visual::Negation {
+            if let Some(LatexEvent::Content(
+                content @ (Content::Ordinary { .. }
+                | Content::Relation { .. }
+                | Content::BinaryOp { .. }
+                | Content::LargeOp { .. }
+                | Content::Delimiter { .. }
+                | Content::Punctuation(_)),
+            )) = self.peek()
+            {
+                let content = *content;
+                self.next_event();
+                return self.write_content(content, true);
+            }
+            self.open_tag("mrow", Some("ml-negated"));
+            self.out.push('>');
+            self.env_stack.push(MathEnv::Visual {
+                ty: visual,
+                count: 1,
+            });
+            return Ok(());
+        }
+        let count = match visual {
+            Visual::SquareRoot | Visual::Negation => 1,
+            Visual::Root | Visual::Fraction(_) => 2,
+        };
+        self.env_stack.push(MathEnv::Visual { ty: visual, count });
+        self.open_tag(visual_tag(visual), None);
+        if let Visual::Fraction(Some(dim)) = visual
+            && let Some(thickness) = format_dimension(dim, false)
+        {
+            let _ = write!(self.out, " linethickness=\"{thickness}\"");
+        }
+        self.out.push('>');
+        Ok(())
+    }
+
+    fn write_script(&mut self, ty: ScriptType, position: ScriptPosition) -> Result<(), ()> {
+        // Emit inter-atom spacing before opening the script container when a scripted function
+        // follows an ordinary/close/inner atom (e.g. `2\sin^2 x`), so `<msup>`/`<msubsup>` keeps
+        // its exact MathML child count.
+        if !self.in_fixed_arity_slot()
+            && matches!(
+                self.previous_atom,
+                Some(MathAtom::Inner | MathAtom::Close | MathAtom::Ord)
+            )
+            && self.script_base_is_function()
+        {
+            self.out.push_str("<mspace width=\"0.1667em\" />");
+        }
+        self.previous_atom = None;
+        let state = self.state();
+        let above_below = match position {
+            ScriptPosition::Right => false,
+            ScriptPosition::AboveBelow => true,
+            ScriptPosition::Movable => {
+                state.style == Some(Style::Display)
+                    || (state.style.is_none() && self.display_mode == DisplayMode::Block)
+            }
+        };
+        let count = match ty {
+            ScriptType::Subscript | ScriptType::Superscript => 2,
+            ScriptType::SubSuperscript => 3,
+        };
+        self.env_stack.push(MathEnv::Script {
+            ty,
+            above_below,
+            count,
+            fn_application: false,
+        });
+        self.open_tag(script_tag(ty, above_below), None);
+        self.out.push('>');
+        Ok(())
+    }
+
+    fn write_space(
+        &mut self,
+        width: Option<Dimension>,
+        height: Option<Dimension>,
+        depth: Option<Dimension>,
+    ) {
+        self.out.push_str("<mspace");
+        if let Some(width) = width.and_then(|d| format_dimension(d, true)) {
+            let _ = write!(self.out, " width=\"{width}\"");
+        }
+        if let Some(height) = height.and_then(|d| format_dimension(d, false)) {
+            let _ = write!(self.out, " height=\"{height}\"");
+        }
+        if let Some(depth) = depth.and_then(|d| format_dimension(d, false)) {
+            let _ = write!(self.out, " depth=\"{depth}\"");
+        }
+        self.out.push_str(" />");
+    }
+
+    fn write_newline(
+        &mut self,
+        spacing: Option<Dimension>,
+        horizontal_lines: &[Line],
+    ) -> Result<(), ()> {
+        if let Some(top) = self.state_stack.last_mut() {
+            *top = MathState::default();
+        }
+        self.previous_atom = None;
+
+        if let Some(MathEnv::Group(MathEnvGrouping::Array { cols, cols_index })) =
+            self.env_stack.last()
+        {
+            let rest = cols.get(*cols_index..).unwrap_or(&[]);
+            array_close_line(&mut self.out, rest)?;
+        } else if let Some(MathEnv::Group(MathEnvGrouping::Equation)) = self.env_stack.last() {
+            return Ok(());
+        } else if matches!(self.env_stack.last(), Some(MathEnv::Group(_))) {
+            self.out.push_str("</mtd></mtr><mtr");
+        } else {
+            return Err(());
+        }
+
+        if let Some(spacing) = spacing {
+            self.out.push('>');
+            if let Some(MathEnv::Group(MathEnvGrouping::Array { cols, cols_index })) =
+                self.env_stack.last_mut()
+            {
+                let mut index = array_newline(&mut self.out, cols)?;
+                if let Some(height) = format_dimension(spacing, false)
+                    && spacing.value > 0.0
+                {
+                    let _ = write!(self.out, "<mspace height=\"{height}\" />");
+                }
+                while index < *cols_index {
+                    array_align(&mut self.out, cols, &mut index)?;
+                }
+                let rest = cols.get(index..).unwrap_or(&[]);
+                array_close_line(&mut self.out, rest)?;
+            } else {
+                self.out.push_str("<mtd class=\"ml-nonumber\">");
+                if let Some(height) = format_dimension(spacing, false)
+                    && spacing.value > 0.0
+                {
+                    let _ = write!(self.out, "<mspace height=\"{height}\" />");
+                }
+                self.out.push_str("</mtd></mtr><mtr");
+            }
+        }
+        write_env_horizontal_lines(&mut self.out, horizontal_lines)?;
+
+        match self.env_stack.last_mut() {
+            Some(MathEnv::Group(
+                MathEnvGrouping::Cases { used_align, .. } | MathEnvGrouping::Split { used_align },
+            )) => {
+                *used_align = false;
+                self.out.push_str("><mtd>");
+                Ok(())
+            }
+            Some(MathEnv::Group(
+                MathEnvGrouping::Matrix
+                | MathEnvGrouping::Align
+                | MathEnvGrouping::Gather
+                | MathEnvGrouping::SubArray
+                | MathEnvGrouping::Multline,
+            )) => {
+                self.out.push_str("><mtd>");
+                Ok(())
+            }
+            Some(MathEnv::Group(MathEnvGrouping::Array { cols, cols_index })) => {
+                self.out.push('>');
+                let new_index = array_newline(&mut self.out, cols)?;
+                *cols_index = new_index;
+                Ok(())
+            }
+            Some(MathEnv::Group(MathEnvGrouping::Alignat { columns_used, .. })) => {
+                *columns_used = 0;
+                self.out.push_str("><mtd>");
+                Ok(())
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn write_alignment(&mut self) -> Result<(), ()> {
+        if let Some(top) = self.state_stack.last_mut() {
+            *top = MathState::default();
+        }
+        self.previous_atom = None;
+        match self.env_stack.last_mut() {
+            Some(MathEnv::Group(
+                MathEnvGrouping::Cases { used_align, .. } | MathEnvGrouping::Split { used_align },
+            )) if !*used_align => {
+                *used_align = true;
+                self.out.push_str("</mtd><mtd>");
+                Ok(())
+            }
+            Some(MathEnv::Group(MathEnvGrouping::Align | MathEnvGrouping::Matrix)) => {
+                self.out.push_str("</mtd><mtd>");
+                Ok(())
+            }
+            Some(MathEnv::Group(MathEnvGrouping::Alignat {
+                pairs,
+                columns_used,
+            })) if u32::from(*columns_used) + 1 < u32::from(*pairs) * 2 => {
+                *columns_used += 1;
+                self.out.push_str("</mtd><mtd>");
+                Ok(())
+            }
+            Some(MathEnv::Group(MathEnvGrouping::Array { cols, cols_index })) => {
+                array_align(&mut self.out, cols, cols_index)
+            }
+            _ => Err(()),
         }
     }
 
@@ -696,10 +780,12 @@ impl<'a> MathmlRenderer<'a> {
                 self.out.push_str("</mn>");
             }
             Content::Function(name) => {
-                if matches!(
-                    self.previous_atom,
-                    Some(MathAtom::Inner | MathAtom::Close | MathAtom::Ord)
-                ) {
+                if !self.in_fixed_arity_slot()
+                    && matches!(
+                        self.previous_atom,
+                        Some(MathAtom::Inner | MathAtom::Close | MathAtom::Ord)
+                    )
+                {
                     self.out.push_str("<mspace width=\"0.1667em\" />");
                 }
                 self.open_tag("mi", None);
@@ -713,9 +799,24 @@ impl<'a> MathmlRenderer<'a> {
                 self.set_previous_atom(MathAtom::Op);
                 self.out.push_str("</mi>");
 
-                if let Some(MathEnv::Script { fn_application, .. }) = self.env_stack.last_mut() {
-                    *fn_application = true;
-                } else if let Some(atom) = self.next_atom() {
+                if let Some(MathEnv::Script {
+                    ty,
+                    count,
+                    fn_application,
+                    ..
+                }) = self.env_stack.last_mut()
+                {
+                    let is_base = matches!(
+                        (*ty, *count),
+                        (ScriptType::SubSuperscript, 2)
+                            | (ScriptType::Subscript | ScriptType::Superscript, 1)
+                    );
+                    if is_base {
+                        *fn_application = true;
+                    }
+                } else if !self.in_fixed_arity_slot()
+                    && let Some(atom) = self.next_atom()
+                {
                     self.out.push_str("<mo>\u{2061}</mo>");
                     if !matches!(atom, MathAtom::Open | MathAtom::Punct | MathAtom::Close) {
                         self.out.push_str("<mspace width=\"0.1667em\" />");

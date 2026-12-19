@@ -133,6 +133,7 @@ test.describe('Chrome PWA installability, core app-shell cache, badging, and lau
 
   test('precaches core app shell (excluding preview workers) and unlocks local vault history offline', async ({
     browser,
+    browserName,
   }) => {
     const aliceCtx = await browser.newContext();
     const bobCtx = await browser.newContext();
@@ -145,52 +146,121 @@ test.describe('Chrome PWA installability, core app-shell cache, badging, and lau
       await sendTextMessage(alicePage, secretHistory);
       await expect(bobPage.locator('.messages .bubble', { hasText: secretHistory })).toBeVisible();
 
-      // Verify `e2ee-shell-*` CacheStorage contains the core shell (HTML, manifest, CSS, init,
-      // main JS/WASM, vault_kdf, slh_signer, call-crypto-worker, icons) and zero `preview_*` workers.
+      // Verify `e2ee-shell-*` CacheStorage contains the exact stamped core shell (HTML, manifest,
+      // CSS, init, main JS/WASM, vault_kdf, slh_signer, call-crypto-worker, icons, snippets),
+      // separates internal metadata keys (`/__e2ee_shell_verified__`, `/__e2ee_prunable_caches__`),
+      // and contains zero `preview_*` workers (`Round 8g H1`).
       const cacheInfo = await alicePage.evaluate(async () => {
         await navigator.serviceWorker.ready;
+        const swText = await (await fetch('/media-worker.js', { cache: 'no-store' })).text();
+        const verMatch = swText.match(/const APP_SHELL_VERSION = '([^']+)';/);
+        const assetsMatch = swText.match(/const APP_SHELL_ASSETS = (\[[^\n]+\]);/);
+        const expectedVersion = verMatch ? verMatch[1] : null;
+        const stampedAssets = assetsMatch ? (JSON.parse(assetsMatch[1]) as string[]) : [];
+
         const names = (await caches.keys()).filter((n) => n.startsWith('e2ee-shell-'));
         const entries: string[] = [];
+        let verifiedMarkerText: string | null = null;
         for (const name of names) {
           const cache = await caches.open(name);
           const reqs = await cache.keys();
           for (const req of reqs) {
-            entries.push(new URL(req.url).pathname);
+            const pathname = new URL(req.url).pathname;
+            entries.push(pathname);
+            if (pathname === '/__e2ee_shell_verified__') {
+              const hit = await cache.match(req);
+              verifiedMarkerText = hit ? (await hit.text()).trim() : null;
+            }
           }
         }
-        return { names, entries: entries.sort() };
+        return {
+          names,
+          entries: entries.sort(),
+          expectedVersion,
+          stampedAssets,
+          verifiedMarkerText,
+        };
       });
 
       expect(cacheInfo.names).toHaveLength(1);
-      const snippetEntries = cacheInfo.entries.filter((p) =>
+      expect(cacheInfo.expectedVersion).toMatch(/^[0-9a-f]{16}$/);
+      expect(cacheInfo.verifiedMarkerText).toBe(cacheInfo.expectedVersion);
+
+      const INTERNAL_SW_META = new Set(['/__e2ee_shell_verified__', '/__e2ee_prunable_caches__']);
+      const cachedResources = cacheInfo.entries.filter((p) => !INTERNAL_SW_META.has(p));
+      const expectedResources = ['/', '/manifest.webmanifest', ...cacheInfo.stampedAssets].sort();
+      expect(cachedResources).toEqual(expectedResources);
+
+      const snippetEntries = cachedResources.filter((p) =>
         /^\/assets\/snippets\/[^/]+-[0-9a-f]{16}\/.+\.js$/.test(p),
       );
-      expect(cacheInfo.entries).toHaveLength(18 + snippetEntries.length);
-      expect(cacheInfo.entries).toContain('/');
-      expect(cacheInfo.entries).toContain('/manifest.webmanifest');
-      expect(cacheInfo.entries.some((p) => /^\/assets\/style-[0-9a-f]+\.css$/.test(p))).toBe(true);
-      expect(cacheInfo.entries.some((p) => /^\/assets\/init-[0-9a-f]+\.js$/.test(p))).toBe(true);
+      const appSnippets = snippetEntries.filter((p) =>
+        /^\/assets\/snippets\/e2ee_chat_web-[0-9a-f]{16}\/.+\.js$/.test(p),
+      );
+      expect(appSnippets).toHaveLength(1);
+      expect(appSnippets[0]).toMatch(
+        /^\/assets\/snippets\/e2ee_chat_web-[0-9a-f]{16}\/inline0\.js$/,
+      );
+      expect(cachedResources).toHaveLength(18 + snippetEntries.length);
+      expect(cachedResources).toContain('/');
+      expect(cachedResources).toContain('/manifest.webmanifest');
+      expect(cachedResources.some((p) => /^\/assets\/style-[0-9a-f]+\.css$/.test(p))).toBe(true);
+      expect(cachedResources.some((p) => /^\/assets\/init-[0-9a-f]+\.js$/.test(p))).toBe(true);
       expect(
-        cacheInfo.entries.some((p) => /^\/assets\/e2ee_chat_web-[0-9a-f]+_bg\.wasm$/.test(p)),
+        cachedResources.some((p) => /^\/assets\/e2ee_chat_web-[0-9a-f]+_bg\.wasm$/.test(p)),
+      ).toBe(true);
+      const kdfWasmUrl = cachedResources.find((p) => /^\/assets\/vault_kdf-[0-9a-f]+_bg\.wasm$/.test(p));
+      expect(kdfWasmUrl).toBeTruthy();
+      expect(
+        cachedResources.some((p) => /^\/assets\/slh_signer-[0-9a-f]+_bg\.wasm$/.test(p)),
       ).toBe(true);
       expect(
-        cacheInfo.entries.some((p) => /^\/assets\/vault_kdf-[0-9a-f]+_bg\.wasm$/.test(p)),
+        cachedResources.some((p) => /^\/assets\/call-crypto-worker-[0-9a-f]+\.js$/.test(p)),
       ).toBe(true);
-      expect(
-        cacheInfo.entries.some((p) => /^\/assets\/slh_signer-[0-9a-f]+_bg\.wasm$/.test(p)),
-      ).toBe(true);
-      expect(
-        cacheInfo.entries.some((p) => /^\/assets\/call-crypto-worker-[0-9a-f]+\.js$/.test(p)),
-      ).toBe(true);
-      expect(cacheInfo.entries.filter((p) => p.includes('preview_'))).toEqual([]);
+      expect(cachedResources.filter((p) => p.includes('preview_'))).toEqual([]);
 
-      // Lock the vault, disable Chromium's HTTP cache (simulating a cold OS PWA launch), switch
-      // Alice's browser context completely offline, reload strictly from `e2ee-shell-*` CacheStorage,
-      // and unlock using the cached `vault_kdf` Argon2id worker.
+      // Simulate external CacheStorage eviction of one KDF asset + marker, reload online to
+      // trigger automatic shell repair, verify restoration, then perform cold offline unlock (`H1`).
       await lockVault(alicePage);
-      const aliceCdp = await aliceCtx.newCDPSession(alicePage);
-      await aliceCdp.send('Network.enable');
-      await aliceCdp.send('Network.setCacheDisabled', { cacheDisabled: true });
+      await alicePage.evaluate(
+        async ({ cacheName, targetUrl }) => {
+          const cache = await caches.open(cacheName);
+          await cache.delete(targetUrl);
+          await cache.delete('/__e2ee_shell_verified__');
+        },
+        { cacheName: cacheInfo.names[0], targetUrl: kdfWasmUrl! },
+      );
+      await alicePage.reload({ waitUntil: 'domcontentloaded' });
+      await expect(
+        alicePage.locator('dialog.modal').getByRole('heading', { name: 'Unlock your vault' }),
+      ).toBeVisible();
+      await expect
+        .poll(async () =>
+          alicePage.evaluate(
+            async ({ cacheName, targetUrl, expectedVer }) => {
+              const cache = await caches.open(cacheName);
+              const kdfHit = await cache.match(targetUrl);
+              const markerHit = await cache.match('/__e2ee_shell_verified__');
+              const markerVal = markerHit ? (await markerHit.text()).trim() : null;
+              return Boolean(kdfHit) && markerVal === expectedVer;
+            },
+            {
+              cacheName: cacheInfo.names[0],
+              targetUrl: kdfWasmUrl!,
+              expectedVer: cacheInfo.expectedVersion!,
+            },
+          ),
+        )
+        .toBe(true);
+
+      // Disable Chromium's HTTP cache (simulating a cold OS PWA launch), switch Alice's browser
+      // context completely offline, reload strictly from `e2ee-shell-*` CacheStorage, and unlock
+      // using the repaired cached `vault_kdf` Argon2id worker.
+      if (browserName === 'chromium') {
+        const aliceCdp = await aliceCtx.newCDPSession(alicePage);
+        await aliceCdp.send('Network.enable');
+        await aliceCdp.send('Network.setCacheDisabled', { cacheDisabled: true });
+      }
       await aliceCtx.setOffline(true);
       await alicePage.reload({ waitUntil: 'domcontentloaded' });
       await unlockVault(alicePage, TEST_PASSPHRASE);

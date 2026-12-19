@@ -6,6 +6,7 @@
 use std::collections::{HashSet, VecDeque};
 
 use pq_identity::AccountId;
+use sha2::{Digest, Sha256};
 
 /// Prefix for opaque session-scoped chat tokens stored in `window.history.state`.
 const STATE_PREFIX: &str = "ratchetx2-chat:";
@@ -309,6 +310,46 @@ impl UnpushedStartup {
     }
 }
 
+/// Why a programmatic `history.back()` needed recovery (`P2 #7`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BackAbortReason {
+    /// `window.history.back()` failed synchronously, so no delayed `popstate` can arrive from it.
+    FailedSync,
+    /// `BACK_SETTLE_TIMEOUT` elapsed before `popstate` arrived; a delayed traversal may still
+    /// complete shortly afterward and must be reconciled against the recovery metadata.
+    TimedOut,
+}
+
+/// Bounded grace window (ms) after timeout recovery during which a delayed `popstate` from a
+/// closed/unwinding programmatic `history.back()` is reconciled before ordinary navigation.
+pub(super) const BACK_RECOVERY_GRACE_MS: u64 = 1_500;
+
+/// Bounded reconciliation metadata retained after a timed-out list-bound `history.back()` whose
+/// UI has already closed to the list (`cursor == Reusable`). Tracks the original goal, slot,
+/// fragment depth, remaining hops, and monotonic expiration deadline so delayed intermediate hops
+/// continue unwinding without reopening the closed chat and delayed list settlement preserves
+/// newly opened startup modals, while ambiguous events on an open chat preserve native Back
+/// (`P2 #5`, `P2 #6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecoveredBack {
+    attempt: u64,
+    nav_epoch: u64,
+    goal: BackGoal,
+    origin_slot: Option<u64>,
+    origin_depth: usize,
+    remaining_hops: usize,
+    expires_at_ms: u64,
+}
+
+/// Deterministic 128-bit fingerprint of a URL hash fragment for bounded fallback bookkeeping
+/// (`P3 #21`), avoiding unbounded retention of raw fragment strings.
+fn hash_fingerprint(hash: &str) -> [u8; 16] {
+    let digest = Sha256::digest(hash.as_bytes());
+    let mut fp = [0u8; 16];
+    fp.copy_from_slice(&digest[..16]);
+    fp
+}
+
 /// Tracks whether chat-list entries in this document have been stamped with [`LIST_PREFIX`] so
 /// untagged `null`-state `popstate` events can distinguish `#fragments` from older list entries.
 #[derive(Debug)]
@@ -319,9 +360,11 @@ struct ListTagging {
     /// Whether any earlier same-document list entry may still lack a list tag (e.g. if we loaded
     /// onto a pre-reload chat token or `replaceState` failed on an earlier list entry).
     earlier_untagged_exists: bool,
-    /// Hashes of list entries whose tagging failed, so navigating back to them is never mistaken
-    /// for a `#fragment` above a chat.
-    failed_hashes: HashSet<String>,
+    /// Bounded fingerprints of list-entry hashes whose tagging failed, capped at [`MAX_ENTRIES`].
+    failed_hash_fingerprints: VecDeque<[u8; 16]>,
+    /// Conservative fallback flag set once more than [`MAX_ENTRIES`] distinct list hashes fail
+    /// tagging so untagged list entries are never misclassified as `#fragments` (`P3 #21`).
+    failed_hashes_overflowed: bool,
 }
 
 impl ListTagging {
@@ -330,7 +373,8 @@ impl ListTagging {
             list_hash,
             current_tagged,
             earlier_untagged_exists,
-            failed_hashes: HashSet::new(),
+            failed_hash_fingerprints: VecDeque::new(),
+            failed_hashes_overflowed: false,
         }
     }
 
@@ -344,17 +388,30 @@ impl ListTagging {
             // any `null`-state same-document `popstate` while on a chat is a new fragment (even
             // `#` with an empty hash).
             true
+        } else if self.failed_hashes_overflowed {
+            // Conservative fallback once bounded failure storage has overflowed: never mistake an
+            // untagged list entry for a chat `#fragment`.
+            false
         } else {
+            let fp = hash_fingerprint(current_hash);
             !current_hash.is_empty()
                 && current_hash != self.list_hash
-                && !self.failed_hashes.contains(current_hash)
+                && !self.failed_hash_fingerprints.contains(&fp)
         }
     }
 
     fn record_tag_failed(&mut self, current_hash: &str) {
         self.current_tagged = false;
         self.earlier_untagged_exists = true;
-        self.failed_hashes.insert(current_hash.to_string());
+        let fp = hash_fingerprint(current_hash);
+        if self.failed_hash_fingerprints.contains(&fp) {
+            return;
+        }
+        if self.failed_hash_fingerprints.len() >= MAX_ENTRIES {
+            self.failed_hashes_overflowed = true;
+            return;
+        }
+        self.failed_hash_fingerprints.push_back(fp);
     }
 }
 
@@ -385,6 +442,7 @@ pub(super) struct ChatHistory {
     list_tagging: ListTagging,
     cursor: CursorState,
     pending_nav: PendingNavigation,
+    recovered_back: Option<RecoveredBack>,
     unpushed_startup: UnpushedStartup,
     nav_epoch: u64,
     next_id: u64,
@@ -409,6 +467,7 @@ impl ChatHistory {
             list_tagging: ListTagging::new(initial_hash, false, false),
             cursor: CursorState::List,
             pending_nav: PendingNavigation::Idle,
+            recovered_back: None,
             unpushed_startup: UnpushedStartup::None,
             nav_epoch: 0,
             next_id: 0,
@@ -461,6 +520,27 @@ impl ChatHistory {
         self.unpushed_startup
     }
 
+    #[cfg(test)]
+    pub(super) fn failed_hash_count(&self) -> usize {
+        self.list_tagging.failed_hash_fingerprints.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn failed_hashes_overflowed(&self) -> bool {
+        self.list_tagging.failed_hashes_overflowed
+    }
+
+    /// Expire timeout-recovery metadata for `attempt` once its bounded grace window elapses so a
+    /// genuine later browser Back is never mistaken for a delayed traversal (`P2 #7`).
+    pub(super) fn on_back_recovery_expired(&mut self, attempt: u64) {
+        if self
+            .recovered_back
+            .is_some_and(|rec| rec.attempt == attempt)
+        {
+            self.recovered_back = None;
+        }
+    }
+
     fn list_token(&self) -> String {
         format!("{LIST_PREFIX}{}", self.session)
     }
@@ -505,6 +585,7 @@ impl ChatHistory {
 
     fn bump_nav_epoch(&mut self) {
         self.nav_epoch = self.nav_epoch.wrapping_add(1);
+        self.recovered_back = None;
     }
 
     fn format_token(&self, id: u64) -> String {
@@ -1196,7 +1277,7 @@ impl ChatHistory {
         Transition::ui_only(UiAction::Close)
     }
 
-    /// Reconcile after `Engine::open(Some(failed_peer))` returned [`OpenOutcome::Ignored`].
+    /// Reconcile after `Engine::open(Some(failed_peer))` returned `OpenOutcome::Ignored`.
     pub(super) fn on_open_failed(
         &mut self,
         failed_peer: AccountId,
@@ -1289,11 +1370,16 @@ impl ChatHistory {
         raw_state: Option<&str>,
         current_hash: &str,
         startup_dialog_open: bool,
+        now_ms: u64,
         contact_exists: impl Fn(&AccountId) -> bool,
     ) -> Transition {
         let pending_back = self.pending_nav.take_back();
         let prev_cursor = self.cursor;
         let prev_entry = prev_cursor.entry();
+        let prev_is_reusable = matches!(prev_entry, Some(ChatEntry::Reusable { .. }));
+        let recovered_back = self.recovered_back.take().filter(|rec| {
+            prev_is_reusable && now_ms <= rec.expires_at_ms && rec.nav_epoch == self.nav_epoch
+        });
         let prev_depth = prev_cursor.fragment_depth();
         let prev_active_token_depth = prev_entry
             .and_then(ChatEntry::token_id)
@@ -1324,6 +1410,25 @@ impl ChatHistory {
                     && back.remaining_hops > 0
                 {
                     let attempt = self.begin_back(back.goal, back.remaining_hops - 1);
+                    return Transition {
+                        history: Some(HistoryOp::Back(attempt)),
+                        ui: UiAction::None,
+                        dismiss_startup: false,
+                        fallback_active: self.cursor.entry(),
+                    };
+                }
+
+                // Delayed first/intermediate hop from a timed-out list-bound unwind while UI is
+                // already on the chat list: continue unwinding instead of reopening the closed
+                // chat (`P2 #6`).
+                if let Some(rec) = recovered_back
+                    && rec.goal.targets_list()
+                    && rec.remaining_hops > 0
+                    && token_depth < rec.origin_depth
+                    && (rec.origin_slot.is_none()
+                        || token_meta.is_some_and(|(slot, _)| Some(slot) == rec.origin_slot))
+                {
+                    let attempt = self.begin_back(rec.goal, rec.remaining_hops - 1);
                     return Transition {
                         history: Some(HistoryOp::Back(attempt)),
                         ui: UiAction::None,
@@ -1463,6 +1568,20 @@ impl ChatHistory {
                         UiAction::None
                     });
                 }
+                if let Some(rec) = recovered_back
+                    && rec.goal.targets_list()
+                    && rec.remaining_hops > 0
+                    && depth < rec.origin_depth
+                    && (rec.origin_slot.is_none() || slot_id == rec.origin_slot)
+                {
+                    let attempt = self.begin_back(rec.goal, rec.remaining_hops - 1);
+                    return Transition {
+                        history: Some(HistoryOp::Back(attempt)),
+                        ui: UiAction::None,
+                        dismiss_startup: false,
+                        fallback_active: self.cursor.entry(),
+                    };
+                }
                 if stepping_off_recovered_chat
                     && depth < prev_active_token_depth
                     && slot_id.is_some()
@@ -1537,6 +1656,19 @@ impl ChatHistory {
                         return self.open_peer(peer, current_hash);
                     }
                 }
+                if let Some(rec) = recovered_back
+                    && rec.goal.targets_list()
+                    && rec.remaining_hops > 0
+                    && depth < rec.origin_depth
+                {
+                    let attempt = self.begin_back(rec.goal, rec.remaining_hops - 1);
+                    return Transition {
+                        history: Some(HistoryOp::Back(attempt)),
+                        ui: UiAction::None,
+                        dismiss_startup: false,
+                        fallback_active: self.cursor.entry(),
+                    };
+                }
                 if stepping_off_recovered_chat && depth < prev_active_token_depth {
                     return self.skip_recovered_underlying(depth, has_startup);
                 }
@@ -1610,6 +1742,20 @@ impl ChatHistory {
                     } else {
                         UiAction::None
                     })
+                } else if let Some(rec) = recovered_back
+                    && rec.goal.targets_list()
+                    && rec.remaining_hops > 0
+                    && rec.origin_depth > 1
+                {
+                    let next_depth = prev_depth.saturating_sub(1);
+                    self.cursor.set_fragment_depth(next_depth);
+                    let attempt = self.begin_back(rec.goal, rec.remaining_hops - 1);
+                    Transition {
+                        history: Some(HistoryOp::Back(attempt)),
+                        ui: UiAction::None,
+                        dismiss_startup: false,
+                        fallback_active: self.cursor.entry(),
+                    }
                 } else {
                     let next_depth = prev_depth.saturating_add(1);
                     self.cursor.set_fragment_depth(next_depth);
@@ -1643,6 +1789,20 @@ impl ChatHistory {
                         fallback_active: self.cursor.entry(),
                     };
                 }
+                if landed_on_pre_reload_chat
+                    && let Some(rec) = recovered_back
+                    && rec.goal.targets_list()
+                    && rec.remaining_hops > 0
+                    && rec.origin_depth > 0
+                {
+                    let attempt = self.begin_back(rec.goal, rec.remaining_hops - 1);
+                    return Transition {
+                        history: Some(HistoryOp::Back(attempt)),
+                        ui: UiAction::None,
+                        dismiss_startup: false,
+                        fallback_active: self.cursor.entry(),
+                    };
+                }
                 if landed_on_pre_reload_chat && stepping_off_recovered_chat {
                     return self.skip_recovered_underlying(0, has_startup);
                 }
@@ -1663,6 +1823,28 @@ impl ChatHistory {
                 // untagged list entries (such as `#one` typed while on the list) get stamped
                 // immediately.
                 self.list_tagging.current_tagged = raw == RawState::SessionList;
+
+                // Reconcile a delayed `popstate` settling a timed-out list-bound Close/Unwind
+                // while the UI is already on the chat list (`cursor == Reusable`), preserving any
+                // newly opened startup dialog without interfering with genuine Back on an open
+                // chat (`P2 #5`).
+                if let Some(rec) = recovered_back
+                    && rec.goal.targets_list()
+                    && !landed_on_pre_reload_chat
+                {
+                    let tag_op = if !self.list_tagging.current_tagged {
+                        self.list_tagging.current_tagged = true;
+                        Some(HistoryOp::Tag(self.list_token()))
+                    } else {
+                        None
+                    };
+                    return Transition {
+                        history: tag_op,
+                        ui: UiAction::None,
+                        dismiss_startup: false,
+                        fallback_active: None,
+                    };
+                }
 
                 // Settlement of a programmatic list-bound `history.back()` (`UnwindToList` or an
                 // earlier in-app `CloseToList`) is NOT newer user navigation, so a NewChat/SignIn
@@ -1812,8 +1994,10 @@ impl ChatHistory {
     pub(super) fn on_back_aborted(
         &mut self,
         attempt: u64,
+        reason: BackAbortReason,
         current_raw_state: Option<&str>,
         current_hash: &str,
+        now_ms: u64,
         contact_exists: impl Fn(&AccountId) -> bool,
     ) -> Transition {
         let PendingNavigation::Back(pending) = self.pending_nav else {
@@ -1825,6 +2009,7 @@ impl ChatHistory {
         self.pending_nav = PendingNavigation::Idle;
         let prev_slot = self.cursor.entry().and_then(ChatEntry::slot);
         let prev_depth = self.cursor.fragment_depth();
+        let mut still_above_list = true;
         match self.classify_raw_state(current_raw_state) {
             RawState::SessionFragment { slot, depth } => {
                 // Keep `depth` even when `deferred_open` replaces this fragment entry in place:
@@ -1882,14 +2067,39 @@ impl ChatHistory {
             | RawState::ForeignList
             | RawState::Other
             | RawState::Null) => {
+                still_above_list = false;
                 self.cursor = CursorState::List;
                 self.list_tagging.current_tagged = raw == RawState::SessionList;
             }
         }
 
-        if let Some(peer) = pending.goal.deferred_open()
-            && contact_exists(&peer)
+        let resolved_deferred = pending
+            .goal
+            .deferred_open()
+            .filter(|peer| contact_exists(peer));
+        // Retain timeout recovery metadata ONLY when UI settles onto the chat list (`Reusable`)
+        // with no deferred open replacing the chat entry. When a deferred peer B replaces A in
+        // place, a subsequent `popstate(list)` is indistinguishable from a genuine browser Back
+        // from B, so native navigation must be preserved (`P2 #5`, `P2 #6`).
+        if reason == BackAbortReason::TimedOut
+            && still_above_list
+            && pending.goal.targets_list()
+            && resolved_deferred.is_none()
         {
+            self.recovered_back = Some(RecoveredBack {
+                attempt,
+                nav_epoch: self.nav_epoch,
+                goal: pending.goal,
+                origin_slot: self.cursor.entry().and_then(ChatEntry::slot),
+                origin_depth: self.cursor.fragment_depth(),
+                remaining_hops: pending.remaining_hops,
+                expires_at_ms: now_ms.saturating_add(BACK_RECOVERY_GRACE_MS),
+            });
+        } else {
+            self.recovered_back = None;
+        }
+
+        if let Some(peer) = resolved_deferred {
             return self.open_peer(peer, current_hash);
         }
 

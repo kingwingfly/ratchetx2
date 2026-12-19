@@ -7,12 +7,13 @@
 //!
 //! Virtualized views (such as large unified diffs) do not mount off-screen rows in the DOM, so
 //! they provide a [`VirtualLines`] handle instead: lines are joined with `'\n'` and searched via
-//! [`workers::find`], matches are mapped via binary search over per-line UTF-16 start offsets,
+//! `workers::find_latest`, matches are mapped via binary search over per-line UTF-16 start offsets,
 //! and navigating to a hit scrolls the virtual viewport before highlighting mounted rows.
 
 use std::{
     cell::{Cell, OnceCell},
     collections::HashMap,
+    fmt,
     ops::Range as StdRange,
     rc::Rc,
 };
@@ -24,7 +25,7 @@ use web_sys::{MutationObserver, MutationObserverInit, Node, Range};
 
 use crate::{
     icon::{Icon, icon},
-    util::sleep,
+    util::{CancelSignal, Timeout},
     workers,
 };
 
@@ -64,10 +65,19 @@ pub(crate) struct VirtualMatch {
 
 /// Searchable line-oriented text joined with `'\n'` together with each line's `(utf16_start,
 /// utf16_len)` span in the joined string, enabling `O(log N)` offset-to-`(line, col)` lookup.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct VirtualTextIndex {
     text: String,
     lines: Vec<(u32, u32)>,
+}
+
+impl fmt::Debug for VirtualTextIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VirtualTextIndex")
+            .field("text_len", &self.text.len())
+            .field("line_count", &self.lines.len())
+            .finish()
+    }
 }
 
 impl VirtualTextIndex {
@@ -92,7 +102,7 @@ impl VirtualTextIndex {
         Self { text, lines }
     }
 
-    /// The `\n`-joined text passed to [`workers::find`].
+    /// The `\n`-joined text passed to `workers::find_latest`.
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
@@ -120,7 +130,7 @@ impl VirtualTextIndex {
         Some((line_idx, col))
     }
 
-    /// Map a UTF-16 match `[start, end)` from [`workers::find`] onto a [`VirtualMatch`].
+    /// Map a UTF-16 match `[start, end)` from `workers::find_latest` onto a [`VirtualMatch`].
     pub(crate) fn locate_match(&self, start: u32, end: u32) -> Option<VirtualMatch> {
         let (start_line, start_col, end_line, end_col) = locate_range(&self.lines, start, end)?;
         Some(VirtualMatch {
@@ -163,7 +173,7 @@ impl VirtualTextIndex {
         matched.start_line
     }
 
-    /// Map all raw `(start, end)` UTF-16 matches returned by [`workers::find`], returning the
+    /// Map all raw `(start, end)` UTF-16 matches returned by `workers::find_latest`, returning the
     /// mapped [`VirtualMatch`] list and the maximum line span (`end_line - start_line`) seen.
     pub(crate) fn map_matches(&self, raw: &[(u32, u32)]) -> (Vec<VirtualMatch>, usize) {
         let mut mapped = Vec::with_capacity(raw.len());
@@ -277,8 +287,32 @@ enum Outcome {
     Idle,
     /// Its count of matches, and whether there are more than counted.
     Found(usize, bool),
-    /// The pattern is no regular expression, for this reason.
+    /// The user's pattern is invalid or exceeds pattern limits.
     Invalid(String),
+    /// Operational search failure (offline worker, timeout, document cap, or reload required).
+    Unavailable(String),
+}
+
+/// Distinguish user pattern syntax/length errors from operational worker failures (`Round 7d #21`).
+/// Checks explicit pattern-limit and regex-engine diagnostic prefixes FIRST so user patterns
+/// containing words like `"worker"` or `"offline"` are never misclassified as operational errors,
+/// and worker wire/load/timeout/document errors in regex mode are never mislabeled as invalid
+/// regex syntax.
+fn classify_search_error(err: &str, regex_mode: bool) -> Outcome {
+    let trimmed = err.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let is_pattern_limit = lower.starts_with("the pattern is too long")
+        || lower.starts_with("pattern is too long")
+        || lower.starts_with("pattern exceeds");
+    let is_regex_diagnostic = regex_mode
+        && (lower.starts_with("regex parse error")
+            || lower.starts_with("compiled regex exceeds")
+            || lower.starts_with("error parsing regex"));
+    if is_pattern_limit || is_regex_diagnostic {
+        Outcome::Invalid(err.to_string())
+    } else {
+        Outcome::Unavailable(err.to_string())
+    }
 }
 
 /// Stored matches for either a normal DOM view or a virtualized line provider.
@@ -326,6 +360,20 @@ pub fn Search(
     let pending_reveal = StoredValue::new(None::<(u64, usize)>);
     // The searches started, so that one overtaken by another is dropped.
     let searches = StoredValue::new(0u64);
+    // Single cancellable debounce timer so rapid typing never spawns overlapping sleepers.
+    let debounce_timer = StoredValue::new_local(None::<Timeout>);
+    // Cancellation handle for the currently queued worker search so supersession or unmount
+    // immediately drops queued futures and releases captured DOM/virtual snapshots.
+    let active_search_cancel = StoredValue::new_local(None::<CancelSignal>);
+    // Cached DOM text index keyed by `(content_rev, root)` so re-typing without DOM mutations
+    // avoids re-walking the DOM tree.
+    let dom_cache = StoredValue::new_local(None::<CachedDomIndex>);
+    // Tracks last `(query, case, regex)` so changing query options resets selection immediately.
+    let last_query_key = StoredValue::new((String::new(), false, true));
+    // Tracks last content identity `(content_rev, provider_id, root)` so switching slides,
+    // replacing Markdown/JSON content, or finishing highlighting clears stale hits synchronously
+    // (`Round 7d #7`).
+    let last_content_key = StoredValue::new_local((0u64, None::<u64>, None::<Node>));
     let here = StoredValue::new(());
     let input = NodeRef::<html::Input>::new();
 
@@ -339,15 +387,28 @@ pub fn Search(
     Effect::new(move || {
         let is_virtual = virtual_lines.is_some_and(|sig| sig.with(Option::is_some));
         if is_virtual {
+            let _ = dom_cache.try_set_value(None);
             if let Some(Some((old, _))) = watching.try_update_value(Option::take) {
                 old.disconnect();
             }
             return;
         }
         let Some(root) = content.get() else {
+            let _ = dom_cache.try_set_value(None);
+            if let Some(Some((old, _))) = watching.try_update_value(Option::take) {
+                old.disconnect();
+            }
             return;
         };
-        let changed = Closure::<dyn FnMut()>::new(move || changes.update(|n| *n += 1));
+        let changed = Closure::<dyn FnMut()>::new(move || {
+            let _ = dom_cache.try_set_value(None);
+            if query.try_with_untracked(|q| !q.is_empty()) == Some(true) {
+                clear(hits);
+                let _ = pending_reveal.try_set_value(None);
+                let _ = outcome.try_set(Outcome::Idle);
+            }
+            changes.update(|n| *n += 1);
+        });
         let Ok(observer) = MutationObserver::new(changed.as_ref().unchecked_ref()) else {
             return;
         };
@@ -519,94 +580,199 @@ pub fn Search(
     Effect::new(move || {
         let (pattern, case, regex) = (query.get(), case.get(), regex.get());
         let provider = virtual_lines.and_then(|sig| sig.get());
-        if provider.is_none() {
-            changes.track();
+        let content_rev = if provider.is_none() { changes.get() } else { 0 };
+        // Track `content.get()` reactively so replacing or unmounting the preview root
+        // synchronously clears stale results and triggers a fresh search (`Round 7d #7`).
+        let root = if provider.is_none() {
+            content.get()
+        } else {
+            content.get_untracked()
+        };
+        // Cancel any pending debounce timer and any queued search future immediately on change.
+        let _ = debounce_timer.try_set_value(None);
+        if let Some(Some(prev_cancel)) = active_search_cancel.try_update_value(Option::take) {
+            prev_cancel.cancel();
         }
-        let root = content.get_untracked();
+        // Invalidate stale cached DOM snapshots immediately on root/revision changes even when
+        // `pattern` is empty so mutated/detached DOM nodes are never retained.
+        if provider.is_some() {
+            let _ = dom_cache.try_set_value(None);
+        } else if let Some(ref root_el) = root {
+            let root_node: Node = root_el.clone().unchecked_into();
+            let stale = dom_cache
+                .try_with_value(|cached| {
+                    cached
+                        .as_ref()
+                        .is_some_and(|entry| entry.rev != content_rev || entry.root != root_node)
+                })
+                .unwrap_or(false);
+            if stale {
+                let _ = dom_cache.try_set_value(None);
+            }
+        } else {
+            let _ = dom_cache.try_set_value(None);
+        }
+        let query_key = (pattern.clone(), case, regex);
+        let query_changed = last_query_key.try_get_value().as_ref() != Some(&query_key);
+        let provider_id = provider.as_ref().map(VirtualLines::id);
+        let root_node_key = root.as_ref().map(|el| el.clone().unchecked_into::<Node>());
+        let (content_changed, source_replaced) = last_content_key
+            .try_update_value(|prev| {
+                let source_replaced = prev.1 != provider_id || prev.2 != root_node_key;
+                let content_changed = source_replaced || prev.0 != content_rev;
+                if content_changed {
+                    *prev = (content_rev, provider_id, root_node_key.clone());
+                }
+                (content_changed, source_replaced)
+            })
+            .unwrap_or((true, true));
+        if query_changed {
+            last_query_key.set_value(query_key);
+        }
+        if query_changed || content_changed {
+            // Invalidate stale hits, highlights, pending navigation, and announcements
+            // synchronously across query, slide/DOM revision, root, and virtual-provider changes
+            // so Enter/Prev/Next never operate on replaced content (`P3-14`, `Round 7d #7`).
+            clear(hits);
+            pending_reveal.set_value(None);
+            if query_changed || source_replaced {
+                current.set(0);
+            }
+            outcome.set(Outcome::Idle);
+        }
         if provider.is_none() && root.is_none() {
             return;
         }
-        let search = searches.with_value(|n| n + 1);
+        let search = searches.with_value(|n| n.wrapping_add(1).max(1));
         searches.set_value(search);
-        spawn_local(async move {
-            // Gone, or overtaken, before it began.
+        if pattern.is_empty() {
+            clear(hits);
+            pending_reveal.set_value(None);
+            outcome.set(Outcome::Idle);
+            return;
+        }
+        let timer = Timeout::new(SETTLE, move || {
+            let _ = debounce_timer.try_set_value(None);
             if searches.try_get_value() != Some(search) {
                 return;
             }
-            if pattern.is_empty() {
-                clear(hits);
-                pending_reveal.set_value(None);
-                outcome.set(Outcome::Idle);
-                return;
+            let cancel = CancelSignal::default();
+            if let Some(Some(prev_cancel)) =
+                active_search_cancel.try_update_value(|slot| slot.replace(cancel.clone()))
+            {
+                prev_cancel.cancel();
             }
-            sleep(SETTLE).await;
-            if searches.try_get_value() != Some(search) {
-                return;
-            }
-            if let Some(provider) = provider {
-                let found = workers::find(provider.index().text(), &pattern, case, regex).await;
-                if searches.try_get_value() != Some(search) {
+            spawn_local(async move {
+                if cancel.is_cancelled() || searches.try_get_value() != Some(search) {
                     return;
                 }
-                if active_virtual().map(|p| p.id()) != Some(provider.id()) {
-                    return;
-                }
-                match found {
-                    Ok((matches, more)) => {
-                        let (mapped, max_span_lines) = provider.index().map_matches(&matches);
-                        let count = mapped.len();
-                        hits.set_value(SearchHits::Virtual {
-                            provider_id: provider.id(),
-                            matches: mapped,
-                            max_span_lines,
-                        });
-                        outcome.set(Outcome::Found(count, more));
-                        let index = current.get_untracked().min(count.saturating_sub(1));
-                        current.set(index);
-                        if count == 0 {
-                            unhighlight(MATCHES);
-                            unhighlight(CURRENT);
+                if let Some(provider) = provider {
+                    let found = workers::find_latest(
+                        provider.index().text(),
+                        &pattern,
+                        case,
+                        regex,
+                        &cancel,
+                        move || searches.try_get_value() == Some(search),
+                    )
+                    .await;
+                    if cancel.is_cancelled() || searches.try_get_value() != Some(search) {
+                        return;
+                    }
+                    if active_virtual().map(|p| p.id()) != Some(provider.id()) {
+                        return;
+                    }
+                    match found {
+                        Ok(None) => {}
+                        Ok(Some((matches, more))) => {
+                            let (mapped, max_span_lines) = provider.index().map_matches(&matches);
+                            let count = mapped.len();
+                            hits.set_value(SearchHits::Virtual {
+                                provider_id: provider.id(),
+                                matches: mapped,
+                                max_span_lines,
+                            });
+                            outcome.set(Outcome::Found(count, more));
+                            let index = current.get_untracked().min(count.saturating_sub(1));
+                            current.set(index);
+                            if count == 0 {
+                                unhighlight(MATCHES);
+                                unhighlight(CURRENT);
+                                pending_reveal.set_value(None);
+                            } else {
+                                show(index);
+                            }
+                        }
+                        Err(e) => {
+                            clear(hits);
                             pending_reveal.set_value(None);
-                        } else {
-                            show(index);
+                            outcome.set(classify_search_error(&e, regex));
                         }
                     }
-                    Err(e) => {
-                        clear(hits);
-                        pending_reveal.set_value(None);
-                        outcome.set(Outcome::Invalid(e));
+                } else if let Some(root) = root {
+                    let root_node: Node = root.clone().unchecked_into();
+                    let (text, nodes) = dom_cache
+                        .try_with_value(|cached| {
+                            cached
+                                .as_ref()
+                                .filter(|entry| entry.rev == content_rev && entry.root == root_node)
+                                .map(|entry| (Rc::clone(&entry.text), Rc::clone(&entry.nodes)))
+                        })
+                        .flatten()
+                        .unwrap_or_else(|| {
+                            let (built_text, built_nodes) = text_of(&root_node);
+                            let text = Rc::new(built_text);
+                            let nodes = Rc::new(built_nodes);
+                            let _ = dom_cache.try_set_value(Some(CachedDomIndex {
+                                rev: content_rev,
+                                root: root_node.clone(),
+                                text: Rc::clone(&text),
+                                nodes: Rc::clone(&nodes),
+                            }));
+                            (text, nodes)
+                        });
+                    let found =
+                        workers::find_latest(&text, &pattern, case, regex, &cancel, move || {
+                            searches.try_get_value() == Some(search)
+                        })
+                        .await;
+                    if cancel.is_cancelled() || searches.try_get_value() != Some(search) {
+                        return;
+                    }
+                    if active_virtual().is_some()
+                        || changes.try_get_untracked() != Some(content_rev)
+                        || content
+                            .try_get_untracked()
+                            .flatten()
+                            .map(|el| el.unchecked_into::<Node>())
+                            != Some(root_node)
+                    {
+                        return;
+                    }
+                    match found {
+                        Ok(None) => {}
+                        Ok(Some((matches, more))) => {
+                            let found: Vec<Range> = matches
+                                .iter()
+                                .filter_map(|&(start, end)| range(&nodes, start, end))
+                                .collect();
+                            highlight(MATCHES, &found);
+                            let count = found.len();
+                            hits.set_value(SearchHits::Dom(found));
+                            outcome.set(Outcome::Found(count, more));
+                            let index = current.get_untracked().min(count.saturating_sub(1));
+                            current.set(index);
+                            show(index);
+                        }
+                        Err(e) => {
+                            clear(hits);
+                            outcome.set(classify_search_error(&e, regex));
+                        }
                     }
                 }
-            } else if let Some(root) = root {
-                let (text, nodes) = text_of(&root);
-                let found = workers::find(&text, &pattern, case, regex).await;
-                if searches.try_get_value() != Some(search) {
-                    return;
-                }
-                if active_virtual().is_some() {
-                    return;
-                }
-                match found {
-                    Ok((matches, more)) => {
-                        let found: Vec<Range> = matches
-                            .iter()
-                            .filter_map(|&(start, end)| range(&nodes, start, end))
-                            .collect();
-                        highlight(MATCHES, &found);
-                        let count = found.len();
-                        hits.set_value(SearchHits::Dom(found));
-                        outcome.set(Outcome::Found(count, more));
-                        let index = current.get_untracked().min(count.saturating_sub(1));
-                        current.set(index);
-                        show(index);
-                    }
-                    Err(e) => {
-                        clear(hits);
-                        outcome.set(Outcome::Invalid(e));
-                    }
-                }
-            }
+            });
         });
+        let _ = debounce_timer.try_set_value(Some(timer));
     });
 
     let step = move |by: isize| {
@@ -618,20 +784,28 @@ pub fn Search(
         current.set(index);
         show(index);
     };
-    let on_keydown = move |event: ev::KeyboardEvent| match event.key().as_str() {
-        "Enter" => {
-            event.prevent_default();
-            step(if event.shift_key() { -1 } else { 1 });
+    let on_keydown = move |event: ev::KeyboardEvent| {
+        if event.is_composing() || event.default_prevented() {
+            return;
         }
-        // Clearing it, rather than closing the viewer, unless it is clear already.
-        "Escape" if !query.get_untracked().is_empty() => {
-            event.prevent_default();
-            event.stop_propagation();
-            query.set(String::new());
+        match event.key().as_str() {
+            "Enter" => {
+                event.prevent_default();
+                step(if event.shift_key() { -1 } else { 1 });
+            }
+            // Clearing it, rather than closing the viewer, unless it is clear already.
+            "Escape" if !query.get_untracked().is_empty() => {
+                event.prevent_default();
+                event.stop_propagation();
+                query.set(String::new());
+            }
+            _ => {}
         }
-        _ => {}
     };
     let finds = window_event_listener(ev::keydown, move |event| {
+        if event.is_composing() || event.default_prevented() {
+            return;
+        }
         if (event.ctrl_key() || event.meta_key()) && event.key().eq_ignore_ascii_case("f") {
             event.prevent_default();
             if let Some(input) = input.get_untracked() {
@@ -642,6 +816,11 @@ pub fn Search(
     });
     on_cleanup(move || {
         finds.remove();
+        let _ = debounce_timer.try_set_value(None);
+        if let Some(Some(prev_cancel)) = active_search_cancel.try_update_value(Option::take) {
+            prev_cancel.cancel();
+        }
+        let _ = dom_cache.try_set_value(None);
         if let Some(Some((observer, _))) = watching.try_update_value(Option::take) {
             observer.disconnect();
         }
@@ -649,9 +828,12 @@ pub fn Search(
         unhighlight(CURRENT);
     });
 
+    let opts_open = RwSignal::new(false);
+    let any_opt_active = move || case.get() || regex.get();
     let count = move || match outcome.get() {
         Outcome::Idle => String::new(),
-        Outcome::Found(0, _) => "none".to_string(),
+        Outcome::Found(0, true) => "limit".to_string(),
+        Outcome::Found(0, false) => "none".to_string(),
         Outcome::Found(count, more) => {
             format!(
                 "{} / {count}{}",
@@ -660,9 +842,27 @@ pub fn Search(
             )
         }
         Outcome::Invalid(_) => "invalid".to_string(),
+        Outcome::Unavailable(_) => "error".to_string(),
+    };
+    let live_count_announcement = move || match outcome.get() {
+        Outcome::Idle => String::new(),
+        Outcome::Found(0, true) => "Search limit reached before finding matches.".to_string(),
+        Outcome::Found(0, false) => "No matches found.".to_string(),
+        Outcome::Found(count, more) => {
+            let suffix = if more { " or more" } else { "" };
+            let unit = if count == 1 && !more {
+                "match"
+            } else {
+                "matches"
+            };
+            format!("Match {} of {count}{suffix} {unit}.", current.get() + 1)
+        }
+        Outcome::Invalid(e) => format!("Invalid search pattern: {e}"),
+        Outcome::Unavailable(e) => format!("Search unavailable: {e}. Try again."),
     };
     let problem = move || match outcome.get() {
-        Outcome::Invalid(e) => e,
+        Outcome::Invalid(e) | Outcome::Unavailable(e) => e,
+        Outcome::Found(0, true) => "Search limit reached before finding matches".to_string(),
         _ => String::new(),
     };
     let toggle = move |on: RwSignal<bool>, title: &'static str, label: &'static str| {
@@ -681,7 +881,10 @@ pub fn Search(
         }
     };
     view! {
-        <div class="search" class:invalid=move || matches!(outcome.get(), Outcome::Invalid(_))>
+        <div
+            class="search"
+            class:invalid=move || matches!(outcome.get(), Outcome::Invalid(_) | Outcome::Unavailable(_))
+        >
             <input
                 node_ref=input
                 type="search"
@@ -695,8 +898,24 @@ pub fn Search(
                 on:keydown=on_keydown
             />
             <span class="search-count" title=problem>{count}</span>
-            {toggle(case, "Match case", "Aa")}
-            {toggle(regex, "Regular expression", ".*")}
+            <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+                {live_count_announcement}
+            </span>
+            <button
+                type="button"
+                class="btn icon small toggle search-opts-btn"
+                class:on=any_opt_active
+                title="Search options"
+                aria-label="Search options"
+                aria-expanded=move || opts_open.get().to_string()
+                on:click=move |_| opts_open.update(|open| *open = !*open)
+            >
+                "Aa"
+            </button>
+            <div class="search-options" class:open=move || opts_open.get()>
+                {toggle(case, "Match case", "Aa")}
+                {toggle(regex, "Regular expression", ".*")}
+            </div>
             <button
                 type="button"
                 class="btn icon small"
@@ -784,6 +1003,14 @@ fn scroll_horizontal_to(viewport: &web_sys::Element, range: &Range) {
     viewport.set_scroll_left(target.max(0.0).round() as i32);
 }
 
+/// Cached DOM text snapshot and segment table keyed by content revision and root node.
+struct CachedDomIndex {
+    rev: u64,
+    root: Node,
+    text: Rc<String>,
+    nodes: Rc<Vec<TextSegment>>,
+}
+
 /// A DOM text node together with its starting UTF-16 offset and UTF-16 length in the combined
 /// searchable text.
 struct TextSegment {
@@ -792,80 +1019,174 @@ struct TextSegment {
     len: u32,
 }
 
-/// Find the logical boundary ancestor (table cell, diff line, list item, block element) of `node`
-/// within `root`, together with the separator to insert when adjacent text nodes cross it.
-fn boundary_ancestor(node: &Node, root: &Node) -> Option<(Node, char)> {
+trait SpanLike {
+    fn start_offset(&self) -> u32;
+    fn len_units(&self) -> u32;
+}
+
+impl SpanLike for (u32, u32) {
+    fn start_offset(&self) -> u32 {
+        self.0
+    }
+
+    fn len_units(&self) -> u32 {
+        self.1
+    }
+}
+
+impl SpanLike for TextSegment {
+    fn start_offset(&self) -> u32 {
+        self.from
+    }
+
+    fn len_units(&self) -> u32 {
+        self.len
+    }
+}
+
+/// Logical table-row, table-cell, and inner-block ancestry of a text node within the viewer root.
+///
+/// Walking the full ancestor chain up to `root` tracks `row`, `cell`, and `inner_block`
+/// independently with precedence `row` > `cell` > `inner_block`:
+/// - Crossing table rows (or entering/leaving a table row) always emits `'\n'`.
+/// - Crossing between cells within the same row always emits `'\t'`, even when cells wrap content
+///   in nested `<p>` or `<div>` blocks.
+/// - Crossing between blocks within the same cell (or outside a table) emits `'\n'`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BoundaryContext<T> {
+    row: Option<T>,
+    cell: Option<T>,
+    inner_block: Option<T>,
+}
+
+/// Determine the logical separator to insert between two adjacent text nodes whose ancestries are
+/// `prev` and `cur`.
+fn separator_between<T: PartialEq>(
+    prev: &BoundaryContext<T>,
+    cur: &BoundaryContext<T>,
+) -> Option<char> {
+    if prev.row != cur.row {
+        Some('\n')
+    } else if prev.cell != cur.cell {
+        Some('\t')
+    } else if prev.inner_block != cur.inner_block {
+        Some('\n')
+    } else {
+        None
+    }
+}
+
+/// Whether `sep` should be inserted between `existing` text and `next` text without collapsing a
+/// required row newline behind a trailing intra-row tab.
+fn should_insert_separator(existing: &str, next: &str, sep: char) -> bool {
+    match sep {
+        '\n' => !existing.ends_with('\n') && !next.starts_with('\n'),
+        '\t' => !existing.ends_with(['\n', '\t']) && !next.starts_with(['\n', '\t']),
+        other => !existing.ends_with(other) && !next.starts_with(other),
+    }
+}
+
+fn is_block_tag(tag: &str, class_name: &str) -> bool {
+    (tag == "SPAN"
+        && class_name.split_whitespace().any(|c| {
+            matches!(
+                c,
+                "diff-file" | "diff-hunk" | "diff-added" | "diff-removed" | "diff-context"
+            )
+        }))
+        || matches!(
+            tag,
+            "LI" | "P"
+                | "DIV"
+                | "H1"
+                | "H2"
+                | "H3"
+                | "H4"
+                | "H5"
+                | "H6"
+                | "PRE"
+                | "BLOCKQUOTE"
+                | "SECTION"
+        )
+}
+
+/// Whether an element class list identifies preview chrome (toolbar/controls) that must never be
+/// indexed as searchable document content (`Round 7d`).
+fn is_search_excluded_element(has_exclude_attr: bool, class_name: &str) -> bool {
+    has_exclude_attr
+        || class_name
+            .split_whitespace()
+            .any(|c| matches!(c, "preview-bar" | "slides-bar"))
+}
+
+/// Find the logical row, cell, and inner-block ancestors of `node` within `root`, returning
+/// `None` if `node` sits inside preview UI chrome excluded from document search.
+fn boundary_context(node: &Node, root: &Node) -> Option<BoundaryContext<Node>> {
+    let mut row: Option<Node> = None;
+    let mut cell: Option<Node> = None;
+    let mut inner_block: Option<Node> = None;
     let mut cur = node.parent_node();
     while let Some(parent) = cur {
         if parent == *root {
             break;
         }
         if let Some(el) = parent.dyn_ref::<web_sys::Element>() {
+            let class_name = el.class_name();
+            if is_search_excluded_element(el.has_attribute("data-search-exclude"), &class_name) {
+                return None;
+            }
             let tag = el.tag_name();
-            if matches!(tag.as_str(), "TD" | "TH" | "DT" | "DD") {
-                return Some((parent, '\t'));
-            }
-            if tag == "SPAN"
-                && el.class_name().split_whitespace().any(|c| {
-                    matches!(
-                        c,
-                        "diff-file" | "diff-hunk" | "diff-added" | "diff-removed" | "diff-context"
-                    )
-                })
+            if tag == "TR" {
+                if row.is_none() {
+                    row = Some(parent.clone());
+                }
+            } else if cell.is_none()
+                && row.is_none()
+                && matches!(tag.as_str(), "TD" | "TH" | "DT" | "DD")
             {
-                return Some((parent, '\n'));
-            }
-            if matches!(
-                tag.as_str(),
-                "TR" | "LI"
-                    | "P"
-                    | "DIV"
-                    | "H1"
-                    | "H2"
-                    | "H3"
-                    | "H4"
-                    | "H5"
-                    | "H6"
-                    | "PRE"
-                    | "BLOCKQUOTE"
-                    | "SECTION"
-            ) {
-                return Some((parent, '\n'));
+                cell = Some(parent.clone());
+            } else if is_block_tag(tag.as_str(), &class_name) {
+                if cell.is_none() && row.is_none() {
+                    if inner_block.is_none() {
+                        inner_block = Some(parent.clone());
+                    }
+                } else if row.is_none() {
+                    // Grouping block strictly outside a cell (e.g. `<div><dt/><dd/></div>`).
+                    row = Some(parent.clone());
+                }
             }
         }
         cur = parent.parent_node();
     }
-    None
+    Some(BoundaryContext {
+        row,
+        cell,
+        inner_block,
+    })
 }
 
-/// The text of `root`'s text nodes, joined with logical separators across table cells, diff lines,
-/// and blocks so cross-cell/cross-line false matches do not occur, and each node with its starting
-/// UTF-16 offset and UTF-16 length.
+/// The text of `root`'s text nodes, joined with logical separators across table rows (`'\n'`),
+/// intra-row table cells (`'\t'`), diff lines, and blocks so cross-cell/cross-row false matches
+/// do not occur, and each node with its starting UTF-16 offset and UTF-16 length.
 fn text_of(root: &Node) -> (String, Vec<TextSegment>) {
     let (mut text, mut nodes, mut units) = (String::new(), Vec::new(), 0u32);
     let Ok(walker) = document().create_tree_walker_with_what_to_show(root, SHOW_TEXT) else {
         return (text, nodes);
     };
-    let mut prev_boundary: Option<Node> = None;
+    let mut prev_ctx: Option<BoundaryContext<Node>> = None;
     while let Ok(Some(node)) = walker.next_node() {
+        let Some(cur_ctx) = boundary_context(&node, root) else {
+            continue;
+        };
         let data = node.node_value().unwrap_or_default();
-        let cur_boundary = boundary_ancestor(&node, root);
-        if !nodes.is_empty() {
-            let crossed = match (&prev_boundary, &cur_boundary) {
-                (Some(prev), Some((cur, sep))) if prev != cur => Some(*sep),
-                (None, Some((_, sep))) => Some(*sep),
-                (Some(_), None) => Some('\n'),
-                _ => None,
-            };
-            if let Some(sep) = crossed
-                && !text.ends_with(['\n', '\t'])
-                && !data.starts_with(['\n', '\t'])
-            {
-                text.push(sep);
-                units = units.saturating_add(1);
-            }
+        if let Some(ref prev) = prev_ctx
+            && let Some(sep) = separator_between(prev, &cur_ctx)
+            && should_insert_separator(&text, &data, sep)
+        {
+            text.push(sep);
+            units = units.saturating_add(1);
         }
-        prev_boundary = cur_boundary.map(|(n, _)| n);
+        prev_ctx = Some(cur_ctx);
         let len = data.encode_utf16().count() as u32;
         nodes.push(TextSegment {
             node,
@@ -879,32 +1200,39 @@ fn text_of(root: &Node) -> (String, Vec<TextSegment>) {
 }
 
 /// Map a UTF-16 match `[start, end)` onto `(first_idx, start_offset, last_idx, end_offset)` over
-/// sorted non-overlapping `(from, len)` segments, handling zero-width matches (`start == end`)
-/// cleanly at offset `0`, interior offsets, and segment boundaries without inverting `set_start` /
-/// `set_end` or underflowing.
-fn locate_range(segments: &[(u32, u32)], start: u32, end: u32) -> Option<(usize, u32, usize, u32)> {
+/// sorted non-overlapping span segments in O(log N) with zero heap allocation, handling zero-width
+/// matches (`start == end`) cleanly at offset `0`, interior offsets, and segment boundaries
+/// without inverting `set_start` / `set_end` or underflowing.
+fn locate_range<S: SpanLike>(
+    segments: &[S],
+    start: u32,
+    end: u32,
+) -> Option<(usize, u32, usize, u32)> {
     if segments.is_empty() || end < start {
         return None;
     }
     if start == end {
         let first = segments
-            .partition_point(|&(from, _)| from <= start)
+            .partition_point(|seg| seg.start_offset() <= start)
             .checked_sub(1)?;
-        let (from, len) = segments[first];
+        let from = segments[first].start_offset();
+        let len = segments[first].len_units();
         let offset = start.checked_sub(from)?.min(len);
         return Some((first, offset, first, offset));
     }
     let first = segments
-        .partition_point(|&(from, _)| from <= start)
+        .partition_point(|seg| seg.start_offset() <= start)
         .checked_sub(1)?;
     let last = segments
-        .partition_point(|&(from, _)| from < end)
+        .partition_point(|seg| seg.start_offset() < end)
         .checked_sub(1)?;
     if last < first {
         return None;
     }
-    let (start_from, start_len) = segments[first];
-    let (end_from, end_len) = segments[last];
+    let start_from = segments[first].start_offset();
+    let start_len = segments[first].len_units();
+    let end_from = segments[last].start_offset();
+    let end_len = segments[last].len_units();
     let start_offset = start.checked_sub(start_from)?.min(start_len);
     let end_offset = end.checked_sub(end_from)?.min(end_len);
     if first == last && end_offset < start_offset {
@@ -915,22 +1243,157 @@ fn locate_range(segments: &[(u32, u32)], start: u32, end: u32) -> Option<(usize,
 
 /// The range of the text from `start` to `end`, in UTF-16 code units of the text of `nodes`.
 fn range(nodes: &[TextSegment], start: u32, end: u32) -> Option<Range> {
-    let spans: Vec<(u32, u32)> = nodes.iter().map(|seg| (seg.from, seg.len)).collect();
-    let (first, start_off, last, end_off) = locate_range(&spans, start, end)?;
+    let (first, start_off, last, end_off) = locate_range(nodes, start, end)?;
     let range = document().create_range().ok()?;
     range.set_start(&nodes[first].node, start_off).ok()?;
     range.set_end(&nodes[last].node, end_off).ok()?;
     Some(range)
 }
 
-/// Scroll `root` so that `range` shows in its middle.
+/// Compute the updated scroll offset along one axis to bring `[item_start, item_end]` into the
+/// usable viewport `[view_start + sticky_start, view_end]` (or centered when `center` is true),
+/// clamping cleanly to `0..=max_scroll` (`Round 7d #6`).
+fn compute_axis_scroll_target(
+    item: (f64, f64),
+    view: (f64, f64),
+    sticky_start: f64,
+    current_scroll: i32,
+    max_scroll: i32,
+    center: bool,
+) -> Option<i32> {
+    let (item_start, item_end) = item;
+    let (view_start, view_end) = view;
+    if max_scroll <= 0 {
+        return None;
+    }
+    let usable_start = view_start + sticky_start.max(0.0);
+    let usable_span = (view_end - usable_start).max(1.0);
+    let visible = item_start >= usable_start && item_end <= view_end;
+    if !center && visible {
+        return None;
+    }
+    let item_mid = item_start + ((item_end - item_start).max(0.0) / 2.0);
+    let target_mid = usable_start + usable_span / 2.0;
+    let delta = if center || (item_end - item_start) <= usable_span {
+        item_mid - target_mid
+    } else {
+        item_start - usable_start
+    };
+    let next = (f64::from(current_scroll) + delta)
+        .round()
+        .clamp(0.0, f64::from(max_scroll)) as i32;
+    (next != current_scroll).then_some(next)
+}
+
+fn is_axis_scrollable(el: &web_sys::Element, vertical: bool, is_root: bool) -> bool {
+    let overflow = if vertical {
+        el.scroll_height() > el.client_height() + 1
+    } else {
+        el.scroll_width() > el.client_width() + 1
+    };
+    if !overflow {
+        return false;
+    }
+    if is_root {
+        return true;
+    }
+    let Some(win) = web_sys::window() else {
+        return true;
+    };
+    let Ok(Some(style)) = win.get_computed_style(el) else {
+        return true;
+    };
+    let prop = if vertical { "overflow-y" } else { "overflow-x" };
+    let val = style.get_property_value(prop).unwrap_or_default();
+    matches!(val.trim(), "auto" | "scroll" | "overlay")
+}
+
+fn sticky_top_inset(container: &web_sys::Element) -> f64 {
+    let mut inset = 0.0f64;
+    if let Ok(Some(bar)) = container.query_selector(".preview-bar") {
+        inset = inset.max(bar.get_bounding_client_rect().height());
+    }
+    if let Ok(Some(th)) = container.query_selector(".table-preview thead th") {
+        inset = inset.max(th.get_bounding_client_rect().height());
+    }
+    let max_inset = (f64::from(container.client_height()) * 0.5).max(0.0);
+    inset.min(max_inset)
+}
+
+/// Reveal `range` through all scrollable ancestors up to and including `root` along BOTH axes,
+/// opening any enclosing collapsed `<details>` disclosures (such as Mermaid diagram source) before
+/// measuring geometry, using inner client-viewport bounds (excluding non-overlay scrollbars), and
+/// accounting for sticky headers (`Round 7d #6`, `#14`).
 fn scroll_to(root: &web_sys::Element, range: &Range) {
-    let (rect, frame) = (
-        range.get_bounding_client_rect(),
-        root.get_bounding_client_rect(),
-    );
-    let offset = rect.top() - frame.top() - f64::from(root.client_height()) / 2.0;
-    root.set_scroll_top(root.scroll_top() + offset as i32);
+    let mut ancestors = Vec::<web_sys::Element>::new();
+    let mut cur = range.common_ancestor_container().ok().and_then(|node| {
+        node.dyn_into::<web_sys::Element>()
+            .ok()
+            .or_else(|| range.common_ancestor_container().ok()?.parent_element())
+    });
+    let mut reached_root = false;
+    while let Some(el) = cur {
+        let is_root = el == *root;
+        if el.tag_name().eq_ignore_ascii_case("DETAILS") && !el.has_attribute("open") {
+            let _ = el.set_attribute("open", "");
+        }
+        ancestors.push(el.clone());
+        if is_root {
+            reached_root = true;
+            break;
+        }
+        cur = el.parent_element();
+    }
+    if !reached_root {
+        ancestors.push(root.clone());
+    }
+    for container in ancestors {
+        let is_root = container == *root;
+        let can_x = is_axis_scrollable(&container, false, is_root);
+        let can_y = is_axis_scrollable(&container, true, is_root);
+        if !can_x && !can_y {
+            continue;
+        }
+        let rect = range.get_bounding_client_rect();
+        let frame = container.get_bounding_client_rect();
+        let view_left = frame.left() + f64::from(container.client_left());
+        let view_right = view_left + f64::from(container.client_width());
+        let view_top = frame.top() + f64::from(container.client_top());
+        let view_bottom = view_top + f64::from(container.client_height());
+        if can_x
+            && let Some(next_left) = compute_axis_scroll_target(
+                (rect.left(), rect.right()),
+                (view_left, view_right),
+                0.0,
+                container.scroll_left(),
+                container
+                    .scroll_width()
+                    .saturating_sub(container.client_width()),
+                false,
+            )
+        {
+            container.set_scroll_left(next_left);
+        }
+        if can_y {
+            let sticky = if is_root {
+                sticky_top_inset(&container)
+            } else {
+                0.0
+            };
+            if let Some(next_top) = compute_axis_scroll_target(
+                (rect.top(), rect.bottom()),
+                (view_top, view_bottom),
+                sticky,
+                container.scroll_top(),
+                container
+                    .scroll_height()
+                    .saturating_sub(container.client_height()),
+                is_root,
+            ) {
+                container.set_scroll_top(next_top);
+            }
+        }
+    }
 }
 
 #[wasm_bindgen]
@@ -988,7 +1451,11 @@ fn clear(hits: StoredValue<SearchHits, LocalStorage>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{VirtualMatch, VirtualTextIndex, locate_range, visible_match_indices};
+    use super::{
+        BoundaryContext, Outcome, VirtualMatch, VirtualTextIndex, classify_search_error,
+        compute_axis_scroll_target, is_search_excluded_element, locate_range, separator_between,
+        should_insert_separator, visible_match_indices,
+    };
 
     /// Convert a byte range `[byte_start, byte_end)` in `text` to UTF-16 code units, matching
     /// `e2ee_chat_preview::search::find` (`workers::find`).
@@ -1013,7 +1480,7 @@ mod tests {
         assert_eq!(locate_range(&segs, 3, 3), Some((1, 0, 1, 0)));
         assert_eq!(locate_range(&segs, 6, 6), Some((1, 3, 1, 3)));
         assert_eq!(locate_range(&segs, 4, 2), None);
-        assert_eq!(locate_range(&[], 0, 0), None);
+        assert_eq!(locate_range::<(u32, u32)>(&[], 0, 0), None);
     }
 
     #[test]
@@ -1027,6 +1494,67 @@ mod tests {
         assert_eq!(locate_range(&segs, 2, 5), Some((0, 2, 1, 1)));
         // Match ending on the synthetic separator clamps to the end of segment 0.
         assert_eq!(locate_range(&segs, 1, 4), Some((0, 1, 0, 3)));
+    }
+
+    #[test]
+    fn table_boundary_context_distinguishes_row_newlines_from_intra_row_tabs() {
+        let r1c1_p1 = BoundaryContext {
+            row: Some("tr1"),
+            cell: Some("td1"),
+            inner_block: Some("p1"),
+        };
+        let r1c1_p1_span = BoundaryContext {
+            row: Some("tr1"),
+            cell: Some("td1"),
+            inner_block: Some("p1"),
+        };
+        let r1c1_p2 = BoundaryContext {
+            row: Some("tr1"),
+            cell: Some("td1"),
+            inner_block: Some("p2"),
+        };
+        let r1c2_p3 = BoundaryContext {
+            row: Some("tr1"),
+            cell: Some("td2"),
+            inner_block: Some("p3"),
+        };
+        let r2c1_p4 = BoundaryContext {
+            row: Some("tr2"),
+            cell: Some("td3"),
+            inner_block: Some("p4"),
+        };
+        assert_eq!(separator_between(&r1c1_p1, &r1c1_p1_span), None);
+        // Two paragraphs inside the same cell get '\n'.
+        assert_eq!(separator_between(&r1c1_p1, &r1c1_p2), Some('\n'));
+        // Two cells in the SAME row with nested <p>/<div> blocks MUST still get '\t', not '\n'.
+        assert_eq!(separator_between(&r1c1_p2, &r1c2_p3), Some('\t'));
+        // Moving from last cell of row 1 to first cell of row 2 MUST emit '\n', not '\t'.
+        assert_eq!(separator_between(&r1c2_p3, &r2c1_p4), Some('\n'));
+
+        // Trailing '\t' inside the last cell of a row MUST NOT suppress the row '\n'.
+        assert!(should_insert_separator("col1\t", "row2", '\n'));
+        assert!(!should_insert_separator("col1\n", "row2", '\n'));
+        assert!(!should_insert_separator("col1", "\nrow2", '\n'));
+        assert!(!should_insert_separator("col1\t", "col2", '\t'));
+        assert!(!should_insert_separator("col1\n", "col2", '\t'));
+        assert!(should_insert_separator("col1", "col2", '\t'));
+    }
+
+    #[test]
+    fn locate_range_maps_ten_thousand_segments_and_matches_in_log_time() {
+        let segs: Vec<(u32, u32)> = (0u32..10_000).map(|i| (i * 10, 9)).collect();
+        for i in 0u32..10_000 {
+            let start = i * 10 + 1;
+            let end = i * 10 + 7;
+            assert_eq!(
+                locate_range(&segs, start, end),
+                Some((i as usize, 1, i as usize, 7))
+            );
+        }
+        // VirtualTextIndex Debug must not dump document plaintext.
+        let idx = VirtualTextIndex::from_lines(["secret-document-token"]);
+        let dbg = format!("{idx:?}");
+        assert!(!dbg.contains("secret-document-token"), "{dbg}");
     }
 
     #[test]
@@ -1297,5 +1825,96 @@ mod tests {
         assert_eq!(visible_match_indices(&matches, 15, 25..30), [1]);
         // Empty window returns empty.
         assert!(visible_match_indices(&matches, 15, 15..15).is_empty());
+    }
+
+    #[test]
+    fn search_excludes_preview_toolbars_and_marked_chrome() {
+        assert!(is_search_excluded_element(true, ""));
+        assert!(is_search_excluded_element(
+            false,
+            "preview-bar code-view-bar"
+        ));
+        assert!(is_search_excluded_element(false, "slides-bar"));
+        assert!(!is_search_excluded_element(false, "code"));
+        assert!(!is_search_excluded_element(false, "markdown"));
+    }
+
+    #[test]
+    fn classify_search_error_distinguishes_invalid_patterns_from_operational_failures() {
+        assert!(matches!(
+            classify_search_error(
+                "regex parse error:\n    worker(\n          ^\nerror: unclosed group",
+                true
+            ),
+            Outcome::Invalid(_)
+        ));
+        assert!(matches!(
+            classify_search_error("regex parse error:\n    offline[\n", true),
+            Outcome::Invalid(_)
+        ));
+        assert!(matches!(
+            classify_search_error("Compiled regex exceeds size limit of 10485760 bytes.", true),
+            Outcome::Invalid(_)
+        ));
+        assert!(matches!(
+            classify_search_error("the pattern is too long", false),
+            Outcome::Invalid(_)
+        ));
+        assert!(matches!(
+            classify_search_error("expected an even number of search offsets", true),
+            Outcome::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify_search_error("the preview took too long", true),
+            Outcome::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify_search_error("document is too large to search", true),
+            Outcome::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify_search_error(
+                "preview unavailable while offline — reconnect to load it",
+                true
+            ),
+            Outcome::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify_search_error("the preview failed", true),
+            Outcome::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify_search_error("unexpected worker failure", false),
+            Outcome::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn compute_axis_scroll_target_reveals_horizontal_and_sticky_occluded_matches() {
+        // Off-screen match to the right inside a wide table scrolls horizontally into view.
+        assert_eq!(
+            compute_axis_scroll_target((900.0, 960.0), (100.0, 500.0), 0.0, 0, 1200, false),
+            Some(630)
+        );
+        // Already visible match inside an inner scroller does not jump unnecessarily.
+        assert_eq!(
+            compute_axis_scroll_target((200.0, 240.0), (100.0, 500.0), 0.0, 50, 1200, false),
+            None
+        );
+        // Match hidden behind a 48 px sticky header scrolls up to center inside the usable band
+        // (`[148, 500]`, midpoint 324; `item_mid = 120`, `delta = -204`, `250 - 204 = 46`).
+        assert_eq!(
+            compute_axis_scroll_target((110.0, 130.0), (100.0, 500.0), 48.0, 250, 1000, false),
+            Some(46)
+        );
+        // Scroll targets clamp cleanly to `0..=max_scroll`.
+        assert_eq!(
+            compute_axis_scroll_target((20.0, 30.0), (100.0, 500.0), 48.0, 10, 1000, true),
+            Some(0)
+        );
+        assert_eq!(
+            compute_axis_scroll_target((1800.0, 1820.0), (100.0, 500.0), 0.0, 500, 1000, true),
+            Some(1000)
+        );
     }
 }

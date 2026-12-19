@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 /// Maximum raw TeX input bytes accepted for a single MathML expression before falling back to
 /// escaped raw TeX.
 const MATH_INPUT_MAX: usize = 8 * 1024;
@@ -558,4 +560,221 @@ pub(super) fn exceeds_tex_preflight(tex: &str) -> bool {
         }
     }
     false
+}
+
+/// Check that curly braces `{` and `}` inside a `\sqrt[...]` optional index are balanced (ignoring
+/// `\`-escaped characters and `%...\n` comments) so wrapping the index in `{...}` cannot alter TeX
+/// grouping.
+fn has_balanced_braces(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() {
+                    i += inner[i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            b'%' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                let Some(next) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = next;
+                i += 1;
+            }
+            _ => {
+                i += inner[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    depth == 0
+}
+
+/// Comment-aware balanced `[...]` scanner for `\sqrt[...]` index normalization, matching
+/// `pulldown-latex`'s `lex::group_content(..., GroupingKind::OptionalArgument)` (`%` skips to
+/// `\n`; EOF inside comment is unclosed). Returns the byte index immediately after the closing `]`.
+fn find_optional_bracket_end(tex: &str, open_bracket: usize) -> Option<usize> {
+    let bytes = tex.as_bytes();
+    if bytes.get(open_bracket) != Some(&b'[') {
+        return None;
+    }
+    let mut scan = open_bracket + 1;
+    let mut bracket_depth = 0usize;
+    while scan < bytes.len() {
+        match bytes[scan] {
+            b'\\' => {
+                scan += 1;
+                if scan < bytes.len() {
+                    scan += tex[scan..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            b'%' => {
+                while scan < bytes.len() && bytes[scan] != b'\n' {
+                    scan += 1;
+                }
+                if scan >= bytes.len() {
+                    return None;
+                }
+                scan += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                scan += 1;
+            }
+            b']' => {
+                if bracket_depth == 0 {
+                    return Some(scan + 1);
+                }
+                bracket_depth -= 1;
+                scan += 1;
+            }
+            _ => {
+                scan += tex[scan..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+    None
+}
+
+/// Skip optional ASCII whitespace and one braced `{...}` argument if present, advancing `pos` past
+/// the closing `}`. Used so literal text commands (e.g. `\text{\sqrt[n+1]{x}}`) are copied
+/// verbatim without rewriting their contents.
+fn skip_optional_braced_arg(tex: &str, pos: &mut usize) {
+    let mut probe = *pos;
+    if next_braced_arg(tex, &mut probe).is_some() {
+        *pos = probe;
+    }
+}
+
+/// Advance past one optional `[...]` color model + one braced `{...}` color argument.
+fn skip_color_arg(tex: &str, pos: &mut usize) {
+    let bytes = tex.as_bytes();
+    let mut probe = *pos;
+    while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
+        probe += 1;
+    }
+    if bytes.get(probe) == Some(&b'[')
+        && let Some((after_bracket, _)) = lookahead_optional_bracket(tex, probe)
+    {
+        probe = after_bracket;
+    }
+    if next_braced_arg(tex, &mut probe).is_some() {
+        *pos = probe;
+    }
+}
+
+/// Wrap `\sqrt[...]` optional indices in `{...}` (`\sqrt[{...}]`) so `pulldown-latex 0.8.0` emits
+/// each compound root index (such as `\sqrt[n+1]{x}`) as a single grouped `<mrow>` operand of
+/// `<mroot>` instead of closing `<mroot>` after the first token.
+///
+/// Returns `Ok(Cow::Borrowed(tex))` with zero allocation when no `\sqrt[...]` appears, and returns
+/// `Err(())` (falling back to escaped raw TeX) when index boundaries or brace balance cannot be
+/// established reliably.
+pub(super) fn group_sqrt_indices(tex: &str) -> Result<Cow<'_, str>, ()> {
+    if !tex.contains("\\sqrt") {
+        return Ok(Cow::Borrowed(tex));
+    }
+    group_sqrt_indices_depth(tex, 0)
+}
+
+fn group_sqrt_indices_depth(tex: &str, depth: usize) -> Result<Cow<'_, str>, ()> {
+    if depth > MATH_CONSECUTIVE_CS_MAX {
+        return Err(());
+    }
+    let bytes = tex.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'\\' => {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                if i == start {
+                    if i < bytes.len() {
+                        i += tex[i..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    continue;
+                }
+                let cmd = &tex[start..i];
+                match cmd {
+                    "text" | "textrm" | "textbf" | "textit" | "textsf" | "texttt"
+                    | "operatorname" | "mathop" => {
+                        skip_optional_braced_arg(tex, &mut i);
+                    }
+                    "colorbox" => {
+                        skip_color_arg(tex, &mut i);
+                        skip_optional_braced_arg(tex, &mut i);
+                    }
+                    "fcolorbox" => {
+                        skip_color_arg(tex, &mut i);
+                        skip_color_arg(tex, &mut i);
+                        skip_optional_braced_arg(tex, &mut i);
+                    }
+                    "sqrt" => {
+                        let mut scan = i;
+                        while scan < bytes.len() && bytes[scan].is_ascii_whitespace() {
+                            scan += 1;
+                        }
+                        if bytes.get(scan) != Some(&b'[') {
+                            continue;
+                        }
+                        let open_bracket = scan;
+                        let Some(after_bracket) = find_optional_bracket_end(tex, open_bracket)
+                        else {
+                            return Err(());
+                        };
+                        let inner = &tex[open_bracket + 1..after_bracket - 1];
+                        if !has_balanced_braces(inner) {
+                            return Err(());
+                        }
+                        let inner_norm = group_sqrt_indices_depth(inner, depth + 1)?;
+                        let buf = out.get_or_insert_with(|| String::with_capacity(tex.len() + 8));
+                        buf.push_str(&tex[last..open_bracket + 1]);
+                        buf.push('{');
+                        buf.push_str(&inner_norm);
+                        buf.push('}');
+                        buf.push(']');
+                        last = after_bracket;
+                        i = after_bracket;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {
+                i += tex[i..].chars().next().map_or(1, char::len_utf8);
+            }
+        }
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&tex[last..]);
+            Ok(Cow::Owned(buf))
+        }
+        None => Ok(Cow::Borrowed(tex)),
+    }
 }

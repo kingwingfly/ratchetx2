@@ -122,7 +122,8 @@ fn kinds_come_from_contents_first() {
         kind_of("main.rs", b"fn main() {}"),
         Kind::Code {
             text: "fn main() {}".into(),
-            language: Some("rust")
+            language: Some("rust"),
+            original: None,
         }
     );
     let long = vec![b'a'; HIGHLIGHT_MAX + 1];
@@ -134,9 +135,58 @@ fn kinds_come_from_contents_first() {
         kind_of("a.json", br#"{"a":[1,2]}"#),
         Kind::Code {
             text: "{\n  \"a\": [\n    1,\n    2\n  ]\n}".into(),
-            language: Some("json")
+            language: Some("json"),
+            original: Some(r#"{"a":[1,2]}"#.into()),
         }
     );
+    // Token-aware JSON formatting preserves duplicate object keys, key order, empty containers,
+    // escape sequences, and exact numeric spelling verbatim.
+    let dup_raw = r#"{"z":1.00,"a":1e5,"a":-0.0,"big":9007199254740993,"empty":{},"arr":[]}"#;
+    assert_eq!(
+        kind_of("dup.json", dup_raw.as_bytes()),
+        Kind::Code {
+            text: "{\n  \"z\": 1.00,\n  \"a\": 1e5,\n  \"a\": -0.0,\n  \"big\": 9007199254740993,\n  \"empty\": {},\n  \"arr\": []\n}".into(),
+            language: Some("json"),
+            original: Some(dup_raw.into()),
+        }
+    );
+    // Already-formatted JSON needs no duplicate Original copy.
+    let already_pretty = "{\n  \"a\": 1\n}";
+    assert_eq!(
+        kind_of("pretty.json", already_pretty.as_bytes()),
+        Kind::Code {
+            text: already_pretty.into(),
+            language: Some("json"),
+            original: None,
+        }
+    );
+    // Compact JSON that expands past `HIGHLIGHT_MAX` when formatted must STILL retain `original`
+    // independently of highlighting eligibility.
+    let mut big_json = String::from("[[[[[");
+    for i in 0..80_000 {
+        if i > 0 {
+            big_json.push(',');
+        }
+        big_json.push('0');
+    }
+    big_json.push_str("]]]]]");
+    assert!(big_json.len() <= HIGHLIGHT_MAX);
+    match kind_of("wide.json", big_json.as_bytes()) {
+        Kind::Code {
+            text,
+            language,
+            original,
+        } => {
+            assert!(text.len() > HIGHLIGHT_MAX);
+            assert_eq!(language, None);
+            assert_eq!(original.as_deref(), Some(big_json.as_str()));
+        }
+        other => panic!("expected Kind::Code, got {other:?}"),
+    }
+    // Oversized non-UTF-8 data is rejected before UTF-8 scanning without panicking.
+    let mut oversized_invalid = vec![0xFF; TEXT_MAX + 1];
+    oversized_invalid[0] = b'x';
+    assert_eq!(kind_of("big.bin", &oversized_invalid), Kind::None);
 }
 
 #[test]
@@ -397,6 +447,44 @@ fn diff_caps_lines_and_classifies_multi_file_unified_headers() {
 }
 
 #[test]
+fn diff_tracks_unified_hunk_counts_against_header_like_content_and_no_newline_markers() {
+    // Changed lines inside a counted hunk that resemble `--- a/` / `+++ b/` headers MUST stay
+    // Removed / Added rather than resetting `in_hunk` to `File` (`P3-04`).
+    let tricky = "\
+diff --git a/doc.md b/doc.md
+--- a/doc.md
++++ b/doc.md
+@@ -1,3 +1,3 @@
+ intro
+--- a/fake.txt
++++ b/fake.txt
+\\ No newline at end of file
+ outro
+--- next.txt\t2026-01-01
++++ next.txt\t2026-01-02
+@@ -1 +1 @@
+-old
++new
+";
+    let parsed = diff(tricky);
+    let kinds: Vec<_> = parsed.lines.iter().map(|(k, _)| *k).collect();
+    use DiffLine::*;
+    assert_eq!(
+        kinds,
+        [
+            File, File, File, Hunk, Context, Removed, Added, Context, Context, File, File, Hunk,
+            Removed, Added
+        ]
+    );
+
+    // Malformed hunk header falls back cleanly to heuristic parsing.
+    let malformed = "--- a/x\n+++ b/x\n@@ invalid @@\n-old\n+new\n";
+    let fallback = diff(malformed);
+    let fb_kinds: Vec<_> = fallback.lines.iter().map(|(k, _)| *k).collect();
+    assert_eq!(fb_kinds, [File, File, Hunk, Removed, Added]);
+}
+
+#[test]
 fn vcard_and_ical_handle_quoted_colons_tzid_groups_escaping_mailto_recovery_and_caps() {
     // Quoted colon in parameter, Apple group prefix, escaped `\;` inside structured N/ORG/ADR,
     // and escaped backslashes.
@@ -507,6 +595,7 @@ fn archives_list_their_entries() {
                 },
             ],
             complete: true,
+            truncated_by_limit: false,
         })
     );
 
@@ -528,6 +617,7 @@ fn archives_list_their_entries() {
             note: None,
         }],
         complete: true,
+        truncated_by_limit: false,
     });
     assert_eq!(kind("a.tar.gz", "", &gz.finish().unwrap()), expected);
     assert_eq!(kind("a.tar", "", &tar_bytes), expected);
@@ -541,6 +631,7 @@ fn archives_list_their_entries() {
                 note: None,
             }],
             complete: true,
+            truncated_by_limit: false,
         })
     );
 }
@@ -721,6 +812,7 @@ fn assert_sample_listing(data: &[u8]) {
                 note: None,
             }],
             complete: true,
+            truncated_by_limit: false,
         })
     );
 }
@@ -747,7 +839,8 @@ fn empty_and_commented_zips_list_cleanly() {
         kind("a.zip", "", &empty),
         Kind::Archive(Listing {
             entries: vec![],
-            complete: true
+            complete: true,
+            truncated_by_limit: false,
         })
     );
 
@@ -1018,4 +1111,57 @@ END:VCALENDAR\r\n";
             .fields
             .contains(&("Attendee", "alice@example.com".to_string()))
     );
+}
+
+#[test]
+fn content_lines_cap_both_initial_and_folded_lines_safely_and_flag_truncation() {
+    // 1. Initial physical line exceeding 64 KiB with multibyte UTF-8 characters is safely capped
+    //    and propagates truncation into `Cards.truncated_fields`.
+    let long_first = "漢".repeat(25_000); // 75,000 bytes (> 65,536)
+    let vcf_first = format!("BEGIN:VCARD\nFN:Alice\nNOTE:{long_first}\nEND:VCARD\n");
+    let first_cards = contacts(&vcf_first);
+    assert_eq!(first_cards.items.len(), 1);
+    assert!(first_cards.truncated_fields);
+    assert!(first_cards.notice().is_some());
+    let note = &first_cards.items[0].fields[0].1;
+    assert!(note.len() <= 64 * 1024);
+
+    // 2. Folded continuation lines exceeding 64 KiB also flag `truncated_fields`.
+    let chunk = "a".repeat(20_000);
+    let vcf_folded =
+        format!("BEGIN:VCARD\nFN:Bob\nNOTE:{chunk}\n {chunk}\n {chunk}\n {chunk}\nEND:VCARD\n");
+    let folded_cards = contacts(&vcf_folded);
+    assert_eq!(folded_cards.items.len(), 1);
+    assert!(folded_cards.truncated_fields);
+    assert!(folded_cards.notice().is_some());
+    assert!(folded_cards.items[0].fields[0].1.len() <= 64 * 1024);
+}
+
+#[test]
+fn tar_oversized_extension_header_after_valid_entry_sets_truncated_by_limit() {
+    let mut raw = Vec::new();
+    let mut normal = ::tar::Header::new_gnu();
+    normal.set_size(5);
+    normal.set_cksum();
+    let mut builder = ::tar::Builder::new(Vec::new());
+    builder
+        .append_data(&mut normal, "ok.txt", &b"hello"[..])
+        .unwrap();
+    let prefix = builder.into_inner().unwrap();
+    // Strip trailing two zero EOF blocks (1024 bytes) before appending oversized extension header.
+    raw.extend_from_slice(&prefix[..prefix.len() - 1024]);
+
+    let mut long_hdr = ::tar::Header::new_gnu();
+    long_hdr.set_entry_type(::tar::EntryType::GNULongName);
+    long_hdr.set_path("././@LongLink").unwrap();
+    long_hdr.set_size(8 * 1024);
+    long_hdr.set_cksum();
+    raw.extend_from_slice(long_hdr.as_bytes());
+    raw.extend_from_slice(&vec![b'a'; 8 * 1024]);
+
+    let listed = tar_slice(&raw).expect("valid leading entry should still list");
+    assert_eq!(listed.entries.len(), 1);
+    assert_eq!(listed.entries[0].path, "ok.txt");
+    assert!(!listed.complete);
+    assert!(listed.truncated_by_limit);
 }

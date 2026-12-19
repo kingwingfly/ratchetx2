@@ -11,7 +11,6 @@ use crate::vault::{
     PendingAttachmentDelete, PendingUpload, UPLOAD_PHASE_UPLOADING, UPLOAD_PHASE_WAITING,
 };
 use pq_identity::AccountId;
-use session::attachment;
 
 /// Relationship between an active upload attempt and its `Outgoing` outbox row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -59,19 +58,13 @@ impl AttemptState {
     /// Construct the pure state representation from a persisted [`PendingUpload`] and its current
     /// outbox dispatch status. Returns `None` if the persisted record violates structural invariants.
     pub(super) fn from_pending(pending: &PendingUpload, outbox: OutboxLink) -> Option<Self> {
-        let total_chunks = u32::try_from(attachment::chunk_count(pending.size)).ok()?;
-        if total_chunks == 0 {
-            return None;
-        }
+        let total_chunks = pending.validate().ok()?;
         match pending.phase {
             UPLOAD_PHASE_WAITING => Some(Self::WaitingSignIn {
                 history_index: pending.history_index,
                 total_chunks,
             }),
             UPLOAD_PHASE_UPLOADING => {
-                if pending.uploaded > pending.encrypted || pending.encrypted > total_chunks {
-                    return None;
-                }
                 if pending.uploaded == total_chunks {
                     return Some(Self::Completed);
                 }
@@ -470,96 +463,195 @@ pub(super) enum RelayDeleteOutcome {
     PreservedComplete,
     /// Every credential in this row was permanently refused by the server (`400`/`401` `Protocol`).
     PermanentRefusal,
-    /// Network / `5xx` / transient error: keep row in durable queue for later retry.
+    /// Server reported the attachment-delete endpoint is unimplemented / unsupported (`P2-13`).
+    /// Retires this row without marking the blob gone so incompatible relays do not retry forever.
+    Unsupported,
+    /// Deferred before issuing an RPC because a server-imposed `Retry-After` deadline is active
+    /// (`DR-P2-8`): keep row queued without advancing local failure backoff.
+    DeferredRateLimit,
+    /// Network / `5xx` / rate-limit / transient error: keep row in durable queue for later retry.
     TransientError,
 }
 
-/// Pure merge/insert into `AppState.pending_attachment_deletes`.
+/// Prune pending delete rows whose relay expiry has already elapsed according to a trustworthy
+/// server clock (`P2-13`). Returns the number of pruned rows.
+pub(super) fn prune_expired_pending_deletes(
+    queue: &mut Vec<PendingAttachmentDelete>,
+    server_now: u64,
+) -> usize {
+    if server_now == 0 {
+        return 0;
+    }
+    let before = queue.len();
+    queue.retain(|d| d.expires == 0 || d.expires > server_now);
+    before.saturating_sub(queue.len())
+}
+
+fn same_delete_target(a: &PendingAttachmentDelete, b: &PendingAttachmentDelete) -> bool {
+    a.id == b.id
+        && a.peer == b.peer
+        && a.conversation_gen == b.conversation_gen
+        && a.history_index == b.history_index
+}
+
+/// Whether `a` and `b` share the same target AND at least one identical nonempty credential
+/// (`key` or `upload_token`) with no conflicting credentials (`P2-11`).
+///
+/// Crucially, disjoint credential sets (e.g. a key-only row and a token-only row) NEVER match,
+/// preventing an unconditional key-only row from hijacking or upgrading a conditional token-only
+/// row (or vice versa) without common authorization evidence.
+fn can_merge_delete_rows(a: &PendingAttachmentDelete, b: &PendingAttachmentDelete) -> bool {
+    if !same_delete_target(a, b) {
+        return false;
+    }
+    let shares_key = !a.key.is_empty() && a.key == b.key;
+    let shares_token = !a.upload_token.is_empty() && a.upload_token == b.upload_token;
+    if !shares_key && !shares_token {
+        return false;
+    }
+    let key_compatible = a.key.is_empty() || b.key.is_empty() || a.key == b.key;
+    let token_compatible =
+        a.upload_token.is_empty() || b.upload_token.is_empty() || a.upload_token == b.upload_token;
+    key_compatible && token_compatible
+}
+
+fn absorb_delete_row(dst: &mut PendingAttachmentDelete, mut src: PendingAttachmentDelete) {
+    if dst.key.is_empty() && !src.key.is_empty() {
+        dst.key = std::mem::take(&mut src.key);
+    }
+    if dst.upload_token.is_empty() && !src.upload_token.is_empty() {
+        dst.upload_token = std::mem::take(&mut src.upload_token);
+    }
+    dst.only_if_incomplete &= src.only_if_incomplete;
+    dst.expires = crate::engine::contact::combine_expiry(dst.expires, src.expires);
+}
+
+/// Pure merge/insert into `AppState.pending_attachment_deletes`, returning the canonical merged
+/// row stored in `queue` when retained (`P2-11`, `P3-4`, `DR-P3-1`, `DR-P3-2`).
 ///
 /// Key invariants:
-/// 1. Distinct `(key, upload_token)` credentials for the same `id` stay in SEPARATE rows so a
-///    forged peer pointer can NEVER overwrite or poison genuine credentials.
-/// 2. Rows matching `(id, peer, conversation_gen, history_index, key, upload_token)` deduplicate
-///    in place with `only_if_incomplete &= row.only_if_incomplete` (unconditional dominates).
-/// 3. Returns `true` if retained, `false` only if `limit` is reached after pruning expired entries.
+/// 1. Distinct or disjoint `(key, upload_token)` credentials for the same `id` stay in SEPARATE
+///    rows so a forged peer pointer can NEVER overwrite, poison, or upgrade genuine credentials.
+/// 2. Rows matching `(id, peer, conversation_gen, history_index)` AND sharing at least one
+///    identical nonempty credential with compatible other credentials coalesce to a fixed point
+///    using an accumulator (re-scanning earlier indices whenever the accumulator gains a missing
+///    credential) so ANY queue state and insertion order produces the exact same canonical set.
+/// 3. Merging into one or more existing rows NEVER increases queue length and therefore NEVER
+///    fails a capacity limit check, even when `queue.len() >= limit`; capacity checks and expiry
+///    pruning apply strictly to net-new rows.
+#[must_use]
+pub(super) fn enqueue_pending_delete_canonical(
+    queue: &mut Vec<PendingAttachmentDelete>,
+    mut acc: PendingAttachmentDelete,
+    server_now: u64,
+    limit: usize,
+) -> Option<PendingAttachmentDelete> {
+    if acc.id.len() != 16 || (acc.key.len() != 32 && acc.upload_token.len() != 16) {
+        return None;
+    }
+    let mut first_pos: Option<usize> = None;
+    // Fixed-point accumulator merge: every time `acc` absorbs a compatible sibling (possibly
+    // expanding its credentials from single-credential to `(K, T)`), rescan from index 0 so
+    // earlier disjoint siblings that now share a credential with `acc` are also coalesced.
+    loop {
+        let mut merged_in_pass = false;
+        let mut i = 0;
+        while i < queue.len() {
+            if can_merge_delete_rows(&queue[i], &acc) {
+                let had_key = !acc.key.is_empty();
+                let had_tok = !acc.upload_token.is_empty();
+                if first_pos.is_none() {
+                    first_pos = Some(i);
+                }
+                let existing = queue.remove(i);
+                absorb_delete_row(&mut acc, existing);
+                merged_in_pass = true;
+                let expanded =
+                    (!had_key && !acc.key.is_empty()) || (!had_tok && !acc.upload_token.is_empty());
+                if expanded {
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        if !merged_in_pass {
+            break;
+        }
+    }
+    if let Some(pos) = first_pos {
+        let canonical = acc.clone();
+        queue.insert(pos.min(queue.len()), acc);
+        return Some(canonical);
+    }
+    if queue.len() >= limit && server_now > 0 {
+        let _ = prune_expired_pending_deletes(queue, server_now);
+    }
+    if queue.len() >= limit {
+        return None;
+    }
+    let canonical = acc.clone();
+    queue.push(acc);
+    Some(canonical)
+}
+
+/// Pure merge/insert into `AppState.pending_attachment_deletes`, returning whether `row` was
+/// retained.
 #[must_use]
 pub(in crate::engine) fn enqueue_pending_delete(
     queue: &mut Vec<PendingAttachmentDelete>,
-    mut row: PendingAttachmentDelete,
+    row: PendingAttachmentDelete,
     server_now: u64,
     limit: usize,
 ) -> bool {
-    if row.id.len() != 16 || (row.key.len() != 32 && row.upload_token.len() != 16) {
-        return false;
-    }
-    if let Some(existing) = queue.iter_mut().find(|d| {
-        d.id == row.id
-            && d.peer == row.peer
-            && d.conversation_gen == row.conversation_gen
-            && d.history_index == row.history_index
-            && d.key == row.key
-            && d.upload_token == row.upload_token
-    }) {
-        existing.only_if_incomplete &= row.only_if_incomplete;
-        existing.expires = crate::engine::contact::combine_expiry(existing.expires, row.expires);
-        return true;
-    }
-    // Also merge if same `(id, peer, conversation_gen, history_index)` and one credential set is a
-    // subset of the other (e.g., same `key` adding `upload_token`), NEVER overwriting a distinct non-empty key/token!
-    if let Some(existing) = queue.iter_mut().find(|d| {
-        d.id == row.id
-            && d.peer == row.peer
-            && d.conversation_gen == row.conversation_gen
-            && d.history_index == row.history_index
-            && (d.key.is_empty() || row.key.is_empty() || d.key == row.key)
-            && (d.upload_token.is_empty()
-                || row.upload_token.is_empty()
-                || d.upload_token == row.upload_token)
-    }) {
-        if existing.key.is_empty() && !row.key.is_empty() {
-            existing.key = std::mem::take(&mut row.key);
-        }
-        if existing.upload_token.is_empty() && !row.upload_token.is_empty() {
-            existing.upload_token = std::mem::take(&mut row.upload_token);
-        }
-        existing.only_if_incomplete &= row.only_if_incomplete;
-        existing.expires = crate::engine::contact::combine_expiry(existing.expires, row.expires);
-        return true;
-    }
-    if queue.len() >= limit && server_now > 0 {
-        queue.retain(|d| d.expires == 0 || d.expires > server_now);
-    }
-    if queue.len() >= limit {
-        return false;
-    }
-    queue.push(row);
-    true
+    enqueue_pending_delete_canonical(queue, row, server_now, limit).is_some()
 }
 
 /// Strip peer identity from all pending delete rows owned by a deleted `peer` without dropping
-/// relay credentials, deduplicating identical peerless rows while preserving unconditional intent.
+/// relay credentials, grouping by target tuple in O(N) so peer-bound and pre-existing peerless
+/// rows deduplicate identically regardless of queue order (`P3-4`, `DR-P3-6`).
 pub(super) fn detach_peer_pending_deletes(
     queue: &mut Vec<PendingAttachmentDelete>,
     peer: &AccountId,
 ) {
-    let mut detached = Vec::new();
-    for row in std::mem::take(queue) {
+    use std::collections::HashMap;
+    type TargetKey = (Vec<u8>, Vec<u8>, u64, Option<u64>);
+
+    let taken = std::mem::take(queue);
+    let mut group_order: Vec<TargetKey> = Vec::new();
+    let mut groups: HashMap<TargetKey, Vec<PendingAttachmentDelete>> = HashMap::new();
+    for mut row in taken {
         if row.peer.as_slice() == peer.as_bytes() {
-            let mut peerless = row;
-            peerless.peer.clear();
-            peerless.conversation_gen = 0;
-            peerless.history_index = None;
-            let _ = enqueue_pending_delete(
-                &mut detached,
-                peerless,
-                0,
-                HARD_MAX_PENDING_ATTACHMENT_DELETES,
-            );
+            row.peer.clear();
+            row.conversation_gen = 0;
+            row.history_index = None;
+        }
+        let key: TargetKey = (
+            row.id.clone(),
+            row.peer.clone(),
+            row.conversation_gen,
+            row.history_index,
+        );
+        let bucket = match groups.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                group_order.push(key);
+                v.insert(Vec::new())
+            }
+        };
+        if row.id.len() != 16 || (row.key.len() != 32 && row.upload_token.len() != 16) {
+            bucket.push(row);
         } else {
-            detached.push(row);
+            let _ = enqueue_pending_delete_canonical(bucket, row, 0, usize::MAX);
         }
     }
-    *queue = detached;
+    let mut rebuilt = Vec::new();
+    for key in group_order {
+        if let Some(bucket) = groups.remove(&key) {
+            rebuilt.extend(bucket);
+        }
+    }
+    *queue = rebuilt;
 }
 
 /// Peer history targets `(peer, conversation_gen, history_index, expires)` to mark `gone = true`
@@ -607,13 +699,13 @@ pub(super) fn apply_relay_delete_outcome(
             // concurrent unconditional delete rows intact!
             queue.retain(|d| !(d.id == executed_row.id && d.only_if_incomplete));
         }
-        RelayDeleteOutcome::PermanentRefusal => {
-            // Remove ONLY this exact row whose credentials were permanently refused; any other
-            // row for the same `id` with distinct credentials stays intact and runs next.
+        RelayDeleteOutcome::PermanentRefusal | RelayDeleteOutcome::Unsupported => {
+            // Remove ONLY this exact row whose credentials were permanently refused or rejected as
+            // unimplemented; any other row for the same `id` stays intact and blob is NOT marked gone.
             queue.retain(|d| d != executed_row);
         }
-        RelayDeleteOutcome::TransientError => {
-            // Keep untouched for retry on next sync.
+        RelayDeleteOutcome::TransientError | RelayDeleteOutcome::DeferredRateLimit => {
+            // Keep untouched for retry on next sync / after Retry-After deadline.
         }
     }
     targets
@@ -1042,5 +1134,196 @@ mod model_check_tests {
             }
         }
         assert!(scenarios_checked >= 50, "expected thorough queue BFS");
+    }
+
+    #[test]
+    fn delete_queue_rejects_disjoint_merge_and_detach_is_order_independent() {
+        let relay_id = vec![0xCCu8; 16];
+        let key_a = vec![0x11u8; 32];
+        let key_b = vec![0x22u8; 32];
+        let tok_a = vec![0x33u8; 16];
+        let peer_a = AccountId::from_bytes([0x0A; 32]);
+
+        let key_only_uncond = PendingAttachmentDelete {
+            id: relay_id.clone(),
+            key: key_a.clone(),
+            peer: Vec::new(),
+            conversation_gen: 0,
+            history_index: None,
+            upload_token: Vec::new(),
+            only_if_incomplete: false,
+            expires: 1000,
+        };
+        let tok_only_cond = PendingAttachmentDelete {
+            id: relay_id.clone(),
+            key: Vec::new(),
+            peer: Vec::new(),
+            conversation_gen: 0,
+            history_index: None,
+            upload_token: tok_a.clone(),
+            only_if_incomplete: true,
+            expires: 2000,
+        };
+        let both_cond = PendingAttachmentDelete {
+            id: relay_id.clone(),
+            key: key_a.clone(),
+            peer: Vec::new(),
+            conversation_gen: 0,
+            history_index: None,
+            upload_token: tok_a.clone(),
+            only_if_incomplete: true,
+            expires: 1500,
+        };
+        let conflicting_key = PendingAttachmentDelete {
+            id: relay_id.clone(),
+            key: key_b.clone(),
+            peer: Vec::new(),
+            conversation_gen: 0,
+            history_index: None,
+            upload_token: Vec::new(),
+            only_if_incomplete: false,
+            expires: 500,
+        };
+
+        // P2-11: Disjoint key-only + token-only rows MUST NEVER merge in either insertion order.
+        for pair in [
+            [key_only_uncond.clone(), tok_only_cond.clone()],
+            [tok_only_cond.clone(), key_only_uncond.clone()],
+        ] {
+            let mut q = Vec::new();
+            for row in pair {
+                assert!(enqueue_pending_delete(
+                    &mut q,
+                    row,
+                    0,
+                    MAX_PENDING_ATTACHMENT_DELETES
+                ));
+            }
+            assert_eq!(
+                q.len(),
+                2,
+                "disjoint key-only and token-only rows must not merge"
+            );
+            assert!(
+                q.iter()
+                    .any(|r| r.upload_token == tok_a && r.only_if_incomplete && r.key.is_empty()),
+                "conditional token-only row must stay conditional and isolated"
+            );
+        }
+
+        // Shared-credential bridge `(K, T)` coalesces all 3 rows identically in ALL 6 permutations,
+        // while keeping `conflicting_key` separate!
+        let rows = [
+            key_only_uncond.clone(),
+            tok_only_cond.clone(),
+            both_cond.clone(),
+        ];
+        let perms = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for perm in perms {
+            let mut q = Vec::new();
+            for idx in perm {
+                assert!(enqueue_pending_delete(
+                    &mut q,
+                    rows[idx].clone(),
+                    0,
+                    MAX_PENDING_ATTACHMENT_DELETES
+                ));
+            }
+            assert!(enqueue_pending_delete(
+                &mut q,
+                conflicting_key.clone(),
+                0,
+                MAX_PENDING_ATTACHMENT_DELETES
+            ));
+            assert_eq!(q.len(), 2, "permutation {perm:?} must yield exactly 2 rows");
+            let merged = q.iter().find(|r| r.key == key_a).expect("merged row");
+            assert_eq!(merged.upload_token, tok_a);
+            assert!(!merged.only_if_incomplete);
+            assert_eq!(merged.expires, 2000);
+        }
+
+        // P3-4: Peer detachment deduplicates identically regardless of whether the peer-bound row
+        // precedes or follows the pre-existing peerless row.
+        let peer_bound = PendingAttachmentDelete {
+            id: relay_id.clone(),
+            key: key_a.clone(),
+            peer: peer_a.as_bytes().to_vec(),
+            conversation_gen: 1,
+            history_index: Some(7),
+            upload_token: Vec::new(),
+            only_if_incomplete: false,
+            expires: 3000,
+        };
+        let pre_peerless = PendingAttachmentDelete {
+            id: relay_id.clone(),
+            key: key_a.clone(),
+            peer: Vec::new(),
+            conversation_gen: 0,
+            history_index: None,
+            upload_token: tok_a.clone(),
+            only_if_incomplete: true,
+            expires: 2500,
+        };
+        let mut q1 = vec![peer_bound.clone(), pre_peerless.clone()];
+        let mut q2 = vec![pre_peerless.clone(), peer_bound.clone()];
+        detach_peer_pending_deletes(&mut q1, &peer_a);
+        detach_peer_pending_deletes(&mut q2, &peer_a);
+        assert_eq!(q1.len(), 1);
+        assert_eq!(q1, q2);
+        assert!(!q1[0].only_if_incomplete);
+        assert_eq!(q1[0].key, key_a);
+        assert_eq!(q1[0].upload_token, tok_a);
+        assert_eq!(q1[0].expires, 3000);
+
+        // P2-13: `Unsupported` retires only the exact row without emitting gone targets, and
+        // `prune_expired_pending_deletes` removes elapsed rows while keeping `expires == 0` / future.
+        let mut q_unsup = vec![q1[0].clone(), conflicting_key.clone()];
+        let targets =
+            apply_relay_delete_outcome(&mut q_unsup, &q1[0], RelayDeleteOutcome::Unsupported);
+        assert!(targets.is_empty());
+        assert_eq!(q_unsup, vec![conflicting_key.clone()]);
+
+        let mut row_expired = conflicting_key.clone();
+        row_expired.expires = 500;
+        let mut row_unbounded = key_only_uncond.clone();
+        row_unbounded.expires = 0;
+        let mut row_future = tok_only_cond.clone();
+        row_future.expires = 1500;
+        let mut q_exp = vec![row_expired, row_unbounded, row_future];
+        assert_eq!(prune_expired_pending_deletes(&mut q_exp, 1000), 1);
+        assert_eq!(q_exp.len(), 2);
+        assert!(q_exp.iter().all(|r| r.expires == 0 || r.expires > 1000));
+
+        // DR-P3-1: Prepopulated noncanonical queue `[(-,T), (K,-), (K,T)]` coalesces ALL 3 rows
+        // cleanly when inserting `(K,-)`, even when `queue.len() > limit` (soft-limit+2 boundary)!
+        let mut noncanonical = vec![
+            tok_only_cond.clone(),
+            key_only_uncond.clone(),
+            both_cond.clone(),
+            conflicting_key.clone(),
+        ];
+        let canonical = enqueue_pending_delete_canonical(
+            &mut noncanonical,
+            key_only_uncond.clone(),
+            0,
+            2, // already above limit (4 > 2), yet merge shrinks to 2 and MUST succeed!
+        )
+        .expect("DR-P3-1: merging into existing rows above soft limit must succeed");
+        assert_eq!(noncanonical.len(), 2);
+        assert_eq!(canonical.key, key_a);
+        assert_eq!(canonical.upload_token, tok_a);
+        assert!(!canonical.only_if_incomplete);
+        assert_eq!(canonical.expires, 2000);
+        assert!(
+            noncanonical.iter().any(|r| r == &canonical),
+            "canonical merged row must be stored verbatim in queue"
+        );
     }
 }

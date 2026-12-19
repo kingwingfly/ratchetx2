@@ -27,10 +27,21 @@ pub const MAX_PAGES: usize = 2_000;
 pub const MAX_PDF_SIDE: u32 = 8192;
 /// Maximum number of pixels in a rendered PDF page (64 MiB of RGBA).
 pub const MAX_PDF_PIXELS: u32 = 16_777_216;
+/// Error string returned when a PDF worker request references an evicted or closed document ID.
+pub const PDF_NO_SUCH_DOCUMENT_ERROR: &str = "no such document";
 /// Maximum number of search matches returned (and examined) by the search worker.
 pub const MATCHES_MAX: usize = 10_000;
+/// Maximum byte length of a raw search pattern (4 KiB).
+pub const PATTERN_MAX_BYTES: usize = 4 * 1024;
+/// Maximum byte length of searchable document text accepted by the search worker and RPC decoder
+/// (8 MiB, safely covering the largest rendered preview representation while bounding memory).
+pub const SEARCH_TEXT_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum byte length of a language identifier passed to the syntax highlighter.
+pub const LANGUAGE_NAME_MAX: usize = 64;
 /// Maximum source code size accepted by the syntax highlighter (1,000,000 bytes).
 pub const HIGHLIGHT_MAX: usize = 1_000_000;
+/// Maximum highlighted HTML bytes returned by a code worker (4 MiB).
+pub const HIGHLIGHT_HTML_MAX: usize = 4 * 1024 * 1024;
 /// Maximum Mermaid source size accepted by the diagram worker (64 KiB).
 pub const DIAGRAM_SOURCE_MAX: usize = 64 * 1024;
 /// Maximum rendered SVG size returned by the diagram worker (2 MiB).
@@ -151,6 +162,11 @@ pub trait WorkerService {
 
     /// Handle one decoded preview request.
     fn handle(&mut self, req: Request) -> Result<Response, String>;
+
+    /// Notify the service whether the last successful reply was delivered to the caller (`true`)
+    /// or failed to post/transfer (`false`), allowing stateful services to finalize or roll back
+    /// newly allocated handles.
+    fn on_reply_posted(&mut self, _delivered: bool) {}
 }
 
 /// The worker-local document ID and each page's width and height in points.
@@ -160,7 +176,7 @@ pub struct PdfOpened {
     pub sizes: Vec<(f64, f64)>,
 }
 
-/// RGBA pixel storage for a rendered page. Holding a [`hayro::vello_cpu::Pixmap`] directly avoids
+/// RGBA pixel storage for a rendered page. Holding a `hayro::vello_cpu::Pixmap` directly avoids
 /// an extra full-page `Vec<u8>` clone when encoding directly into a JavaScript `Uint8ClampedArray`.
 pub enum PagePixels {
     Bytes(Vec<u8>),
@@ -236,7 +252,8 @@ pub struct RenderedPage<P = Vec<u8>> {
 pub struct SearchFound {
     /// Each match's start and end, in UTF-16 code units.
     pub matches: Vec<(u32, u32)>,
-    /// Whether the search reached its limit and found further matches.
+    /// Whether the search stopped early (due to reaching [`MATCHES_MAX`] examined matches or
+    /// exhausting its time budget) so results may be incomplete.
     pub more: bool,
 }
 

@@ -13,34 +13,45 @@ use crate::{
 
 use super::{
     call::{
-        AvailableVideoSources, CallCompositorState, CallShortcutAction, CallVideoSource,
-        ClientPoint, DEFAULT_PIP_W_STEP, IncomingCallLayer, MAIN_VIDEO_ELEMENT_ID,
-        PIP_DRAG_THRESHOLD_PX, PIP_GRID_STEPS, PIP_W_STEPS, PREVIEW_VIDEO_ELEMENT_IDS,
-        PREVIEW_WINDOW_COUNT, PipBounds, PipDragAction, PipDragState, PipResizeAction,
-        PipResizeCorner, PipResizeState, StageRect, StreamElementIds, active_incoming_call_layer,
-        browser_pip_label, call_disabled_reason, call_phase_label, can_auto_hide_call_chrome,
-        can_toggle_call_media, candidate_pair_label, compute_corner_resize, default_main_source,
-        default_preview_corner, device_display_label, flip_camera_label, in_call_chat_unread_count,
+        AvailableVideoSources, CALL_CHROME_AUTO_HIDE_MS, CallCompositorState, CallShortcutAction,
+        CallVideoSource, ClientPoint, DEFAULT_PIP_W_STEP, IncomingCallLayer, MAIN_VIDEO_ELEMENT_ID,
+        MiniPipGeometry, PIP_DRAG_THRESHOLD_PX, PIP_GRID_STEPS, PIP_W_STEPS,
+        PREVIEW_VIDEO_ELEMENT_IDS, PREVIEW_WINDOW_COUNT, PipBounds, PipDragAction, PipDragState,
+        PipResizeAction, PipResizeCorner, PipResizeState, RESIZE_STEP_TOLERANCE_PX,
+        ScreenShareUiState, StageRect, StreamElementIds, active_incoming_call_layer,
+        active_selected_device_id, browser_pip_label, call_disabled_reason, call_phase_label,
+        can_auto_hide_call_chrome, can_toggle_call_media, candidate_pair_label,
+        compute_corner_resize, connection_quality_label, default_main_source,
+        default_preview_corner, device_display_label, device_trigger_display_label,
+        effective_pip_width_bounds, flip_camera_label, in_call_chat_unread_count,
         is_call_mute_button_testid, is_camera_busy, is_camera_control_disabled,
         is_device_picker_disabled, is_flip_camera_disabled, is_fullscreen_supported,
         is_rekey_button_disabled, is_screen_share_disabled, local_share_pill_label,
-        map_call_shortcut_key, parse_css_px, quantize_pip_step, resolve_minimized_video_source,
-        resolve_video_fit_contain, resolved_device_selection, should_ignore_call_shortcut,
-        should_mirror_source, should_show_flip_camera, should_show_speaker_picker,
-        sync_call_compositor_state,
+        map_call_shortcut_key, next_device_option_index, next_escape_panel_state, parse_css_px,
+        quantize_pip_step, reconcile_highlighted_device_id, resolve_minimized_video_source,
+        resolve_video_fit_contain, resolved_device_display_label, resolved_device_selection,
+        should_dispatch_device_switch, should_ignore_call_shortcut,
+        should_ignore_call_shortcut_event, should_mirror_source, should_show_flip_camera,
+        should_show_speaker_picker, speaker_picker_devices, sync_call_compositor_state,
     },
     chat::{security_badge_parts, upload_percent},
     common::{
-        avatar_letters, extension, initials, invited_server_from_hash, make_contact,
-        validate_invited_server,
+        ConfirmPolicy, avatar_letters, extension, initials, invited_server_from_hash, make_contact,
+        validate_invited_server, writable_share_recipients,
     },
-    composer::{composer_enterkeyhint, should_autofocus_composer},
-    dialogs::effective_invite_server,
+    composer::{
+        RecorderPhase, composer_enterkeyhint, merge_restored_draft, should_autofocus_composer,
+        should_submit_composer_keydown, voice_recorder_status_announcement,
+    },
+    dialogs::{effective_invite_server, is_point_outside_rect, next_listbox_index},
     files::file_status_suffix,
     media::duration,
     pdf::{MAX_PDF_PAGES, cap_pdf_pages, pdf_aspect_ratio},
     settings::should_notify_theme_save_error,
-    sidebar::{ChatItemMeta, ChatItemSubtitle, KindBadge, chat_item_meta, last_message_badge},
+    sidebar::{
+        ChatItemMeta, ChatItemSubtitle, KindBadge, chat_item_meta, format_unread_label,
+        last_message_badge,
+    },
     viewer::{
         EnhancePlan, MAX_ENHANCE_BLOCKS, plan_enhance_block, preview_fragment_candidates,
         sanitize_archive_path,
@@ -708,6 +719,47 @@ fn call_ui_labels_format_phases_devices_and_ice_types() {
     assert_eq!(resolved_device_selection(&mics, Some("")), "mic-1");
     assert_eq!(resolved_device_selection(&mics, Some("missing")), "mic-1");
     assert_eq!(resolved_device_selection(&mics, Some("mic-2")), "mic-2");
+
+    assert_eq!(resolved_device_display_label(&[], None), "");
+    assert_eq!(resolved_device_display_label(&mics, None), "Built-in");
+    assert_eq!(resolved_device_display_label(&mics, Some("mic-2")), "USB");
+    assert_eq!(
+        resolved_device_display_label(&mics, Some("missing")),
+        "Built-in"
+    );
+    let unlabeled = vec![MediaDeviceInfo {
+        device_id: "spk-0".to_string(),
+        kind: MediaDeviceKind::AudioOutput,
+        label: "  ".to_string(),
+    }];
+    assert_eq!(
+        resolved_device_display_label(&unlabeled, Some("spk-0")),
+        "Speaker 1"
+    );
+
+    assert_eq!(next_device_option_index(0, 0, 1), None);
+    assert_eq!(next_device_option_index(0, 3, 1), Some(1));
+    assert_eq!(next_device_option_index(2, 3, 1), Some(0));
+    assert_eq!(next_device_option_index(0, 3, -1), Some(2));
+    assert_eq!(next_device_option_index(1, 1, -1), Some(0));
+
+    // Escape closes stats drawer first, then an open device dropdown, then the devices panel.
+    assert_eq!(
+        next_escape_panel_state(true, true, Some(MediaDeviceKind::AudioInput)),
+        (false, true, Some(MediaDeviceKind::AudioInput))
+    );
+    assert_eq!(
+        next_escape_panel_state(false, true, Some(MediaDeviceKind::AudioInput)),
+        (false, true, None)
+    );
+    assert_eq!(
+        next_escape_panel_state(false, true, None),
+        (false, false, None)
+    );
+    assert_eq!(
+        next_escape_panel_state(false, false, None),
+        (false, false, None)
+    );
 }
 
 #[test]
@@ -906,13 +958,19 @@ fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
             false,
             false
         ));
-        assert!(is_screen_share_disabled(pre_or_non_connected, true, false));
+        assert!(is_screen_share_disabled(
+            pre_or_non_connected,
+            false,
+            true,
+            false
+        ));
         assert!(is_rekey_button_disabled(pre_or_non_connected, false, false));
     }
 
-    // Turning camera OFF (`video_enabled == true`) needs no renegotiation and is permitted during
-    // Calling/Ringing/Connecting/Connected/Reconnecting once `media_ready == true`, never when
-    // `!media_ready` or `Ended`.
+    // Turning camera OFF (`video_enabled == true`) and stopping screen share (`screen_sharing == true`)
+    // take priority independent of connection phase and pending start renegotiation (`P2-11`),
+    // permitted during Calling/Ringing/Connecting/Connected/Reconnecting once `media_ready == true`,
+    // never when `!media_ready` or `Ended`.
     for active_phase in [
         CallPhase::Calling,
         CallPhase::Ringing,
@@ -925,8 +983,24 @@ fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
             "turning camera OFF should be allowed in {active_phase:?} once media_ready"
         );
         assert!(
+            !is_camera_control_disabled(active_phase, true, true, true, false, false),
+            "turning camera OFF must stay enabled during pending start renegotiation (`video_busy`) in {active_phase:?}"
+        );
+        assert!(
             is_camera_control_disabled(active_phase, true, false, false, false, false),
             "turning camera OFF must stay disabled while !media_ready in {active_phase:?}"
+        );
+        assert!(
+            !is_screen_share_disabled(active_phase, true, true, false),
+            "stopping screen share should be allowed in {active_phase:?} once media_ready"
+        );
+        assert!(
+            !is_screen_share_disabled(active_phase, true, true, true),
+            "stopping screen share must stay enabled during pending start renegotiation (`share_busy`) in {active_phase:?}"
+        );
+        assert!(
+            is_screen_share_disabled(active_phase, true, false, false),
+            "stopping screen share must stay disabled while !media_ready in {active_phase:?}"
         );
     }
     assert!(is_camera_control_disabled(
@@ -935,6 +1009,12 @@ fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
         true,
         false,
         false,
+        false
+    ));
+    assert!(is_screen_share_disabled(
+        CallPhase::Ended,
+        true,
+        true,
         false
     ));
 
@@ -955,12 +1035,29 @@ fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
     assert!(is_rekey_button_disabled(CallPhase::Connected, true, true));
 
     assert!(can_toggle_call_media(CallPhase::Connected));
-    assert!(!is_screen_share_disabled(CallPhase::Connected, true, false));
-    assert!(is_screen_share_disabled(CallPhase::Connected, false, false));
-    assert!(is_screen_share_disabled(CallPhase::Connected, true, true));
+    assert!(!is_screen_share_disabled(
+        CallPhase::Connected,
+        false,
+        true,
+        false
+    ));
+    assert!(is_screen_share_disabled(
+        CallPhase::Connected,
+        false,
+        false,
+        false
+    ));
+    assert!(is_screen_share_disabled(
+        CallPhase::Connected,
+        false,
+        true,
+        true
+    ));
 
-    // Shared `camera_busy` cross-disables camera toggle, flip button, and camera picker whenever
-    // any camera transition (`video_busy`, `flip_busy`, or `device_busy`) is in flight.
+    // Shared `camera_busy` cross-disables starting camera, flip button, and camera picker whenever
+    // any camera transition (`video_busy`, `flip_busy`, or `device_busy`) is in flight, while
+    // turning an already-on camera OFF stays available even during `video_busy`, `flip_busy`, or
+    // `device_busy` (Round 8f H1 privacy priority).
     for v in [false, true] {
         for f in [false, true] {
             for d in [false, true] {
@@ -970,9 +1067,9 @@ fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
                     is_camera_control_disabled(CallPhase::Connected, false, true, v, f, d),
                     expected
                 );
-                assert_eq!(
-                    is_camera_control_disabled(CallPhase::Connected, true, true, v, f, d),
-                    expected
+                assert!(
+                    !is_camera_control_disabled(CallPhase::Connected, true, true, v, f, d),
+                    "Camera Off must remain enabled during flip/device/video busy"
                 );
                 assert_eq!(
                     is_flip_camera_disabled(CallPhase::Connected, true, v, f, d),
@@ -2361,7 +2458,7 @@ fn pip_corner_resize_anchors_opposite_corner_preserves_aspect_and_clamps_stage()
     );
     // Secondary pointer ignored while pointer 7 owns resize.
     assert_eq!(rs.on_pointermove(8, 1, 500.0, 300.0), PipResizeAction::None);
-    assert_eq!(rs.on_pointerup(8), PipResizeAction::None);
+    assert_eq!(rs.on_pointerup(8, 500.0, 300.0), PipResizeAction::None);
     // Drag up-left by 120 px along diagonal -> grows cleanly while keeping bottom-right pinned.
     assert_eq!(
         rs.on_pointermove(7, 1, 785.0 - 120.0, 480.0 - 120.0 / aspect),
@@ -2484,7 +2581,10 @@ fn pip_drag_state_quantization_and_threshold() {
         drag.on_pointermove(3, 1, 1500.0, -50.0),
         PipDragAction::Move { x: 50, y: 0 }
     );
-    assert_eq!(drag.on_pointerup(3, 1500.0, -50.0), PipDragAction::EndDrag);
+    assert_eq!(
+        drag.on_pointerup(3, 1500.0, -50.0),
+        PipDragAction::EndDragAt { x: 50, y: 0 }
+    );
     assert!(!drag.is_dragging());
 
     // Pointercancel during active drag ends cleanly.
@@ -2968,6 +3068,103 @@ fn call_preview_css_keeps_uniform_16_9_aspect_ratio_across_viewports() {
 }
 
 #[test]
+fn voice_css_defines_seven_theme_waveform_tokens_and_respects_paused_indicator() {
+    let css = include_str!("../../style.css");
+    assert!(
+        css.contains(".voice-bar { fill: var(--voice-wave-unplayed);"),
+        "unplayed voice waveform bars must use dedicated --voice-wave-unplayed contrast token"
+    );
+    assert!(
+        css.matches("--voice-wave-unplayed:").count() >= 8,
+        "all 7 theme palettes + system-dark fallback must define --voice-wave-unplayed"
+    );
+    assert!(
+        !css.contains(".call-live-dot, .voice-rec-dot"),
+        "paused recording indicator must not be animated by a broad .voice-rec-dot selector"
+    );
+    assert!(
+        css.contains(".voice-recorder-bar:not(.paused) .voice-rec-dot { animation:"),
+        "active unpaused recording dot must keep reduced-motion-gated pulse animation"
+    );
+    assert!(
+        css.contains(".voice-waveform[aria-disabled=\"true\"]"),
+        "disabled waveform slider must expose visual disabled styling"
+    );
+}
+
+#[test]
+fn pdf_and_viewer_enforce_zero_inline_styles_strict_csp_contract() {
+    let sources = [
+        ("pdf.rs", include_str!("pdf.rs")),
+        ("viewer.rs", include_str!("viewer.rs")),
+        ("viewer/diff.rs", include_str!("viewer/diff.rs")),
+        ("viewer/download.rs", include_str!("viewer/download.rs")),
+        ("viewer/markdown.rs", include_str!("viewer/markdown.rs")),
+        ("viewer/media.rs", include_str!("viewer/media.rs")),
+        ("viewer/slides.rs", include_str!("viewer/slides.rs")),
+        ("viewer/structured.rs", include_str!("viewer/structured.rs")),
+    ];
+    for (name, src) in sources {
+        assert!(
+            !src.contains("style:") && !src.contains("style="),
+            "{name} must not emit inline style bindings or style= attributes under strict CSP"
+        );
+    }
+}
+
+#[test]
+fn composer_voice_status_announcements_fire_only_on_meaningful_transitions() {
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Idle, RecorderPhase::Starting, false),
+        None
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Starting, RecorderPhase::Idle, false),
+        None
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(
+            RecorderPhase::Starting,
+            RecorderPhase::Recording,
+            false
+        ),
+        Some("Recording voice message.")
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(
+            RecorderPhase::Recording,
+            RecorderPhase::Recording,
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Recording, RecorderPhase::Paused, false),
+        Some("Voice recording paused.")
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Paused, RecorderPhase::Recording, false),
+        Some("Voice recording resumed.")
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Stopping, RecorderPhase::Preview, false),
+        Some("Voice message preview ready.")
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Preview, RecorderPhase::Idle, false),
+        Some("Voice recording discarded.")
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Preview, RecorderPhase::Idle, true),
+        Some("Voice message sent.")
+    );
+    assert_eq!(
+        voice_recorder_status_announcement(RecorderPhase::Finishing, RecorderPhase::Idle, true),
+        Some("Voice message sent.")
+    );
+}
+
+#[test]
 fn sync_call_compositor_state_preserves_layout_within_call_and_resets_on_call_change() {
     let mut state = CallCompositorState::default();
     let mut tracked_id = None;
@@ -3117,10 +3314,10 @@ fn browser_pip_button_labels_and_preview_disable_pip_invariants() {
 
     // PreviewWindowTile keeps outer `role="group"` non-focusable and renders a sibling full-tile
     // accessible `<div class="call-pip-swap-hit" role="button" tabindex="0">` strictly between
-    // `<video>` and the resize handles / `.call-pip-controls` so Space still routes to Push-to-Talk
-    // while screen readers and keyboard Tab + Enter announce and activate preview swapping cleanly.
+    // `<video>` and the resize handles / `.call-pip-controls` so Enter and Space activate preview
+    // swapping cleanly without accidentally routing Space to Push-to-Talk (`Round 8a #1`).
     let tile_start = call_src
-        .find("fn PreviewWindowTile<F>")
+        .find("fn PreviewWindowTile<")
         .expect("PreviewWindowTile definition");
     let tile_end = call_src[tile_start..]
         .find("fn ActiveCallOverlay()")
@@ -3162,13 +3359,13 @@ fn browser_pip_button_labels_and_preview_disable_pip_invariants() {
     assert!(swap_hit_src.contains("data-testid=format!(\"call-preview-swap-hit-{slot}\")"));
     assert!(swap_hit_src.contains("role=\"button\""));
     assert!(swap_hit_src.contains("tabindex=\"0\""));
-    assert!(swap_hit_src.contains("aria-keyshortcuts=\"Enter\""));
+    assert!(swap_hit_src.contains("aria-keyshortcuts=\"Enter Space\""));
     assert!(
         swap_hit_src.contains(
             "title=\"Click to swap to main stage · Drag to move · Drag corners to resize\""
         )
     );
-    assert!(swap_hit_src.contains("ev.key() == \"Enter\""));
+    assert!(swap_hit_src.contains("classify_swap_key("));
 }
 
 #[test]
@@ -3240,5 +3437,2016 @@ fn settings_theme_toast_suppression_aria_and_submit_invariants() {
         settings_src[submit_start..submit_start + submit_end]
             .contains("!actions_disabled.get_untracked()"),
         "Settings submit handler must guard close_dialog() with !actions_disabled.get_untracked()"
+    );
+}
+
+#[test]
+fn round6a_confirm_policy_draft_recovery_composer_listbox_and_visibility_contracts() {
+    use crate::state::is_chat_pane_unobscured;
+
+    // 1. Fail-closed ConfirmPolicy (`P1 #1`).
+    let mut confirm = ConfirmPolicy::default();
+    assert!(!confirm.is_armed());
+    assert!(!confirm.consume());
+    assert!(
+        !confirm.arm(false),
+        "must fail closed when auto-disarm timeout cannot be installed"
+    );
+    assert!(!confirm.is_armed());
+    assert!(confirm.arm(true));
+    assert!(confirm.is_armed());
+    confirm.disarm();
+    assert!(!confirm.is_armed());
+    assert!(confirm.arm(true));
+    assert!(confirm.consume());
+    assert!(!confirm.is_armed());
+    assert!(
+        !confirm.consume(),
+        "second repeated activation must never re-confirm"
+    );
+
+    // 2. Non-destructive draft merge (`P2 #3`).
+    assert_eq!(merge_restored_draft("first try", ""), "first try");
+    assert_eq!(merge_restored_draft("first try", "   "), "first try");
+    assert_eq!(
+        merge_restored_draft("first try", "typed after"),
+        "first try\n\ntyped after"
+    );
+
+    // 3. Bare-Enter composer submission checks (`P2 #9`).
+    assert!(should_submit_composer_keydown(
+        true, "Enter", false, false, false, false, false, false, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        false, "Enter", false, false, false, false, false, false, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        true, "Enter", true, false, false, false, false, false, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        true, "Enter", false, true, false, false, false, false, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        true, "Enter", false, false, true, false, false, false, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        true, "Enter", false, false, false, true, false, false, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        true, "Enter", false, false, false, false, true, false, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        true, "Enter", false, false, false, false, false, true, false
+    ));
+    assert!(!should_submit_composer_keydown(
+        true, "Enter", false, false, false, false, false, false, true
+    ));
+
+    // 4. Share-contact listbox keyboard navigation & lightweight candidates (`P2 #10`).
+    assert_eq!(next_listbox_index(0, None, "ArrowDown"), None);
+    assert_eq!(next_listbox_index(3, None, "ArrowDown"), Some(0));
+    assert_eq!(next_listbox_index(3, Some(0), "ArrowDown"), Some(1));
+    assert_eq!(next_listbox_index(3, Some(2), "ArrowDown"), Some(2));
+    assert_eq!(next_listbox_index(3, Some(2), "ArrowUp"), Some(1));
+    assert_eq!(next_listbox_index(3, Some(0), "ArrowUp"), Some(0));
+    assert_eq!(next_listbox_index(3, Some(1), "Home"), Some(0));
+    assert_eq!(next_listbox_index(3, Some(0), "End"), Some(2));
+    assert_eq!(next_listbox_index(3, Some(1), "Escape"), None);
+
+    let alice = make_contact(1, "Alice");
+    let bob = make_contact(2, "Bob");
+    let mut req = make_contact(3, "Carol");
+    req.request = true;
+    let recipients = writable_share_recipients(&[alice.clone(), bob.clone(), req], alice.peer);
+    assert_eq!(recipients.len(), 1);
+    assert_eq!(recipients[0].peer, bob.peer);
+    assert_eq!(recipients[0].label_lower, "bob");
+
+    // 5. Modal backdrop hit-testing (`P2 #8`) and unread label (`P2 #9`).
+    assert!(is_point_outside_rect(5.0, 50.0, 10.0, 100.0, 10.0, 100.0));
+    assert!(is_point_outside_rect(105.0, 50.0, 10.0, 100.0, 10.0, 100.0));
+    assert!(!is_point_outside_rect(50.0, 50.0, 10.0, 100.0, 10.0, 100.0));
+    assert_eq!(format_unread_label(1), "1 unread message");
+    assert_eq!(format_unread_label(4), "4 unread messages");
+
+    // 6. Shared chat-pane visibility guard (`P2 #4`).
+    assert!(is_chat_pane_unobscured(
+        true, true, false, false, false, false, false
+    ));
+    assert!(!is_chat_pane_unobscured(
+        false, true, false, false, false, false, false
+    ));
+    assert!(!is_chat_pane_unobscured(
+        true, false, false, false, false, false, false
+    ));
+    assert!(!is_chat_pane_unobscured(
+        true, true, true, false, false, false, false
+    ));
+    assert!(!is_chat_pane_unobscured(
+        true, true, false, true, false, false, false
+    ));
+    assert!(!is_chat_pane_unobscured(
+        true, true, false, false, false, false, true
+    ));
+
+    // 7. Invalidated file drag gesture cannot acquire a new destination mid-drag (`P1 #2`).
+    let target_a = crate::engine::AttachmentTarget {
+        vault_gen: 1,
+        peer: alice.peer,
+        conversation_gen: 1,
+    };
+    let target_b = crate::engine::AttachmentTarget {
+        vault_gen: 1,
+        peer: bob.peer,
+        conversation_gen: 1,
+    };
+    let mut drag = super::DragGestureState::default();
+    drag.on_dragenter(Some((target_a, "Alice".into())));
+    assert_eq!(drag.captured(), Some((target_a, "Alice")));
+    // Chat switches to B mid-drag -> invalidate without resetting depth.
+    drag.invalidate_active();
+    assert_eq!(drag.captured(), None);
+    // Nested dragenter over an element in B MUST NOT re-capture B.
+    drag.on_dragenter(Some((target_b, "Bob".into())));
+    assert_eq!(drag.captured(), None);
+    assert!(!drag.on_dragover(Some(target_b)));
+    assert_eq!(drag.on_drop(Some(target_b)), None);
+    // After drop (or dragleave back to depth 0), a fresh drag over B captures cleanly.
+    drag.on_dragenter(Some((target_b, "Bob".into())));
+    assert_eq!(drag.captured(), Some((target_b, "Bob")));
+    assert_eq!(drag.on_drop(Some(target_b)), Some(target_b));
+
+    // 8. IntersectionObserver batch collapsing prevents enter-then-exit desync (`P2 #4`).
+    let mut visible = std::collections::BTreeSet::new();
+    let (added, removed) = super::chat::collapse_visibility_batch(
+        &mut visible,
+        [(5, true), (5, false), (6, true), (7, false)],
+    );
+    assert_eq!(added, vec![6]);
+    assert!(removed.is_empty());
+    assert!(!visible.contains(&5));
+    assert!(visible.contains(&6));
+
+    // 9. Incoming batch announcement covers multi-message bursts cleanly (`P3`).
+    let m1 = crate::state::Body::Text("hello".into());
+    let m2 = crate::state::Body::Text("are you there?".into());
+    assert_eq!(
+        super::chat::format_incoming_batch_announcement("Alice", &[&m1]),
+        Some("Alice: hello".into())
+    );
+    assert_eq!(
+        super::chat::format_incoming_batch_announcement("Alice", &[&m1, &m2]),
+        Some("2 new messages from Alice. Latest: Alice: are you there?".into())
+    );
+}
+
+#[test]
+fn round6b_call_ui_invariants() {
+    // 1. Unified screen-share presentation state (`P1.4`).
+    assert_eq!(
+        ScreenShareUiState::from_flags(false, false, false),
+        ScreenShareUiState::Inactive
+    );
+    assert!(!ScreenShareUiState::Inactive.is_active_or_starting());
+    assert_eq!(ScreenShareUiState::Inactive.pill_label(), None);
+    assert_eq!(
+        ScreenShareUiState::Inactive.dock_aria_label(),
+        "Share screen"
+    );
+    assert_eq!(ScreenShareUiState::Inactive.dock_icon(), Icon::ScreenShare);
+
+    let starting = ScreenShareUiState::from_flags(false, true, false);
+    assert_eq!(starting, ScreenShareUiState::Starting);
+    assert!(starting.is_active_or_starting());
+    assert_eq!(starting.pill_label(), Some("Starting screen share…"));
+    assert_eq!(starting.dock_aria_label(), "Stop screen sharing");
+    assert_eq!(starting.dock_icon(), Icon::ScreenShareOff);
+
+    let sharing = ScreenShareUiState::from_flags(true, false, false);
+    assert_eq!(sharing, ScreenShareUiState::Sharing);
+    assert_eq!(sharing.pill_label(), Some("Sharing screen"));
+    assert_eq!(
+        ScreenShareUiState::from_flags(true, false, true).pill_label(),
+        Some("Sharing screen + audio")
+    );
+
+    // 2. Height-aware PiP width bounds in compact landscape (`600 x 256`, `P2.1`) and
+    //    sub-pixel edge tolerance (`RESIZE_STEP_TOLERANCE_PX`, `P2.4`).
+    const { assert!(RESIZE_STEP_TOLERANCE_PX > 0.0 && RESIZE_STEP_TOLERANCE_PX < 2.0) };
+    let landscape_stage = StageRect {
+        left: 12.0,
+        top: 8.0,
+        right: 588.0,
+        bottom: 246.0,
+    };
+    let (eff_min, eff_max) = effective_pip_width_bounds(landscape_stage, 16.0 / 9.0, 88.0, 460.0);
+    assert!(eff_min >= 88.0);
+    assert!(
+        eff_max <= (238.0 * 16.0 / 9.0) + 1e-6,
+        "landscape height must cap max preview width: got {eff_max}"
+    );
+    let edge_stage = StageRect {
+        left: 0.0,
+        top: 0.0,
+        right: 260.0 - 0.02,
+        bottom: 200.0,
+    };
+    let (w_step, _, _) = compute_corner_resize(
+        PipResizeCorner::Se,
+        260.0,
+        260.0 * 9.0 / 16.0,
+        ClientPoint { x: 0.0, y: 0.0 },
+        16.0 / 9.0,
+        edge_stage,
+        120.0,
+        260.0,
+    );
+    assert_eq!(
+        w_step, PIP_W_STEPS,
+        "sub-pixel rounding noise must not drop max width step"
+    );
+
+    // 3. Primary-button-bit `(buttons & 1) == 0` cancels drag & resize even if right button (`2`) is held (`P2.2`).
+    let mut drag = PipDragState::Idle;
+    drag.on_pointerdown(
+        1,
+        true,
+        0,
+        100.0,
+        100.0,
+        50.0,
+        50.0,
+        PipBounds {
+            min_x: 0.0,
+            max_x: 500.0,
+            min_y: 0.0,
+            max_y: 500.0,
+        },
+    );
+    assert!(matches!(
+        drag.on_pointermove(1, 1, 130.0, 100.0),
+        PipDragAction::StartDrag { .. }
+    ));
+    assert_eq!(
+        drag.on_pointermove(1, 2, 150.0, 100.0),
+        PipDragAction::EndDrag
+    );
+
+    let mut resize = PipResizeState::Idle;
+    assert!(resize.on_pointerdown(
+        PipResizeCorner::Se,
+        2,
+        true,
+        0,
+        200.0,
+        112.5,
+        0.0,
+        0.0,
+        200.0,
+        112.5,
+        StageRect {
+            left: 0.0,
+            top: 0.0,
+            right: 800.0,
+            bottom: 600.0,
+        },
+        120.0,
+        460.0,
+    ));
+    assert_eq!(
+        resize.on_pointermove(2, 2, 240.0, 135.0),
+        PipResizeAction::EndResize
+    );
+
+    // 4. Event-level shortcut guard (`default_prevented`, IME `is_composing`, non-repeating Escape, `P1.5`, `P2.10`).
+    assert!(should_ignore_call_shortcut_event(
+        "m", false, true, false, false, false, false, None, false, false, false
+    ));
+    assert!(should_ignore_call_shortcut_event(
+        "m", false, false, true, false, false, false, None, false, false, false
+    ));
+    assert!(should_ignore_call_shortcut_event(
+        "m", true, false, false, false, false, false, None, false, false, false
+    ));
+    assert!(!should_ignore_call_shortcut_event(
+        "m", false, false, false, false, false, false, None, false, false, false
+    ));
+    assert_eq!(map_call_shortcut_key("Escape", true), None);
+    assert_eq!(
+        map_call_shortcut_key("Escape", false),
+        Some(CallShortcutAction::CloseDrawer)
+    );
+
+    // 5. Atomic MiniPipGeometry & keyboard nudge/resize on compositor slots (`P2.11`, `P3`).
+    let mini = MiniPipGeometry::default();
+    assert_eq!(mini.x, PIP_GRID_STEPS);
+    assert_eq!(mini.y, PIP_GRID_STEPS);
+    assert_eq!(mini.w_step, DEFAULT_PIP_W_STEP);
+    let nudged = mini.nudge(-4, -6).step_width(3);
+    assert_eq!(nudged.x, PIP_GRID_STEPS - 4);
+    assert_eq!(nudged.y, PIP_GRID_STEPS - 6);
+    assert_eq!(nudged.w_step, DEFAULT_PIP_W_STEP + 3);
+    assert_eq!(nudged.nudge(-200, 200).x, 0);
+    assert_eq!(nudged.nudge(-200, 200).y, PIP_GRID_STEPS);
+    assert_eq!(nudged.step_width(100).w_step, PIP_W_STEPS);
+
+    let avail = AvailableVideoSources::from_call_flags(true, true, false, false, true, false);
+    let def = CallCompositorState::default_for(avail);
+    let mut comp = def.clone();
+    assert!(!comp.is_customized_against(&def));
+    comp.nudge_preview(0, -4, 0);
+    assert!(comp.is_customized_against(&def));
+    comp.step_preview_width(0, 4);
+    assert_eq!(comp.previews[0].w_step, DEFAULT_PIP_W_STEP + 4);
+
+    // 6. Device combobox highlight reconciliation & confirmed-selection dispatch (`P1.3`, `P2.8`).
+    let dev_a = MediaDeviceInfo {
+        device_id: "spk-a".into(),
+        kind: MediaDeviceKind::AudioOutput,
+        label: "Built-in".into(),
+    };
+    let dev_b = MediaDeviceInfo {
+        device_id: "spk-b".into(),
+        kind: MediaDeviceKind::AudioOutput,
+        label: "USB DAC".into(),
+    };
+    assert_eq!(
+        reconcile_highlighted_device_id(
+            &[dev_a.clone(), dev_b.clone()],
+            Some("spk-b"),
+            Some("spk-a")
+        ),
+        Some("spk-b".into())
+    );
+    // Unplug spk-b -> falls back to selected (spk-a).
+    assert_eq!(
+        reconcile_highlighted_device_id(std::slice::from_ref(&dev_a), Some("spk-b"), Some("spk-a")),
+        Some("spk-a".into())
+    );
+    // Unconfirmed backend selection (`None`) MUST still dispatch when user picks first option
+    // AND speaker picker (`require_confirmed = true`) must display "System default" without
+    // falsely marking the first device as selected (`P1.3`, Diff Review #7)!
+    assert!(should_dispatch_device_switch(None, "spk-a"));
+    assert!(!should_dispatch_device_switch(Some("spk-a"), "spk-a"));
+    assert!(should_dispatch_device_switch(Some("spk-b"), "spk-a"));
+    assert_eq!(
+        active_selected_device_id(&[dev_a.clone(), dev_b.clone()], None, true),
+        None
+    );
+    assert_eq!(
+        device_trigger_display_label(&[dev_a.clone(), dev_b.clone()], None, true),
+        "System default"
+    );
+    assert_eq!(
+        active_selected_device_id(&[dev_a.clone(), dev_b.clone()], Some("spk-b"), true),
+        Some("spk-b".into())
+    );
+    assert_eq!(
+        device_trigger_display_label(&[dev_a.clone(), dev_b.clone()], Some("spk-b"), true),
+        "USB DAC"
+    );
+    assert_eq!(
+        active_selected_device_id(&[dev_a, dev_b], None, false),
+        Some("spk-a".into())
+    );
+
+    // 7. Connection quality telemetry tiers & stale-stats indicator (`P2.5`, `P3`).
+    assert_eq!(
+        connection_quality_label(Some(42), false),
+        ("Excellent", "good")
+    );
+    assert_eq!(connection_quality_label(Some(140), false), ("Good", "good"));
+    assert_eq!(connection_quality_label(Some(280), false), ("Fair", "fair"));
+    assert_eq!(connection_quality_label(Some(500), false), ("Poor", "poor"));
+    assert_eq!(
+        connection_quality_label(None, false),
+        ("Measuring…", "neutral")
+    );
+    assert_eq!(
+        connection_quality_label(Some(35), true),
+        ("Telemetry delayed", "stale")
+    );
+    assert_eq!(CALL_CHROME_AUTO_HIDE_MS, 4_000);
+}
+
+#[test]
+fn round7d2_drag_blur_and_voice_draft_invariants() {
+    use super::composer::{
+        ComposerContextAction, MAX_PENDING_VOICE_COMMITS, VaultVoiceCommitPool,
+        VoiceCapacityStatus, VoiceIdleReason, composer_context_action,
+        voice_recorder_transition_announcement,
+    };
+
+    let target_a = crate::engine::AttachmentTarget {
+        vault_gen: 1,
+        peer: pq_identity::AccountId::from_bytes([0x11; 32]),
+        conversation_gen: 1,
+    };
+    let target_b = crate::engine::AttachmentTarget {
+        vault_gen: 1,
+        peer: pq_identity::AccountId::from_bytes([0x22; 32]),
+        conversation_gen: 1,
+    };
+
+    // 1. Round 7d #1: Window blur mid-drag MUST preserve invalidation and depth so nested
+    //    `dragenter` over conversation B cannot acquire B and drop into it.
+    let mut drag = super::DragGestureState::default();
+    assert!(drag.is_idle());
+    drag.on_dragenter(Some((target_a, "Alice".into())));
+    assert!(!drag.is_idle());
+    assert_eq!(drag.captured(), Some((target_a, "Alice")));
+    drag.invalidate_active();
+    drag.on_blur();
+    assert!(!drag.is_idle());
+    drag.on_dragenter(Some((target_b, "Bob".into())));
+    assert_eq!(drag.captured(), None);
+    assert!(!drag.on_dragover(Some(target_b)));
+    assert_eq!(drag.on_drop(Some(target_b)), None);
+    assert!(drag.is_idle());
+
+    // Blur during an active (not yet invalidated) drag also invalidates it.
+    drag.on_dragenter(Some((target_a, "Alice".into())));
+    drag.on_blur();
+    assert_eq!(drag.captured(), None);
+    drag.on_dragenter(Some((target_b, "Bob".into())));
+    assert_eq!(drag.captured(), None);
+    assert_eq!(drag.on_drop(Some(target_b)), None);
+
+    // Unmatched dragleave from idle never goes negative; next dragenter immediately captures.
+    drag.on_dragleave();
+    drag.on_dragleave();
+    assert!(drag.is_idle());
+    drag.on_dragenter(Some((target_a, "Alice".into())));
+    assert_eq!(drag.captured(), Some((target_a, "Alice")));
+
+    // Abandoned drag after blur recovers cleanly at definitive boundary (`reset`).
+    drag.on_blur();
+    assert!(!drag.is_idle());
+    drag.reset();
+    assert!(drag.is_idle());
+    drag.on_dragenter(Some((target_b, "Bob".into())));
+    assert_eq!(drag.captured(), Some((target_b, "Bob")));
+    assert_eq!(drag.on_drop(Some(target_b)), Some(target_b));
+
+    // 2. Round 7d #2: Queued local persistence announces saving (not sent or discarded).
+    assert_eq!(
+        voice_recorder_transition_announcement(
+            RecorderPhase::Preview,
+            RecorderPhase::Idle,
+            VoiceIdleReason::Queued
+        ),
+        Some("Saving voice message…")
+    );
+    assert_eq!(
+        voice_recorder_transition_announcement(
+            RecorderPhase::Finishing,
+            RecorderPhase::Idle,
+            VoiceIdleReason::Queued
+        ),
+        Some("Saving voice message…")
+    );
+    assert_eq!(
+        voice_recorder_transition_announcement(
+            RecorderPhase::Preview,
+            RecorderPhase::Idle,
+            VoiceIdleReason::Discarded
+        ),
+        Some("Voice recording discarded.")
+    );
+    assert_eq!(
+        voice_recorder_transition_announcement(
+            RecorderPhase::Starting,
+            RecorderPhase::Idle,
+            VoiceIdleReason::Queued
+        ),
+        None
+    );
+
+    // 3. Round 7d #4 + Round 8d diff P2: Calls preserve completed previews (pausing playback only),
+    //    adopt already-finalizing JS recordings (`voice_finalizing=true`), let in-flight
+    //    `Stopping` / `Finishing` finalizations settle safely into preview, cancel only live mic
+    //    capture (`Starting | Recording | Paused` when not finalizing), and hard-clear on lock /
+    //    chat switch / disabled.
+    assert_eq!(
+        composer_context_action(true, true, false, true, false, RecorderPhase::Preview, true),
+        ComposerContextAction::PausePreviewOnly
+    );
+    assert_eq!(
+        composer_context_action(
+            true,
+            true,
+            false,
+            true,
+            false,
+            RecorderPhase::Starting,
+            false
+        ),
+        ComposerContextAction::CancelActiveCapture
+    );
+    assert_eq!(
+        composer_context_action(
+            true,
+            true,
+            false,
+            true,
+            false,
+            RecorderPhase::Recording,
+            false
+        ),
+        ComposerContextAction::CancelActiveCapture
+    );
+    assert_eq!(
+        composer_context_action(
+            true,
+            true,
+            false,
+            true,
+            true,
+            RecorderPhase::Recording,
+            false
+        ),
+        ComposerContextAction::AdoptFinalizing
+    );
+    assert_eq!(
+        composer_context_action(true, true, false, true, true, RecorderPhase::Paused, false),
+        ComposerContextAction::AdoptFinalizing
+    );
+    assert_eq!(
+        composer_context_action(true, true, false, true, false, RecorderPhase::Paused, false),
+        ComposerContextAction::CancelActiveCapture
+    );
+    assert_eq!(
+        composer_context_action(
+            true,
+            true,
+            false,
+            true,
+            false,
+            RecorderPhase::Stopping,
+            false
+        ),
+        ComposerContextAction::Keep
+    );
+    assert_eq!(
+        composer_context_action(
+            true,
+            true,
+            false,
+            true,
+            false,
+            RecorderPhase::Finishing,
+            false
+        ),
+        ComposerContextAction::Keep
+    );
+    assert_eq!(
+        composer_context_action(true, true, false, true, false, RecorderPhase::Idle, false),
+        ComposerContextAction::Keep
+    );
+    assert_eq!(
+        composer_context_action(
+            false,
+            true,
+            false,
+            false,
+            false,
+            RecorderPhase::Preview,
+            true
+        ),
+        ComposerContextAction::CancelAll
+    );
+    assert_eq!(
+        composer_context_action(
+            true,
+            false,
+            false,
+            false,
+            false,
+            RecorderPhase::Preview,
+            true
+        ),
+        ComposerContextAction::CancelAll
+    );
+    assert_eq!(
+        composer_context_action(true, true, true, false, false, RecorderPhase::Preview, true),
+        ComposerContextAction::CancelAll
+    );
+    assert_eq!(
+        composer_context_action(
+            true,
+            true,
+            false,
+            false,
+            false,
+            RecorderPhase::Preview,
+            true
+        ),
+        ComposerContextAction::Keep
+    );
+
+    // 4. Round 7d #2 + Round 8d diff P3: Production `VaultVoiceCommitPool` applies strict per-chat
+    //    capacity backpressure across mixed pending + failed entries (never silently evicting older
+    //    recordings) and retains failed saves until explicitly discarded or successfully sent.
+    assert_eq!(MAX_PENDING_VOICE_COMMITS, 2);
+    let mut pool = VaultVoiceCommitPool::<&'static str>::default();
+    assert_eq!(
+        pool.capacity_status(1, target_a.peer, 7),
+        VoiceCapacityStatus::Available
+    );
+    assert_eq!(pool.reserve(1, target_a.peer, 7, 1, 1500, "clip-a"), Ok(()));
+    assert_eq!(pool.reserve(1, target_a.peer, 7, 2, 2500, "clip-b"), Ok(()));
+    assert_eq!(
+        pool.capacity_status(1, target_a.peer, 7),
+        VoiceCapacityStatus::ChatFull
+    );
+    assert_eq!(
+        pool.reserve(1, target_a.peer, 7, 3, 3500, "clip-c"),
+        Err("clip-c")
+    );
+
+    // Clip A fails while Clip B is still pending -> mixed 1 failed + 1 pending still rejects 3rd!
+    assert!(pool.mark_failed(1, true, "quota exceeded".into()));
+    let summaries = pool.failed_summaries();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].token, 1);
+    assert_eq!(summaries[0].peer, target_a.peer);
+    assert_eq!(summaries[0].conversation_gen, 7);
+    assert_eq!(summaries[0].duration_ms, 1500);
+    assert_eq!(summaries[0].error, "quota exceeded");
+    assert_eq!(
+        pool.capacity_status(1, target_a.peer, 7),
+        VoiceCapacityStatus::ChatFull
+    );
+    assert_eq!(
+        pool.reserve(1, target_a.peer, 7, 3, 3500, "clip-c"),
+        Err("clip-c")
+    );
+
+    // Explicitly discarding/consuming Clip A frees its slot while Clip B completes.
+    assert_eq!(pool.take(1), Some((1, target_a.peer, 7, "clip-a")));
+    assert!(pool.failed_summaries().is_empty());
+    assert_eq!(
+        pool.capacity_status(1, target_a.peer, 7),
+        VoiceCapacityStatus::Available
+    );
+    assert_eq!(pool.reserve(1, target_a.peer, 7, 3, 3500, "clip-c"), Ok(()));
+
+    // Failing after conversation deletion drops the stale entry cleanly.
+    assert!(!pool.mark_failed(3, false, "gone".into()));
+    assert!(pool.failed_summaries().is_empty());
+}
+
+#[test]
+fn round7d3_preview_lanes_diagrams_keyboard_and_topbar_status_invariants() {
+    use super::{
+        TopBarHealth, topbar_health_announcement, topbar_sync_chip_label,
+        viewer::{
+            EnhanceLane, EnhancePlan, SlideKeyAction, enhance_lane, mermaid_diagram_caption,
+            slide_keydown_action,
+        },
+        voice::{VoiceWaveformKeyAction, voice_waveform_key_action},
+    };
+    use crate::state::Link;
+    use e2ee_chat_preview::language;
+
+    // 1. Round 7d #9: Diagrams and independent code language groups map to distinct worker lanes.
+    let rust_lang = language::of_block("rust").unwrap();
+    let js_lang = language::of_block("js").unwrap();
+    let py_lang = language::of_block("python").unwrap();
+    assert_eq!(
+        enhance_lane(EnhancePlan::Diagram),
+        Some(EnhanceLane::Diagram)
+    );
+    assert_eq!(
+        enhance_lane(EnhancePlan::Highlight(rust_lang)),
+        Some(EnhanceLane::Code(rust_lang.group))
+    );
+    assert_ne!(
+        enhance_lane(EnhancePlan::Diagram),
+        enhance_lane(EnhancePlan::Highlight(rust_lang))
+    );
+    assert_ne!(
+        enhance_lane(EnhancePlan::Highlight(rust_lang)),
+        enhance_lane(EnhancePlan::Highlight(js_lang))
+    );
+    assert_ne!(
+        enhance_lane(EnhancePlan::Highlight(js_lang)),
+        enhance_lane(EnhancePlan::Highlight(py_lang))
+    );
+    assert_eq!(enhance_lane(EnhancePlan::Skip("too large")), None);
+
+    // 2. Round 7d #14: Mermaid diagram captions skip comments and identify diagram kinds.
+    assert_eq!(
+        mermaid_diagram_caption("%% comment\nflowchart TD\nA --> B"),
+        "Mermaid flowchart diagram"
+    );
+    assert_eq!(
+        mermaid_diagram_caption("sequenceDiagram\nAlice->>Bob: Hi"),
+        "Mermaid sequence diagram"
+    );
+    assert_eq!(
+        mermaid_diagram_caption("stateDiagram-v2\n[*] --> Active"),
+        "Mermaid state diagram"
+    );
+    assert_eq!(mermaid_diagram_caption("unknownKind\nx"), "Mermaid diagram");
+
+    // 3. Round 7d #20: Slide keyboard navigation ignores composition, typing, modified chords
+    //    (including Shift), and repeated fullscreen toggle keys.
+    assert_eq!(
+        slide_keydown_action("ArrowRight", false, false, false, false, false, false),
+        SlideKeyAction::Move(1, 0)
+    );
+    assert_eq!(
+        slide_keydown_action("ArrowLeft", false, false, false, true, false, false),
+        SlideKeyAction::None
+    );
+    assert_eq!(
+        slide_keydown_action("PageDown", false, false, false, true, false, false),
+        SlideKeyAction::None
+    );
+    assert_eq!(
+        slide_keydown_action("ArrowRight", false, true, false, false, false, false),
+        SlideKeyAction::None
+    );
+    assert_eq!(
+        slide_keydown_action("f", false, false, false, false, false, false),
+        SlideKeyAction::ToggleFullScreen
+    );
+    assert_eq!(
+        slide_keydown_action("f", false, false, false, false, true, false),
+        SlideKeyAction::None
+    );
+    assert_eq!(
+        slide_keydown_action("Escape", false, false, false, false, false, true),
+        SlideKeyAction::ExitFullScreen
+    );
+    assert_eq!(
+        slide_keydown_action("Escape", false, false, false, false, true, true),
+        SlideKeyAction::None
+    );
+    assert_eq!(
+        slide_keydown_action("Escape", false, false, false, false, false, false),
+        SlideKeyAction::None
+    );
+
+    // 4. Round 7d #20: Voice waveform consumes repeated Space/Enter without toggling playback
+    //    (so holding Space never scrolls the page), while preserving repeated Arrow seeking.
+    assert_eq!(
+        voice_waveform_key_action(" ", false, false, false, false, false, true, true),
+        VoiceWaveformKeyAction::TogglePlay {
+            stop_propagation: false
+        }
+    );
+    assert_eq!(
+        voice_waveform_key_action(" ", false, false, false, true, false, true, true),
+        VoiceWaveformKeyAction::ConsumeOnly {
+            stop_propagation: false
+        }
+    );
+    assert_eq!(
+        voice_waveform_key_action(" ", false, false, false, true, false, true, false),
+        VoiceWaveformKeyAction::ConsumeOnly {
+            stop_propagation: true
+        }
+    );
+    assert_eq!(
+        voice_waveform_key_action("Enter", false, false, false, true, false, true, true),
+        VoiceWaveformKeyAction::ConsumeOnly {
+            stop_propagation: false
+        }
+    );
+    assert_eq!(
+        voice_waveform_key_action("ArrowRight", false, false, false, true, false, true, true),
+        VoiceWaveformKeyAction::SeekDelta(5.0)
+    );
+    assert_eq!(
+        voice_waveform_key_action("ArrowLeft", false, false, true, false, false, true, true),
+        VoiceWaveformKeyAction::None
+    );
+
+    // 5. Round 7d #25: TopBar shows concise non-color status text when connecting/syncing/offline
+    //    and emits restrained live announcements strictly on meaningful transitions.
+    assert_eq!(
+        topbar_sync_chip_label(true, false, &Link::Synced(10)),
+        Some("Update")
+    );
+    assert_eq!(
+        topbar_sync_chip_label(false, true, &Link::Offline("net".into())),
+        Some("Offline")
+    );
+    assert_eq!(
+        topbar_sync_chip_label(false, false, &Link::Connecting),
+        Some("Connecting…")
+    );
+    assert_eq!(
+        topbar_sync_chip_label(false, true, &Link::Synced(10)),
+        Some("Syncing…")
+    );
+    assert_eq!(
+        topbar_sync_chip_label(false, false, &Link::Synced(10)),
+        None
+    );
+    assert_eq!(
+        topbar_health_announcement(TopBarHealth::Synced, TopBarHealth::Offline),
+        Some("Offline, retrying.")
+    );
+    assert_eq!(
+        topbar_health_announcement(TopBarHealth::Offline, TopBarHealth::Synced),
+        Some("Back online and synced.")
+    );
+    assert_eq!(
+        topbar_health_announcement(TopBarHealth::Connecting, TopBarHealth::Synced),
+        None
+    );
+    assert_eq!(
+        topbar_health_announcement(TopBarHealth::Synced, TopBarHealth::UpdateRequired),
+        Some("App update required.")
+    );
+}
+
+#[test]
+fn round7d4_chunked_structured_media_retention_and_observer_fallback_invariants() {
+    use super::{
+        chat::rect_positively_intersects_viewport,
+        media::{FallbackMediaZone, classify_fallback_media_zone, should_evict_offscreen_media},
+        viewer::{
+            ARCHIVE_CHUNK_ENTRIES, ARCHIVE_INITIAL_ENTRIES, TABLE_CHUNK_ROWS, TABLE_INITIAL_ROWS,
+            next_structured_chunk_end, table_rows_per_chunk,
+        },
+    };
+
+    // 1. Round 7d #11: Structured table/archive chunk cursor advances monotonically & clamps,
+    //    and wide tables bound per-frame cell counts cleanly.
+    const {
+        assert!(TABLE_INITIAL_ROWS > 0 && TABLE_CHUNK_ROWS > 0);
+        assert!(ARCHIVE_INITIAL_ENTRIES > 0 && ARCHIVE_CHUNK_ENTRIES > 0);
+    }
+    assert_eq!(next_structured_chunk_end(120, 1000, 150), 270);
+    assert_eq!(next_structured_chunk_end(950, 1000, 150), 1000);
+    assert_eq!(next_structured_chunk_end(1000, 1000, 150), 1000);
+    assert_eq!(next_structured_chunk_end(0, 10, 0), 1);
+    assert_eq!(table_rows_per_chunk(4, 1_600, 120), 120);
+    assert_eq!(table_rows_per_chunk(100, 1_600, 120), 16);
+    assert_eq!(table_rows_per_chunk(10_000, 1_600, 120), 1);
+
+    // 2. Round 7d #12: Offscreen media eviction releases idle buffers while preserving playing,
+    //    focused, loading, and viewer-open media; dual-threshold fallback zones classify cleanly.
+    assert!(should_evict_offscreen_media(
+        true, false, false, false, false
+    ));
+    assert!(!should_evict_offscreen_media(
+        false, false, false, false, false
+    ));
+    assert!(!should_evict_offscreen_media(
+        true, true, false, false, false
+    ));
+    assert!(!should_evict_offscreen_media(
+        true, false, true, false, false
+    ));
+    assert!(!should_evict_offscreen_media(
+        true, false, false, true, false
+    ));
+    assert!(!should_evict_offscreen_media(
+        true, false, false, false, true
+    ));
+    assert_eq!(
+        classify_fallback_media_zone(150.0, 250.0, 200.0, 100.0, 100.0, 600.0),
+        FallbackMediaZone::Near
+    );
+    assert_eq!(
+        classify_fallback_media_zone(750.0, 850.0, 200.0, 100.0, 100.0, 600.0),
+        FallbackMediaZone::Near
+    );
+    assert_eq!(
+        classify_fallback_media_zone(900.0, 1000.0, 200.0, 100.0, 100.0, 600.0),
+        FallbackMediaZone::Retained
+    );
+    assert_eq!(
+        classify_fallback_media_zone(1550.0, 1650.0, 200.0, 100.0, 100.0, 600.0),
+        FallbackMediaZone::Far
+    );
+    assert_eq!(
+        classify_fallback_media_zone(100.0, 200.0, 0.0, 100.0, 100.0, 600.0),
+        FallbackMediaZone::UnlaidOut
+    );
+
+    // 3. Round 7d #23: Transcript fallback geometry check requires strictly positive overlap area.
+    let viewport = (100.0, 600.0, 0.0, 400.0);
+    assert!(rect_positively_intersects_viewport(
+        (150.0, 200.0, 10.0, 300.0),
+        viewport
+    ));
+    // Edge-touching zero-area intersection is NOT positively visible.
+    assert!(!rect_positively_intersects_viewport(
+        (600.0, 650.0, 10.0, 300.0),
+        viewport
+    ));
+    assert!(!rect_positively_intersects_viewport(
+        (50.0, 100.0, 10.0, 300.0),
+        viewport
+    ));
+    // Zero-size or non-finite rect fails closed.
+    assert!(!rect_positively_intersects_viewport(
+        (200.0, 200.0, 10.0, 300.0),
+        viewport
+    ));
+    assert!(!rect_positively_intersects_viewport(
+        (f64::NAN, 200.0, 10.0, 300.0),
+        viewport
+    ));
+}
+
+#[test]
+fn round8a1_call_safety_focus_pip_devices_fullscreen_and_reduced_motion_invariants() {
+    use super::call::{
+        DevicePickerKeyAction, FullscreenInFlight, PreviewSwapKeyAction,
+        classify_device_picker_key, classify_preview_swap_key,
+        should_settle_fullscreen_error_event, should_transfer_call_focus,
+    };
+
+    // 1. Round 8a #1 (P1): Preview swap hit-target supports both Enter & Space (consuming repeats)
+    //    and shortcut target classification treats `[role="button"]` like native `<button>` so
+    //    Space on previews never activates push-to-talk while preserving mute-button PTT.
+    assert_eq!(
+        classify_preview_swap_key("Enter", false, false, 2, 2),
+        Some(PreviewSwapKeyAction::Swap)
+    );
+    assert_eq!(
+        classify_preview_swap_key(" ", false, false, 2, 2),
+        Some(PreviewSwapKeyAction::Swap)
+    );
+    assert_eq!(
+        classify_preview_swap_key(" ", false, true, 2, 2),
+        Some(PreviewSwapKeyAction::ConsumeOnly)
+    );
+    assert_eq!(
+        classify_preview_swap_key("Enter", false, true, 2, 2),
+        Some(PreviewSwapKeyAction::ConsumeOnly)
+    );
+    assert_eq!(
+        classify_preview_swap_key("ArrowRight", true, true, 2, 2),
+        Some(PreviewSwapKeyAction::ResizeWidth(2))
+    );
+    assert_eq!(
+        classify_preview_swap_key("ArrowLeft", false, true, 2, 2),
+        Some(PreviewSwapKeyAction::Nudge(-2, 0))
+    );
+    let shortcuts_src = include_str!("call/shortcuts.rs");
+    assert!(
+        shortcuts_src.contains("closest(\"button, [role=\\\"button\\\"]\")"),
+        "global call shortcut guard must classify [role=\"button\"] as BUTTON to block preview Space PTT"
+    );
+    assert!(should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("BUTTON"),
+        false,
+        false,
+        true
+    ));
+    assert!(!should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("BUTTON"),
+        false,
+        true,
+        true
+    ));
+
+    // 2. Round 8a #8 (P2): Minimized & stage PiP CSS width bounds respect usable viewport/stage height.
+    let short_landscape = StageRect {
+        left: 16.0,
+        right: 784.0,
+        top: 64.0,
+        bottom: 162.0,
+    };
+    let (eff_min, eff_max) = effective_pip_width_bounds(short_landscape, 16.0 / 9.0, 112.0, 360.0);
+    assert!((eff_min - 112.0).abs() < 1e-6);
+    assert!((eff_max - (98.0 * 16.0 / 9.0)).abs() < 1e-6);
+    let css = include_str!("../../style.css");
+    assert!(
+        css.contains("--pip-cap-w: max(0px, min(calc(100vw - var(--pip-pad-l) - var(--pip-pad-r)), calc((100dvh - var(--pip-pad-t) - var(--pip-pad-b)) * 16 / 9)))"),
+        ".call-mini-pip must cap CSS width bounds against usable viewport width and 16:9 usable height"
+    );
+    assert!(
+        css.contains("container-type: size;")
+            && css.contains("--pip-cap-w: max(0px, min(100cqw, calc(100cqh * 16 / 9)))"),
+        ".call-stage-pip must cap CSS width bounds against content-box cqw/cqh without double-subtracting padding"
+    );
+
+    // 3. Round 8a #9 (P2): Keyboard focus transfers only when focus was stranded/hidden/retiring.
+    assert!(should_transfer_call_focus(true, false, false, false));
+    assert!(should_transfer_call_focus(false, true, false, false));
+    assert!(should_transfer_call_focus(false, false, true, false));
+    assert!(should_transfer_call_focus(false, false, false, true));
+    assert!(!should_transfer_call_focus(false, false, false, false));
+
+    // 4. Round 8a #10 (P2): Holding Enter/Space on a closed or open device picker never auto-commits.
+    assert_eq!(
+        classify_device_picker_key(false, "Enter", false),
+        Some(DevicePickerKeyAction::Open { prefer_last: false })
+    );
+    assert_eq!(
+        classify_device_picker_key(false, " ", false),
+        Some(DevicePickerKeyAction::Open { prefer_last: false })
+    );
+    assert_eq!(
+        classify_device_picker_key(true, "Enter", true),
+        Some(DevicePickerKeyAction::ConsumeOnly)
+    );
+    assert_eq!(
+        classify_device_picker_key(true, " ", true),
+        Some(DevicePickerKeyAction::ConsumeOnly)
+    );
+    assert_eq!(
+        classify_device_picker_key(false, "Enter", true),
+        Some(DevicePickerKeyAction::ConsumeOnly)
+    );
+    assert_eq!(
+        classify_device_picker_key(true, "ArrowDown", true),
+        Some(DevicePickerKeyAction::MoveHighlight(1))
+    );
+    assert_eq!(
+        classify_device_picker_key(true, "Enter", false),
+        Some(DevicePickerKeyAction::CommitHighlighted)
+    );
+
+    // 5. Round 8a #11 (P2 call) & #21 (P3): Inset forced-colors preview focus + reduced-motion gating.
+    assert!(css.contains(
+        ".call-pip-swap-hit:focus-visible { outline: 3px solid Highlight; outline-offset: -3px; }"
+    ));
+    assert!(css.contains(
+        "@media (hover: hover) and (prefers-reduced-motion: no-preference) {\n  .theme-card:hover { transform: translateY(-1px); }\n}"
+    ));
+    assert!(css.contains(
+        "@media (prefers-reduced-motion: no-preference) {\n  .btn:not(:disabled):active { transform: scale(.98); }\n}"
+    ));
+    assert!(css.contains(
+        "@media (prefers-reduced-motion: no-preference) {\n  .btn.icon.call-ctrl:not(:disabled):active { transform: scale(.95); }\n}"
+    ));
+
+    // 6. Round 8a #13 & diff #7: Fullscreen error events never release Promise-backed or unrelated
+    //    operations, while EventOnly accepts overlay or document targets for both enter and exit.
+    assert_eq!(
+        should_settle_fullscreen_error_event(
+            FullscreenInFlight::Promise {
+                gen_id: 1,
+                entering: true,
+            },
+            true,
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        should_settle_fullscreen_error_event(
+            FullscreenInFlight::EventOnly {
+                gen_id: 2,
+                entering: true,
+            },
+            false,
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        should_settle_fullscreen_error_event(
+            FullscreenInFlight::EventOnly {
+                gen_id: 2,
+                entering: true,
+            },
+            false,
+            true
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        should_settle_fullscreen_error_event(
+            FullscreenInFlight::EventOnly {
+                gen_id: 2,
+                entering: true,
+            },
+            true,
+            false
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        should_settle_fullscreen_error_event(
+            FullscreenInFlight::EventOnly {
+                gen_id: 3,
+                entering: false,
+            },
+            false,
+            true
+        ),
+        Some(false)
+    );
+
+    // 7. Round 8a #14 (P3): Drag and corner resize consume final pointer-up coordinates.
+    let drag_bounds = PipBounds {
+        min_x: 0.0,
+        max_x: 1000.0,
+        min_y: 0.0,
+        max_y: 500.0,
+    };
+    let mut drag = PipDragState::Idle;
+    drag.on_pointerdown(1, true, 0, 100.0, 100.0, 100.0, 100.0, drag_bounds);
+    assert_eq!(
+        drag.on_pointermove(1, 1, 120.0, 100.0),
+        PipDragAction::StartDrag { x: 6, y: 10 }
+    );
+    // Final pointerup jumps to x=200 without an extra pointermove -> release position wins.
+    assert_eq!(
+        drag.on_pointerup(1, 200.0, 100.0),
+        PipDragAction::EndDragAt { x: 10, y: 10 }
+    );
+
+    let stage = StageRect {
+        left: 0.0,
+        right: 1000.0,
+        top: 0.0,
+        bottom: 600.0,
+    };
+    let mut rs = PipResizeState::Idle;
+    assert!(rs.on_pointerdown(
+        PipResizeCorner::Se,
+        2,
+        true,
+        0,
+        320.0,
+        223.75,
+        100.0,
+        100.0,
+        220.0,
+        123.75,
+        stage,
+        120.0,
+        460.0
+    ));
+    let moved = rs.on_pointermove(2, 1, 340.0, 235.0);
+    let released = rs.on_pointerup(2, 460.0, 302.5);
+    match (moved, released) {
+        (
+            PipResizeAction::Resize { w_step: w1, .. },
+            PipResizeAction::EndResizeAt { w_step: w2, .. },
+        ) => assert!(
+            w2 > w1,
+            "pointerup resize width {w2} must advance past move {w1}"
+        ),
+        other => panic!("unexpected resize transition: {other:?}"),
+    }
+    assert!(!rs.is_resizing());
+
+    // Round 8a diff #9: A stationary corner press/release or collapsed width range (`max_w <= min_w`)
+    // must return `EndResize` without overwriting saved PiP geometry.
+    assert!(rs.on_pointerdown(
+        PipResizeCorner::Nw,
+        3,
+        true,
+        0,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        103.0,
+        58.0,
+        stage,
+        103.0,
+        103.0
+    ));
+    assert_eq!(rs.on_pointerup(3, 100.0, 100.0), PipResizeAction::EndResize);
+    assert!(!rs.is_resizing());
+}
+
+#[test]
+fn round8a2_dialogs_files_sidebar_contrast_and_sw_invariants() {
+    use super::dialogs::{
+        ModalScreen, should_apply_qr_copy_completion, should_auto_close_after_name_save,
+        should_reopen_disarmed_confirm_close,
+    };
+
+    // 1. Round 8a #5: Name-saving dialogs auto-close only when the submitted draft & input remain
+    //    unchanged while persistence was in flight.
+    assert!(should_auto_close_after_name_save(
+        false,
+        true,
+        Some(1),
+        Some(1),
+        "Alice",
+        "Alice"
+    ));
+    assert!(!should_auto_close_after_name_save(
+        false,
+        true,
+        Some(1),
+        Some(2),
+        "Alice",
+        "Alice B"
+    ));
+    assert!(!should_auto_close_after_name_save(
+        false, true, None, None, "Alice", "Alice B"
+    ));
+    assert!(!should_auto_close_after_name_save(
+        true,
+        true,
+        Some(1),
+        Some(1),
+        "Alice",
+        "Alice"
+    ));
+    assert!(!should_auto_close_after_name_save(
+        false,
+        false,
+        Some(1),
+        Some(1),
+        "Alice",
+        "Alice"
+    ));
+
+    // 2. Round 8a #16: Non-cancelable native close reopens only the exact screen whose destructive
+    //    confirmation was just disarmed.
+    let peer = AccountId::from_bytes([0x42; 32]);
+    assert!(should_reopen_disarmed_confirm_close(
+        Some(ModalScreen::Contact(peer)),
+        ModalScreen::Contact(peer)
+    ));
+    assert!(!should_reopen_disarmed_confirm_close(
+        Some(ModalScreen::Contact(peer)),
+        ModalScreen::Settings
+    ));
+    assert!(!should_reopen_disarmed_confirm_close(
+        Some(ModalScreen::None),
+        ModalScreen::None
+    ));
+    assert!(!should_reopen_disarmed_confirm_close(
+        None,
+        ModalScreen::Contact(peer)
+    ));
+
+    // 3. Round 8a #19: QR image clipboard completion ignores stale generations, changed links,
+    //    and disposed dialogs.
+    assert!(should_apply_qr_copy_completion(
+        false,
+        2,
+        2,
+        "https://chat.example/#key-a",
+        "https://chat.example/#key-a"
+    ));
+    assert!(!should_apply_qr_copy_completion(
+        true,
+        2,
+        2,
+        "https://chat.example/#key-a",
+        "https://chat.example/#key-a"
+    ));
+    assert!(!should_apply_qr_copy_completion(
+        false,
+        1,
+        2,
+        "https://chat.example/#key-a",
+        "https://chat.example/#key-a"
+    ));
+    assert!(!should_apply_qr_copy_completion(
+        false,
+        2,
+        2,
+        "https://chat.example/#key-a",
+        "https://chat.example/#key-b"
+    ));
+
+    // 4. Round 8a #6, #11 (files), #12, #20: Memoized per-item `gone`, shared `deleting` ownership,
+    //    inset `.tile-open` focus ring, high-contrast Sakura Aqua Neko selection + checkmark, and
+    //    independent unread badge alongside call indicators in sidebar.
+    let files_src = include_str!("files.rs");
+    assert!(files_src.contains("let gone = Memo::new("));
+    assert!(files_src.contains("<Show when=move || !gone.get()>"));
+    let sidebar_src = include_str!("sidebar.rs");
+    assert!(sidebar_src.contains("class=\"chat-trail\""));
+    let dialogs_src = include_str!("dialogs.rs");
+    assert!(dialogs_src.contains("class=\"share-option-check\""));
+
+    let css = include_str!("../../style.css");
+    assert!(css.contains(".tile:has(.tile-open:focus-visible)::after {"));
+    assert!(css.contains("--accent-line: #c84b7d;"));
+    assert!(css.contains(".share-option.selected { border-color: var(--accent);"));
+    assert!(css.contains(
+        ".theme-mode-btn.active { background: var(--raised-strong); border-color: var(--accent);"
+    ));
+    assert!(css.contains(".chat-trail { flex: none; display: inline-flex;"));
+
+    // 5. Round 8a #2, #18 & diff #1, #2: Service worker tracks exact prior-generation cache names
+    //    at activation, never deletes newer installs or evicts another open tab's cache, and
+    //    re-verifies shell completeness on online fetches.
+    let sw_src = include_str!("../../media-worker.js");
+    assert!(sw_src.contains("preserveForOpenClients: true"));
+    assert!(sw_src.contains("prunableOldCaches"));
+    assert!(sw_src.contains("remainingOtherWindows"));
+    assert!(sw_src.contains("maybePruneDeferredShellCaches"));
+    assert!(sw_src.contains("verifyCurrentShellComplete"));
+    // Round 8f M10, L1, L2, L3 invariants in `media-worker.js` and `post_build.sh`.
+    assert!(sw_src.contains("APP_SHELL_ASSET_META"));
+    assert!(sw_src.contains("unsupportedMultiRange"));
+    assert!(sw_src.contains("onmessageerror"));
+    assert!(sw_src.contains("replacesClientId"));
+}
+
+#[test]
+fn round8f3_media_worker_integrity_ranges_streaming_and_pruning_harness() {
+    use std::process::Command;
+
+    let sw_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("media-worker.js");
+    let script = r#"
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const vm = require('node:vm');
+
+const rawSw = fs.readFileSync(process.argv[1], 'utf8');
+const wasmBytes = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+const indexBytes = Buffer.from('<!doctype html><html></html>', 'utf8');
+const manifestBytes = Buffer.from('{"name":"ratchetx2"}', 'utf8');
+const sha256 = (b) => crypto.createHash('sha256').update(b).digest('hex');
+
+const stamped = rawSw
+  .replace("const APP_SHELL_VERSION = '__APP_SHELL_VERSION__';", "const APP_SHELL_VERSION = 'abcdef1234567890';")
+  .replace("const APP_SHELL_ASSETS = [];", 'const APP_SHELL_ASSETS = ["/assets/app-12345678_bg.wasm"];')
+  .replace("const APP_SHELL_ENTRYPOINT_HASHES = {};", `const APP_SHELL_ENTRYPOINT_HASHES = ${JSON.stringify({ '/': sha256(indexBytes), '/manifest.webmanifest': sha256(manifestBytes) })};`)
+  .replace("const APP_SHELL_ASSET_META = {};", `const APP_SHELL_ASSET_META = ${JSON.stringify({ '/assets/app-12345678_bg.wasm': { sha256: sha256(wasmBytes), kind: 'wasm' } })};`);
+
+class FakeCache {
+  constructor() { this.map = new Map(); }
+  async match(key) {
+    const k = typeof key === 'string' ? key : key.url;
+    const v = this.map.get(k);
+    return v ? v.clone() : undefined;
+  }
+  async put(key, res) {
+    const k = typeof key === 'string' ? key : key.url;
+    this.map.set(k, res.clone());
+  }
+  async delete(key) {
+    const k = typeof key === 'string' ? key : key.url;
+    return this.map.delete(k);
+  }
+}
+
+class FakeCacheStorage {
+  constructor() { this.caches = new Map(); }
+  async has(name) { return this.caches.has(name); }
+  async keys() { return Array.from(this.caches.keys()); }
+  async open(name) {
+    if (!this.caches.has(name)) this.caches.set(name, new FakeCache());
+    return this.caches.get(name);
+  }
+  async delete(name) { return this.caches.delete(name); }
+}
+
+function markBasic(res) {
+  Object.defineProperty(res, 'type', { value: 'basic' });
+  Object.defineProperty(res, 'redirected', { value: false });
+  const origClone = res.clone.bind(res);
+  res.clone = () => markBasic(origClone());
+  return res;
+}
+
+function makeBasicResponse(body, contentType) {
+  return markBasic(new Response(body, { status: 200, headers: { 'Content-Type': contentType } }));
+}
+
+(async () => {
+  const cacheStorage = new FakeCacheStorage();
+  let currentWindows = [{ id: 'tab-old' }];
+  let pageHandler = null;
+  const listeners = new Map();
+
+  class SwRequest extends Request {
+    constructor(input, init) {
+      const resolved = typeof input === 'string' && input.startsWith('/')
+        ? `https://chat.example${input}`
+        : input;
+      super(resolved, init);
+    }
+  }
+
+  const sandbox = {
+    URL, Request: SwRequest, Response, Headers, ReadableStream, AbortController, DOMException,
+    Uint8Array, ArrayBuffer, DataView, MessageChannel, Promise, Map, Set, Number, BigInt,
+    String, Object, Array, JSON, Math, Boolean, Error, setTimeout, clearTimeout,
+    crypto: globalThis.crypto,
+    fetch: async (req) => {
+      const raw = typeof req === 'string' ? req : req.url;
+      const pathname = raw.startsWith('http') ? new URL(raw).pathname : raw;
+      if (pathname === '/') return makeBasicResponse(indexBytes, 'text/html');
+      if (pathname === '/manifest.webmanifest') return makeBasicResponse(manifestBytes, 'application/manifest+json');
+      if (pathname === '/assets/app-12345678_bg.wasm') return makeBasicResponse(wasmBytes, 'application/wasm');
+      return new Response(null, { status: 404 });
+    },
+    self: {
+      location: { origin: 'https://chat.example' },
+      caches: cacheStorage,
+      registration: { active: null, installing: null, waiting: null },
+      clients: {
+        matchAll: async () => currentWindows,
+        claim: async () => {},
+        get: async () => ({
+          postMessage(msg, ports) { pageHandler(msg, ports[0]); },
+        }),
+      },
+      skipWaiting: async () => {},
+      addEventListener(type, fn) { listeners.set(type, fn); },
+    },
+  };
+  vm.runInNewContext(stamped, sandbox);
+
+  // 1. M10: Corrupt cached text/html at a WASM URL is detected and repaired.
+  const shellCache = await cacheStorage.open('e2ee-shell-abcdef1234567890');
+  await shellCache.put('/', makeBasicResponse(indexBytes, 'text/html'));
+  await shellCache.put('/manifest.webmanifest', makeBasicResponse(manifestBytes, 'application/manifest+json'));
+  await shellCache.put('/assets/app-12345678_bg.wasm', makeBasicResponse('<html>SPA fallback</html>', 'text/html'));
+  await sandbox.precacheAppShell({ isRepair: true });
+  const repaired = await shellCache.match('/assets/app-12345678_bg.wasm');
+  assert.equal(repaired.headers.get('content-type'), 'application/wasm', 'M10: corrupt text/html WASM entry repaired');
+  assert.deepEqual(Buffer.from(await repaired.arrayBuffer()), wasmBytes);
+
+  // 2. L1: Multi-range is ignored (returns unsupportedMultiRange -> 200 OK) and huge end clamps safely.
+  assert.deepEqual({ ...sandbox.parseRange('bytes=0-1,4-5') }, { unsupportedMultiRange: true });
+  assert.deepEqual({ ...sandbox.parseRange('bytes=0-99999999999999999999') }, {
+    start: 0,
+    end: Number.MAX_SAFE_INTEGER,
+  });
+  assert.deepEqual({ ...sandbox.parseRange('bytes=99999999999999999999-99999999999999999999') }, {
+    unsatisfiable: true,
+  });
+
+  // 3. L2: Inconsistent continuation chunk offset errors the stream instead of splicing corrupt bytes.
+  let calls = 0;
+  pageHandler = (msg, port) => {
+    calls += 1;
+    if (calls === 1) {
+      port.postMessage({ start: 0, size: 4, mime: 'audio/ogg', bytes: new Uint8Array([1, 2]).buffer });
+    } else {
+      // Malicious/buggy reply repeating start: 0 instead of start: 2!
+      port.postMessage({ start: 0, size: 4, mime: 'audio/ogg', bytes: new Uint8Array([1, 2]).buffer });
+    }
+  };
+  const rangeReq = new Request('https://chat.example/media/tok', {
+    method: 'GET',
+    headers: { Range: 'bytes=0-3' },
+  });
+  Object.defineProperty(rangeReq, 'destination', { value: 'audio' });
+  const resp = await sandbox.serve(rangeReq, 'client-1', 'tok');
+  assert.equal(resp.status, 206);
+  await assert.rejects(
+    async () => new Uint8Array(await resp.arrayBuffer()),
+    /inconsistent-chunk/,
+    'L2: inconsistent continuation offset must abort the stream',
+  );
+
+  // 4. L3: Deferred pruning uses `replacesClientId` and survives a genuine SW idle restart
+  //    (brand-new VM context sharing only `cacheStorage`).
+  await cacheStorage.open('e2ee-shell-0000000000000001');
+  await sandbox.pruneOldShellCaches({ preserveForOpenClients: true });
+  assert.equal(await cacheStorage.has('e2ee-shell-0000000000000001'), true, 'L3: old cache retained while client open');
+  const restartedSandbox = { ...sandbox, self: { ...sandbox.self, addEventListener() {} } };
+  vm.runInNewContext(stamped, restartedSandbox);
+  await restartedSandbox.maybePruneDeferredShellCaches({ replacesClientId: 'tab-old', clientId: '' });
+  assert.equal(
+    await cacheStorage.has('e2ee-shell-0000000000000001'),
+    false,
+    'L3: old cache pruned after SW restart using replacesClientId',
+  );
+
+  // 5. Diff-Review P2-12: Corrupt current cache entry at WASM URL invalidates verification
+  //    marker and falls back cleanly to a valid older shell cache entry!
+  const oldCache = await cacheStorage.open('e2ee-shell-1111111111111111');
+  await oldCache.put('/assets/app-12345678_bg.wasm', makeBasicResponse(wasmBytes, 'application/wasm'));
+  await shellCache.put('/assets/app-12345678_bg.wasm', makeBasicResponse('<html>corrupt</html>', 'text/html'));
+  const fallbackHit = await sandbox.matchAnyShellAsset('/assets/app-12345678_bg.wasm');
+  assert.ok(fallbackHit, 'P2-12: matchAnyShellAsset must fall through corrupt current entry to older valid cache');
+  assert.equal(fallbackHit.headers.get('content-type'), 'application/wasm');
+  assert.deepEqual(Buffer.from(await fallbackHit.arrayBuffer()), wasmBytes);
+  // Also verify same-MIME digest-corrupted WASM is repaired by `precacheAppShell({ isRepair: true, forceRehash: true })` (P3-5).
+  await shellCache.put('/assets/app-12345678_bg.wasm', makeBasicResponse(Buffer.from([0x00, 0x61, 0x73, 0x6d, 0xff, 0xff]), 'application/wasm'));
+  await sandbox.precacheAppShell({ isRepair: true, forceRehash: true });
+  const digestRepaired = await shellCache.match('/assets/app-12345678_bg.wasm');
+  assert.deepEqual(Buffer.from(await digestRepaired.arrayBuffer()), wasmBytes, 'P3-5: digest-corrupted WASM repaired');
+
+  // 6. Diff-Review P3-2: Cold SW restart with already-verified current shell cache does NOT re-hash
+  //    WASM/JS assets on first check (`crypto.subtle.digest` call count == 0).
+  let digestCalls = 0;
+  const countingCrypto = {
+    subtle: {
+      digest: async (...args) => {
+        digestCalls += 1;
+        return await globalThis.crypto.subtle.digest(...args);
+      },
+    },
+  };
+  const coldSandbox = {
+    ...sandbox,
+    crypto: countingCrypto,
+    self: { ...sandbox.self, addEventListener() {} },
+  };
+  vm.runInNewContext(stamped, coldSandbox);
+  const waitPromises = [];
+  coldSandbox.scheduleShellRepair(
+    { waitUntil(p) { waitPromises.push(p); } },
+    { checkPath: '/assets/app-12345678_bg.wasm' },
+  );
+  await Promise.all(waitPromises);
+  assert.equal(digestCalls, 0, 'P3-2: verified cold-start SW must not re-hash entire shell');
+
+  // 7. Diff-Review P3-3: Buggy initial Range reply (`start: 0` for `Range: bytes=10-`) fails with
+  //    502 instead of splicing wrong bytes; `null` continuation errors cleanly without TypeError.
+  pageHandler = (_msg, port) => {
+    port.postMessage({ start: 0, size: 20, mime: 'audio/ogg', bytes: new Uint8Array([1, 2]).buffer });
+  };
+  const badStartReq = new Request('https://chat.example/media/tok-bad-start', {
+    method: 'GET',
+    headers: { Range: 'bytes=10-' },
+  });
+  Object.defineProperty(badStartReq, 'destination', { value: 'audio' });
+  const badStartResp = await sandbox.serve(badStartReq, 'client-1', 'tok-bad-start');
+  assert.equal(badStartResp.status, 502, 'P3-3: mismatched initial Range reply start must return 502');
+
+  let nullContCalls = 0;
+  pageHandler = (_msg, port) => {
+    nullContCalls += 1;
+    if (nullContCalls === 1) {
+      port.postMessage({ start: 0, size: 4, mime: 'audio/ogg', bytes: new Uint8Array([1, 2]).buffer });
+    } else {
+      port.postMessage(null);
+    }
+  };
+  const nullContReq = new Request('https://chat.example/media/tok-null-cont', {
+    method: 'GET',
+    headers: { Range: 'bytes=0-3' },
+  });
+  Object.defineProperty(nullContReq, 'destination', { value: 'audio' });
+  const nullContResp = await sandbox.serve(nullContReq, 'client-1', 'tok-null-cont');
+  assert.equal(nullContResp.status, 206);
+  await assert.rejects(
+    async () => new Uint8Array(await nullContResp.arrayBuffer()),
+    /inconsistent-chunk/,
+    'P3-3: null continuation must cleanly error stream without uncaught TypeError',
+  );
+
+  // 8. Round 8h L2: Concurrent cold-start full completeness probes share one in-flight scan
+  //    instead of multiplying CacheStorage lookups by request concurrency.
+  let matchCalls = 0;
+  const origOpen = cacheStorage.open.bind(cacheStorage);
+  const countingCacheStorage = {
+    has: (n) => cacheStorage.has(n),
+    keys: () => cacheStorage.keys(),
+    delete: (n) => cacheStorage.delete(n),
+    open: async (n) => {
+      const c = await origOpen(n);
+      return {
+        put: (k, v) => c.put(k, v),
+        delete: (k) => c.delete(k),
+        match: async (k) => {
+          matchCalls += 1;
+          return await c.match(k);
+        },
+      };
+    },
+  };
+  const dedupSandbox = {
+    ...sandbox,
+    self: { ...sandbox.self, caches: countingCacheStorage, addEventListener() {} },
+  };
+  vm.runInNewContext(stamped, dedupSandbox);
+  await Promise.all(
+    Array.from({ length: 8 }, () => dedupSandbox.verifyCurrentShellComplete(null, null)),
+  );
+  // 1 marker lookup + 3 shell assets = 4 matches total (vs 32 without deduplication!).
+  assert.equal(matchCalls, 4, 'Round 8h L2: 8 concurrent probes share a single completeness scan');
+
+  console.log('ALL_MEDIA_WORKER_TESTS_PASSED');
+})().catch((e) => { console.error(e); process.exit(1); });
+"#;
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .arg(&sw_path)
+        .output()
+        .expect("node must be available to test media-worker.js");
+    assert!(
+        out.status.success(),
+        "media-worker.js Node harness failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("ALL_MEDIA_WORKER_TESTS_PASSED"),
+        "expected ALL_MEDIA_WORKER_TESTS_PASSED marker"
+    );
+}
+
+#[test]
+fn round8d1_css_accessibility_sidebar_and_composer_invariants() {
+    use super::composer::should_consume_repeated_composer_enter;
+    use super::sidebar::{format_unread_badge, format_unread_label};
+
+    // Unread visual badge caps at `99+` while accessible label keeps exact count (`Round 8d M10`).
+    assert_eq!(format_unread_badge(1), "1");
+    assert_eq!(format_unread_badge(99), "99");
+    assert_eq!(format_unread_badge(100), "99+");
+    assert_eq!(format_unread_badge(1_234), "99+");
+    assert_eq!(format_unread_label(1), "1 unread message");
+    assert_eq!(format_unread_label(100), "100 unread messages");
+
+    // Repeated plain desktop Enter is consumed without inserting blank lines (`Round 8d L3`).
+    assert!(should_consume_repeated_composer_enter(
+        true, "Enter", false, true, false, false, false, false, false
+    ));
+    assert!(!should_consume_repeated_composer_enter(
+        true, "Enter", false, false, false, false, false, false, false
+    ));
+    assert!(!should_consume_repeated_composer_enter(
+        true, "Enter", false, true, false, true, false, false, false
+    ));
+    assert!(!should_consume_repeated_composer_enter(
+        false, "Enter", false, true, false, false, false, false, false
+    ));
+    assert!(!should_consume_repeated_composer_enter(
+        true, "Enter", false, true, true, false, false, false, false
+    ));
+
+    // CSS polish & accessibility invariants (`Round 8d M2, M3, M4, M10`).
+    let css = include_str!("../../style.css");
+    assert!(css.contains(".kdf-spinner.voice-spinner {"));
+    assert!(css.contains(".voice-playhead {"));
+    assert!(css.contains(".call-stage-pip:has(:focus-visible) { z-index: 86; }"));
+    assert!(css.contains(".search input:focus-visible { outline: 2px solid var(--accent);"));
+    assert!(
+        css.contains(".search.invalid input:focus-visible { outline: 2px solid var(--danger);")
+    );
+    assert!(css.contains(".search input:focus-visible { outline: 2px solid Highlight;"));
+    assert!(css.contains(
+        ".banner span { flex: 1; min-width: min(220px, 100%); overflow-wrap: anywhere; }"
+    ));
+    assert!(css.contains("--voice-preview-play-size:"));
+
+    // Settings server-status checking state + retry button (`Round 8d M8`).
+    let settings_src = include_str!("settings.rs");
+    assert!(settings_src.contains("server_sign_in_checking"));
+    assert!(settings_src.contains("settings-server-retry"));
+    assert!(settings_src.contains("Refreshing sign-in status…"));
+
+    // Sign-in dismissal consistency (`Round 8d M7`) and ShareContact active-query preservation (`L5`).
+    let dialogs_src = include_str!("dialogs.rs");
+    assert!(dialogs_src.contains("ui.sign_in_busy.get_untracked()"));
+    assert!(dialogs_src.contains("!query.with(String::is_empty)"));
+
+    // Passphrase hint & dynamic third-party warning (`Round 8d L4`).
+    let auth_src = include_str!("auth.rs");
+    assert!(auth_src.contains("create-passphrase-hint"));
+    assert!(auth_src.contains("minlength=\"8\""));
+}
+
+#[test]
+fn round8d2_voice_finalizing_recovery_pool_and_buffering_invariants() {
+    use super::composer::{MAX_TOTAL_VOICE_COMMITS, VaultVoiceCommitPool, VoiceCapacityStatus};
+    use super::voice::{
+        VoicePlaybackPhase, should_clear_buffering_on_timeupdate, should_enter_buffering,
+    };
+
+    // 1. H1 + diff P2: Call setup uses `cancel_active_unless_finalizing` (which respects both
+    //    Rust `FinalizingGuard` and JS `js_voice_is_finalizing`) and validates contact/session
+    //    BEFORE interrupting voice recording/playback.
+    let call_src = include_str!("../engine/call.rs");
+    assert!(call_src.contains("crate::voice::cancel_active_unless_finalizing()"));
+    let voice_src = include_str!("../voice.rs");
+    assert!(voice_src.contains("js_voice_is_finalizing()"));
+    let setup_src = include_str!("../engine/call/setup.rs");
+    let validate_pos = setup_src
+        .find("if contact.session.has_pending_active_grant()")
+        .expect("outgoing call validation");
+    let clear_pos = setup_src
+        .find("self.clear_voice_playback_for_call();")
+        .expect("outgoing clear_voice_playback_for_call");
+    assert!(
+        clear_pos > validate_pos,
+        "outgoing call setup must validate contact & session before clearing voice playback/recording"
+    );
+    assert!(!crate::voice::is_finalizing());
+
+    // 2. H2 + diff P2: VaultVoiceCommitPool retains failed entries even while previewing so
+    //    navigating away after auto-previewing preserves recovery identically to failing while
+    //    away, supports in-place retry re-arming at full capacity, and lets users dismiss failed
+    //    entries in other chats without leaving the active chat.
+    let peer_a = AccountId::from_bytes([0xA1; 32]);
+    let peer_b = AccountId::from_bytes([0xB2; 32]);
+    let mut pool = VaultVoiceCommitPool::<&'static str>::default();
+    pool.reserve(1, peer_a, 10, 101, 4_200, "audio-a1").unwrap();
+    assert!(pool.mark_failed(101, true, "quota exceeded".into()));
+    let summaries = pool.failed_summaries();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].peer, peer_a);
+    assert_eq!(summaries[0].conversation_gen, 10);
+
+    // Failed blob-URL preparation leaves the entry intact.
+    assert!(
+        pool.try_prepare_preview::<String>(101, 1, peer_a, 10, |_| None)
+            .is_none()
+    );
+    assert_eq!(pool.failed_summaries().len(), 1);
+
+    // Wrong vault_gen or conversation_gen cannot access the entry.
+    assert!(
+        pool.try_prepare_preview(101, 2, peer_a, 10, |_| Some("blob:ok"))
+            .is_none()
+    );
+    assert!(
+        pool.try_prepare_preview(101, 1, peer_a, 11, |_| Some("blob:ok"))
+            .is_none()
+    );
+
+    // Succeeding preview preparation returns `(recorded, blob_url)` WHILE RETAINING the backup in
+    // the pool so navigating away before explicit discard/send preserves it!
+    assert_eq!(
+        pool.try_prepare_preview(101, 1, peer_a, 10, |_| Some("blob:ok")),
+        Some(("audio-a1", "blob:ok"))
+    );
+    assert_eq!(pool.failed_summaries().len(), 1);
+
+    // Global cap (`MAX_TOTAL_VOICE_COMMITS`) reports `GlobalFull`, yet re-arming an existing
+    // failed entry in place STILL succeeds without needing an extra slot!
+    for i in 1..MAX_TOTAL_VOICE_COMMITS {
+        let p = AccountId::from_bytes([0x10 + (i as u8); 32]);
+        pool.reserve(1, p, 1, 200 + i as u64, 1_000, "clip")
+            .unwrap();
+        assert!(pool.mark_failed(200 + i as u64, true, "disk full".into()));
+    }
+    assert_eq!(
+        pool.capacity_status(1, peer_b, 1),
+        VoiceCapacityStatus::GlobalFull
+    );
+    assert_eq!(
+        pool.reserve(1, peer_b, 1, 999, 1_000, "overflow"),
+        Err("overflow")
+    );
+    assert!(pool.rearm_failed_as_pending(101, 1, peer_a, 10));
+    assert_eq!(pool.failed_summaries().len(), MAX_TOTAL_VOICE_COMMITS - 1);
+
+    // Dismissing failed entries in other chats frees global capacity while preserving peer_a's
+    // pending entry in the current chat!
+    assert_eq!(
+        pool.dismiss_failed_other_chats(1, peer_a, 10),
+        MAX_TOTAL_VOICE_COMMITS - 1
+    );
+    assert_eq!(
+        pool.capacity_status(1, peer_b, 1),
+        VoiceCapacityStatus::Available
+    );
+    assert!(pool.take(101).is_some());
+
+    pool.reserve(1, peer_b, 5, 300, 1_500, "b-clip").unwrap();
+    assert!(pool.prune_peer_except_gen(1, peer_b, 6));
+    assert!(pool.take(300).is_none());
+    pool.clear_all();
+    assert!(pool.failed_summaries().is_empty());
+
+    // 3. M5 + diff P2/P3: VoicePlaybackPhase loading states, cancel-loading stream detachment,
+    //    and stalled/timeupdate buffering guards prevent permanent buffering spinners.
+    assert!(VoicePlaybackPhase::Preparing.is_loading());
+    assert!(VoicePlaybackPhase::PreparingFallback.is_loading());
+    assert!(VoicePlaybackPhase::Streaming.is_loading());
+    assert!(VoicePlaybackPhase::Buffering.is_loading());
+    assert!(!VoicePlaybackPhase::Playing.is_loading());
+    assert!(!VoicePlaybackPhase::Paused.is_loading());
+    assert!(!VoicePlaybackPhase::Idle.is_loading());
+    assert!(VoicePlaybackPhase::Playing.is_playing());
+    assert!(!VoicePlaybackPhase::Buffering.is_playing());
+    assert!(!VoicePlaybackPhase::Streaming.is_playing());
+
+    assert!(should_enter_buffering(0, false));
+    assert!(should_enter_buffering(2, false));
+    assert!(!should_enter_buffering(3, false));
+    assert!(!should_enter_buffering(4, false));
+    assert!(!should_enter_buffering(2, true));
+
+    assert!(should_clear_buffering_on_timeupdate(
+        VoicePlaybackPhase::Buffering,
+        false,
+        1.0,
+        1.25
+    ));
+    assert!(!should_clear_buffering_on_timeupdate(
+        VoicePlaybackPhase::Buffering,
+        false,
+        1.0,
+        1.0
+    ));
+    assert!(!should_clear_buffering_on_timeupdate(
+        VoicePlaybackPhase::Buffering,
+        true,
+        1.0,
+        1.25
+    ));
+
+    // 4. Diff P2: SignInDialog non-cancelable native close reopens when busy, and scoped
+    //    `begin_sign_in_busy`/`end_sign_in_busy` tokens prevent stale submissions from clearing a
+    //    newer dialog's busy flag.
+    let dialogs_src = include_str!("dialogs.rs");
+    assert!(
+        dialogs_src.contains("matches!(current, Some(Dialog::SignIn))")
+            && dialogs_src.contains("ui.sign_in_busy.get_untracked()"),
+        "dialogs.rs on_close must reopen busy SignInDialog on non-cancelable close"
+    );
+    use leptos::prelude::{GetUntracked, Owner};
+    let owner = Owner::new();
+    owner.with(|| {
+        let ui = crate::state::Ui::new();
+        let tok1 = ui.begin_sign_in_busy();
+        assert!(ui.sign_in_busy.get_untracked());
+        let tok2 = ui.begin_sign_in_busy();
+        assert_ne!(tok1, tok2);
+        // Stale token from previous dialog cannot clear newer dialog's busy flag.
+        ui.end_sign_in_busy(tok1);
+        assert!(ui.sign_in_busy.get_untracked());
+        // Active token clears it cleanly.
+        ui.end_sign_in_busy(tok2);
+        assert!(!ui.sign_in_busy.get_untracked());
+    });
+}
+
+#[test]
+fn round8g1_bootstrap_pip_insets_device_scroll_files_and_forced_colors() {
+    use super::call::{
+        MINI_PIP_PAD_STEP_PX, compute_mini_pip_inset_steps, compute_nearest_scroll_top,
+    };
+
+    // 1. M2: Quantized mini-PiP insets clear wrapped upper call bar + expanded 168px composer.
+    let (top_s, bot_s) = compute_mini_pip_inset_steps(844.0, 148.0, Some(640.0), 8.0);
+    assert!(
+        f64::from(top_s) * MINI_PIP_PAD_STEP_PX >= 156.0,
+        "top inset must clear upper chrome + margin"
+    );
+    assert!(
+        f64::from(bot_s) * MINI_PIP_PAD_STEP_PX >= 212.0,
+        "bottom inset must clear expanded composer + margin"
+    );
+    // Ultra-short landscape preserves upper call controls first and guarantees >= 56px free height.
+    let (short_t, short_b) = compute_mini_pip_inset_steps(320.0, 120.0, Some(150.0), 8.0);
+    assert!(
+        f64::from(short_t + short_b) * MINI_PIP_PAD_STEP_PX <= 320.0 - 56.0 + 0.1,
+        "short viewport must preserve free PiP space"
+    );
+    assert!(
+        f64::from(short_t) * MINI_PIP_PAD_STEP_PX >= 128.0,
+        "upper call controls take priority over bottom composer inset on short viewports"
+    );
+    // Diff-Review P2-7: Optional margin steps are shed BEFORE cutting into either chrome clearance
+    // so `(320, 174, 240, 8)` returns `(176px, 80px)` with zero overlap on either side!
+    let (tight_t, tight_b) = compute_mini_pip_inset_steps(320.0, 174.0, Some(240.0), 8.0);
+    assert_eq!((tight_t, tight_b), (11, 5));
+    assert!(f64::from(tight_t) * MINI_PIP_PAD_STEP_PX >= 174.0);
+    assert!(f64::from(tight_b) * MINI_PIP_PAD_STEP_PX >= 80.0);
+    // No composer mounted -> minimal bottom inset.
+    let (_, no_comp_b) = compute_mini_pip_inset_steps(800.0, 110.0, None, 12.0);
+    assert_eq!(no_comp_b, 1);
+
+    // 2. M4: Nearest-edge scroll adjustment keeps highlighted option visible without moving outer panel.
+    assert_eq!(
+        compute_nearest_scroll_top(40.0, 120.0, 156.0, 100.0, 292.0, 4.0),
+        None,
+        "already visible option must not scroll"
+    );
+    assert_eq!(
+        compute_nearest_scroll_top(60.0, 84.0, 120.0, 100.0, 292.0, 4.0),
+        Some(40),
+        "option clipped above top edge scrolls up to top + pad"
+    );
+    assert_eq!(
+        compute_nearest_scroll_top(0.0, 270.0, 314.0, 100.0, 292.0, 4.0),
+        Some(26),
+        "option clipped below bottom edge scrolls down to bottom - pad"
+    );
+
+    // 3. M1, M3, M4, M5, M6, L1 static asset invariants.
+    let index_html = include_str!("../../index.html");
+    assert!(
+        index_html.contains("<script src=\"/init.js\"></script>"),
+        "M1: init.js must load parser-blocking without type=module"
+    );
+    let init_js = include_str!("../../init.js");
+    assert!(init_js.contains("function domReady()"));
+    assert!(init_js.contains("applyBootTheme();"));
+
+    let css = include_str!("../../style.css");
+    assert!(css.contains("@container call-pip (max-width: 120px)"));
+    assert!(css.contains(".call-mini-pip[data-pip-pad-t=\"24\"]"));
+    assert!(css.contains(".call-device-option { flex: none;"));
+    assert!(css.contains("dialog.modal.wide[open]"));
+    assert!(css.contains("scroll-padding-block-start: 34px;"));
+    assert!(css.contains("@media (hover: hover) and (forced-colors: none)"));
+    assert!(
+        css.contains(".switch-row:not(.disabled):hover .switch-track { border-color: Highlight; }")
+    );
+    assert!(css.contains(".voice-preview-player .voice-waveform { min-height: 44px;"));
+    assert!(css.contains(".voice-speed { min-height: 44px;"));
+}
+
+#[test]
+fn round8h_speaker_picker_normalization_highlight_and_confirmed_default_behavior() {
+    let mic = MediaDeviceInfo {
+        device_id: "mic-1".into(),
+        kind: MediaDeviceKind::AudioInput,
+        label: "Built-in Mic".into(),
+    };
+    let redacted_out = MediaDeviceInfo {
+        device_id: String::new(),
+        kind: MediaDeviceKind::AudioOutput,
+        label: String::new(),
+    };
+    let spk_a = MediaDeviceInfo {
+        device_id: "spk-a".into(),
+        kind: MediaDeviceKind::AudioOutput,
+        label: "Built-in Speakers".into(),
+    };
+    let spk_b = MediaDeviceInfo {
+        device_id: "spk-b".into(),
+        kind: MediaDeviceKind::AudioOutput,
+        label: "USB DAC".into(),
+    };
+
+    // 1. Unsupported `setSinkId` or genuine empty speaker list yields empty (allowing the
+    //    dedicated `"Use system default"` fallback button when `can_set_audio_output` is true).
+    assert!(speaker_picker_devices(std::slice::from_ref(&spk_a), false).is_empty());
+    assert!(speaker_picker_devices(std::slice::from_ref(&mic), true).is_empty());
+
+    // 2. Redacted empty-ID browser output entries normalize into ONE explicitly labelled
+    //    "System default" (`""`) option instead of rendering "Speaker 1" while clearing prefs.
+    let redacted_only = speaker_picker_devices(&[redacted_out.clone(), redacted_out.clone()], true);
+    assert_eq!(redacted_only.len(), 1);
+    assert_eq!(redacted_only[0].device_id, "");
+    assert_eq!(redacted_only[0].label, "System default");
+
+    // 3. Mixed redacted + concrete speakers prepend ONE "System default" and deduplicate IDs.
+    let normalized = speaker_picker_devices(
+        &[redacted_out, spk_a.clone(), spk_b.clone(), spk_a.clone()],
+        true,
+    );
+    assert_eq!(
+        normalized
+            .iter()
+            .map(|d| (d.device_id.as_str(), d.label.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("", "System default"),
+            ("spk-a", "Built-in Speakers"),
+            ("spk-b", "USB DAC"),
+        ]
+    );
+
+    // 4. Keyboard highlight reconciliation preserves System default (`Some("")`) across inventory
+    //    refreshes and never conflates `None` (unconfirmed) with `Some("")` (confirmed default).
+    assert_eq!(
+        reconcile_highlighted_device_id(&normalized, Some(""), Some("spk-a")),
+        Some(String::new())
+    );
+    assert_eq!(
+        reconcile_highlighted_device_id(&normalized, Some("unplugged"), Some("")),
+        Some(String::new())
+    );
+
+    // 5. Confirmed System default (`Some("")`) vs unknown/failed route (`None`):
+    //    - `None` leaves NO option `aria-selected="true"`, displays "System default", and still
+    //      dispatches `setSinkId("")` when the user clicks "System default".
+    //    - `Some("")` marks "System default" `aria-selected="true"`, displays "System default",
+    //      and treats re-selecting `""` as a no-op.
+    assert_eq!(active_selected_device_id(&normalized, None, true), None);
+    assert_eq!(
+        device_trigger_display_label(&normalized, None, true),
+        "System default"
+    );
+    assert!(should_dispatch_device_switch(None, ""));
+
+    assert_eq!(
+        active_selected_device_id(&normalized, Some(""), true),
+        Some(String::new())
+    );
+    assert_eq!(
+        device_trigger_display_label(&normalized, Some(""), true),
+        "System default"
+    );
+    assert!(!should_dispatch_device_switch(Some(""), ""));
+    assert!(should_dispatch_device_switch(Some("spk-a"), ""));
+    assert_eq!(
+        active_selected_device_id(&normalized, Some("spk-b"), true),
+        Some("spk-b".into())
+    );
+    assert_eq!(
+        device_trigger_display_label(&normalized, Some("spk-b"), true),
+        "USB DAC"
     );
 }

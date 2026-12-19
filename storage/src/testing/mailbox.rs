@@ -544,4 +544,424 @@ pub async fn mailbox_store_v3_at<S: LocalHandshakeStoreV3 + LocalMailboxStoreV3>
             .kind(),
         ErrorKind::WriteTokenRejected
     );
+
+    // 7. Retrying an unversioned targeted revocation (`target_through_version == None`) must
+    //    never capture and revoke a newer grant even when `target == slot_floor` or a later
+    //    wildcard revocation compacted the hash-specific enforcement floor.
+    let peer_c = [0xC0; 32];
+    let tok_c1 = hash_write_token(&[0xC1; 32]);
+    let ts_c = now_ms + 14_000;
+    store
+        .register_write_token_v3(
+            RegisterWriteTokenV3Record {
+                recipient: bob,
+                peer_slot_id: peer_c,
+                token_hash: tok_c1,
+                grant_version: 5,
+                pin_active: true,
+                timestamp: ts_c,
+            },
+            ts_c,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .revoke_write_token_v3(
+                RevokeWriteTokenV3Record {
+                    recipient: bob,
+                    peer_slot_id: peer_c,
+                    token_hash: Some(tok_c1),
+                    min_grant_version: 5,
+                    target_through_version: None,
+                },
+                ts_c + 1,
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    store
+        .register_write_token_v3(
+            RegisterWriteTokenV3Record {
+                recipient: bob,
+                peer_slot_id: peer_c,
+                token_hash: tok_c1,
+                grant_version: 6,
+                pin_active: true,
+                timestamp: ts_c + 2,
+            },
+            ts_c + 2,
+        )
+        .await
+        .unwrap();
+    // Retry original unversioned targeted revocation: must NOT revoke grant version 6.
+    assert_eq!(
+        store
+            .revoke_write_token_v3(
+                RevokeWriteTokenV3Record {
+                    recipient: bob,
+                    peer_slot_id: peer_c,
+                    token_hash: Some(tok_c1),
+                    min_grant_version: 5,
+                    target_through_version: None,
+                },
+                ts_c + 3,
+            )
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        store
+            .push_v3(
+                &bob,
+                &tok_c1,
+                Bytes::from_static(b"h5"),
+                Bytes::from_static(b"c5"),
+                None,
+                None,
+                ts_c + 4,
+            )
+            .await
+            .is_ok()
+    );
+
+    // Wildcard-compaction variant: capture v5 with slot floor 3, then advance slot floor to 5
+    // via wildcard revocation (compacting hash floor 5), register v6, and retry the original
+    // unversioned targeted revocation (`min_grant_version = 3`): v6 MUST survive.
+    let peer_d = [0xD0; 32];
+    let tok_d1 = hash_write_token(&[0xD1; 32]);
+    let ts_d = now_ms + 15_000;
+    store
+        .register_write_token_v3(
+            RegisterWriteTokenV3Record {
+                recipient: bob,
+                peer_slot_id: peer_d,
+                token_hash: tok_d1,
+                grant_version: 5,
+                pin_active: true,
+                timestamp: ts_d,
+            },
+            ts_d,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .revoke_write_token_v3(
+                RevokeWriteTokenV3Record {
+                    recipient: bob,
+                    peer_slot_id: peer_d,
+                    token_hash: Some(tok_d1),
+                    min_grant_version: 3,
+                    target_through_version: None,
+                },
+                ts_d + 1,
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .revoke_write_token_v3(
+                RevokeWriteTokenV3Record {
+                    recipient: bob,
+                    peer_slot_id: peer_d,
+                    token_hash: None,
+                    min_grant_version: 5,
+                    target_through_version: None,
+                },
+                ts_d + 2,
+            )
+            .await
+            .unwrap(),
+        0
+    );
+    store
+        .register_write_token_v3(
+            RegisterWriteTokenV3Record {
+                recipient: bob,
+                peer_slot_id: peer_d,
+                token_hash: tok_d1,
+                grant_version: 6,
+                pin_active: true,
+                timestamp: ts_d + 3,
+            },
+            ts_d + 3,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .revoke_write_token_v3(
+                RevokeWriteTokenV3Record {
+                    recipient: bob,
+                    peer_slot_id: peer_d,
+                    token_hash: Some(tok_d1),
+                    min_grant_version: 3,
+                    target_through_version: None,
+                },
+                ts_d + 4,
+            )
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        store
+            .push_v3(
+                &bob,
+                &tok_d1,
+                Bytes::from_static(b"h6"),
+                Bytes::from_static(b"c6"),
+                None,
+                None,
+                ts_d + 5,
+            )
+            .await
+            .is_ok()
+    );
+
+    // 10c. Prior *versioned* revocation must NOT masquerade as an unversioned capture:
+    //      versioned revoke through 5 with slot floor 3 -> register v6 -> first unversioned
+    //      revoke with min_grant_version = 3 MUST revoke v6, and retrying that unversioned
+    //      revoke after registering v7 MUST leave v7 active.
+    let peer_e = [0xEE; 32];
+    let tok_e1 = hash_write_token(&[0x5E; 32]);
+    let ts_e = ts_d + 20;
+    store
+        .register_write_token_v3(
+            RegisterWriteTokenV3Record {
+                recipient: bob,
+                peer_slot_id: peer_e,
+                token_hash: tok_e1,
+                grant_version: 5,
+                pin_active: true,
+                timestamp: ts_e,
+            },
+            ts_e,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .revoke_write_token_v3(
+                RevokeWriteTokenV3Record {
+                    recipient: bob,
+                    peer_slot_id: peer_e,
+                    token_hash: Some(tok_e1),
+                    min_grant_version: 3,
+                    target_through_version: Some(5),
+                },
+                ts_e + 1,
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    store
+        .register_write_token_v3(
+            RegisterWriteTokenV3Record {
+                recipient: bob,
+                peer_slot_id: peer_e,
+                token_hash: tok_e1,
+                grant_version: 6,
+                pin_active: true,
+                timestamp: ts_e + 2,
+            },
+            ts_e + 2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .revoke_write_token_v3(
+                RevokeWriteTokenV3Record {
+                    recipient: bob,
+                    peer_slot_id: peer_e,
+                    token_hash: Some(tok_e1),
+                    min_grant_version: 3,
+                    target_through_version: None,
+                },
+                ts_e + 3,
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .push_v3(
+                &bob,
+                &tok_e1,
+                Bytes::from_static(b"h6-dead"),
+                Bytes::from_static(b"c6-dead"),
+                None,
+                None,
+                ts_e + 4,
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::WriteTokenRejected
+    );
+    store
+        .register_write_token_v3(
+            RegisterWriteTokenV3Record {
+                recipient: bob,
+                peer_slot_id: peer_e,
+                token_hash: tok_e1,
+                grant_version: 7,
+                pin_active: true,
+                timestamp: ts_e + 5,
+            },
+            ts_e + 5,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .revoke_write_token_v3(
+                RevokeWriteTokenV3Record {
+                    recipient: bob,
+                    peer_slot_id: peer_e,
+                    token_hash: Some(tok_e1),
+                    min_grant_version: 3,
+                    target_through_version: None,
+                },
+                ts_e + 6,
+            )
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        store
+            .push_v3(
+                &bob,
+                &tok_e1,
+                Bytes::from_static(b"h7"),
+                Bytes::from_static(b"c7"),
+                None,
+                None,
+                ts_e + 7,
+            )
+            .await
+            .is_ok()
+    );
+
+    // 13. Equal-version grant eviction strictly uses `(grant_version, insert_order)` regardless
+    //     of non-monotonic timestamps (using positive relative offsets valid even at `now_ms == 1`):
+    //     `ord_a` inserted first at `now_ms + 2`, `ord_b` inserted second at `now_ms + 1`, then
+    //     a 5th higher-version grant MUST evict `ord_a` while keeping `ord_b` live, and an
+    //     incoming equal-version grant at earlier timestamp `now_ms` MUST evict `ord_b` while
+    //     keeping `ord_eq` live.
+    let peer_ord = [0xC1; 32];
+    let ord_pin = [0xD0; 64];
+    let ord_a = [0xD1; 64];
+    let ord_b = [0xD2; 64];
+    let ord_hi = [0xD3; 64];
+    let ord_5 = [0xD4; 64];
+    let ord_eq = [0xD5; 64];
+    for (token_hash, grant_version, pin_active, ts) in [
+        (ord_pin, 1, true, now_ms + 1),
+        (ord_a, 2, false, now_ms + 2),
+        (ord_b, 2, false, now_ms + 1),
+        (ord_hi, 4, false, now_ms + 3),
+        (ord_5, 5, false, now_ms + 4),
+    ] {
+        store
+            .register_write_token_v3(
+                RegisterWriteTokenV3Record {
+                    recipient: bob,
+                    peer_slot_id: peer_ord,
+                    token_hash,
+                    grant_version,
+                    pin_active,
+                    timestamp: ts,
+                },
+                ts,
+            )
+            .await
+            .unwrap();
+    }
+    // `ord_a` (inserted before `ord_b`) was evicted; `ord_b` survives and accepts pushes.
+    assert_eq!(
+        store
+            .push_v3(
+                &bob,
+                &ord_a,
+                Bytes::from_static(b"ha"),
+                Bytes::from_static(b"ca"),
+                None,
+                None,
+                now_ms + 5,
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::WriteTokenRejected
+    );
+    assert!(
+        store
+            .push_v3(
+                &bob,
+                &ord_b,
+                Bytes::from_static(b"hb"),
+                Bytes::from_static(b"cb"),
+                None,
+                None,
+                now_ms + 5,
+            )
+            .await
+            .is_ok()
+    );
+    // Incoming equal-version grant (`v=2`) at earlier positive timestamp `now_ms` has strictly
+    // higher `insert_order` than `ord_b`, so it MUST evict `ord_b` and remain live.
+    store
+        .register_write_token_v3(
+            RegisterWriteTokenV3Record {
+                recipient: bob,
+                peer_slot_id: peer_ord,
+                token_hash: ord_eq,
+                grant_version: 2,
+                pin_active: false,
+                timestamp: now_ms,
+            },
+            now_ms,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .push_v3(
+                &bob,
+                &ord_b,
+                Bytes::from_static(b"hb-dead"),
+                Bytes::from_static(b"cb-dead"),
+                None,
+                None,
+                now_ms + 6,
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::WriteTokenRejected
+    );
+    assert!(
+        store
+            .push_v3(
+                &bob,
+                &ord_eq,
+                Bytes::from_static(b"heq"),
+                Bytes::from_static(b"ceq"),
+                None,
+                None,
+                now_ms + 6,
+            )
+            .await
+            .is_ok()
+    );
 }

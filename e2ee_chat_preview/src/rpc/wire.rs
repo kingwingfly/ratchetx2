@@ -4,9 +4,11 @@ use js_sys::{
 use wasm_bindgen::{JsCast, JsValue};
 
 use super::{
-    DIAGRAM_SVG_MAX, MARKDOWN_HTML_MAX, MARKDOWN_SOURCE_MAX, MATCHES_MAX, MAX_PAGES, MAX_PDF_BYTES,
-    MAX_PDF_PIXELS, MAX_PDF_SIDE, Method, PdfOpened, RenderedPage, Request, Response,
-    SLIDES_HTML_MAX, SLIDES_MAX, SearchFound, Tags, pack_pairs, unpack_pairs, whole_u16, whole_u32,
+    DIAGRAM_SOURCE_MAX, DIAGRAM_SVG_MAX, HIGHLIGHT_HTML_MAX, HIGHLIGHT_MAX, LANGUAGE_NAME_MAX,
+    MARKDOWN_HTML_MAX, MARKDOWN_SOURCE_MAX, MATCHES_MAX, MAX_PAGES, MAX_PDF_BYTES, MAX_PDF_PIXELS,
+    MAX_PDF_SIDE, Method, PATTERN_MAX_BYTES, PdfOpened, RenderedPage, Request, Response,
+    SEARCH_TEXT_MAX_BYTES, SLIDES_HTML_MAX, SLIDES_MAX, SearchFound, Tags, pack_pairs,
+    unpack_pairs, whole_u16, whole_u32,
 };
 use crate::READY;
 use crate::audio::{COVER_MAX, MAX_AUDIO_BYTES, is_image_mime};
@@ -16,6 +18,10 @@ pub struct WirePayload {
     pub value: JsValue,
     pub transfer: Option<Array>,
 }
+
+/// Maximum UTF-16 code unit length accepted for a worker error string before replacing with a
+/// bounded diagnostic so malformed/oversized worker errors cannot force large host copies.
+pub const MAX_WORKER_ERROR_CHARS: usize = 4 * 1024;
 
 impl WirePayload {
     pub fn new(value: impl Into<JsValue>) -> Self {
@@ -91,11 +97,10 @@ fn tuple<const N: usize>(value: JsValue) -> Result<[JsValue; N], String> {
     fields(&array(value)?, 0)
 }
 
-fn string(value: JsValue) -> Result<String, String> {
-    value
-        .as_string()
-        .ok_or_else(|| "expected a string".to_string())
-}
+/// Maximum byte length of an RPC method name before copying out of JS (`Round 8b #9`).
+const MAX_METHOD_NAME_BYTES: usize = 64;
+/// Maximum byte length of an audio cover MIME type before copying out of JS (`Round 8b #9`).
+const MAX_COVER_MIME_BYTES: usize = 128;
 
 fn string_capped(value: JsValue, max_bytes: usize, err_msg: &str) -> Result<String, String> {
     let js_str = value
@@ -147,23 +152,32 @@ pub struct RequestFrame {
 impl RequestFrame {
     pub fn decode(data: JsValue) -> Result<Self, String> {
         let frame = array(data)?;
-        if frame.length() < 2 {
+        if frame.length() < 1 {
             return Err("missing request ID or method".into());
         }
         let id = number(frame.get(0))?;
         Ok(Self { id, frame })
     }
 
-    /// Decode only the method tag, allowing callers to reject unsupported methods before copying
-    /// any large byte arguments out of JavaScript.
+    /// Decode only the method tag, allowing callers to reject unsupported, oversized, or missing
+    /// methods before copying any large byte arguments out of JavaScript while preserving `self.id`
+    /// (`Round 8b #9`).
     pub fn method(&self) -> Result<Method, String> {
-        let name = string(self.frame.get(1))?;
+        if self.frame.length() < 2 {
+            return Err("missing request method".into());
+        }
+        let name = string_capped(self.frame.get(1), MAX_METHOD_NAME_BYTES, "unknown method")?;
         Method::parse(&name).ok_or_else(|| format!("no method {name}"))
     }
 
     /// Decode the method and its positional arguments into owned Rust values.
     pub fn request(&self) -> Result<Request, String> {
-        let method = self.method()?;
+        self.request_for(self.method()?)
+    }
+
+    /// Decode positional arguments for an already-decoded [`Method`], avoiding redundant JS
+    /// string extraction in [`crate::worker::dispatch`].
+    pub(crate) fn request_for(&self, method: Method) -> Result<Request, String> {
         Ok(match method {
             Method::Open => {
                 let [data] = fields(&self.frame, 2)?;
@@ -189,16 +203,29 @@ impl RequestFrame {
             }
             Method::Find => {
                 let [text, pattern, case, regex] = fields(&self.frame, 2)?;
+                // Validate small metadata arguments before copying potentially large search text.
+                let pattern =
+                    string_capped(pattern, PATTERN_MAX_BYTES, "the search pattern is too long")?;
+                let case = boolean(case)?;
+                let regex = boolean(regex)?;
                 Request::Find {
-                    text: string(text)?,
-                    pattern: string(pattern)?,
-                    case: boolean(case)?,
-                    regex: boolean(regex)?,
+                    text: string_capped(
+                        text,
+                        SEARCH_TEXT_MAX_BYTES,
+                        "the text is too large to search",
+                    )?,
+                    pattern,
+                    case,
+                    regex,
                 }
             }
             Method::Svg => {
                 let [source] = fields(&self.frame, 2)?;
-                Request::Svg(string(source)?)
+                Request::Svg(string_capped(
+                    source,
+                    DIAGRAM_SOURCE_MAX,
+                    "the diagram is too large",
+                )?)
             }
             Method::Markdown => {
                 let [source] = fields(&self.frame, 2)?;
@@ -222,10 +249,10 @@ impl RequestFrame {
             }
             Method::Highlight => {
                 let [language, text] = fields(&self.frame, 2)?;
-                Request::Highlight {
-                    language: string(language)?,
-                    text: string(text)?,
-                }
+                let language = string_capped(language, LANGUAGE_NAME_MAX, "unsupported language")?;
+                let text =
+                    string_capped(text, HIGHLIGHT_MAX, "the file is too large to highlight")?;
+                Request::Highlight { language, text }
             }
         })
     }
@@ -314,17 +341,25 @@ pub enum WorkerEvent {
 }
 
 impl WorkerEvent {
-    /// Decode `MessageEvent.data()` from a worker, validating the call ID and status.
+    /// Decode `MessageEvent.data()` from a worker, validating the call ID and status without
+    /// copying arbitrary-length scalar strings when checking for [`READY`] (`Round 8b #9`).
     pub fn decode(data: JsValue) -> Result<Self, String> {
-        if data.as_string().as_deref() == Some(READY) {
-            return Ok(Self::Ready);
+        if let Some(js_str) = data.dyn_ref::<JsString>() {
+            if js_str.length() as usize == READY.len() && js_str == READY {
+                return Ok(Self::Ready);
+            }
+            return Err("expected an array".into());
         }
         let [id, ok, value] = tuple(data)?;
         let id = number(id)?;
         let result = if boolean(ok)? {
             Ok(value)
-        } else if value.is_string() {
-            Err(value)
+        } else if let Some(js_str) = value.dyn_ref::<JsString>() {
+            if js_str.length() as usize > MAX_WORKER_ERROR_CHARS {
+                Err(JsValue::from_str("worker returned an oversized error"))
+            } else {
+                Err(value)
+            }
         } else {
             return Err("expected a worker error string".into());
         };
@@ -396,23 +431,35 @@ fn nullable<T>(
     }
 }
 
-/// Decode nullable tags and their optional cover MIME type and bytes.
+/// Decode nullable tags and their optional cover MIME type and bytes, enforcing pre-copy string
+/// caps matching [`crate::audio::TAG_TEXT_MAX`] and `MAX_COVER_MIME_BYTES` (`Round 8b #9`).
 pub fn decode_audio_tags(value: JsValue) -> Result<Option<Tags>, String> {
     nullable(value, |value| {
         let [title, artist, album, year, mime, cover] = tuple(value)?;
         let cover = if mime.is_null() && cover.is_null() {
             None
         } else {
-            let mime = string(mime)?;
+            let mime = string_capped(
+                mime,
+                MAX_COVER_MIME_BYTES,
+                "unsupported cover image MIME type",
+            )?;
             if !is_image_mime(&mime) {
                 return Err("unsupported cover image MIME type".into());
             }
             Some((mime, bytes_capped(cover, COVER_MAX)?))
         };
+        let tag_text = |v| {
+            string_capped(
+                v,
+                crate::audio::TAG_TEXT_MAX,
+                "audio tag text exceeds limit",
+            )
+        };
         Ok(Tags {
-            title: nullable(title, string)?,
-            artist: nullable(artist, string)?,
-            album: nullable(album, string)?,
+            title: nullable(title, tag_text)?,
+            artist: nullable(artist, tag_text)?,
+            album: nullable(album, tag_text)?,
             year: nullable(year, |v| {
                 v.as_f64()
                     .and_then(whole_u16)
@@ -442,13 +489,9 @@ pub fn decode_search_find(value: JsValue) -> Result<SearchFound, String> {
     })
 }
 
-/// Read the SVG returned by the diagram worker.
+/// Read the SVG returned by the diagram worker, rejecting oversized strings before copying.
 pub fn decode_diagram_svg(value: JsValue) -> Result<String, String> {
-    let svg = string(value)?;
-    if svg.len() > DIAGRAM_SVG_MAX {
-        return Err("the rendered diagram is too large".into());
-    }
-    Ok(svg)
+    string_capped(value, DIAGRAM_SVG_MAX, "the rendered diagram is too large")
 }
 
 /// Read the sanitized Markdown HTML returned by the Markdown worker, enforcing [`MARKDOWN_HTML_MAX`].
@@ -501,7 +544,11 @@ pub fn decode_slides(value: JsValue) -> Result<Vec<Vec<String>>, String> {
     Ok(columns)
 }
 
-/// Read the highlighted HTML returned by a code worker.
+/// Read the highlighted HTML returned by a code worker, enforcing [`HIGHLIGHT_HTML_MAX`].
 pub fn decode_code_highlight(value: JsValue) -> Result<String, String> {
-    string(value)
+    string_capped(
+        value,
+        HIGHLIGHT_HTML_MAX,
+        "the highlighted output is too large",
+    )
 }

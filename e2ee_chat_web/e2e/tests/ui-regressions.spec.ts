@@ -3,6 +3,7 @@ import {
   establishChat,
   fixturePath,
   sendFiles,
+  sendFilesAndWaitUploaded,
   sendTextMessage,
 } from './helpers.ts';
 
@@ -141,16 +142,25 @@ test.describe('UI lifecycle regressions (PdfView, InlineMedia, FileBrowser)', ()
       await expect(pixelThumb).toHaveCount(1);
       await expect(pixelThumb.locator('img')).toHaveCount(0);
 
-      // Spy on `URL.revokeObjectURL` and capture the live `<audio>` element & src before scrolling.
-      const trackedAudioSrc = await bobPage.evaluate(() => {
+      // Wait for `corrupt.wav` to finish falling back after remount and specifically observe
+      // `sample.wav`'s `<audio>` element so a transient decode error on `corrupt.wav` cannot
+      // satisfy the cleanup assertion prematurely (`Round 8d L10`).
+      await expect(corruptFallback).toBeVisible();
+      await expect(
+        bobPage.locator('.messages .inline-media', { hasText: 'corrupt.wav' }).locator('audio'),
+      ).toHaveCount(0);
+      await expect(wavAudio).toBeVisible();
+      await expect
+        .poll(async () => (await wavAudio.getAttribute('src')) ?? '', { timeout: 10_000 })
+        .toMatch(/^(blob:|\/media\/)/);
+      const trackedAudioSrc = await wavAudio.evaluate((audio: HTMLAudioElement) => {
         const revoked: string[] = [];
         const origRevoke = URL.revokeObjectURL.bind(URL);
         URL.revokeObjectURL = (url: string) => {
           revoked.push(url);
           return origRevoke(url);
         };
-        const audio = document.querySelector<HTMLAudioElement>('.messages .inline-media audio');
-        const src = audio?.getAttribute('src') ?? '';
+        const src = audio.getAttribute('src') ?? '';
         (window as unknown as Record<string, unknown>).__mediaReleaseCheck = { revoked, audio };
         return src;
       });
@@ -206,21 +216,21 @@ test.describe('UI lifecycle regressions (PdfView, InlineMedia, FileBrowser)', ()
     try {
       await establishChat(alicePage, bobPage, 'AliceFiles', 'BobFiles');
 
-      // Send small files across Media, Code, and Archives shelves.
-      await sendFiles(alicePage, [
+      // Send small files across Media, Code, and Archives shelves with positive upload completion.
+      await sendFilesAndWaitUploaded(alicePage, [
         fixturePath('pixel.png'),
         fixturePath('sample.rs'),
         fixturePath('sample.zip'),
       ]);
 
-      // Send a deterministic > 1 MiB (> INLINE_FILE_MAX) Markdown document so it uploads as a
-      // remote server attachment (`Body::Remote`, `deletable = true`) via real R2 + Attachment DO.
-      const largeDocHeader = '# Large Remote Attachment\n\n';
-      const largeDocBody = '0123456789abcdef\n'.repeat(65_000); // ~1.105 MiB
+      // Send a deterministic > 2 MiB (> 1 attachment chunk) Markdown document so it exercises
+      // multi-chunk encrypted R2 + Attachment DO upload and server deletion (`Round 8g L2`).
+      const largeDocHeader = '# Large Multichunk Remote Attachment\n\n';
+      const largeDocBody = '0123456789abcdef\n'.repeat(130_000); // ~2.11 MiB (2 chunks)
       const largeDocBuffer = Buffer.from(largeDocHeader + largeDocBody, 'utf8');
-      expect(largeDocBuffer.byteLength).toBeGreaterThan(1 << 20);
+      expect(largeDocBuffer.byteLength).toBeGreaterThan(2 << 20);
 
-      await sendFiles(alicePage, [
+      await sendFilesAndWaitUploaded(alicePage, [
         {
           name: 'large-report.md',
           mimeType: 'text/markdown',
@@ -228,8 +238,7 @@ test.describe('UI lifecycle regressions (PdfView, InlineMedia, FileBrowser)', ()
         },
       ]);
 
-      // Wait until Alice's upload completes and Bob receives all four files.
-      await expect(alicePage.locator('.uploads .upload')).toHaveCount(0);
+      // Wait until Bob receives all four files.
       await expect(bobPage.locator('.messages .file-card', { hasText: 'large-report.md' })).toBeVisible();
       await expect(bobPage.locator('.messages .file-card', { hasText: 'sample.rs' })).toBeVisible();
       await expect(bobPage.locator('.messages .file-card', { hasText: 'sample.zip' })).toBeVisible();
@@ -291,6 +300,33 @@ test.describe('UI lifecycle regressions (PdfView, InlineMedia, FileBrowser)', ()
       await modal.locator('.shelves button', { hasText: /^Documents / }).click();
       await expect(remoteEntry).toContainText('no longer on the server');
       await expect(remoteEntry.locator('button.delete-remote')).toHaveCount(0);
+
+      // M5 + diff P2-9: Verify Files dialog constrains height with sticky scroll-padding and zero
+      // horizontal overflow on 320px narrow portrait AND remains scrollable with visible rows and
+      // reachable Close button on short landscape (667x375).
+      await bobPage.setViewportSize({ width: 320, height: 568 });
+      const filesMetrics = await bobPage.evaluate(() => {
+        const dlg = document.querySelector('dialog.modal.wide') as HTMLElement | null;
+        const months = dlg?.querySelector('.file-months') as HTMLElement | null;
+        if (!dlg || !months) return null;
+        const monthsStyle = getComputedStyle(months);
+        return {
+          dlgScrollW: dlg.scrollWidth,
+          dlgClientW: dlg.clientWidth,
+          scrollPadTop: Number.parseFloat(monthsStyle.scrollPaddingTop || '0'),
+        };
+      });
+      expect(filesMetrics).not.toBeNull();
+      expect(filesMetrics!.dlgScrollW).toBeLessThanOrEqual(filesMetrics!.dlgClientW + 1);
+      expect(filesMetrics!.scrollPadTop).toBeGreaterThanOrEqual(30);
+
+      await bobPage.setViewportSize({ width: 667, height: 375 });
+      const closeBtn = modal.getByRole('button', { name: 'Close', exact: true });
+      await closeBtn.scrollIntoViewIfNeeded();
+      await expect(closeBtn).toBeVisible();
+      await expect(remoteEntry).toBeVisible();
+      await closeBtn.click();
+      await expect(modal).toHaveCount(0);
     } finally {
       await aliceCtx.close();
       await bobCtx.close();

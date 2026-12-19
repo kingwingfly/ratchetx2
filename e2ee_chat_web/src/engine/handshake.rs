@@ -88,13 +88,23 @@ pub(super) struct JoinCarriedOutcome {
     pub(super) grant_peers: BTreeSet<AccountId>,
 }
 
-/// Stage a single carried `InitialBodyV3` into `state.pending_carried_initials`, returning
-/// `Ok(true)` if stored (or already present) and `Ok(false)` if the queue reached
-/// [`MAX_PENDING_CARRIED_INITIALS`].
+/// Outcome of staging a single carried `InitialBodyV3` into `ContactState::pending_carried_initials`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum StageCarried {
+    /// Newly inserted into the queue, or updated an existing queued item's `enqueued_at`.
+    Updated,
+    /// Identical carried initial was already queued with an equal or earlier `enqueued_at`.
+    Duplicate,
+    /// Queue already reached [`MAX_PENDING_CARRIED_INITIALS`].
+    Capped,
+}
+
+/// Stage a single carried `InitialBodyV3` into `state.pending_carried_initials`, distinguishing
+/// newly inserted / materially updated entries from unchanged duplicates and cap overflow.
 pub(super) fn stage_carried_initial_one(
     state: &mut ContactState,
     message: &Incoming,
-) -> Result<bool, String> {
+) -> Result<StageCarried, String> {
     let digest = message
         .checked_body()
         .map_err(|e| describe(&e))?
@@ -107,17 +117,18 @@ pub(super) fn stage_carried_initial_one(
             if message.enqueued_at < existing.enqueued_at {
                 existing.enqueued_at = message.enqueued_at;
                 *raw = existing.encode_to_vec();
+                return Ok(StageCarried::Updated);
             }
-            return Ok(true);
+            return Ok(StageCarried::Duplicate);
         }
     }
     if pending.len() >= MAX_PENDING_CARRIED_INITIALS {
-        return Ok(false);
+        return Ok(StageCarried::Capped);
     }
     let mut delivery = message.clone();
     delivery.id = 0;
     pending.push(delivery.encode_to_vec());
-    Ok(true)
+    Ok(StageCarried::Updated)
 }
 
 fn queued_carried(raw: &[u8]) -> Option<([u8; 64], Incoming)> {
@@ -221,12 +232,15 @@ fn initial_spk_and_digest(wire: &Incoming) -> Option<(PrekeyId, [u8; 64])> {
 }
 
 /// Record earliest retention timestamps for carried initials staged in `pending_carried_initials`
-/// so prekey preservation stays bounded to [`DEFERRED_REPLAY_WINDOW_MS`].
+/// so prekey preservation stays bounded to [`DEFERRED_REPLAY_WINDOW_MS`]. Also backfills any
+/// previously unknown (`0`) timestamp once trustworthy `now_ms > 0` becomes available
+/// (`Round 8h DR #2`). Returns whether `timestamps` was modified.
 pub(super) fn record_carried_timestamps(
     timestamps: &mut Vec<CarriedDeferredTimestamp>,
     pending_carried: &[Vec<u8>],
     now_ms: u64,
-) {
+) -> bool {
+    let mut modified = false;
     for bytes in pending_carried {
         let Some(wire) = Incoming::decode(bytes.as_slice()).ok() else {
             continue;
@@ -234,16 +248,83 @@ pub(super) fn record_carried_timestamps(
         let Some((spk_id, _)) = initial_spk_and_digest(&wire) else {
             continue;
         };
-        if !timestamps
-            .iter()
-            .any(|t| t.signed_prekey.as_slice() == spk_id.as_slice())
+        if let Some(existing) = timestamps
+            .iter_mut()
+            .find(|t| t.signed_prekey.as_slice() == spk_id.as_slice())
         {
+            if existing.deferred_at == 0 && now_ms != 0 {
+                existing.deferred_at = now_ms;
+                modified = true;
+            }
+        } else {
             timestamps.push(CarriedDeferredTimestamp {
                 signed_prekey: spk_id.to_vec(),
                 deferred_at: now_ms,
             });
+            modified = true;
         }
     }
+    modified
+}
+
+/// Backfill unknown (`0`) carried-initial retention timestamps across all active and quarantined
+/// contacts once trustworthy `now_ms > 0` is available (`Round 8h DR #2`). Returns whether any
+/// entry was added or updated.
+pub(super) fn backfill_carried_timestamps_for_contacts<'a>(
+    timestamps: &mut Vec<CarriedDeferredTimestamp>,
+    contacts: impl IntoIterator<Item = &'a ContactState>,
+    now_ms: u64,
+) -> bool {
+    if now_ms == 0 {
+        return false;
+    }
+    let mut modified = false;
+    for contact in contacts {
+        if !contact.pending_carried_initials.is_empty() {
+            modified |=
+                record_carried_timestamps(timestamps, &contact.pending_carried_initials, now_ms);
+        }
+    }
+    for entry in timestamps.iter_mut() {
+        if entry.deferred_at == 0 {
+            entry.deferred_at = now_ms;
+            modified = true;
+        }
+    }
+    modified
+}
+
+/// Backfill all unknown (`0`) local deferral timestamps across deferred initials, deferred
+/// envelopes, and carried-initial timestamps when trustworthy `now_ms > 0` is available
+/// (`Round 8h DR #2` & `#3`). Returns whether any timestamp was initialized.
+pub(super) fn backfill_deferred_timestamps<V: VaultStore>(
+    inner: &mut Inner<V>,
+    now_ms: u64,
+) -> bool {
+    if now_ms == 0 {
+        return false;
+    }
+    let mut modified = false;
+    for entry in &mut inner.deferred_initials {
+        if entry.deferred_at == 0 {
+            entry.deferred_at = now_ms;
+            modified = true;
+        }
+    }
+    for env in &mut inner.deferred_envelopes {
+        if env.deferred_at == 0 {
+            env.deferred_at = now_ms;
+            modified = true;
+        }
+    }
+    let contacts = &inner.contacts;
+    let preserved = &inner.preserved_invalid_contacts;
+    modified |= backfill_carried_timestamps_for_contacts(
+        &mut inner.carried_deferred_timestamps,
+        contacts.iter().map(|c| &c.state).chain(preserved.iter()),
+        now_ms,
+    );
+    modified
 }
 
 /// Prune `carried_deferred_timestamps` entries whose 64-byte `spk_id` is no longer referenced by
@@ -374,12 +455,41 @@ pub(super) fn prune_invalid_inbox_acks(pending: &mut Vec<u64>) -> usize {
     before - pending.len()
 }
 
+/// Delivery origin for [`Engine::accept_one_initial_v3`] so deferred inbox replay and carried
+/// replay revalidate their queued membership and original conversation generation across every
+/// network suspension (`Round 8e M3`).
+#[derive(Clone, Copy)]
+enum InitialDeliverySource<'a> {
+    LiveInbox,
+    DeferredInbox {
+        expected_conv_gen: Option<u64>,
+    },
+    Carried {
+        expected_peer: &'a AccountId,
+        expected_conv_gen: u64,
+    },
+}
+
+fn deferred_initials_contains_digest(entries: &[DeferredInitial], digest: &[u8; 64]) -> bool {
+    entries.iter().any(|entry| {
+        entry
+            .initial
+            .as_ref()
+            .and_then(|w| w.checked_body().ok())
+            .is_some_and(|b| b.carried_digest() == *digest)
+    })
+}
+
 /// Outcome of the lock-free 3-phase `accept_one_initial_v3` pipeline for one `InitialBodyV3`.
 enum AcceptOneOutcome {
     /// Accepted, committed into `inner`, and ready to be saved + ACKed.
     Accepted { peer: AccountId, grant: bool },
     /// Already committed earlier (`SHA-512` `carried_digest` dedup); safe to ACK/drop.
     Duplicate,
+    /// Delivery snapshot became stale while awaiting verification (conversation deleted/replaced
+    /// or deferred item already retired); caller MUST treat as a no-op without mutating queues
+    /// (`Round 8e DR #7`).
+    Stale,
     /// Permanently invalid or policy-rejected (OPK was NEVER consumed); safe to ACK/drop.
     PermanentDrop,
     /// Transient failure (e.g. relay unreachable during `GetManifestV3` or `ClockSkew`):
@@ -454,13 +564,146 @@ impl<V: VaultStore> Inner<V> {
             .clone_from(&self.deferred_acks_after_save);
         Ok(candidate)
     }
+}
+
+const MAX_TRACKED_OPK_CLAIMS: usize = 1024;
+
+pub(super) fn extract_opk_batch_ids(
+    batch: Option<&session::protocol::handshake_v3::OpkBatchV3>,
+) -> Vec<PrekeyId> {
+    let Some(batch) = batch else {
+        return Vec::new();
+    };
+    batch
+        .leaves
+        .iter()
+        .filter_map(|leaf| PrekeyId::try_from(leaf.opk_id.as_ref()).ok())
+        .collect()
+}
+
+pub(super) fn extract_publish_opk_ids(
+    request: &session::protocol::handshake_v3::PublishV3Request,
+) -> (bool, Vec<PrekeyId>) {
+    match &request.spk_update {
+        Some(session::protocol::handshake_v3::SpkUpdate::Install(install)) => (
+            true,
+            extract_opk_batch_ids(install.initial_opk_batch.as_ref()),
+        ),
+        _ => (false, Vec::new()),
+    }
+}
+
+/// Mandatory manifest renewal threshold (25 days of a 30-day manifest lifetime).
+pub(super) const MANIFEST_RENEW_MANDATORY_AGE: u64 = 25 * 24 * 60 * 60 * 1000;
+
+impl<V: VaultStore> Inner<V> {
+    /// Centralize owner publication/refill OPK inventory accounting across direct receipts,
+    /// journal retransmissions, and landed snapshot recoveries (`B2-P2-07`, `B2-P2-08`, `DR-5`, `DR-6`).
+    ///
+    /// Pass `published_at = Some(verified_manifest_issued_at)` whenever a `PublishV3` (either SPK
+    /// installation or certificate-only re-signing) landed, so manifest expiry tracking reflects
+    /// the verified server-clock issuance timestamp rather than wall-clock recovery time.
+    pub(super) fn record_owner_opk_receipt(
+        &mut self,
+        remaining_opks: u32,
+        uploaded_opk_ids: &[PrekeyId],
+        installed_new_gen: bool,
+        published_at: Option<u64>,
+    ) {
+        self.state.used_one_time_prekeys = 0;
+        self.last_server_opks = Some(remaining_opks);
+        if installed_new_gen {
+            let mut queue: std::collections::VecDeque<PrekeyId> =
+                uploaded_opk_ids.iter().copied().collect();
+            self.relay_claimed_opks.clear();
+            if queue.len() >= remaining_opks as usize {
+                let excess = queue.len() - remaining_opks as usize;
+                for _ in 0..excess {
+                    if let Some(id) = queue.pop_front()
+                        && self.relay_claimed_opks.len() < MAX_TRACKED_OPK_CLAIMS
+                    {
+                        self.relay_claimed_opks.insert(id);
+                    }
+                }
+                self.relay_opk_queue = Some(queue);
+            } else {
+                self.relay_opk_queue = None;
+            }
+            self.opk_fallback_probe_pending = false;
+            self.opk_fallback_probe_cooldown_until = 0;
+        } else if let Some(queue) = self.relay_opk_queue.as_mut() {
+            if !self.accepted_opks_since_baseline.is_empty() {
+                queue.retain(|id| !self.accepted_opks_since_baseline.contains(id));
+            }
+            queue.extend(uploaded_opk_ids.iter().copied());
+            if queue.len() >= remaining_opks as usize {
+                let excess = queue.len() - remaining_opks as usize;
+                for _ in 0..excess {
+                    if let Some(id) = queue.pop_front()
+                        && !self.accepted_opks_since_baseline.contains(&id)
+                        && self.relay_claimed_opks.len() < MAX_TRACKED_OPK_CLAIMS
+                    {
+                        self.relay_claimed_opks.insert(id);
+                    }
+                }
+            } else {
+                self.relay_opk_queue = None;
+                self.relay_claimed_opks.clear();
+            }
+        }
+        self.accepted_opks_since_baseline.clear();
+        if let Some(issued_at) = published_at {
+            self.state.published_at = issued_at;
+            self.state.needs_publish = false;
+        }
+    }
+
+    /// Refresh local OPK inventory baseline from a verified owner snapshot without appending
+    /// unlanded or displaced batch IDs (`DR-5`, `DR-6`). Invalidates the FIFO queue whenever
+    /// generation changed or the tracked queue cannot reconcile with `remaining_opks`.
+    pub(super) fn reconcile_owner_snapshot_baseline(
+        &mut self,
+        remaining_opks: u32,
+        verified_manifest_issued_at: Option<u64>,
+        invalidate_fifo: bool,
+    ) {
+        self.state.used_one_time_prekeys = 0;
+        self.last_server_opks = Some(remaining_opks);
+        if invalidate_fifo {
+            self.relay_opk_queue = None;
+            self.relay_claimed_opks.clear();
+        } else if let Some(queue) = self.relay_opk_queue.as_mut() {
+            if !self.accepted_opks_since_baseline.is_empty() {
+                queue.retain(|id| !self.accepted_opks_since_baseline.contains(id));
+            }
+            if queue.len() >= remaining_opks as usize {
+                let excess = queue.len() - remaining_opks as usize;
+                for _ in 0..excess {
+                    if let Some(id) = queue.pop_front()
+                        && !self.accepted_opks_since_baseline.contains(&id)
+                        && self.relay_claimed_opks.len() < MAX_TRACKED_OPK_CLAIMS
+                    {
+                        self.relay_claimed_opks.insert(id);
+                    }
+                }
+            } else {
+                self.relay_opk_queue = None;
+                self.relay_claimed_opks.clear();
+            }
+        }
+        self.accepted_opks_since_baseline.clear();
+        if let Some(issued_at) = verified_manifest_issued_at
+            && issued_at > 0
+        {
+            self.state.published_at = issued_at;
+        }
+    }
 
     /// Record OPK consumption or SPK-only fallback probing for an accepted `InitialBodyV3`.
     fn note_accepted_initial_opk(&mut self, wire: &Incoming) {
         let Ok(wire) = wire.checked_body() else {
             return;
         };
-        const MAX_TRACKED_OPK_CLAIMS: usize = 1024;
         let current_spk = self.client.current_spk_id();
         let on_current_spk = current_spk
             .as_ref()
@@ -469,11 +712,20 @@ impl<V: VaultStore> Inner<V> {
 
         if let Ok(opk_id) = PrekeyId::try_from(wire.opk_id.as_ref()) {
             if !self.relay_claimed_opks.remove(&opk_id) {
-                let charge_pool = unreconciled
-                    || match self.relay_opk_queue.as_ref() {
-                        Some(queue) => queue.contains(&opk_id),
-                        None => on_current_spk,
-                    };
+                let charge_pool = if self.accepted_opks_since_baseline.contains(&opk_id) {
+                    false
+                } else if unreconciled {
+                    true
+                } else if let Some(queue) = self.relay_opk_queue.as_mut() {
+                    if let Some(pos) = queue.iter().position(|id| id == &opk_id) {
+                        queue.remove(pos);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    on_current_spk
+                };
                 if charge_pool {
                     self.state.used_one_time_prekeys =
                         self.state.used_one_time_prekeys.saturating_add(1);
@@ -490,10 +742,12 @@ impl<V: VaultStore> Inner<V> {
     }
 }
 
-fn remove_carried(state: &mut ContactState, digest: &[u8; 64]) {
+fn remove_carried(state: &mut ContactState, digest: &[u8; 64]) -> bool {
+    let before = state.pending_carried_initials.len();
     state
         .pending_carried_initials
         .retain(|raw| queued_carried(raw).is_some_and(|(key, _)| &key != digest));
+    state.pending_carried_initials.len() != before
 }
 
 fn remove_deferred(entries: &mut Vec<DeferredInitial>, digest: &[u8; 64]) {
@@ -571,7 +825,13 @@ impl<V: VaultStore> InitialAcceptance<V> {
         let (index, first) = contact
             .add_received_at(content, false, now)
             .map_err(str::to_owned)?;
-        remove_carried(&mut contact.state, &accepted.initial_digest);
+        if remove_carried(&mut contact.state, &accepted.initial_digest) {
+            contact.deferred_carried = 0;
+        } else {
+            contact.deferred_carried = contact
+                .deferred_carried
+                .min(contact.state.pending_carried_initials.len());
+        }
         remove_deferred(&mut candidate.deferred_initials, &accepted.initial_digest);
         candidate.note_accepted_initial_opk(wire);
         stage_inbox_ack(&mut candidate.state.pending_inbox_acks, wire.id);
@@ -806,7 +1066,7 @@ impl<V: VaultStore> Engine<V> {
         &self,
         vgen: u64,
         wire: &Incoming,
-        expected_peer: Option<&AccountId>,
+        source: InitialDeliverySource<'_>,
     ) -> Result<AcceptOneOutcome, String> {
         let mut delivery = wire.clone();
         loop {
@@ -833,15 +1093,46 @@ impl<V: VaultStore> Engine<V> {
                                 .log("ignored incoming initial message from own account");
                             return Ok(AcceptOneOutcome::PermanentDrop);
                         }
-                        if let Some(expected) = expected_peer
-                            && sender_id != *expected
-                        {
-                            self.ui.log(format!(
-                                "ignored carried initial from {} inside {}'s mailbox slot",
-                                short(&sender_id),
-                                short(expected)
-                            ));
-                            return Ok(AcceptOneOutcome::PermanentDrop);
+                        match source {
+                            InitialDeliverySource::LiveInbox => {}
+                            InitialDeliverySource::DeferredInbox { expected_conv_gen } => {
+                                if !deferred_initials_contains_digest(
+                                    &inner.deferred_initials,
+                                    prov.initial_digest(),
+                                ) {
+                                    return Ok(AcceptOneOutcome::Stale);
+                                }
+                                if let Some(expected_gen) = expected_conv_gen
+                                    && inner
+                                        .contacts
+                                        .iter()
+                                        .find(|c| c.peer == sender_id)
+                                        .is_none_or(|c| c.state.conversation_gen != expected_gen)
+                                {
+                                    return Ok(AcceptOneOutcome::Stale);
+                                }
+                            }
+                            InitialDeliverySource::Carried {
+                                expected_peer,
+                                expected_conv_gen,
+                            } => {
+                                if sender_id != *expected_peer {
+                                    self.ui.log(format!(
+                                        "ignored carried initial from {} inside {}'s mailbox slot",
+                                        short(&sender_id),
+                                        short(expected_peer)
+                                    ));
+                                    return Ok(AcceptOneOutcome::PermanentDrop);
+                                }
+                                if inner
+                                    .contacts
+                                    .iter()
+                                    .find(|c| c.peer == sender_id)
+                                    .is_none_or(|c| c.state.conversation_gen != expected_conv_gen)
+                                {
+                                    return Ok(AcceptOneOutcome::Stale);
+                                }
+                            }
                         }
                         let existing_pin = inner.client.peer_pin(&sender_id).cloned();
                         let server = inner.server.clone();
@@ -887,12 +1178,36 @@ impl<V: VaultStore> Engine<V> {
                         .iter()
                         .filter_map(|raw| queued_carried(raw))
                         .find(|(d, _)| *d == digest)
-                        .map(|(_, w)| w.enqueued_at)
+                        .map(|(_, w)| (c.state.conversation_gen, w.enqueued_at))
                 });
-            if expected_peer.is_some() && queued.is_none() {
-                return Ok(AcceptOneOutcome::Duplicate);
+            match source {
+                InitialDeliverySource::LiveInbox => {}
+                InitialDeliverySource::DeferredInbox { expected_conv_gen } => {
+                    // Revalidate deferred queue membership and original conversation generation
+                    // after network verification so deleting a conversation mid-verification can
+                    // never be resurrected by a stale snapshot (`Round 8e M3`, `DR #7`).
+                    if !deferred_initials_contains_digest(&inner.deferred_initials, &digest) {
+                        return Ok(AcceptOneOutcome::Stale);
+                    }
+                    if let Some(expected_gen) = expected_conv_gen
+                        && inner
+                            .contacts
+                            .iter()
+                            .find(|c| c.peer == sender_id)
+                            .is_none_or(|c| c.state.conversation_gen != expected_gen)
+                    {
+                        return Ok(AcceptOneOutcome::Stale);
+                    }
+                }
+                InitialDeliverySource::Carried {
+                    expected_conv_gen, ..
+                } => {
+                    if !queued.is_some_and(|(conv_gen, _)| conv_gen == expected_conv_gen) {
+                        return Ok(AcceptOneOutcome::Stale);
+                    }
+                }
             }
-            if let Some(earliest) = queued
+            if let Some((_, earliest)) = queued
                 && earliest < wire.enqueued_at
             {
                 delivery.enqueued_at = earliest;
@@ -991,13 +1306,19 @@ impl<V: VaultStore> Engine<V> {
         let prospective = state.contacts.pop().expect("planned contact");
         if let Some(pos) = live.contacts.iter().position(|c| c.peer == peer) {
             contacts[pos] = prospective;
+            contacts.extend(live.preserved_invalid_contacts.iter().cloned());
         } else {
             contacts.push(prospective);
+            contacts.extend(
+                live.preserved_invalid_contacts
+                    .iter()
+                    .filter(|preserved| preserved.peer.as_slice() != peer.as_bytes())
+                    .cloned(),
+            );
         }
         state.contacts = contacts;
         let mut deferred = candidate.deferred_record();
-        prune_carried_timestamps_for_contacts(&mut deferred.carried_timestamps, &state.contacts);
-        let mut entries = vec![first];
+        let mut entries = crate::vault::ZeroizingHistoryRecords(vec![first]);
         let mut outbox = &[][..];
         if let Some(outcome) = &requeue {
             entries.extend(records(&peer, &outcome.history));
@@ -1006,9 +1327,71 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
-        live.save_snapshot(state, &deferred, &entries, outbox)
+        // Round 8e M2 + DR #1, #4, #5, #8: When a new incoming contact replaces one or more
+        // skipped/quarantined records for `peer`, stage peerless relay deletes for the quarantined
+        // generation(s), filter `deferred` consistently, bump `conversation_gen` past the maximum
+        // quarantined generation, and commit forget + replacement in ONE atomic Vault v4 tx!
+        let max_quarantined_gen = if new_contact {
+            live.max_quarantined_contact_gen(&peer)
+        } else {
+            None
+        };
+        if let Some(max_q_gen) = max_quarantined_gen {
+            let mut staged_deletes = state.pending_attachment_deletes.clone();
+            self.stage_peerless_deletes_for_quarantined_peer(live, &peer, &mut staged_deletes)
+                .await?;
+            if !self.is_live(vgen) {
+                return Err("locked".into());
+            }
+            state.pending_attachment_deletes = staged_deletes.clone();
+            candidate.state.pending_attachment_deletes = staged_deletes;
+            let min_fresh_gen = max_q_gen
+                .checked_add(1)
+                .ok_or_else(|| "conversation generation overflow".to_string())?;
+            let state_next_gen = state.next_conversation_gen;
+            if let Some(prospective) = state
+                .contacts
+                .iter_mut()
+                .find(|c| c.peer.as_slice() == peer.as_bytes())
+                && prospective.conversation_gen < min_fresh_gen
+            {
+                let fresh_gen = live
+                    .state
+                    .next_conversation_gen
+                    .max(state_next_gen)
+                    .max(min_fresh_gen);
+                let next_after = fresh_gen
+                    .checked_add(1)
+                    .ok_or_else(|| "conversation generation overflow".to_string())?;
+                prospective.conversation_gen = fresh_gen;
+                if let Some(planned) = candidate.contacts.last_mut() {
+                    planned.state.conversation_gen = fresh_gen;
+                }
+                candidate.state.next_conversation_gen =
+                    candidate.state.next_conversation_gen.max(next_after);
+                state.next_conversation_gen = state.next_conversation_gen.max(next_after);
+            }
+            deferred
+                .envelopes
+                .retain(|env| env.peer.as_slice() != peer.as_bytes());
+            prune_carried_timestamps_for_contacts(
+                &mut deferred.carried_timestamps,
+                &state.contacts,
+            );
+            live.save_snapshot_replacing_quarantined_peer(
+                state, &deferred, &peer, max_q_gen, &entries, outbox,
+            )
             .await
             .map_err(|e| describe(&e))?;
+        } else {
+            prune_carried_timestamps_for_contacts(
+                &mut deferred.carried_timestamps,
+                &state.contacts,
+            );
+            live.save_snapshot(state, &deferred, &entries, outbox)
+                .await
+                .map_err(|e| describe(&e))?;
+        }
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
@@ -1017,16 +1400,24 @@ impl<V: VaultStore> Engine<V> {
         candidate.state.pending_inbox_acks = std::mem::take(&mut live.state.pending_inbox_acks);
         live.state = candidate.state;
         live.client = candidate.client;
+        live.relay_opk_queue = candidate.relay_opk_queue;
         live.relay_claimed_opks = candidate.relay_claimed_opks;
         live.accepted_opks_since_baseline = candidate.accepted_opks_since_baseline;
         live.opk_fallback_probe_pending = candidate.opk_fallback_probe_pending;
         live.deferred_initials = deferred.entries;
         live.carried_deferred_timestamps = deferred.carried_timestamps;
+        live.deferred_envelopes = deferred.envelopes;
         let contact = candidate.contacts.pop().expect("planned contact");
+        let carried_cleared = contact.deferred_carried == 0;
         if let Some(existing) = live.contact(&peer) {
             *existing = contact;
         } else {
             live.contacts.push(contact);
+            live.preserved_invalid_contacts
+                .retain(|raw| raw.peer.as_slice() != peer.as_bytes());
+        }
+        if carried_cleared {
+            self.queue.clear_carried_backoff(&peer);
         }
         if new_contact {
             self.ui.log(format!("chat request from {}", short(&peer)));
@@ -1047,6 +1438,7 @@ impl<V: VaultStore> Engine<V> {
             let (counts_unread, clock) = entry_read_tracking(entry);
             self.show_new(live, &peer, vec![view]);
             self.acknowledge_appended_displayed(
+                vgen,
                 live,
                 &peer,
                 &[DisplayedEntry {
@@ -1064,25 +1456,34 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Persist ACKs and retirement of already processed or permanently rejected deliveries.
+    /// For carried initials (`carried_peer = Some((peer, expected_conv_gen))`), revalidates the
+    /// exact conversation generation under `self.inner` so a stale verification can never mutate
+    /// a replacement conversation (`Round 8e DR #7`).
     async fn retire_initials(
         &self,
         vgen: u64,
         ids: &[u64],
         wire: Option<&Incoming>,
-        carried_peer: Option<&AccountId>,
+        carried_peer: Option<(&AccountId, u64)>,
     ) -> Result<(), String> {
         let mut guard = self.lock_inner().await;
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
         let live = guard.as_mut().ok_or("locked")?;
+        let contact_index = carried_peer.and_then(|(p, expected_gen)| {
+            live.contacts
+                .iter()
+                .position(|c| &c.peer == p && c.state.conversation_gen == expected_gen)
+        });
+        if carried_peer.is_some() && contact_index.is_none() && ids.is_empty() {
+            return Ok(());
+        }
         let mut state = live.app_state();
         for &id in ids {
             stage_inbox_ack(&mut state.pending_inbox_acks, id);
         }
         let mut deferred = live.deferred_record();
-        let contact_index =
-            carried_peer.and_then(|p| live.contacts.iter().position(|c| &c.peer == p));
         if let Some(wire) = wire {
             let digest = wire
                 .checked_body()
@@ -1105,7 +1506,12 @@ impl<V: VaultStore> Engine<V> {
         live.deferred_initials = deferred.entries;
         live.carried_deferred_timestamps = deferred.carried_timestamps;
         if let (Some(i), Some(queue)) = (contact_index, queue) {
+            let changed = live.contacts[i].state.pending_carried_initials != queue;
             live.contacts[i].state.pending_carried_initials = queue;
+            if changed {
+                live.contacts[i].deferred_carried = 0;
+                self.queue.clear_carried_backoff(&live.contacts[i].peer);
+            }
         }
         Ok(())
     }
@@ -1159,7 +1565,7 @@ impl<V: VaultStore> Engine<V> {
             return Ok((false, BTreeSet::new(), false));
         }
 
-        for _ in 0..MAX_INBOX_PAGES {
+        for page in 0..MAX_INBOX_PAGES {
             if !self.is_live(vgen) {
                 return Ok((false, BTreeSet::new(), false));
             }
@@ -1381,7 +1787,10 @@ impl<V: VaultStore> Engine<V> {
             }
             let mut dirty = false;
             for wire in &inbox.messages {
-                match self.accept_one_initial_v3(vgen, wire, None).await? {
+                match self
+                    .accept_one_initial_v3(vgen, wire, InitialDeliverySource::LiveInbox)
+                    .await?
+                {
                     AcceptOneOutcome::Accepted { peer, grant } => {
                         dirty = true;
                         inbox_peers.insert(peer);
@@ -1392,6 +1801,7 @@ impl<V: VaultStore> Engine<V> {
                     AcceptOneOutcome::Duplicate | AcceptOneOutcome::PermanentDrop => {
                         ids_to_ack.push(wire.id)
                     }
+                    AcceptOneOutcome::Stale => {}
                     AcceptOneOutcome::TransientKeep => any_transient_unacked = true,
                     AcceptOneOutcome::Aborted => return Ok((false, BTreeSet::new(), false)),
                 }
@@ -1417,19 +1827,37 @@ impl<V: VaultStore> Engine<V> {
                 break;
             }
             match next_after_id {
-                Some(next) if next > after_id => after_id = next,
+                Some(next) if next > after_id => {
+                    after_id = next;
+                    if page + 1 == MAX_INBOX_PAGES && (any_progress || dirty) && self.is_live(vgen)
+                    {
+                        self.wake();
+                    }
+                }
                 _ => break,
             }
         }
 
+        let mut replay_peers = inbox_peers.clone();
         if drained_all && self.is_live(vgen) {
             let guard = self.lock_inner().await;
             if self.is_live(vgen)
-                && guard
-                    .as_ref()
-                    .is_some_and(|inner| inner.state.pending_inbox_acks.is_empty())
+                && let Some(inner) = guard.as_ref()
             {
-                self.inbox_drained_clean.set(true);
+                if inner.state.pending_inbox_acks.is_empty() {
+                    self.inbox_drained_clean.set(true);
+                }
+                // After every clean inbox drain (even an empty one), collect all persisted
+                // deferred-envelope peers whose envelopes fall at or below `pre_final_list_cursor`
+                // so previously deferred replies never stall across inbox recovery or restart.
+                for env in &inner.deferred_envelopes {
+                    if env.sequence <= pre_final_list_cursor
+                        && let Ok(peer) = AccountId::from_slice(env.peer.as_slice())
+                        && inner.contacts.iter().any(|c| c.peer == peer)
+                    {
+                        replay_peers.insert(peer);
+                    }
+                }
             }
         }
         // Release `inbox_lock` BEFORE grant flushes and deferred-envelope replay.
@@ -1443,18 +1871,28 @@ impl<V: VaultStore> Engine<V> {
         }
 
         let drop_up_to = drained_all.then_some(pre_final_list_cursor);
+        let unconfirmed_max_seq = drained_all.then_some(pre_final_list_cursor);
         let mut replay_grants = BTreeSet::new();
-        if !inbox_peers.is_empty() && self.is_live(vgen) {
-            for peer in inbox_peers {
+        if !replay_peers.is_empty() && self.is_live(vgen) {
+            for peer in replay_peers {
                 if !self.is_live(vgen) {
                     return Ok((false, BTreeSet::new(), false));
                 }
-                if let Ok((replayed_peers, grants)) = self
-                    .replay_deferred_envelopes(vgen, Some(&peer), drop_up_to, None)
-                    .await
+                let peer_drop_up_to = inbox_peers.contains(&peer).then_some(drop_up_to).flatten();
+                if let Ok((replayed_peers, grants)) = Box::pin(self.replay_deferred_envelopes(
+                    vgen,
+                    Some(&peer),
+                    peer_drop_up_to,
+                    None,
+                    unconfirmed_max_seq,
+                ))
+                .await
                 {
                     for replayed in &replayed_peers {
                         self.clear_approval_backoff(replayed);
+                    }
+                    if !replayed_peers.is_empty() {
+                        any_progress = true;
                     }
                     all_replayed.extend(replayed_peers);
                     replay_grants.extend(grants);
@@ -1482,15 +1920,46 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(BTreeSet::new());
             }
             let inner = guard.as_mut().ok_or("locked")?;
-            let (_, modified) = sanitize_deferred_initials(&mut inner.deferred_initials, now());
+            let trusted_now_ms = inner.trusted_server_now_for_prune();
+            let (_, mut modified) =
+                sanitize_deferred_initials(&mut inner.deferred_initials, trusted_now_ms);
+            modified |= backfill_deferred_timestamps(inner, trusted_now_ms);
             if modified {
                 inner.save_state().await.map_err(|e| describe(&e))?;
             }
-            inner.deferred_initials.clone()
+            let snapshot: Vec<(Incoming, Option<u64>)> = inner
+                .deferred_initials
+                .iter()
+                .filter_map(|entry| {
+                    let wire = entry.initial.as_ref()?.clone();
+                    let expected_conv_gen = wire
+                        .checked_body()
+                        .ok()
+                        .and_then(|b| AccountId::from_slice(&b.sender_account_id).ok())
+                        .and_then(|p| {
+                            inner
+                                .contacts
+                                .iter()
+                                .find(|c| c.peer == p)
+                                .map(|c| c.state.conversation_gen)
+                        });
+                    Some((wire, expected_conv_gen))
+                })
+                .collect();
+            snapshot
         };
         let mut grants = BTreeSet::new();
-        for wire in entries.iter().filter_map(|entry| entry.initial.as_ref()) {
-            match self.accept_one_initial_v3(vgen, wire, None).await? {
+        for (wire, expected_conv_gen) in &entries {
+            match self
+                .accept_one_initial_v3(
+                    vgen,
+                    wire,
+                    InitialDeliverySource::DeferredInbox {
+                        expected_conv_gen: *expected_conv_gen,
+                    },
+                )
+                .await?
+            {
                 AcceptOneOutcome::Accepted { peer, grant } => {
                     if grant {
                         grants.insert(peer);
@@ -1499,7 +1968,7 @@ impl<V: VaultStore> Engine<V> {
                 AcceptOneOutcome::Duplicate | AcceptOneOutcome::PermanentDrop => {
                     self.retire_initials(vgen, &[], Some(wire), None).await?;
                 }
-                AcceptOneOutcome::TransientKeep => (),
+                AcceptOneOutcome::Stale | AcceptOneOutcome::TransientKeep => (),
                 AcceptOneOutcome::Aborted => break,
             }
         }
@@ -1512,18 +1981,28 @@ impl<V: VaultStore> Engine<V> {
         vgen: u64,
         peer: &AccountId,
     ) -> Result<JoinCarriedOutcome, String> {
-        let queue = {
-            let guard = self.lock_inner().await;
+        let (queue, expected_conv_gen) = {
+            let mut guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Ok(JoinCarriedOutcome::default());
             }
-            let Some(contact) = guard
-                .as_ref()
-                .and_then(|i| i.contacts.iter().find(|c| c.peer == *peer))
-            else {
+            let Some(inner) = guard.as_mut() else {
                 return Ok(JoinCarriedOutcome::default());
             };
-            contact.state.pending_carried_initials.clone()
+            let trusted_now_ms = inner.trusted_server_now_for_prune();
+            if backfill_deferred_timestamps(inner, trusted_now_ms) {
+                let _ = inner.save_state().await;
+                if !self.is_live(vgen) {
+                    return Ok(JoinCarriedOutcome::default());
+                }
+            }
+            let Some(contact) = inner.contacts.iter().find(|c| c.peer == *peer) else {
+                return Ok(JoinCarriedOutcome::default());
+            };
+            (
+                contact.state.pending_carried_initials.clone(),
+                contact.state.conversation_gen,
+            )
         };
         let mut result = JoinCarriedOutcome::default();
         let mut deferred = HashSet::new();
@@ -1531,16 +2010,27 @@ impl<V: VaultStore> Engine<V> {
             let Some((digest, wire)) = queued_carried(&raw) else {
                 continue;
             };
-            match self.accept_one_initial_v3(vgen, &wire, Some(peer)).await? {
+            match self
+                .accept_one_initial_v3(
+                    vgen,
+                    &wire,
+                    InitialDeliverySource::Carried {
+                        expected_peer: peer,
+                        expected_conv_gen,
+                    },
+                )
+                .await?
+            {
                 AcceptOneOutcome::Accepted { peer, grant } => {
                     if grant {
                         result.grant_peers.insert(peer);
                     }
                 }
                 AcceptOneOutcome::Duplicate | AcceptOneOutcome::PermanentDrop => {
-                    self.retire_initials(vgen, &[], Some(&wire), Some(peer))
+                    self.retire_initials(vgen, &[], Some(&wire), Some((peer, expected_conv_gen)))
                         .await?;
                 }
+                AcceptOneOutcome::Stale => return Ok(result),
                 AcceptOneOutcome::TransientKeep => {
                     deferred.insert(digest);
                 }
@@ -1552,6 +2042,7 @@ impl<V: VaultStore> Engine<V> {
             .await
             .as_mut()
             .and_then(|i| i.contact(peer))
+            .filter(|c| c.state.conversation_gen == expected_conv_gen)
         {
             contact.deferred_carried = contact
                 .state
@@ -1561,6 +2052,11 @@ impl<V: VaultStore> Engine<V> {
                     queued_carried(raw).is_some_and(|(digest, _)| deferred.contains(&digest))
                 })
                 .count();
+            if contact.deferred_carried > 0 {
+                self.queue.record_carried_backoff(peer);
+            } else {
+                self.queue.clear_carried_backoff(peer);
+            }
             result.has_deferred = !contact.state.pending_carried_initials.is_empty();
         }
         Ok(result)
@@ -1571,6 +2067,7 @@ impl<V: VaultStore> Engine<V> {
     async fn reconcile_pending_publish_locked(
         &self,
         vgen: u64,
+        background: bool,
     ) -> Result<ReconcilePendingPublish, String> {
         {
             let guard = self.lock_inner().await;
@@ -1582,7 +2079,10 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(ReconcilePendingPublish::NoOp);
             }
         }
-        match self.reconcile_own_manifest_only(vgen).await? {
+        match self
+            .reconcile_own_manifest_only_with_mode(vgen, background)
+            .await?
+        {
             ReconcileOutcome::RotationRequired {
                 server_cert_seq,
                 needs_new_spk_generation,
@@ -1593,6 +2093,11 @@ impl<V: VaultStore> Engine<V> {
                     force_new_generation: needs_new_spk_generation,
                 },
             )),
+            ReconcileOutcome::ActiveMatchesServer {
+                publish_landed: false,
+                has_unlanded_pending_cert: false,
+                ..
+            } => Ok(ReconcilePendingPublish::NoOp),
             _ => Ok(ReconcilePendingPublish::Landed),
         }
     }
@@ -1604,7 +2109,10 @@ impl<V: VaultStore> Engine<V> {
         vgen: u64,
         now_anyway: bool,
     ) -> Result<PublishLockedOutcome, String> {
-        match self.reconcile_pending_publish_locked(vgen).await? {
+        match self
+            .reconcile_pending_publish_locked(vgen, !now_anyway)
+            .await?
+        {
             ReconcilePendingPublish::Landed if !now_anyway => {
                 return Ok(PublishLockedOutcome::Published);
             }
@@ -1628,7 +2136,12 @@ impl<V: VaultStore> Engine<V> {
             if inner.client.has_pending_cert() {
                 return Ok(PublishLockedOutcome::Skipped);
             }
-            let (preserve_spks, preserve_digests) = preserved_deferred_prekeys(inner, now());
+            let trusted_now_ms = inner.trusted_server_now_for_prune();
+            if backfill_deferred_timestamps(inner, trusted_now_ms) {
+                inner.unsaved_state = true;
+            }
+            let (preserve_spks, preserve_digests) =
+                preserved_deferred_prekeys(inner, trusted_now_ms);
             let prepared = match inner.client.prepare_publish_v3_preserving(
                 &inner.audience,
                 ONE_TIME_PREKEYS,
@@ -1657,6 +2170,7 @@ impl<V: VaultStore> Engine<V> {
         };
 
         let mut publish_auth_epoch = self.startup.origin_auth_epoch();
+        let mut publish_sign_out_gen = self.startup.sign_out_gen();
         let mut retried_after_auth = false;
         let publish_res = loop {
             let res = session::transmit_publish_v3_with(
@@ -1676,6 +2190,7 @@ impl<V: VaultStore> Engine<V> {
             {
                 retried_after_auth = true;
                 publish_auth_epoch = self.startup.origin_auth_epoch();
+                publish_sign_out_gen = self.startup.sign_out_gen();
                 continue;
             }
             break res;
@@ -1695,7 +2210,7 @@ impl<V: VaultStore> Engine<V> {
                         e.is_server_refusal() && e.kind() != ErrorKind::SignInRequired
                     }))
             {
-                self.on_origin_auth_proven_locked(vgen, inner);
+                self.on_origin_auth_proven_locked(vgen, publish_sign_out_gen, inner);
             }
 
             match publish_res {
@@ -1708,15 +2223,19 @@ impl<V: VaultStore> Engine<V> {
                     if !current {
                         return Ok(PublishLockedOutcome::Skipped);
                     }
-                    inner.state.published_at = now();
-                    inner.state.used_one_time_prekeys = 0;
-                    inner.state.needs_publish = false;
-                    inner.last_server_opks = Some(resp.remaining_opks);
-                    inner.relay_opk_queue = None;
-                    inner.relay_claimed_opks.clear();
-                    inner.accepted_opks_since_baseline.clear();
-                    inner.opk_fallback_probe_pending = false;
-                    inner.opk_fallback_probe_cooldown_until = 0;
+                    let (installed_new_gen, uploaded_opk_ids) = extract_publish_opk_ids(&request);
+                    let published_at = request
+                        .manifest
+                        .as_ref()
+                        .map(|m| m.issued_at)
+                        .filter(|&t| t > 0)
+                        .unwrap_or_else(|| inner.client.clock().now());
+                    inner.record_owner_opk_receipt(
+                        resp.remaining_opks,
+                        &uploaded_opk_ids,
+                        installed_new_gen,
+                        Some(published_at),
+                    );
                     if let Err(e) = inner.save_state().await
                         && self.is_live(vgen)
                     {
@@ -1814,6 +2333,7 @@ impl<V: VaultStore> Engine<V> {
         };
 
         let refill_auth_epoch = self.startup.origin_auth_epoch();
+        let mut refill_sign_out_gen = self.startup.sign_out_gen();
         let mut refill_res = session::transmit_refill_v3_with(
             &Fetch::client_without_refused_hook(&server),
             &request,
@@ -1824,7 +2344,7 @@ impl<V: VaultStore> Engine<V> {
         }
         let mut needed_rotation: Option<CertRotationReason> = None;
         if let Err(ref e) = refill_res
-            && (e.needs_resign() || e.kind() == ErrorKind::StaleVersion)
+            && (e.needs_resign() || e.needs_cert_renewal() || e.kind() == ErrorKind::StaleVersion)
         {
             match self
                 .plan_cert_recovery_without_rotating(vgen, e, request.cert_seq)
@@ -1865,6 +2385,7 @@ impl<V: VaultStore> Engine<V> {
                     if !self.is_live(vgen) {
                         return Ok(RefillLockedOutcome::Done);
                     }
+                    refill_sign_out_gen = self.startup.sign_out_gen();
                     refill_res = session::transmit_refill_v3_with(
                         &Fetch::client_without_refused_hook(&server),
                         &request,
@@ -1906,7 +2427,7 @@ impl<V: VaultStore> Engine<V> {
                     .as_ref()
                     .is_err_and(|e| e.is_server_refusal() && e.kind() != ErrorKind::SignInRequired))
         {
-            self.on_origin_auth_proven_locked(vgen, inner);
+            self.on_origin_auth_proven_locked(vgen, refill_sign_out_gen, inner);
         }
 
         match refill_res {
@@ -1919,9 +2440,8 @@ impl<V: VaultStore> Engine<V> {
                 if !current {
                     return Ok(RefillLockedOutcome::Done);
                 }
-                inner.state.used_one_time_prekeys = 0;
-                inner.last_server_opks = Some(resp.remaining_opks);
-                inner.accepted_opks_since_baseline.clear();
+                let uploaded_opk_ids = extract_opk_batch_ids(request.batch.as_ref());
+                inner.record_owner_opk_receipt(resp.remaining_opks, &uploaded_opk_ids, false, None);
                 if inner.opk_fallback_probe_pending {
                     inner.opk_fallback_probe_pending = false;
                     if resp.remaining_opks as usize > count {
@@ -1973,8 +2493,6 @@ impl<V: VaultStore> Engine<V> {
         now_anyway: bool,
         allow_scheduled_rotation: bool,
     ) -> Result<(), String> {
-        const MANIFEST_RENEW_MANDATORY_AGE: u64 = 25 * 24 * 60 * 60 * 1000;
-
         let vgen = self.vault_gen();
         if !self.is_live(vgen) {
             return Ok(());
@@ -2013,7 +2531,7 @@ impl<V: VaultStore> Engine<V> {
                 let Some(inner) = guard.as_ref() else {
                     return Ok(());
                 };
-                let now_ms = now();
+                let now_ms = inner.client.clock().now();
                 let needs_initial = inner.client.manifest_seq() == 0
                     || inner.client.prekey_generation() == 0
                     || inner.client.notify_key_gen() == 0;
@@ -2123,6 +2641,7 @@ impl<V: VaultStore> Engine<V> {
             ErrorKind::CertRevoked => StartChatError::CertRevoked,
             ErrorKind::CertEquivocation => StartChatError::CertEquivocation,
             ErrorKind::DowngradeDetected => StartChatError::DowngradeDetected,
+            ErrorKind::PeerCertExpired => StartChatError::PeerCertExpired,
             ErrorKind::PeerManifestExpired | ErrorKind::CertExpired => {
                 StartChatError::PeerManifestExpired
             }
@@ -2195,6 +2714,47 @@ impl<V: VaultStore> Engine<V> {
         > = BTreeSet::new();
         let mut flushed_grants = false;
         let mut marked_provisional_for_accept = false;
+        let mut staged_any = false;
+        let mut converged = false;
+
+        // Consolidated Phase A cleanup helper preserving concurrently received sessions and
+        // history while restoring acceptance-specific state (`provisional`, pending grants, and
+        // slot revocation when any registration RPC was already attempted).
+        let cleanup_phase_a_locked = async |inner: &mut Inner<V>,
+                                            flushed: bool,
+                                            marked_provisional: bool,
+                                            did_stage: bool|
+               -> bool {
+            if !flushed && !marked_provisional && !did_stage {
+                return false;
+            }
+            let Some(c) = inner
+                .contacts
+                .iter_mut()
+                .find(|c| c.peer == peer && c.state.conversation_gen == initial_conv_gen)
+            else {
+                return false;
+            };
+            let still_unaccepted = (initial_was_request && c.state.request)
+                || (initial_was_provisional && c.state.provisional);
+            if !still_unaccepted {
+                return false;
+            }
+            if marked_provisional {
+                c.state.provisional = false;
+            }
+            c.session.clear_pending_grants();
+            if flushed {
+                stage_revoke(inner);
+            }
+            if inner.save_state().await.is_err() {
+                inner.unsaved_state = true;
+            }
+            if self.is_live(vgen) {
+                self.refresh_contacts(inner);
+            }
+            flushed
+        };
 
         for _ in 0..MAX_GRANT_PASSES {
             let need_flush = {
@@ -2203,32 +2763,17 @@ impl<V: VaultStore> Engine<V> {
                     .ok_or_else(|| StartChatError::Other("locked".into()))?;
                 if self.is_submission_cancelled(submission_id) {
                     self.startup.end_new_chat_submit(submission_id);
-                    if (flushed_grants || marked_provisional_for_accept)
-                        && let Some(c) = inner.contacts.iter_mut().find(|c| {
-                            c.peer == peer && c.state.conversation_gen == initial_conv_gen
-                        })
-                        && ((initial_was_request && c.state.request)
-                            || (initial_was_provisional && c.state.provisional))
-                    {
-                        if marked_provisional_for_accept {
-                            c.state.provisional = false;
-                        }
-                        c.session.clear_pending_grants();
-                        if flushed_grants {
-                            stage_revoke(inner);
-                        }
-                        if inner.save_state().await.is_err() {
-                            inner.unsaved_state = true;
-                        }
-                        if !self.is_live(vgen) {
-                            return Err(StartChatError::Cancelled);
-                        }
-                        self.refresh_contacts(inner);
-                        drop(guard);
-                        drop(peer_guard);
-                        if flushed_grants {
-                            self.wake();
-                        }
+                    let wake_after = cleanup_phase_a_locked(
+                        inner,
+                        flushed_grants,
+                        marked_provisional_for_accept,
+                        staged_any,
+                    )
+                    .await;
+                    drop(guard);
+                    drop(peer_guard);
+                    if wake_after && self.is_live(vgen) {
+                        self.wake();
                     }
                     return Err(StartChatError::Cancelled);
                 }
@@ -2252,14 +2797,33 @@ impl<V: VaultStore> Engine<V> {
                         .inbound_token_hashes()
                         .collect();
                     let mut newly_staged = false;
+                    let mut stage_err: Option<String> = None;
                     for hash in all_hashes {
                         if staged_tokens.insert(hash) {
                             let pin_active = active_hash == Some(hash);
-                            inner
-                                .stage_write_token_grant(&peer, hash, pin_active)
-                                .map_err(StartChatError::Other)?;
+                            if let Err(err) = inner.stage_write_token_grant(&peer, hash, pin_active)
+                            {
+                                stage_err = Some(err);
+                                break;
+                            }
                             newly_staged = true;
+                            staged_any = true;
                         }
+                    }
+                    if let Some(err) = stage_err {
+                        let wake_after = cleanup_phase_a_locked(
+                            inner,
+                            flushed_grants,
+                            marked_provisional_for_accept,
+                            staged_any,
+                        )
+                        .await;
+                        drop(guard);
+                        drop(peer_guard);
+                        if wake_after && self.is_live(vgen) {
+                            self.wake();
+                        }
+                        return Err(StartChatError::Other(err));
                     }
                     let has_pending = !inner.contacts[index]
                         .session
@@ -2271,11 +2835,38 @@ impl<V: VaultStore> Engine<V> {
                         newly_staged = true;
                     }
                     if newly_staged {
-                        inner
-                            .save_state()
-                            .await
-                            .map_err(|e| StartChatError::Other(describe(&e)))?;
+                        if let Err(e) = inner.save(&[]).await {
+                            let wake_after = cleanup_phase_a_locked(
+                                inner,
+                                flushed_grants,
+                                marked_provisional_for_accept,
+                                staged_any,
+                            )
+                            .await;
+                            drop(guard);
+                            drop(peer_guard);
+                            if wake_after && self.is_live(vgen) {
+                                self.wake();
+                            }
+                            return Err(StartChatError::Other(describe(&e)));
+                        }
                         if !self.is_live(vgen) {
+                            return Err(StartChatError::Cancelled);
+                        }
+                        if self.is_submission_cancelled(submission_id) {
+                            self.startup.end_new_chat_submit(submission_id);
+                            let wake_after = cleanup_phase_a_locked(
+                                inner,
+                                flushed_grants,
+                                marked_provisional_for_accept,
+                                staged_any,
+                            )
+                            .await;
+                            drop(guard);
+                            drop(peer_guard);
+                            if wake_after && self.is_live(vgen) {
+                                self.wake();
+                            }
                             return Err(StartChatError::Cancelled);
                         }
                     }
@@ -2284,78 +2875,253 @@ impl<V: VaultStore> Engine<V> {
             };
 
             if !need_flush {
+                converged = true;
                 break;
             }
             drop(guard);
-            flushed_grants = true;
-            let flush_res = self.flush_pending_grants_for_peer(&peer).await;
+            let flush_outcome = self
+                .flush_pending_grants_for_peer_cancellable(&peer, Some(submission_id))
+                .await;
+            flushed_grants |= flush_outcome.attempted_rpc();
             if !self.is_live(vgen) {
                 return Err(StartChatError::Cancelled);
-            }
-            if let Err(err) = flush_res {
-                return Err(StartChatError::Other(err));
             }
             guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Err(StartChatError::Cancelled);
             }
+            match flush_outcome {
+                super::sync::GrantFlushOutcome::Completed { .. } => {}
+                super::sync::GrantFlushOutcome::Cancelled { .. } => {
+                    self.startup.end_new_chat_submit(submission_id);
+                    let wake_after = if let Some(inner) = guard.as_mut() {
+                        cleanup_phase_a_locked(
+                            inner,
+                            flushed_grants,
+                            marked_provisional_for_accept,
+                            staged_any,
+                        )
+                        .await
+                    } else {
+                        false
+                    };
+                    drop(guard);
+                    drop(peer_guard);
+                    if wake_after && self.is_live(vgen) {
+                        self.wake();
+                    }
+                    return Err(StartChatError::Cancelled);
+                }
+                super::sync::GrantFlushOutcome::Error { err, .. } => {
+                    let wake_after = if let Some(inner) = guard.as_mut() {
+                        cleanup_phase_a_locked(
+                            inner,
+                            flushed_grants,
+                            marked_provisional_for_accept,
+                            staged_any,
+                        )
+                        .await
+                    } else {
+                        false
+                    };
+                    drop(guard);
+                    drop(peer_guard);
+                    if wake_after && self.is_live(vgen) {
+                        self.wake();
+                    }
+                    return Err(StartChatError::Other(err));
+                }
+            }
         }
 
-        // Phase B: Commit acceptance / optional rename and open the chat.
+        // Verify explicit convergence under the final guard before entering Phase B: if the fourth
+        // grant pass observed another concurrent incoming session with unstaged or pending grants,
+        // restore recoverable pending state and ask the caller/sync to retry instead of accepting
+        // an unregistered session.
         let inner = guard
             .as_mut()
             .ok_or_else(|| StartChatError::Other("locked".into()))?;
         if self.is_submission_cancelled(submission_id) {
             self.startup.end_new_chat_submit(submission_id);
-            if flushed_grants || marked_provisional_for_accept {
-                if let Some(c) = inner
-                    .contacts
-                    .iter_mut()
-                    .find(|c| c.peer == peer && c.state.conversation_gen == initial_conv_gen)
+            let wake_after = cleanup_phase_a_locked(
+                inner,
+                flushed_grants,
+                marked_provisional_for_accept,
+                staged_any,
+            )
+            .await;
+            drop(guard);
+            drop(peer_guard);
+            if wake_after && self.is_live(vgen) {
+                self.wake();
+            }
+            return Err(StartChatError::Cancelled);
+        }
+        if !converged {
+            let Some(contact) = inner
+                .contacts
+                .iter()
+                .find(|c| c.peer == peer && c.state.conversation_gen == initial_conv_gen)
+            else {
+                self.startup.end_new_chat_submit(submission_id);
+                return Err(StartChatError::Cancelled);
+            };
+            let fully_reconciled = (!contact.state.request && !contact.state.provisional)
+                || (contact.session.pending_register_grants().is_empty()
+                    && contact
+                        .session
+                        .inbound_token_hashes()
+                        .all(|hash| staged_tokens.contains(&hash)));
+            if !fully_reconciled {
+                let wake_after = cleanup_phase_a_locked(
+                    inner,
+                    flushed_grants,
+                    marked_provisional_for_accept,
+                    staged_any,
+                )
+                .await;
+                drop(guard);
+                drop(peer_guard);
+                if self.is_live(vgen) {
+                    let _ = wake_after;
+                    self.wake();
+                }
+                return Err(StartChatError::Other(
+                    "Peer session updated concurrently while registering write tokens; please retry."
+                        .into(),
+                ));
+            }
+        }
+
+        // Phase B: Commit acceptance / optional rename transactionally and open the chat.
+        let Some(contact_idx) = inner
+            .contacts
+            .iter()
+            .position(|c| c.peer == peer && c.state.conversation_gen == initial_conv_gen)
+        else {
+            self.startup.end_new_chat_submit(submission_id);
+            return Err(StartChatError::Cancelled);
+        };
+        let phase_b_snapshot = inner.contacts[contact_idx].snapshot();
+        let mut changed = false;
+        let accepted_now = inner.contacts[contact_idx].state.request
+            || inner.contacts[contact_idx].state.provisional;
+        if accepted_now {
+            if let Err(err) = inner.contacts[contact_idx].accept_request(&name) {
+                let _ = inner.roll_back(&peer, phase_b_snapshot);
+                let wake_after = cleanup_phase_a_locked(
+                    inner,
+                    flushed_grants,
+                    marked_provisional_for_accept,
+                    staged_any,
+                )
+                .await;
+                drop(guard);
+                drop(peer_guard);
+                if wake_after && self.is_live(vgen) {
+                    self.wake();
+                }
+                return Err(StartChatError::Other(err));
+            }
+            inner.contacts[contact_idx].state.provisional = false;
+            inner.contacts[contact_idx]
+                .state
+                .events
+                .get_or_insert_default()
+                .accepted = true;
+            changed = true;
+        } else if !name.is_empty() && inner.contacts[contact_idx].state.name.is_empty() {
+            let checked = match super::checked_name(&name) {
+                Ok(checked) => checked,
+                Err(err) => {
+                    let _ = inner.roll_back(&peer, phase_b_snapshot);
+                    return Err(StartChatError::Other(err));
+                }
+            };
+            inner.contacts[contact_idx].state.name = checked;
+            changed = true;
+        }
+        if changed {
+            let committed_snapshot = inner.contacts[contact_idx].snapshot();
+            let save_res = inner.save(&[]).await;
+            if !self.is_live(vgen) {
+                return Err(StartChatError::Cancelled);
+            }
+            if let Err(e) = save_res {
+                let cancelled = self.is_submission_cancelled(submission_id);
+                if cancelled {
+                    self.startup.end_new_chat_submit(submission_id);
+                }
+                let _ = inner.roll_back(&peer, phase_b_snapshot);
+                let wake_after = cleanup_phase_a_locked(
+                    inner,
+                    flushed_grants,
+                    marked_provisional_for_accept,
+                    staged_any,
+                )
+                .await;
+                drop(guard);
+                drop(peer_guard);
+                if wake_after && self.is_live(vgen) {
+                    self.wake();
+                }
+                return if cancelled {
+                    Err(StartChatError::Cancelled)
+                } else {
+                    Err(StartChatError::Other(describe(&e)))
+                };
+            }
+            if self.is_submission_cancelled(submission_id) {
+                // Phase B acceptance ALREADY became durable on disk. Attempt a durable
+                // compensating write reverting to the unaccepted state; if that write fails,
+                // keep memory/UI synchronized with the durable accepted state instead of
+                // falsely reporting `Cancelled` (`DR-4`).
+                self.startup.end_new_chat_submit(submission_id);
+                let saved_revokes = inner.state.pending_revokes.clone();
+                let _ = inner.roll_back(&peer, phase_b_snapshot);
+                if marked_provisional_for_accept
+                    && let Some(c) = inner
+                        .contacts
+                        .iter_mut()
+                        .find(|c| c.peer == peer && c.state.conversation_gen == initial_conv_gen)
+                    && ((initial_was_request && c.state.request)
+                        || (initial_was_provisional && c.state.provisional))
                 {
-                    if marked_provisional_for_accept {
-                        c.state.provisional = false;
-                    }
+                    c.state.provisional = false;
                     c.session.clear_pending_grants();
                 }
                 if flushed_grants {
                     stage_revoke(inner);
                 }
-                let _ = inner.save_state().await;
-                if self.is_live(vgen) {
-                    self.refresh_contacts(inner);
+                match inner.save(&[]).await {
+                    Ok(()) => {
+                        if self.is_live(vgen) {
+                            self.refresh_contacts(inner);
+                        }
+                        drop(guard);
+                        drop(peer_guard);
+                        if flushed_grants && self.is_live(vgen) {
+                            self.wake();
+                        }
+                        return Err(StartChatError::Cancelled);
+                    }
+                    Err(_) => {
+                        inner.state.pending_revokes = saved_revokes;
+                        let _ = inner.roll_back(&peer, committed_snapshot);
+                        if self.is_live(vgen) {
+                            self.refresh_contacts(inner);
+                        }
+                        drop(guard);
+                        drop(peer_guard);
+                        if self.is_live(vgen) {
+                            self.wake();
+                        }
+                        return Err(StartChatError::Other(
+                            "Chat acceptance was already saved before cancellation could be undone."
+                                .into(),
+                        ));
+                    }
                 }
-            }
-            return Err(StartChatError::Cancelled);
-        }
-        let Some(contact) = inner
-            .contacts
-            .iter_mut()
-            .find(|c| c.peer == peer && c.state.conversation_gen == initial_conv_gen)
-        else {
-            self.startup.end_new_chat_submit(submission_id);
-            return Err(StartChatError::Cancelled);
-        };
-        let mut changed = false;
-        let accepted_now = contact.state.request || contact.state.provisional;
-        if accepted_now {
-            contact
-                .accept_request(&name)
-                .map_err(StartChatError::Other)?;
-            contact.state.provisional = false;
-            contact.state.events.get_or_insert_default().accepted = true;
-            changed = true;
-        } else if !name.is_empty() && contact.state.name.is_empty() {
-            let checked = super::checked_name(&name).map_err(StartChatError::Other)?;
-            contact.state.name = checked;
-            changed = true;
-        }
-        if changed {
-            if let Err(e) = inner.save_state().await {
-                return Err(StartChatError::Other(describe(&e)));
-            }
-            if !self.is_live(vgen) {
-                return Err(StartChatError::Cancelled);
             }
         }
         self.startup.end_new_chat_submit(submission_id);
@@ -2465,6 +3231,7 @@ impl<V: VaultStore> Engine<V> {
                 drop(guard);
 
                 let claim_auth_epoch = self.startup.origin_auth_epoch();
+                let claim_sign_out_gen = self.startup.sign_out_gen();
                 let claim_res = session::claim_peer_bundle_v3(
                     &Fetch::client_without_refused_hook(&server_url),
                     ticket,
@@ -2486,7 +3253,7 @@ impl<V: VaultStore> Engine<V> {
                                 .as_mut()
                                 .ok_or_else(|| StartChatError::Other("locked".into()))?;
                             if signs_in_here {
-                                self.on_origin_auth_proven_locked(vgen, inner);
+                                self.on_origin_auth_proven_locked(vgen, claim_sign_out_gen, inner);
                             }
                             if self.is_submission_cancelled(submission_id) {
                                 return Err(StartChatError::Cancelled);
@@ -2545,7 +3312,8 @@ impl<V: VaultStore> Engine<V> {
                             && e.is_server_refusal()
                             && e.kind() != ErrorKind::SignInRequired
                         {
-                            self.on_origin_auth_proven_async(vgen).await;
+                            self.on_origin_auth_proven_async(vgen, claim_sign_out_gen)
+                                .await;
                         }
                         return Err(self.map_start_chat_session_error(
                             vgen,
@@ -2560,7 +3328,13 @@ impl<V: VaultStore> Engine<V> {
         };
 
         // Phase 2: Synchronous handshake completion and durable Vault v4 save under `self.inner`.
-        let (created_session_id, created_conv_gen, outgoing_request, retained_farewells) = {
+        let (
+            created_session_id,
+            created_inbound_token_hash,
+            created_conv_gen,
+            outgoing_request,
+            retained_farewells,
+        ) = {
             let inner = guard
                 .as_mut()
                 .ok_or_else(|| StartChatError::Other("locked".into()))?;
@@ -2580,28 +3354,28 @@ impl<V: VaultStore> Engine<V> {
             let mut session = prepared.session;
             let outgoing_request = prepared.request;
             let created_session_id = Some(prepared.handshake_id);
+            let created_inbound_token_hash = prepared.inbound_token_hash;
             let grant_version = inner
                 .client
                 .allocate_grant_version()
                 .map_err(|e| StartChatError::Other(describe(&e)))?;
             session
                 .queue_pending_grant(session::PendingGrant {
-                    token_hash: prepared.inbound_token_hash,
+                    token_hash: created_inbound_token_hash,
                     grant_version,
                     pin_active: true,
                 })
                 .map_err(|e| StartChatError::Other(describe(&e)))?;
 
-            let saved_farewells = inner.state.farewells.clone();
+            let mut next_farewells = Vec::with_capacity(inner.state.farewells.len());
             let mut retained_farewells = Vec::new();
-            inner.state.farewells.retain(|farewell| {
+            for farewell in &inner.state.farewells {
                 if farewell.recipient() == Some(peer) {
                     retained_farewells.push(farewell.clone());
-                    false
                 } else {
-                    true
+                    next_farewells.push(farewell.clone());
                 }
-            });
+            }
 
             let sent_at = now();
             let entry = HistoryEntry {
@@ -2618,8 +3392,26 @@ impl<V: VaultStore> Engine<V> {
                 ..HistoryEntry::default()
             };
             let last_message = Some(super::contact::preview_for_entry(&entry));
-            let conversation_gen = inner.allocate_conversation_gen();
-            inner.contacts.push(Contact {
+            // Round 8e M2 + DR #1, #4, #5, #8: If `peer` has one or more quarantined (skipped)
+            // records, stage peerless relay deletes, build the prospective replacement state and
+            // filtered deferred sidecar, and commit forget + replacement in ONE atomic Vault v4
+            // transaction before mutating any in-memory state!
+            let max_quarantined_gen = inner.max_quarantined_contact_gen(&peer);
+            let next_session_seq = initial_session_seq
+                .saturating_add(1)
+                .min(session::protocol::MAX_SAFE_INTEGER);
+            let conversation_gen = if let Some(max_q_gen) = max_quarantined_gen {
+                let min_fresh_gen = max_q_gen.checked_add(1).ok_or_else(|| {
+                    StartChatError::Other("conversation generation overflow".into())
+                })?;
+                inner.state.next_conversation_gen.max(min_fresh_gen).max(1)
+            } else {
+                inner.state.next_conversation_gen.max(1)
+            };
+            let next_conv_gen_after = conversation_gen
+                .checked_add(1)
+                .ok_or_else(|| StartChatError::Other("conversation generation overflow".into()))?;
+            let new_contact_entry = Contact {
                 peer,
                 root_pk,
                 session,
@@ -2643,26 +3435,87 @@ impl<V: VaultStore> Engine<V> {
                     awaiting_peer_acceptance: true,
                     ..ContactState::default()
                 },
-            });
-            let prev_next_session_seq = inner.state.next_session_seq;
-            inner.state.next_session_seq = initial_session_seq
-                .saturating_add(1)
-                .min(session::protocol::MAX_SAFE_INTEGER);
-            let record = (peer, 0, entry);
-            if let Err(e) = inner.save(std::slice::from_ref(&record)).await {
-                inner.contacts.pop();
-                inner.state.farewells = saved_farewells;
-                inner.state.next_session_seq = prev_next_session_seq;
+            };
+            let record = crate::vault::ZeroizingHistoryRecords(vec![(peer, 0, entry)]);
+            if let Some(max_q_gen) = max_quarantined_gen {
+                let mut staged_deletes = inner.state.pending_attachment_deletes.clone();
+                self.stage_peerless_deletes_for_quarantined_peer(inner, &peer, &mut staged_deletes)
+                    .await
+                    .map_err(StartChatError::Other)?;
                 if !self.is_live(vgen) {
                     return Err(StartChatError::Cancelled);
                 }
-                return Err(StartChatError::Other(describe(&e)));
-            }
-            if !self.is_live(vgen) {
-                return Err(StartChatError::Cancelled);
+                let mut state = inner.app_state();
+                state
+                    .contacts
+                    .retain(|c| c.peer.as_slice() != peer.as_bytes());
+                state
+                    .contacts
+                    .extend(super::contact::stored_contacts(std::slice::from_ref(
+                        &new_contact_entry,
+                    )));
+                state.farewells = next_farewells.clone();
+                state.pending_attachment_deletes = staged_deletes.clone();
+                state.next_session_seq = next_session_seq;
+                state.next_conversation_gen = state.next_conversation_gen.max(next_conv_gen_after);
+                let deferred = inner.deferred_record_without_peer(&peer);
+                if let Err(e) = inner
+                    .save_snapshot_replacing_quarantined_peer(
+                        state,
+                        &deferred,
+                        &peer,
+                        max_q_gen,
+                        &record,
+                        &[],
+                    )
+                    .await
+                {
+                    if !self.is_live(vgen) {
+                        return Err(StartChatError::Cancelled);
+                    }
+                    return Err(StartChatError::Other(describe(&e)));
+                }
+                if !self.is_live(vgen) {
+                    return Err(StartChatError::Cancelled);
+                }
+                inner.contacts.push(new_contact_entry);
+                inner
+                    .preserved_invalid_contacts
+                    .retain(|raw| raw.peer.as_slice() != peer.as_bytes());
+                inner.state.farewells = next_farewells;
+                inner.state.pending_attachment_deletes = staged_deletes;
+                inner.state.next_session_seq = next_session_seq;
+                inner.state.next_conversation_gen =
+                    inner.state.next_conversation_gen.max(next_conv_gen_after);
+                inner.deferred_initials = deferred.entries;
+                inner.carried_deferred_timestamps = deferred.carried_timestamps;
+                inner.deferred_envelopes = deferred.envelopes;
+            } else {
+                let saved_farewells = inner.state.farewells.clone();
+                let prev_next_session_seq = inner.state.next_session_seq;
+                let prev_next_conv_gen = inner.state.next_conversation_gen;
+                inner.state.farewells = next_farewells;
+                inner.state.next_session_seq = next_session_seq;
+                inner.state.next_conversation_gen =
+                    inner.state.next_conversation_gen.max(next_conv_gen_after);
+                inner.contacts.push(new_contact_entry);
+                if let Err(e) = inner.save(&record).await {
+                    inner.contacts.pop();
+                    inner.state.farewells = saved_farewells;
+                    inner.state.next_session_seq = prev_next_session_seq;
+                    inner.state.next_conversation_gen = prev_next_conv_gen;
+                    if !self.is_live(vgen) {
+                        return Err(StartChatError::Cancelled);
+                    }
+                    return Err(StartChatError::Other(describe(&e)));
+                }
+                if !self.is_live(vgen) {
+                    return Err(StartChatError::Cancelled);
+                }
             }
             (
                 created_session_id,
+                created_inbound_token_hash,
                 conversation_gen,
                 outgoing_request,
                 retained_farewells,
@@ -2670,12 +3523,15 @@ impl<V: VaultStore> Engine<V> {
         };
         drop(guard);
 
-        // Phase 3: Register inbound write-token grant outside `self.inner`.
-        let grant_res = self.flush_pending_grants_for_peer(&peer).await;
-        if !self.is_live(vgen) {
-            return Err(StartChatError::Cancelled);
-        }
-        {
+        // Phase 3: Register inbound write-token grants outside `self.inner`, reconciling any
+        // crossed-start inbound session grants that were skipped while `provisional == true`, and
+        // rolling back on cancellation OR persistence failure before leaving Phase 3.
+        let mut staged_tokens = std::collections::HashSet::from([created_inbound_token_hash]);
+        let should_dispatch_greeting = loop {
+            let grant_res = self.flush_pending_grants_for_peer(&peer).await;
+            if !self.is_live(vgen) {
+                return Err(StartChatError::Cancelled);
+            }
             let mut guard = self.lock_inner().await;
             if !self.is_live(vgen) {
                 return Err(StartChatError::Cancelled);
@@ -2712,31 +3568,190 @@ impl<V: VaultStore> Engine<V> {
                     .await;
                 return Err(StartChatError::Other(grant_err));
             }
-            if let Some(contact) = inner
+            let Some(contact_idx) = inner
                 .contacts
-                .iter_mut()
-                .find(|c| c.peer == peer && c.state.conversation_gen == created_conv_gen)
-            {
-                contact.state.provisional = false;
-                if contact.state.greeting_delivery == GREETING_DELIVERY_UNSENT {
-                    contact.state.greeting_delivery = GREETING_DELIVERY_UNCERTAIN;
-                    contact.state.greeting_sent_at = now();
+                .iter()
+                .position(|c| c.peer == peer && c.state.conversation_gen == created_conv_gen)
+            else {
+                self.startup.end_new_chat_submit(submission_id);
+                return Err(StartChatError::Cancelled);
+            };
+            // Reconcile any crossed-start inbound session write-token grants that
+            // `InitialAcceptance::plan` skipped while `contact.state.provisional == true`.
+            let active_hash = inner.contacts[contact_idx]
+                .session
+                .active_inbound_token_hash();
+            let all_hashes: Vec<[u8; session::protocol::mailbox_v3::WRITE_TOKEN_HASH_LENGTH]> =
+                inner.contacts[contact_idx]
+                    .session
+                    .inbound_token_hashes()
+                    .collect();
+            let mut newly_staged = false;
+            for hash in all_hashes {
+                if staged_tokens.insert(hash) {
+                    let pin_active = active_hash == Some(hash);
+                    if let Err(e) = inner.stage_write_token_grant(&peer, hash, pin_active) {
+                        let _ = self
+                            .handle_cancelled_start_chat_locked(
+                                vgen,
+                                inner,
+                                &peer,
+                                created_conv_gen,
+                                created_session_id.as_ref(),
+                                &retained_farewells,
+                                true,
+                            )
+                            .await;
+                        return Err(StartChatError::Other(e));
+                    }
+                    newly_staged = true;
                 }
             }
-            if let Err(e) = inner.save_state().await {
-                return Err(StartChatError::Other(describe(&e)));
+            let has_pending_grants = !inner.contacts[contact_idx]
+                .session
+                .pending_register_grants()
+                .is_empty();
+            if newly_staged || has_pending_grants {
+                if newly_staged {
+                    let stage_save = inner.save_state().await;
+                    if !self.is_live(vgen) {
+                        return Err(StartChatError::Cancelled);
+                    }
+                    if self.is_submission_cancelled(submission_id) {
+                        self.startup.end_new_chat_submit(submission_id);
+                        let _ = self
+                            .handle_cancelled_start_chat_locked(
+                                vgen,
+                                inner,
+                                &peer,
+                                created_conv_gen,
+                                created_session_id.as_ref(),
+                                &retained_farewells,
+                                true,
+                            )
+                            .await;
+                        return Err(StartChatError::Cancelled);
+                    }
+                    if let Err(e) = stage_save {
+                        let _ = self
+                            .handle_cancelled_start_chat_locked(
+                                vgen,
+                                inner,
+                                &peer,
+                                created_conv_gen,
+                                created_session_id.as_ref(),
+                                &retained_farewells,
+                                true,
+                            )
+                            .await;
+                        return Err(StartChatError::Other(describe(&e)));
+                    }
+                }
+                drop(guard);
+                continue;
             }
+
+            let dispatch_local_greeting = {
+                let contact = &mut inner.contacts[contact_idx];
+                contact.state.provisional = false;
+                let dispatch = can_dispatch_start_greeting(contact, created_session_id.as_ref());
+                if dispatch {
+                    if contact.state.greeting_delivery == GREETING_DELIVERY_UNSENT {
+                        contact.state.greeting_delivery = GREETING_DELIVERY_UNCERTAIN;
+                        contact.state.greeting_sent_at = now();
+                    }
+                } else {
+                    contact.state.greeting_delivery = GREETING_DELIVERY_CONFIRMED;
+                    contact.state.greeting_sent_at = 0;
+                }
+                dispatch
+            };
+            let save_res = inner.save_state().await;
             if !self.is_live(vgen) {
                 return Err(StartChatError::Cancelled);
             }
-            self.startup.set_in_flight_start_chat(submission_id, true);
+            // Check submission cancellation BEFORE inspecting `save_res`: if Escape/Back fired
+            // during a failing Phase 3 save, we must still roll back the in-memory non-provisional
+            // `UNCERTAIN` mutation so background greeting recovery can never transmit it.
+            if self.is_submission_cancelled(submission_id) {
+                self.startup.end_new_chat_submit(submission_id);
+                let _ = self
+                    .handle_cancelled_start_chat_locked(
+                        vgen,
+                        inner,
+                        &peer,
+                        created_conv_gen,
+                        created_session_id.as_ref(),
+                        &retained_farewells,
+                        true,
+                    )
+                    .await;
+                return Err(StartChatError::Cancelled);
+            }
+            if let Err(e) = save_res {
+                let _ = self
+                    .handle_cancelled_start_chat_locked(
+                        vgen,
+                        inner,
+                        &peer,
+                        created_conv_gen,
+                        created_session_id.as_ref(),
+                        &retained_farewells,
+                        true,
+                    )
+                    .await;
+                return Err(StartChatError::Other(describe(&e)));
+            }
+            let Some(contact) = inner
+                .contacts
+                .iter()
+                .find(|c| c.peer == peer && c.state.conversation_gen == created_conv_gen)
+            else {
+                self.startup.end_new_chat_submit(submission_id);
+                return Err(StartChatError::Cancelled);
+            };
+            if contact.state.request {
+                self.startup.end_new_chat_submit(submission_id);
+                return Err(StartChatError::Cancelled);
+            }
+            // If another crossed inbound initial arrived during `save_state()`, stage and flush
+            // its write-token grant before completing or dispatching.
+            let extra_unregistered = contact
+                .session
+                .inbound_token_hashes()
+                .any(|h| !staged_tokens.contains(&h))
+                || !contact.session.pending_register_grants().is_empty();
+            if extra_unregistered {
+                drop(guard);
+                continue;
+            }
+            let final_dispatch = dispatch_local_greeting
+                && can_dispatch_start_greeting(contact, created_session_id.as_ref());
+            if final_dispatch {
+                self.startup.set_in_flight_start_chat(submission_id, true);
+            }
             self.refresh_contacts(inner);
+            break final_dispatch;
+        };
+
+        if !should_dispatch_greeting {
+            // A crossed-start inbound session won the deterministic `handshake_id` tie-break (or
+            // the peer already replied): its grant is registered and the chat is live without
+            // needing to transmit our superseded outbound greeting.
+            self.startup.end_new_chat_submit(submission_id);
+            drop(peer_guard);
+            self.wake();
+            return Ok(peer);
         }
 
         // Phase 4: Transmit `SendInitialV3` outside `self.inner` (with one-shot auth epoch retry).
         let mut send_auth_epoch = self.startup.origin_auth_epoch();
+        let mut send_sign_out_gen = self.startup.sign_out_gen();
         let mut retried_send_after_auth = false;
         let send_res = loop {
+            if !self.is_live(vgen) || self.is_submission_cancelled(submission_id) {
+                return Err(StartChatError::Cancelled);
+            }
             let res = session::send_initial_v3_with(
                 &Fetch::client_without_refused_hook(&server_url),
                 &outgoing_request,
@@ -2752,9 +3767,45 @@ impl<V: VaultStore> Engine<V> {
                 && self.startup.origin_auth_epoch() != send_auth_epoch
                 && !retried_send_after_auth
             {
-                retried_send_after_auth = true;
-                send_auth_epoch = self.startup.origin_auth_epoch();
-                continue;
+                if self.is_submission_cancelled(submission_id) {
+                    return Err(StartChatError::Cancelled);
+                }
+                // Revalidate contact generation and dispatch eligibility before retrying after sign-in.
+                enum RetryCheck {
+                    Retry,
+                    SupersededLive,
+                    Cancelled,
+                }
+                let check = {
+                    let guard = self.lock_inner().await;
+                    if !self.is_live(vgen) || self.is_submission_cancelled(submission_id) {
+                        RetryCheck::Cancelled
+                    } else if let Some(contact) = guard.as_ref().and_then(|inner| {
+                        inner.contacts.iter().find(|c| {
+                            c.peer == peer && c.state.conversation_gen == created_conv_gen
+                        })
+                    }) {
+                        if can_dispatch_start_greeting(contact, created_session_id.as_ref()) {
+                            RetryCheck::Retry
+                        } else if !contact.state.request {
+                            RetryCheck::SupersededLive
+                        } else {
+                            RetryCheck::Cancelled
+                        }
+                    } else {
+                        RetryCheck::Cancelled
+                    }
+                };
+                match check {
+                    RetryCheck::Retry => {
+                        retried_send_after_auth = true;
+                        send_auth_epoch = self.startup.origin_auth_epoch();
+                        send_sign_out_gen = self.startup.sign_out_gen();
+                        continue;
+                    }
+                    RetryCheck::SupersededLive => break res,
+                    RetryCheck::Cancelled => return Err(StartChatError::Cancelled),
+                }
             }
             break res;
         };
@@ -2772,27 +3823,43 @@ impl<V: VaultStore> Engine<V> {
                             e.is_server_refusal() && e.kind() != ErrorKind::SignInRequired
                         }))
                 {
-                    self.on_origin_auth_proven_locked(vgen, inner);
+                    self.on_origin_auth_proven_locked(vgen, send_sign_out_gen, inner);
                 }
                 match send_res {
                     Ok(_) => {
                         if let Some(contact) = inner.contacts.iter_mut().find(|c| {
-                            c.peer == peer && c.state.conversation_gen == created_conv_gen
+                            c.peer == peer
+                                && matches_start_session(
+                                    c,
+                                    created_conv_gen,
+                                    created_session_id.as_ref(),
+                                )
                         }) {
                             contact.mark_greeting_confirmed();
+                            let _ = inner.save_state().await;
                         }
-                        let _ = inner.save_state().await;
                     }
                     Err(e) => {
                         self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
+                        let contact_matches = inner.contacts.iter().any(|c| {
+                            c.peer == peer
+                                && matches_start_session(
+                                    c,
+                                    created_conv_gen,
+                                    created_session_id.as_ref(),
+                                )
+                                && !c.session.is_known_by_peer()
+                        });
                         if e.kind() == ErrorKind::SignInRequired
                             && signs_in_here
+                            && contact_matches
+                            && !self.is_submission_cancelled(submission_id)
                             && self.startup.origin_auth_epoch() == send_auth_epoch
-                        {
-                            let dialog = self
+                            && let Some(dialog) = self
                                 .startup
-                                .on_chat_created_greeting_needs_sign_in(submission_id);
-                            self.ui.dialog.set(Some(dialog));
+                                .on_chat_created_greeting_needs_sign_in(submission_id)
+                        {
+                            self.show_dialog_if_changed(dialog);
                         }
                         self.ui.log(format!(
                             "initial greeting to {} pending retry: {}",
@@ -2898,9 +3965,7 @@ impl<V: VaultStore> Engine<V> {
                 return;
             }
             let mut state = inner.app_state();
-            state
-                .contacts
-                .retain(|contact| contact.peer.as_slice() != peer.as_bytes().as_slice());
+            state.remove_contact(peer);
             if let Some((peer_slot_id, min_grant_version)) = staged_revoke {
                 if let Some(existing) = state
                     .pending_revokes
@@ -3090,8 +4155,33 @@ pub(super) fn encrypt_session_farewells(
     farewells
 }
 
+/// Rollback eligibility predicate: true ONLY when the contact still holds our exact initial
+/// outbound session with no crossed inbound messages (`history_len == 1`).
 fn is_pure_unconfirmed_start(contact: &Contact, created_session_id: Option<&[u8; 32]>) -> bool {
     contact.session.active_handshake_id() == created_session_id && contact.state.history_len == 1
+}
+
+/// Dispatch eligibility predicate: true when the contact is non-provisional, accepted (not a
+/// request), and our locally created session is still the active unconfirmed session (allowing
+/// `history_len > 1` when a lower-ID crossed inbound initial was archived behind our session).
+fn can_dispatch_start_greeting(contact: &Contact, created_session_id: Option<&[u8; 32]>) -> bool {
+    !contact.state.request
+        && !contact.state.provisional
+        && !contact.session.needs_new_session()
+        && contact.session.active_handshake_id() == created_session_id
+        && !contact.session.is_known_by_peer()
+}
+
+/// Delivery confirmation predicate: requires matching conversation incarnation AND matching active
+/// handshake identity (following `engine/sync.rs`'s greeting recovery predicate).
+fn matches_start_session(
+    contact: &Contact,
+    created_conv_gen: u64,
+    created_session_id: Option<&[u8; 32]>,
+) -> bool {
+    contact.state.conversation_gen == created_conv_gen
+        && !contact.session.needs_new_session()
+        && contact.session.active_handshake_id() == created_session_id
 }
 
 /// Pure helper: compute ML-KEM-1024 OPK refill batch size bounded to

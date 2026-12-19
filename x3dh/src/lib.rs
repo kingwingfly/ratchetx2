@@ -339,6 +339,82 @@ impl LocalPrekeys {
         self.generations.iter().any(|g| g.generation == generation)
     }
 
+    /// Whether every retained generation belongs to `account_id` (always `true` when empty).
+    #[must_use]
+    pub fn all_generations_belong_to(&self, account_id: &AccountId) -> bool {
+        self.generations.iter().all(|g| g.account_id == *account_id)
+    }
+
+    /// Whether `self` retains a local SPK owned by `account_id` matching `(generation, spk_id,
+    /// spk_ek)`.
+    #[must_use]
+    pub fn contains_spk_record(
+        &self,
+        account_id: &AccountId,
+        generation: u64,
+        spk_id: &PrekeyId,
+        spk_ek: &[u8],
+    ) -> bool {
+        self.generations.iter().any(|g| {
+            g.account_id == *account_id
+                && g.generation == generation
+                && g.signed_prekey.id == *spk_id
+                && g.signed_prekey.ek.as_slice() == spk_ek
+        })
+    }
+
+    /// Whether `self` retains an OPK batch descriptor owned by `account_id` matching
+    /// `(generation, batch_id, leaf_count, merkle_root)`.
+    #[must_use]
+    pub fn contains_batch_descriptor(
+        &self,
+        account_id: &AccountId,
+        generation: u64,
+        batch_id: u64,
+        leaf_count: u32,
+        merkle_root: &[u8],
+    ) -> bool {
+        self.generations.iter().any(|g| {
+            g.account_id == *account_id
+                && g.generation == generation
+                && g.opk_batches.iter().any(|b| {
+                    b.descriptor.batch_id == batch_id
+                        && b.descriptor.leaf_count == leaf_count
+                        && b.descriptor.merkle_root.as_slice() == merkle_root
+                })
+        })
+    }
+
+    /// Whether `self` retains a local OPK batch owned by `account_id` matching `published`'s
+    /// descriptor AND every remaining local OPK key matches its corresponding leaf in `published`.
+    #[must_use]
+    pub fn contains_published_batch(
+        &self,
+        account_id: &AccountId,
+        published: &PublishedOpkBatch,
+    ) -> bool {
+        self.generations.iter().any(|g| {
+            g.account_id == *account_id
+                && g.generation == published.generation
+                && g.opk_batches.iter().any(|b| {
+                    b.descriptor.batch_id == published.batch_id
+                        && b.descriptor.leaf_count == published.leaf_count
+                        && b.descriptor.merkle_root == published.merkle_root
+                        && b.leaf_hashes == published.leaf_hashes
+                        && b.remaining_opks.iter().all(|(id, (leaf_index, secret))| {
+                            published
+                                .opks
+                                .get(*leaf_index as usize)
+                                .is_some_and(|leaf| {
+                                    leaf.leaf_index == *leaf_index
+                                        && leaf.opk_id == *id
+                                        && leaf.opk_ek.as_slice() == secret.ek.as_slice()
+                                })
+                        })
+                })
+        })
+    }
+
     /// Number of remaining unused OPKs in the active (latest) generation.
     #[must_use]
     pub fn current_opk_count(&self) -> usize {
@@ -429,12 +505,13 @@ impl LocalPrekeys {
             .flatten()
     }
 
-    /// `spk_id`s that [`prune_to_kept`](Self::prune_to_kept) would retain without mutating `self`.
-    #[must_use]
-    pub fn retained_spk_ids_after_prune(&self, preserve_spk_ids: &[PrekeyId]) -> Vec<PrekeyId> {
+    fn retained_spk_ids_for_total(
+        &self,
+        total_len: usize,
+        preserve_spk_ids: &[PrekeyId],
+    ) -> Vec<PrekeyId> {
         let mut start = 0;
-        let len = self.generations.len();
-        while len - start > KEPT_GENERATIONS {
+        while total_len.saturating_sub(start) > KEPT_GENERATIONS && start < self.generations.len() {
             if preserve_spk_ids.contains(&self.generations[start].signed_prekey.id) {
                 break;
             }
@@ -447,23 +524,17 @@ impl LocalPrekeys {
             .collect()
     }
 
+    /// `spk_id`s that [`prune_to_kept`](Self::prune_to_kept) would retain without mutating `self`.
+    #[must_use]
+    pub fn retained_spk_ids_after_prune(&self, preserve_spk_ids: &[PrekeyId]) -> Vec<PrekeyId> {
+        self.retained_spk_ids_for_total(self.generations.len(), preserve_spk_ids)
+    }
+
     /// Existing `spk_id`s that [`prune_to_kept`](Self::prune_to_kept) would retain after pushing
     /// one new rotated generation on top of `self`.
     #[must_use]
     pub fn retained_spk_ids_after_rotation(&self, preserve_spk_ids: &[PrekeyId]) -> Vec<PrekeyId> {
-        let mut start = 0;
-        let len = self.generations.len();
-        while (len + 1) - start > KEPT_GENERATIONS {
-            if preserve_spk_ids.contains(&self.generations[start].signed_prekey.id) {
-                break;
-            }
-            start += 1;
-        }
-        self.generations
-            .iter()
-            .skip(start)
-            .map(|g| g.signed_prekey.id)
-            .collect()
+        self.retained_spk_ids_for_total(self.generations.len() + 1, preserve_spk_ids)
     }
 
     /// Generate a new `ML-KEM-1024` SPK generation (auto-incrementing `generation` from the latest
@@ -829,48 +900,151 @@ impl LocalPrekeys {
     /// Pop an unconfirmed latest generation whose `spk_id` does not match the relay's live
     /// `keep_spk_id` (used when reconciling an interrupted publish that never reached the relay).
     pub fn pop_unconfirmed_latest_if_not(&mut self, keep_spk_id: &PrekeyId) -> bool {
+        self.pop_unconfirmed_latest_if_not_with_rollback(keep_spk_id)
+            .is_some()
+    }
+
+    /// Like [`Self::pop_unconfirmed_latest_if_not`], returning the removed unconfirmed generation
+    /// wrapped in [`EvictedGeneration`] so the caller can restore it via
+    /// [`Self::restore_unconfirmed_latest`] if a subsequent follow-up step fails.
+    pub fn pop_unconfirmed_latest_if_not_with_rollback(
+        &mut self,
+        keep_spk_id: &PrekeyId,
+    ) -> Option<EvictedGeneration> {
         if self
             .generations
             .back()
             .is_some_and(|g| g.signed_prekey.id != *keep_spk_id && !g.has_confirmed_activity())
         {
-            self.generations.pop_back();
-            true
+            self.generations.pop_back().map(|g| EvictedGeneration {
+                generations: vec![g],
+            })
         } else {
-            false
+            None
+        }
+    }
+
+    /// Restore an unconfirmed latest generation previously removed by
+    /// [`Self::pop_unconfirmed_latest_if_not_with_rollback`].
+    ///
+    /// Validates capacity, account identity, strictly ascending generation ordering, key
+    /// fingerprints, and batch ID invariants atomically before mutating `self`.
+    pub fn restore_unconfirmed_latest(&mut self, popped: EvictedGeneration) {
+        if popped.generations.is_empty()
+            || self.generations.len() + popped.generations.len() > MAX_STORED_GENERATIONS
+        {
+            return;
+        }
+        let mut retained_keys = self.fingerprints();
+        let mut retained_batches: BTreeSet<u64> = self
+            .generations
+            .iter()
+            .flat_map(|g| g.opk_batches.iter().map(|b| b.descriptor.batch_id))
+            .collect();
+        let mut expected_account = self.generations.front().map(|g| g.account_id);
+        let mut prev_generation = self.generations.back().map_or(0, |g| g.generation);
+        for generation in &popped.generations {
+            if let Some(acct) = expected_account {
+                if generation.account_id != acct {
+                    return;
+                }
+            } else {
+                expected_account = Some(generation.account_id);
+            }
+            if generation.generation == 0 || generation.generation <= prev_generation {
+                return;
+            }
+            prev_generation = generation.generation;
+            for fp in generation.fingerprints() {
+                if !retained_keys.insert(fp) {
+                    return;
+                }
+            }
+            for batch in &generation.opk_batches {
+                let id = batch.descriptor.batch_id;
+                if id == 0
+                    || self.next_batch_id == 0
+                    || id >= self.next_batch_id
+                    || !retained_batches.insert(id)
+                {
+                    return;
+                }
+            }
+        }
+        for generation in popped.generations {
+            self.generations.push_back(generation);
         }
     }
 
     /// Roll back an unpublished latest generation matching `spk_id` (provided no initial message
     /// has been confirmed against it), restoring `evicted` to the front if present.
+    ///
+    /// Validates the resulting generation order, account identity, batch IDs, key fingerprints,
+    /// and retention cap atomically before modifying inventory, returning `false` without mutating
+    /// `self` if `evicted` is incompatible.
     pub fn rollback_generation(
         &mut self,
         spk_id_to_drop: &PrekeyId,
         evicted: Option<EvictedGeneration>,
     ) -> bool {
-        if !self
-            .generations
-            .back()
-            .is_some_and(|g| g.signed_prekey.id == *spk_id_to_drop && !g.has_confirmed_activity())
-        {
+        let Some(removed) = self.generations.back() else {
             return false;
+        };
+        if removed.signed_prekey.id != *spk_id_to_drop || removed.has_confirmed_activity() {
+            return false;
+        }
+        let removed_account = removed.account_id;
+        let removed_generation = removed.generation;
+        let remaining_len = self.generations.len() - 1;
+        if let Some(ref evicted) = evicted {
+            if remaining_len + evicted.generations.len() > MAX_STORED_GENERATIONS {
+                return false;
+            }
+            let remaining = self.generations.iter().take(remaining_len);
+            let mut retained_keys = BTreeSet::new();
+            let mut retained_batches = BTreeSet::new();
+            let mut first_remaining_gen: Option<u64> = None;
+            let mut expected_account = removed_account;
+            for g in remaining {
+                if first_remaining_gen.is_none() {
+                    first_remaining_gen = Some(g.generation);
+                    expected_account = g.account_id;
+                }
+                retained_keys.extend(g.fingerprints());
+                retained_batches.extend(g.opk_batches.iter().map(|b| b.descriptor.batch_id));
+            }
+            let upper_bound_gen = first_remaining_gen.unwrap_or(removed_generation);
+            let mut prev_evicted_gen = 0u64;
+            for generation in &evicted.generations {
+                if generation.account_id != expected_account
+                    || generation.generation == 0
+                    || generation.generation <= prev_evicted_gen
+                    || generation.generation >= upper_bound_gen
+                {
+                    return false;
+                }
+                prev_evicted_gen = generation.generation;
+                for fp in generation.fingerprints() {
+                    if !retained_keys.insert(fp) {
+                        return false;
+                    }
+                }
+                for batch in &generation.opk_batches {
+                    let id = batch.descriptor.batch_id;
+                    if id == 0
+                        || self.next_batch_id == 0
+                        || id >= self.next_batch_id
+                        || !retained_batches.insert(id)
+                    {
+                        return false;
+                    }
+                }
+            }
         }
         self.generations.pop_back();
         if let Some(evicted) = evicted {
-            let mut retained_keys = self.fingerprints();
             for generation in evicted.generations.into_iter().rev() {
-                if self.generations.len() < MAX_STORED_GENERATIONS
-                    && !generation
-                        .fingerprints()
-                        .any(|fp| retained_keys.contains(&fp))
-                    && !self.generations.iter().any(|g| {
-                        g.generation == generation.generation
-                            || g.signed_prekey.id == generation.signed_prekey.id
-                    })
-                {
-                    retained_keys.extend(generation.fingerprints());
-                    self.generations.push_front(generation);
-                }
+                self.generations.push_front(generation);
             }
         }
         true
@@ -968,6 +1142,63 @@ impl LocalPrekeys {
             spk_only_replay_digest,
             peer_ek_a1: message.ek_a1.clone(),
         })
+    }
+
+    /// If confirming `accepted` uses an OPK in a retained batch, returns
+    /// `Some((generation, batch_id, opk_id, remaining_count))`.
+    #[must_use]
+    pub fn opk_batch_usage(
+        &self,
+        accepted: &AuthenticatedAccept,
+    ) -> Option<(u64, u64, PrekeyId, usize)> {
+        let provisional = &accepted.provisional;
+        let opk_id = provisional.opk_id.as_ref()?;
+        let generation = self.generations.iter().find(|g| {
+            g.signed_prekey.id == provisional.spk_id
+                && g.generation == provisional.generation
+                && g.account_id == provisional.recipient
+        })?;
+        generation
+            .opk_batches
+            .iter()
+            .find(|b| b.remaining_opks.contains_key(opk_id))
+            .map(|b| {
+                (
+                    generation.generation,
+                    b.descriptor.batch_id,
+                    *opk_id,
+                    b.remaining_opks.len(),
+                )
+            })
+    }
+
+    /// If confirming `accepted` would consume the final remaining OPK of an outstanding batch
+    /// (causing that batch to be pruned), returns `Some((generation, batch_id))`.
+    #[must_use]
+    pub fn would_exhaust_opk_batch(&self, accepted: &AuthenticatedAccept) -> Option<(u64, u64)> {
+        self.opk_batch_usage(accepted)
+            .filter(|&(_, _, _, remaining)| remaining == 1)
+            .map(|(generation, batch_id, _, _)| (generation, batch_id))
+    }
+
+    /// If `provisional` is SPK-only (no OPK), returns
+    /// `Some((generation, replay_digest, current_replay_count))`.
+    #[must_use]
+    pub fn spk_only_replay_usage(
+        &self,
+        provisional: &ProvisionalAccept,
+    ) -> Option<(u64, [u8; 64], usize)> {
+        let digest = provisional.spk_only_replay_digest?;
+        let generation = self.generations.iter().find(|g| {
+            g.signed_prekey.id == provisional.spk_id
+                && g.generation == provisional.generation
+                && g.account_id == provisional.recipient
+        })?;
+        Some((
+            generation.generation,
+            digest,
+            generation.spk_only_replay.len(),
+        ))
     }
 
     /// Commit a previously accepted [`ProvisionalAccept`] strictly AFTER `first_message` decrypted
@@ -1141,7 +1372,8 @@ pub(crate) fn build_validated_local_prekeys(
         ) {
             return Err(ErrorKind::MalformedState.into());
         }
-        let derived_spk_id = spk_id(raw_gen.signed_prekey.ek.as_slice())?;
+        let derived_spk_id = spk_id(raw_gen.signed_prekey.ek.as_slice())
+            .map_err(|e| Error::new(ErrorKind::MalformedState, e))?;
         if !bool::from(
             derived_spk_id
                 .as_slice()
@@ -1191,7 +1423,9 @@ pub(crate) fn build_validated_local_prekeys(
                 leaf_count: raw_batch.leaf_count,
                 merkle_root: raw_batch.merkle_root,
             };
-            if pq_identity::mth_from_leaf_hashes(&raw_batch.leaf_hashes)? != descriptor.merkle_root
+            if pq_identity::mth_from_leaf_hashes(&raw_batch.leaf_hashes)
+                .map_err(|e| Error::new(ErrorKind::MalformedState, e))?
+                != descriptor.merkle_root
             {
                 return Err(ErrorKind::MalformedState.into());
             }
@@ -1202,7 +1436,7 @@ pub(crate) fn build_validated_local_prekeys(
                     &descriptor.signing_bytes(&raw_gen.account_id),
                     raw_batch.signature.as_slice(),
                 )
-                .map_err(|_| ErrorKind::MalformedState)?;
+                .map_err(|e| Error::new(ErrorKind::MalformedState, e))?;
             let mut occupied = BTreeSet::new();
             let mut remaining_opks = BTreeMap::new();
             for (index, raw_opk) in raw_batch.remaining_opks {
@@ -1210,11 +1444,13 @@ pub(crate) fn build_validated_local_prekeys(
                 if !bool::from(derived_ek.as_slice().ct_eq(raw_opk.ek.as_slice())) {
                     return Err(ErrorKind::MalformedState.into());
                 }
-                let derived_id = opk_id(raw_opk.ek.as_slice())?;
+                let derived_id = opk_id(raw_opk.ek.as_slice())
+                    .map_err(|e| Error::new(ErrorKind::MalformedState, e))?;
                 if !bool::from(derived_id.as_slice().ct_eq(raw_opk.id.as_slice())) {
                     return Err(ErrorKind::MalformedState.into());
                 }
-                let hash = pq_identity::opk_leaf_hash(index, &derived_id, derived_ek.as_slice())?;
+                let hash = pq_identity::opk_leaf_hash(index, &derived_id, derived_ek.as_slice())
+                    .map_err(|e| Error::new(ErrorKind::MalformedState, e))?;
                 if raw_batch.leaf_hashes.get(index as usize) != Some(&hash)
                     || !occupied.insert(index)
                     || !fingerprints.insert(KemFingerprint::from_ek(&derived_ek))
@@ -1320,10 +1556,7 @@ impl From<&LocalPrekeys> for proto::LocalPrekeys {
                     .collect(),
             })
             .collect();
-        Self {
-            generations,
-            next_batch_id: prekeys.next_batch_id,
-        }
+        Self::new(generations, prekeys.next_batch_id)
     }
 }
 
@@ -1405,8 +1638,10 @@ impl TryFrom<&proto::LocalPrekeys> for LocalPrekeys {
                                 .map_err(|_| ErrorKind::MalformedState)
                         })
                         .collect::<core::result::Result<_, _>>()?,
-                    signer: OpPublicKey::from_slice(&b.signer)?,
-                    signature: OpSignature::from_slice(&b.batch_sig)?,
+                    signer: OpPublicKey::from_slice(&b.signer)
+                        .map_err(|e| Error::new(ErrorKind::MalformedState, e))?,
+                    signature: OpSignature::from_slice(&b.batch_sig)
+                        .map_err(|e| Error::new(ErrorKind::MalformedState, e))?,
                     remaining_opks,
                 });
             }
@@ -1424,7 +1659,8 @@ impl TryFrom<&proto::LocalPrekeys> for LocalPrekeys {
 
             gens.push(ValidatedGenerationInput {
                 generation: g.generation,
-                account_id: AccountId::from_slice(&g.account_id)?,
+                account_id: AccountId::from_slice(&g.account_id)
+                    .map_err(|e| Error::new(ErrorKind::MalformedState, e))?,
                 any_opk_consumed: g.any_opk_consumed.ok_or(ErrorKind::MalformedState)?,
                 signed_prekey: spk,
                 opk_batches: batches,

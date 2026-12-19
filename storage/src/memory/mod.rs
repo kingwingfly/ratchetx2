@@ -10,7 +10,7 @@ mod notify;
 mod tests;
 
 use core::fmt;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -20,8 +20,8 @@ use zeroize::Zeroizing;
 use crate::{
     AttachmentId, CertBodyDigest, ErrorKind, HandshakeId, INBOX_TTL_MS, MAILBOX_DEDUP_TTL_MS,
     MAX_ACKED_INITIAL_TOMBSTONES, MAX_AUTHORIZED_PEERS, MAX_QUEUE_BYTES, MAX_QUEUE_MESSAGES,
-    MAX_RECIPIENT_BYTES, MAX_SAFE_INTEGER, NOTIFY_KEY_LENGTH, PeerSlotId, PrekeyId,
-    REVOCATION_TOMBSTONE_TTL_MS, Result, StoredAttachment, StoredCapabilityManifestV3,
+    MAX_RECIPIENT_BYTES, MAX_RECIPIENT_MESSAGES, MAX_SAFE_INTEGER, NOTIFY_KEY_LENGTH, PeerSlotId,
+    PrekeyId, REVOCATION_TOMBSTONE_TTL_MS, Result, StoredAttachment, StoredCapabilityManifestV3,
     StoredInitialMessageV3, StoredMessageV3, StoredSpkV3, SupersededCertRecord, WS_REPLAY_CAPACITY,
     WriteTokenHash, WsReplayKey,
 };
@@ -73,6 +73,7 @@ impl Default for DedupLimits {
 #[derive(Debug, Clone, Copy)]
 struct MailboxQuotas {
     max_queue_messages: usize,
+    max_recipient_messages: usize,
     max_queue_bytes: u64,
     max_recipient_bytes: u64,
     max_authorized_peers: usize,
@@ -82,6 +83,7 @@ impl Default for MailboxQuotas {
     fn default() -> Self {
         Self {
             max_queue_messages: MAX_QUEUE_MESSAGES,
+            max_recipient_messages: MAX_RECIPIENT_MESSAGES,
             max_queue_bytes: MAX_QUEUE_BYTES,
             max_recipient_bytes: MAX_RECIPIENT_BYTES,
             max_authorized_peers: MAX_AUTHORIZED_PEERS,
@@ -90,17 +92,17 @@ impl Default for MailboxQuotas {
 }
 
 #[derive(Debug)]
-struct Tombstone {
-    id: [u8; 16],
-    sequence: u64,
-    inserted_ms: u64,
-}
-
-#[derive(Debug)]
 struct DedupBucket {
-    entries: VecDeque<Tombstone>,
-    /// O(1) lookup index from `client_message_id` to its committed sequence number.
-    index: HashMap<[u8; 16], u64>,
+    /// Expiry-ordered entries `(expires_at_ms, sequence) -> client_message_id` so non-monotonic
+    /// timestamps expire strictly on time rather than stalling behind a newer entry.
+    by_expiry: BTreeMap<(u64, u64), [u8; 16]>,
+    /// Sequence-ordered entries `sequence -> (client_message_id, expires_at_ms)` so capacity
+    /// eviction drops the smallest sequence in O(log N) (guaranteed ACKed whenever any entry is).
+    by_sequence: BTreeMap<u64, ([u8; 16], u64)>,
+    /// O(1) lookup index from `client_message_id` to `(sequence, expires_at_ms)`.
+    index: HashMap<[u8; 16], (u64, u64)>,
+    /// Earliest `expires_at_ms` currently indexed in `Inner::dedup_expiry_by_recipient`.
+    indexed_earliest_expiry: Option<u64>,
     sweep_index: usize,
 }
 
@@ -110,13 +112,41 @@ struct DedupBucket {
 ///
 /// Redacts all private `notify_key` bytes in [`Debug`](core::fmt::Debug) output and zeroizes
 /// stored `notify_key` buffers on rotation and drop.
-#[derive(Debug)]
 pub struct MemoryStore {
     inner: Mutex<Inner>,
     dedup: DedupLimits,
     quotas: MailboxQuotas,
     revocation_tombstone_ttl_ms: u64,
     ws_replay_capacity: usize,
+    max_acked_initial_tombstones: usize,
+    max_evicted_bucket_insertions: usize,
+}
+
+impl fmt::Debug for MemoryStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("MemoryStore");
+        s.field("dedup", &self.dedup)
+            .field("quotas", &self.quotas)
+            .field(
+                "revocation_tombstone_ttl_ms",
+                &self.revocation_tombstone_ttl_ms,
+            )
+            .field("ws_replay_capacity", &self.ws_replay_capacity)
+            .field(
+                "max_acked_initial_tombstones",
+                &self.max_acked_initial_tombstones,
+            );
+        if let Some(inner) = self.inner.try_lock() {
+            s.field("accounts", &inner.accounts.len())
+                .field("inboxes", &inner.inboxes.len())
+                .field("mailboxes", &inner.mailboxes.len())
+                .field("dedup_buckets", &inner.mailbox_dedup.len())
+                .field("attachments", &inner.attachments.len());
+        } else {
+            s.field("state", &"<locked>");
+        }
+        s.finish()
+    }
 }
 
 impl Default for MemoryStore {
@@ -127,6 +157,8 @@ impl Default for MemoryStore {
             quotas: MailboxQuotas::default(),
             revocation_tombstone_ttl_ms: DEFAULT_REVOCATION_TOMBSTONE_TTL_MS,
             ws_replay_capacity: WS_REPLAY_CAPACITY,
+            max_acked_initial_tombstones: MAX_ACKED_INITIAL_TOMBSTONES,
+            max_evicted_bucket_insertions: MAX_EVICTED_TOMBSTONE_BUCKET_INSERTIONS,
         }
     }
 }
@@ -175,12 +207,38 @@ impl MemoryStore {
         Self {
             quotas: MailboxQuotas {
                 max_queue_messages,
+                max_recipient_messages: max_queue_messages
+                    .saturating_mul(max_authorized_peers)
+                    .max(max_queue_messages)
+                    .min(MAX_RECIPIENT_MESSAGES),
                 max_queue_bytes,
                 max_recipient_bytes,
                 max_authorized_peers,
             },
             ..Self::default()
         }
+    }
+
+    /// Override the recipient-wide queued message count cap (including rows belonging to revoked
+    /// peers) on this store.
+    #[must_use]
+    pub fn with_max_recipient_messages(mut self, max_recipient_messages: usize) -> Self {
+        self.quotas.max_recipient_messages = max_recipient_messages;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_acked_initial_cap(mut self, cap: usize) -> Self {
+        self.max_acked_initial_tombstones = cap;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_evicted_bucket_saturation_cap(mut self, cap: usize) -> Self {
+        self.max_evicted_bucket_insertions = cap;
+        self
     }
 }
 
@@ -227,6 +285,8 @@ struct AccountState {
     spk: StoredSpkV3,
     prev_spk_id: Option<PrekeyId>,
     opk_batches: BTreeMap<u64, StoredOpkBatch>,
+    /// Incrementally maintained role-independent fingerprints of all currently live OPK leaves.
+    live_opk_fingerprints: BTreeSet<[u8; 64]>,
     exhausted: BTreeMap<u64, pq_identity::BatchDescriptor>,
     claim_timestamps: Vec<u64>,
 }
@@ -247,7 +307,6 @@ struct WriteTokenEntry {
     token_hash: WriteTokenHash,
     peer_slot_id: PeerSlotId,
     grant_version: u64,
-    created_at_ms: u64,
     insert_order: u64,
 }
 
@@ -267,8 +326,11 @@ struct RecipientMailbox {
     next_insert_order: u64,
     peer_grants: HashMap<PeerSlotId, PeerGrant>,
     revoked_floors: HashMap<PeerSlotId, (u64, HashMap<WriteTokenHash, u64>)>,
+    /// Durable captured versions of unversioned targeted revocations retained independently of
+    /// `revoked_floors` compaction so retries can never capture newer grants.
+    captured_target_floors: HashMap<PeerSlotId, HashMap<WriteTokenHash, u64>>,
     write_tokens: HashMap<WriteTokenHash, WriteTokenEntry>,
-    messages: Vec<QueuedMessage>,
+    messages: VecDeque<QueuedMessage>,
 }
 
 #[derive(Debug, Clone)]
@@ -286,12 +348,14 @@ struct InboxEntry {
     message: StoredInitialMessageV3,
 }
 
+use crate::rules::{EvictedTombstoneRing, MAX_EVICTED_TOMBSTONE_BUCKET_INSERTIONS};
+
 #[derive(Debug, Default)]
 struct Inbox {
     next_id: u64,
     initial_messages: Vec<InboxEntry>,
     acked_initials: HashMap<(AccountId, HandshakeId), AckedInitialEntry>,
-    acked_initial_evicted_until_ms: Option<u64>,
+    evicted_acked_ring: EvictedTombstoneRing,
 }
 
 #[derive(Debug, Default)]
@@ -300,6 +364,10 @@ struct Inner {
     inboxes: HashMap<AccountId, Inbox>,
     mailboxes: HashMap<AccountId, RecipientMailbox>,
     mailbox_dedup: HashMap<(AccountId, WriteTokenHash), DedupBucket>,
+    /// Recipient-scoped expiry index ordered by `(earliest_expires_at_ms, token_hash)` so
+    /// `sweep_dedup_for_recipient` retrieves at most `DEDUP_SWEEP_BUDGET` expired buckets in
+    /// O(log B) without scanning the global table.
+    dedup_expiry_by_recipient: HashMap<AccountId, BTreeSet<(u64, WriteTokenHash)>>,
     dedup_keys: Vec<(AccountId, WriteTokenHash)>,
     dedup_sweep_cursor: usize,
     ws_replays: HashMap<AccountId, HashMap<WsReplayKey, u64>>,
@@ -318,8 +386,18 @@ fn prune_expired_initials(inbox: &mut Inbox, now_ms: u64, ttl_ms: u64) {
         .retain(|entry| now_ms < entry.message.enqueued_at.saturating_add(ttl_ms));
 }
 
-fn enforce_acked_initial_cap(inbox: &mut Inbox, now_ms: u64) {
-    while inbox.acked_initials.len() > MAX_ACKED_INITIAL_TOMBSTONES {
+fn prune_expired_evicted_filter(inbox: &mut Inbox, now_ms: u64) {
+    inbox.evicted_acked_ring.prune(now_ms);
+}
+
+fn enforce_acked_initial_cap(
+    inbox: &mut Inbox,
+    max_tombstones: usize,
+    max_bucket_insertions: usize,
+    now_ms: u64,
+) {
+    prune_expired_evicted_filter(inbox, now_ms);
+    while inbox.acked_initials.len() > max_tombstones {
         if let Some((oldest_key, oldest_expires)) = inbox
             .acked_initials
             .iter()
@@ -328,10 +406,11 @@ fn enforce_acked_initial_cap(inbox: &mut Inbox, now_ms: u64) {
         {
             inbox.acked_initials.remove(&oldest_key);
             if oldest_expires > now_ms {
-                inbox.acked_initial_evicted_until_ms = Some(
-                    inbox
-                        .acked_initial_evicted_until_ms
-                        .map_or(oldest_expires, |prev| prev.max(oldest_expires)),
+                inbox.evicted_acked_ring.insert(
+                    &oldest_key.0,
+                    &oldest_key.1,
+                    oldest_expires,
+                    max_bucket_insertions,
                 );
             }
         } else {
@@ -357,10 +436,57 @@ fn message_bytes(header: &Bytes, content: &Bytes, carried_initial: Option<&Bytes
 }
 
 impl Inner {
+    fn remove_expiry_index_entry(
+        dedup_expiry_by_recipient: &mut HashMap<AccountId, BTreeSet<(u64, WriteTokenHash)>>,
+        recipient: &AccountId,
+        earliest_exp: u64,
+        token_hash: WriteTokenHash,
+    ) {
+        if let Some(by_exp) = dedup_expiry_by_recipient.get_mut(recipient) {
+            by_exp.remove(&(earliest_exp, token_hash));
+            if by_exp.is_empty() {
+                dedup_expiry_by_recipient.remove(recipient);
+            }
+        }
+    }
+
+    fn refresh_dedup_expiry_index(&mut self, key: &(AccountId, WriteTokenHash)) {
+        let Some(bucket) = self.mailbox_dedup.get_mut(key) else {
+            return;
+        };
+        let new_earliest = bucket.by_expiry.first_key_value().map(|(&(exp, _), _)| exp);
+        if bucket.indexed_earliest_expiry == new_earliest {
+            return;
+        }
+        if let Some(old_exp) = bucket.indexed_earliest_expiry {
+            Self::remove_expiry_index_entry(
+                &mut self.dedup_expiry_by_recipient,
+                &key.0,
+                old_exp,
+                key.1,
+            );
+        }
+        if let Some(new_exp) = new_earliest {
+            self.dedup_expiry_by_recipient
+                .entry(key.0)
+                .or_default()
+                .insert((new_exp, key.1));
+        }
+        bucket.indexed_earliest_expiry = new_earliest;
+    }
+
     fn remove_dedup_bucket(&mut self, key: &(AccountId, WriteTokenHash)) {
         let Some(bucket) = self.mailbox_dedup.remove(key) else {
             return;
         };
+        if let Some(old_exp) = bucket.indexed_earliest_expiry {
+            Self::remove_expiry_index_entry(
+                &mut self.dedup_expiry_by_recipient,
+                &key.0,
+                old_exp,
+                key.1,
+            );
+        }
         let index = bucket.sweep_index;
         self.dedup_keys.swap_remove(index);
         if let Some(moved) = self.dedup_keys.get(index) {
@@ -368,35 +494,44 @@ impl Inner {
         }
     }
 
-    fn prune_dedup(&mut self, key: &(AccountId, WriteTokenHash), now_ms: u64, ttl_ms: u64) -> bool {
+    fn prune_dedup(&mut self, key: &(AccountId, WriteTokenHash), now_ms: u64) -> bool {
         let Some(bucket) = self.mailbox_dedup.get_mut(key) else {
             return false;
         };
-        while bucket
-            .entries
-            .front()
-            .is_some_and(|entry| now_ms >= entry.inserted_ms.saturating_add(ttl_ms))
-        {
-            if let Some(expired) = bucket.entries.pop_front() {
-                bucket.index.remove(&expired.id);
+        while let Some((&(expires_at_ms, _seq), _)) = bucket.by_expiry.first_key_value() {
+            if expires_at_ms > now_ms {
+                break;
+            }
+            if let Some(((exp, seq), cid)) = bucket.by_expiry.pop_first() {
+                bucket.by_sequence.remove(&seq);
+                if bucket.index.get(&cid) == Some(&(seq, exp)) {
+                    bucket.index.remove(&cid);
+                }
             }
         }
-        if !bucket.entries.is_empty() {
+        if !bucket.by_expiry.is_empty() {
+            self.refresh_dedup_expiry_index(key);
             return false;
         }
         self.remove_dedup_bucket(key);
         true
     }
 
-    fn sweep_dedup(&mut self, now_ms: u64, ttl_ms: u64) {
-        for _ in 0..DEDUP_SWEEP_BUDGET.min(self.dedup_keys.len()) {
-            if self.dedup_sweep_cursor >= self.dedup_keys.len() {
-                self.dedup_sweep_cursor = 0;
-            }
-            let key = self.dedup_keys[self.dedup_sweep_cursor];
-            if !self.prune_dedup(&key, now_ms, ttl_ms) {
-                self.dedup_sweep_cursor += 1;
-            }
+    fn sweep_dedup_for_recipient(&mut self, recipient: &AccountId, now_ms: u64) {
+        let to_prune: Vec<WriteTokenHash> = self
+            .dedup_expiry_by_recipient
+            .get(recipient)
+            .map(|by_exp| {
+                by_exp
+                    .iter()
+                    .take_while(|&&(exp, _)| exp <= now_ms)
+                    .take(DEDUP_SWEEP_BUDGET)
+                    .map(|&(_, token_hash)| token_hash)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for token_hash in to_prune {
+            self.prune_dedup(&(*recipient, token_hash), now_ms);
         }
     }
 

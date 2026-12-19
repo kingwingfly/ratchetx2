@@ -3,14 +3,15 @@
 //! deletes it, chunks first, once `FILE_RETENTION_DAYS` old, as deleting it does.
 
 use serde::Deserialize;
-use storage::StoredAttachment;
+use storage::{MAX_SAFE_INTEGER, StoredAttachment};
 use worker::{
     Date, DurableObject, Env, Error, Method, Request, Response, Result, State, console_error,
     durable_object,
 };
 
 use super::{
-    AttachmentCall, RETRY_ALARM, alarm_at, answer_rpc, decode, has_table, rpc,
+    AddAttachmentReply, AttachmentCall, MAX_ATTACHMENT_RPC_BYTES, NoteChunkReply, RETRY_ALARM,
+    alarm_at, answer_rpc, decode, has_table, rpc,
     sql::{Blob, SqlExec, WorkerSql, params},
 };
 
@@ -23,18 +24,47 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS attachment (
     only INTEGER PRIMARY KEY CHECK (only = 0),
     id BLOB NOT NULL,
-    chunks INTEGER NOT NULL,
+    chunks INTEGER NOT NULL CHECK (chunks > 0),
     -- SHA-256 of its upload token, and of its delete token.
     token_hash BLOB NOT NULL,
     delete_hash BLOB NOT NULL,
     -- The chunks put so far, chunk i as bit i: one put and gone from R2 since, as the bucket's
     -- lifecycle rules deleted it, expired, rather than is still to come.
-    uploaded INTEGER NOT NULL DEFAULT 0,
+    uploaded INTEGER NOT NULL DEFAULT 0 CHECK (uploaded >= 0),
     -- Being deleted: gone for every call, while its chunks go, see `AttachmentV2::delete`.
     deleting INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 ";
+
+/// Upper bound on chunks accepted for newly created attachments (far above the 50/53-chunk
+/// protocol limits while preventing pathological storage rows).
+pub(crate) const MAX_STORED_ATTACHMENT_CHUNKS: u32 = 10_000;
+/// Maximum R2 `delete_multiple` batches (1,000 keys each) executed in a single DO invocation
+/// before persisting progress and yielding to the retry alarm.
+const MAX_R2_DELETE_BATCHES_PER_CALL: usize = 20;
+
+/// Validates initial attachment metadata before allocating tables, alarms, or storage state.
+pub(crate) fn valid_new_attachment(attachment: &StoredAttachment) -> bool {
+    attachment.chunks > 0
+        && attachment.chunks <= MAX_STORED_ATTACHMENT_CHUNKS
+        && attachment.uploaded == 0
+}
+
+/// Decision for an [`AttachmentV2`] alarm invocation after inspecting durable metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AlarmAction {
+    /// No `attachment` table exists (nothing allocated).
+    None,
+    /// An empty `attachment` table exists with zero rows (e.g. from an interrupted creation);
+    /// wipe storage idempotently so no empty table lingers behind.
+    CleanupEmpty,
+    /// Attachment is already being deleted or has passed `created_at + retention_ms`.
+    DeleteNow,
+    /// Attachment is still live (e.g. early alarm delivery or increased retention); re-arm for
+    /// the returned millisecond (`created_at + retention_ms + 1`).
+    Reschedule(u64),
+}
 
 /// SQL-backed core of [`AttachmentV2`], parameterized over [`SqlExec`] and timestamps so native
 /// SQLite tests can drive every query, constraint, bitmask, expiry, and deletion transition.
@@ -72,30 +102,58 @@ impl<'a, S: SqlExec> AttachmentStore<'a, S> {
         }
     }
 
-    /// Ensures the `attachment` table exists and reports whether the single slot (`only = 0`) is
-    /// still unoccupied so the caller can arm the expiry alarm before inserting.
-    pub(crate) fn prepare_add(&self) -> Result<bool> {
-        self.sql.exec_batch(SCHEMA)?;
+    /// Read-only probe checking whether `attachment` metadata is valid and the single slot
+    /// (`only = 0`) is unoccupied so the caller can arm the expiry alarm BEFORE allocating any
+    /// SQLite table.
+    ///
+    /// Rejects invalid metadata (`chunks == 0` or `uploaded != 0`) and never creates storage.
+    pub(crate) fn prepare_add(&self, attachment: &StoredAttachment) -> Result<AddAttachmentReply> {
+        if !valid_new_attachment(attachment) {
+            return Ok(AddAttachmentReply::InvalidArgument);
+        }
+        if !has_table(self.sql, "attachment")? {
+            return Ok(AddAttachmentReply::Added);
+        }
         let kept: CountRow = self
             .sql
             .query_one("SELECT count(*) AS count FROM attachment", vec![])?;
-        Ok(kept.count == 0)
+        if kept.count == 0 {
+            Ok(AddAttachmentReply::Added)
+        } else {
+            Ok(AddAttachmentReply::AlreadyExists)
+        }
     }
 
-    /// Inserts the single attachment row (`only = 0`) using `ON CONFLICT (only) DO NOTHING`.
-    pub(crate) fn insert_row(&self, attachment: &StoredAttachment, now_ms: u64) -> Result<bool> {
-        let inserted: Option<OnlyRow> = self.sql.query_opt(
-            "INSERT INTO attachment (only, id, chunks, token_hash, delete_hash, created_at) \
-             VALUES (0, ?, ?, ?, ?, ?) ON CONFLICT (only) DO NOTHING RETURNING only",
-            params![
-                attachment.id.as_slice(),
-                attachment.chunks,
-                attachment.token_hash.as_slice(),
-                attachment.delete_hash.as_slice(),
-                now_ms
-            ]?,
-        )?;
-        Ok(inserted.is_some())
+    /// Creates the `attachment` schema if absent and inserts the single attachment row (`only = 0`)
+    /// atomically using `ON CONFLICT (only) DO NOTHING`. Called only after the expiry alarm has
+    /// already been scheduled.
+    pub(crate) fn insert_row(
+        &self,
+        attachment: &StoredAttachment,
+        now_ms: u64,
+    ) -> Result<AddAttachmentReply> {
+        if !valid_new_attachment(attachment) {
+            return Ok(AddAttachmentReply::InvalidArgument);
+        }
+        self.sql.transaction_sync(|sql| {
+            sql.exec_batch(SCHEMA)?;
+            let inserted: Option<OnlyRow> = sql.query_opt(
+                "INSERT INTO attachment (only, id, chunks, token_hash, delete_hash, uploaded, created_at) \
+                 VALUES (0, ?, ?, ?, ?, 0, ?) ON CONFLICT (only) DO NOTHING RETURNING only",
+                params![
+                    attachment.id.as_slice(),
+                    attachment.chunks,
+                    attachment.token_hash.as_slice(),
+                    attachment.delete_hash.as_slice(),
+                    now_ms
+                ]?,
+            )?;
+            Ok(if inserted.is_some() {
+                AddAttachmentReply::Added
+            } else {
+                AddAttachmentReply::AlreadyExists
+            })
+        })
     }
 
     /// The attachment, unless gone, being deleted, or expired.
@@ -105,19 +163,77 @@ impl<'a, S: SqlExec> AttachmentStore<'a, S> {
             .transpose()
     }
 
-    /// Note chunk `index` as put, in one statement, which also tells whether the attachment is
-    /// still kept and unexpired: if it is gone, expired, or being deleted, the Worker deletes the
-    /// chunk, as deleting the attachment may have missed it.
-    pub(crate) fn note(&self, index: u32, now_ms: u64) -> Result<bool> {
+    /// Evaluates what an alarm firing at `now_ms` should do: resume an in-progress deletion,
+    /// delete an expired row (`created_at < now_ms - retention_ms`), or re-arm if still live.
+    pub(crate) fn alarm_action(&self, now_ms: u64) -> Result<AlarmAction> {
         if !has_table(self.sql, "attachment")? {
-            return Ok(false);
+            return Ok(AlarmAction::None);
         }
-        let updated: Option<OnlyRow> = self.sql.query_opt(
-            "UPDATE attachment SET uploaded = uploaded | ? \
-             WHERE deleting = 0 AND created_at >= ? RETURNING only",
-            params![storage::uploaded_bit(index), self.expiry_cutoff(now_ms)]?,
-        )?;
-        Ok(updated.is_some())
+        let Some(row) = self.sql.query_opt::<AlarmStateRow>(
+            "SELECT deleting, created_at FROM attachment WHERE only = 0",
+            vec![],
+        )?
+        else {
+            return Ok(AlarmAction::CleanupEmpty);
+        };
+        if row.deleting != 0 || row.created_at < self.expiry_cutoff(now_ms) {
+            Ok(AlarmAction::DeleteNow)
+        } else {
+            let expire_at = row
+                .created_at
+                .saturating_add(self.retention_ms)
+                .saturating_add(1);
+            Ok(AlarmAction::Reschedule(expire_at))
+        }
+    }
+
+    /// Atomically validates `index < chunks` against live attachment metadata and notes chunk
+    /// `index` as uploaded, returning [`NoteChunkReply`] so callers distinguish missing/deleted
+    /// attachments from out-of-range chunk indices.
+    pub(crate) fn note(&self, index: u32, now_ms: u64) -> Result<NoteChunkReply> {
+        if !has_table(self.sql, "attachment")? {
+            return Ok(NoteChunkReply::NotFound);
+        }
+        let cutoff = self.expiry_cutoff(now_ms);
+        self.sql.transaction_sync(|sql| {
+            let Some(meta) = sql.query_opt::<ChunksRow>(
+                "SELECT chunks FROM attachment WHERE deleting = 0 AND created_at >= ?",
+                params![cutoff]?,
+            )?
+            else {
+                return Ok(NoteChunkReply::NotFound);
+            };
+            if index >= meta.chunks {
+                return Ok(NoteChunkReply::InvalidIndex);
+            }
+            let updated: Option<OnlyRow> = sql.query_opt(
+                "UPDATE attachment SET uploaded = uploaded | ? \
+                 WHERE deleting = 0 AND created_at >= ? AND ? < chunks RETURNING only",
+                params![storage::uploaded_bit(index), cutoff, index]?,
+            )?;
+            Ok(if updated.is_some() {
+                NoteChunkReply::Recorded
+            } else {
+                NoteChunkReply::NotFound
+            })
+        })
+    }
+
+    /// Read-only probe checking whether a row exists that should be deleted at `now_ms` without
+    /// yet mutating `deleting = 1`, so callers can arm the durable retry alarm BEFORE hiding the
+    /// attachment from clients.
+    fn peek_delete(
+        &self,
+        only_if_incomplete: bool,
+        now_ms: u64,
+    ) -> Result<Option<AttachmentDbRow>> {
+        let Some(attachment) = self.load_row(false, 0)? else {
+            return Ok(None);
+        };
+        if only_if_incomplete && self.get(now_ms)?.is_some_and(|stored| stored.is_complete()) {
+            return Ok(None);
+        }
+        Ok(Some(attachment))
     }
 
     /// Marks the attachment row as `deleting = 1` (if any row exists, including expired or
@@ -130,15 +246,24 @@ impl<'a, S: SqlExec> AttachmentStore<'a, S> {
         only_if_incomplete: bool,
         now_ms: u64,
     ) -> Result<Option<AttachmentDbRow>> {
-        let Some(attachment) = self.load_row(false, 0)? else {
+        let Some(attachment) = self.peek_delete(only_if_incomplete, now_ms)? else {
             return Ok(None);
         };
-        if only_if_incomplete && self.get(now_ms)?.is_some_and(|stored| stored.is_complete()) {
-            return Ok(None);
-        }
         self.sql
             .exec("UPDATE attachment SET deleting = 1", vec![])?;
         Ok(Some(attachment))
+    }
+
+    /// Persists top-down R2 deletion progress (`remaining_chunks > 0`) on a `deleting = 1` row so
+    /// subsequent alarm retries resume from the remaining prefix rather than restarting from zero.
+    pub(crate) fn record_delete_progress(&self, remaining_chunks: u32) -> Result<()> {
+        if remaining_chunks == 0 {
+            return Ok(());
+        }
+        self.sql.exec(
+            "UPDATE attachment SET chunks = ? WHERE only = 0 AND deleting = 1",
+            params![remaining_chunks]?,
+        )
     }
 }
 
@@ -157,9 +282,9 @@ impl DurableObject for AttachmentV2 {
         if request.method() != Method::Post {
             return Response::error("method not allowed", 405);
         }
-        let call = match decode(&mut request).await {
+        let call = match decode(&mut request, MAX_ATTACHMENT_RPC_BYTES).await {
             Ok(call) => call,
-            Err(_) => return Response::error("malformed internal request", 400),
+            Err(err) => return err.into_response(),
         };
         match call {
             AttachmentCall::Add(req) => {
@@ -177,12 +302,52 @@ impl DurableObject for AttachmentV2 {
     }
 
     async fn alarm(&self) -> Result<Response> {
-        let _ = self.delete(false).await?;
+        if let Err(e) = self.run_alarm().await {
+            console_error!("attachment alarm failed, scheduling retry: {e}");
+            let retry_at = Date::now().as_millis().saturating_add(RETRY_ALARM);
+            if let Err(arm_err) = self.pull_alarm_earlier(retry_at).await {
+                console_error!("cannot re-arm attachment alarm after error: {arm_err}");
+                // Propagate failure so Cloudflare's automatic alarm retry fallback fires.
+                return Err(e);
+            }
+        }
         Response::empty()
     }
 }
 
 impl AttachmentV2 {
+    async fn pull_alarm_earlier(&self, target_ms: u64) -> Result<()> {
+        let storage = self.state.storage();
+        let existing = storage.get_alarm().await?;
+        let should_update = existing.is_none_or(|current| {
+            u64::try_from(current).map_or(true, |current_ms| current_ms > target_ms)
+        });
+        if should_update {
+            storage.set_alarm(alarm_at(target_ms)).await?;
+        }
+        Ok(())
+    }
+
+    async fn run_alarm(&self) -> Result<()> {
+        let now_ms = Date::now().as_millis();
+        match self.with_store(|store| store.alarm_action(now_ms))? {
+            AlarmAction::None => {}
+            AlarmAction::CleanupEmpty => {
+                let storage = self.state.storage();
+                storage.delete_all().await?;
+                if let Err(e) = storage.delete_alarm().await {
+                    console_error!("cannot delete attachment alarm after empty cleanup: {e}");
+                }
+            }
+            AlarmAction::Reschedule(at) => {
+                self.state.storage().set_alarm(alarm_at(at)).await?;
+            }
+            AlarmAction::DeleteNow => {
+                let _ = self.delete(false).await?;
+            }
+        }
+        Ok(())
+    }
     fn retention(&self) -> u64 {
         crate::millis(crate::period(
             &self.env,
@@ -203,14 +368,17 @@ impl AttachmentV2 {
     /// Keep the attachment, unless kept already, and set its alarm: first, so that failing to
     /// set it keeps nothing, rather than an attachment that never expires. Its table is created
     /// here, and only here, see `has_table`.
-    async fn add(&self, attachment: &StoredAttachment) -> Result<bool> {
-        if !self.with_store(|store| store.prepare_add())? {
-            return Ok(false);
+    async fn add(&self, attachment: &StoredAttachment) -> Result<AddAttachmentReply> {
+        match self.with_store(|store| store.prepare_add(attachment))? {
+            AddAttachmentReply::Added => {}
+            other => return Ok(other),
         }
-        let now = Date::now().as_millis();
-        let at = now.saturating_add(self.retention());
-        self.state.storage().set_alarm(alarm_at(at)).await?;
-        self.with_store(|store| store.insert_row(attachment, Date::now().as_millis()))
+        let created_at = Date::now().as_millis();
+        let expire_at = created_at
+            .saturating_add(self.retention())
+            .saturating_add(1);
+        self.state.storage().set_alarm(alarm_at(expire_at)).await?;
+        self.with_store(|store| store.insert_row(attachment, created_at))
     }
 
     /// The attachment, unless gone, being deleted, or expired.
@@ -218,10 +386,8 @@ impl AttachmentV2 {
         self.with_store(|store| store.get(Date::now().as_millis()))
     }
 
-    /// Note chunk `index` as put, in one statement, which also tells whether the attachment is
-    /// still kept and unexpired: if it is gone, expired, or being deleted, the Worker deletes the
-    /// chunk, as deleting the attachment may have missed it.
-    fn note(&self, index: u32) -> Result<bool> {
+    /// Note chunk `index` as put, validating `index < chunks` and liveness atomically.
+    fn note(&self, index: u32) -> Result<NoteChunkReply> {
         self.with_store(|store| store.note(index, Date::now().as_millis()))
     }
 
@@ -234,24 +400,62 @@ impl AttachmentV2 {
     /// still live and every chunk has already been noted as uploaded.
     async fn delete(&self, only_if_incomplete: bool) -> Result<bool> {
         let now_ms = Date::now().as_millis();
-        let Some(attachment) =
-            self.with_store(|store| store.begin_delete(only_if_incomplete, now_ms))?
+        // Probe read-only FIRST and arm the durable early retry alarm BEFORE setting `deleting = 1`
+        // so a failed alarm schedule never leaves an invisible row stuck waiting until 90-day expiry.
+        let Some(candidate) =
+            self.with_store(|store| store.peek_delete(only_if_incomplete, now_ms))?
         else {
             return Ok(false);
         };
-        let objects = (0..attachment.chunks)
-            .map(|index| crate::store::chunk_object(&attachment.id, index))
-            .collect();
-        let storage = self.state.storage();
-        let deleted = match self.env.bucket(crate::BUCKET) {
-            Ok(bucket) => crate::store::delete_objects(&bucket, objects).await,
-            Err(e) => Err(e),
+        let _ = fixed_blob::<16>(candidate.id, "id")?;
+        let retry_at = Date::now().as_millis().saturating_add(RETRY_ALARM);
+        self.pull_alarm_earlier(retry_at).await?;
+
+        // Re-check atomically (in case a concurrent chunk completed during `set_alarm`) and commit
+        // `deleting = 1`.
+        let Some(attachment) = self
+            .with_store(|store| store.begin_delete(only_if_incomplete, Date::now().as_millis()))?
+        else {
+            return Ok(false);
         };
-        if let Err(e) = deleted {
-            console_error!("cannot delete an attachment's chunks: {e}");
-            let at = Date::now().as_millis().saturating_add(RETRY_ALARM);
-            storage.set_alarm(alarm_at(at)).await?;
-            return Ok(true);
+        let id = fixed_blob::<16>(attachment.id, "id")?;
+        let storage = self.state.storage();
+        let bucket = match self.env.bucket(crate::BUCKET) {
+            Ok(bucket) => bucket,
+            Err(e) => {
+                console_error!("cannot resolve R2 bucket while deleting attachment: {e}");
+                let next_retry = Date::now().as_millis().saturating_add(RETRY_ALARM);
+                self.pull_alarm_earlier(next_retry).await?;
+                return Ok(true);
+            }
+        };
+
+        // Delete R2 keys top-down in bounded 1,000-key batches (capped per invocation) and persist
+        // remaining chunk count after each non-final batch so retries resume without repeating work.
+        let mut remaining = attachment.chunks;
+        let mut batches_run = 0usize;
+        while remaining > 0 {
+            if batches_run >= MAX_R2_DELETE_BATCHES_PER_CALL {
+                let next_retry = Date::now().as_millis().saturating_add(RETRY_ALARM);
+                self.pull_alarm_earlier(next_retry).await?;
+                return Ok(true);
+            }
+            let start = remaining.saturating_sub(crate::store::R2_DELETE_BATCH_SIZE);
+            if let Err(e) =
+                crate::store::delete_attachment_chunk_range(&bucket, &id, start, remaining).await
+            {
+                console_error!("cannot delete an attachment's chunks: {e}");
+                let next_retry = Date::now().as_millis().saturating_add(RETRY_ALARM);
+                self.pull_alarm_earlier(next_retry).await?;
+                return Ok(true);
+            }
+            remaining = start;
+            batches_run += 1;
+            if remaining > 0
+                && let Err(e) = self.with_store(|store| store.record_delete_progress(remaining))
+            {
+                console_error!("cannot persist attachment deletion progress: {e}");
+            }
         }
         storage.delete_all().await?;
         if let Err(e) = storage.delete_alarm().await {
@@ -272,13 +476,24 @@ struct OnlyRow {
     only: i64,
 }
 
+#[derive(Deserialize)]
+struct ChunksRow {
+    chunks: u32,
+}
+
+#[derive(Deserialize)]
+struct AlarmStateRow {
+    deleting: i64,
+    created_at: u64,
+}
+
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 struct AttachmentDbRow {
     id: Blob,
     chunks: u32,
     token_hash: Blob,
     delete_hash: Blob,
-    /// A bitmask, which SQLite keeps as a signed integer.
+    /// A 53-bit non-negative bitmask stored as a SQLite integer.
     uploaded: i64,
 }
 
@@ -292,12 +507,21 @@ impl TryFrom<AttachmentDbRow> for StoredAttachment {
     type Error = Error;
 
     fn try_from(row: AttachmentDbRow) -> Result<Self> {
+        if row.chunks == 0 {
+            return Err(Error::RustError(
+                "corrupt stored attachment chunks == 0".into(),
+            ));
+        }
+        let uploaded = u64::try_from(row.uploaded)
+            .ok()
+            .filter(|&mask| mask <= MAX_SAFE_INTEGER)
+            .ok_or_else(|| Error::RustError("corrupt stored attachment uploaded bitmask".into()))?;
         Ok(Self {
             id: fixed_blob(row.id, "id")?,
             chunks: row.chunks,
             token_hash: fixed_blob(row.token_hash, "token_hash")?,
             delete_hash: fixed_blob(row.delete_hash, "delete_hash")?,
-            uploaded: row.uploaded as u64,
+            uploaded,
         })
     }
 }
@@ -325,11 +549,126 @@ mod tests {
         let store = AttachmentStore::new(&sql, RETENTION_MS);
 
         assert!(store.get(1_000).unwrap().is_none());
-        assert!(!store.note(0, 1_000).unwrap());
+        assert_eq!(store.note(0, 1_000).unwrap(), NoteChunkReply::NotFound);
         assert!(store.load_row(false, 1_000).unwrap().is_none());
         assert!(store.begin_delete(false, 1_000).unwrap().is_none());
         assert!(store.begin_delete(true, 1_000).unwrap().is_none());
+        assert_eq!(store.alarm_action(1_000).unwrap(), AlarmAction::None);
         assert!(!has_table(&sql, "attachment").unwrap());
+    }
+
+    #[test]
+    fn invalid_metadata_and_out_of_range_note_are_rejected_without_allocation() {
+        let sql = TestSql::in_memory();
+        let store = AttachmentStore::new(&sql, RETENTION_MS);
+
+        let zero = sample_attachment(0x01, 0);
+        assert_eq!(
+            store.prepare_add(&zero).unwrap(),
+            AddAttachmentReply::InvalidArgument
+        );
+        assert!(!has_table(&sql, "attachment").unwrap());
+
+        let too_many = sample_attachment(0x01, MAX_STORED_ATTACHMENT_CHUNKS + 1);
+        assert_eq!(
+            store.prepare_add(&too_many).unwrap(),
+            AddAttachmentReply::InvalidArgument
+        );
+        assert!(!has_table(&sql, "attachment").unwrap());
+
+        let mut pre_marked = sample_attachment(0x02, 2);
+        pre_marked.uploaded = 0b1;
+        assert_eq!(
+            store.prepare_add(&pre_marked).unwrap(),
+            AddAttachmentReply::InvalidArgument
+        );
+        assert!(!has_table(&sql, "attachment").unwrap());
+
+        let valid = sample_attachment(0x03, 2);
+        assert_eq!(
+            store.prepare_add(&valid).unwrap(),
+            AddAttachmentReply::Added
+        );
+        // Read-only `prepare_add` MUST NOT allocate SQLite schema before `set_alarm` succeeds.
+        assert!(!has_table(&sql, "attachment").unwrap());
+        assert_eq!(
+            store.insert_row(&valid, 5_000).unwrap(),
+            AddAttachmentReply::Added
+        );
+        assert!(has_table(&sql, "attachment").unwrap());
+        // Out-of-range index returns InvalidIndex and leaves `uploaded` untouched.
+        assert_eq!(store.note(2, 5_500).unwrap(), NoteChunkReply::InvalidIndex);
+        assert_eq!(store.get(5_500).unwrap().unwrap().uploaded, 0);
+        // Valid index succeeds.
+        assert_eq!(store.note(1, 5_500).unwrap(), NoteChunkReply::Recorded);
+        assert_eq!(
+            store.get(5_500).unwrap().unwrap().uploaded,
+            storage::uploaded_bit(1)
+        );
+    }
+
+    #[test]
+    fn alarm_action_reschedules_live_rows_and_deletes_expired_or_deleting_rows() {
+        let sql = TestSql::in_memory();
+        let store = AttachmentStore::new(&sql, RETENTION_MS);
+        let att = sample_attachment(0x09, 2);
+        assert_eq!(store.prepare_add(&att).unwrap(), AddAttachmentReply::Added);
+        assert_eq!(
+            store.insert_row(&att, 10_000).unwrap(),
+            AddAttachmentReply::Added
+        );
+
+        // Before and exactly at the inclusive retention boundary: still live -> reschedule.
+        assert_eq!(
+            store.alarm_action(10_000 + RETENTION_MS - 1).unwrap(),
+            AlarmAction::Reschedule(10_000 + RETENTION_MS + 1)
+        );
+        assert_eq!(
+            store.alarm_action(10_000 + RETENTION_MS).unwrap(),
+            AlarmAction::Reschedule(10_000 + RETENTION_MS + 1)
+        );
+        // 1 ms past retention: delete now.
+        assert_eq!(
+            store.alarm_action(10_000 + RETENTION_MS + 1).unwrap(),
+            AlarmAction::DeleteNow
+        );
+        // Already marked `deleting = 1`: continue cleanup even at early timestamp.
+        assert!(store.begin_delete(false, 10_000).unwrap().is_some());
+        assert_eq!(store.alarm_action(10_000).unwrap(), AlarmAction::DeleteNow);
+
+        // An empty `attachment` table (0 rows) requests idempotent empty-storage cleanup.
+        sql.exec("DELETE FROM attachment", vec![]).unwrap();
+        assert_eq!(
+            store.alarm_action(10_000).unwrap(),
+            AlarmAction::CleanupEmpty
+        );
+    }
+
+    #[test]
+    fn negative_or_over_safe_uploaded_bitmask_is_rejected_as_corrupt() {
+        let sql = TestSql::in_memory();
+        let store = AttachmentStore::new(&sql, RETENTION_MS);
+        let att = sample_attachment(0x0A, 2);
+        assert_eq!(store.prepare_add(&att).unwrap(), AddAttachmentReply::Added);
+        assert_eq!(
+            store.insert_row(&att, 10_000).unwrap(),
+            AddAttachmentReply::Added
+        );
+
+        // CHECK (uploaded >= 0) prevents negative inserts/updates on new tables.
+        assert!(
+            sql.exec("UPDATE attachment SET uploaded = -1 WHERE only = 0", vec![])
+                .is_err()
+        );
+        // > MAX_SAFE_INTEGER fails TryFrom cleanly.
+        sql.exec(
+            "UPDATE attachment SET uploaded = ? WHERE only = 0",
+            vec![worker::SqlStorageValue::Integer(
+                (MAX_SAFE_INTEGER + 1) as i64,
+            )],
+        )
+        .unwrap();
+        assert!(store.get(10_000).is_err());
     }
 
     #[test]
@@ -339,12 +678,24 @@ mod tests {
         let first = sample_attachment(0x11, 4);
         let second = sample_attachment(0x22, 9);
 
-        assert!(store.prepare_add().unwrap());
-        assert!(store.insert_row(&first, 5_000).unwrap());
+        assert_eq!(
+            store.prepare_add(&first).unwrap(),
+            AddAttachmentReply::Added
+        );
+        assert_eq!(
+            store.insert_row(&first, 5_000).unwrap(),
+            AddAttachmentReply::Added
+        );
         // `prepare_add` sees the existing row before setting an alarm.
-        assert!(!store.prepare_add().unwrap());
+        assert_eq!(
+            store.prepare_add(&second).unwrap(),
+            AddAttachmentReply::AlreadyExists
+        );
         // Direct concurrent `insert_row` hits `ON CONFLICT (only) DO NOTHING` without overwriting.
-        assert!(!store.insert_row(&second, 6_000).unwrap());
+        assert_eq!(
+            store.insert_row(&second, 6_000).unwrap(),
+            AddAttachmentReply::AlreadyExists
+        );
         // CHECK (only = 0) rejects any second slot.
         let check_err = sql.exec(
             "INSERT INTO attachment (only, id, chunks, token_hash, delete_hash, created_at) \
@@ -367,16 +718,27 @@ mod tests {
         let sql = TestSql::in_memory();
         let store = AttachmentStore::new(&sql, RETENTION_MS);
         let att = sample_attachment(0x33, 60);
-        assert!(store.prepare_add().unwrap());
-        assert!(store.insert_row(&att, 1_000).unwrap());
+        assert_eq!(store.prepare_add(&att).unwrap(), AddAttachmentReply::Added);
+        assert_eq!(
+            store.insert_row(&att, 1_000).unwrap(),
+            AddAttachmentReply::Added
+        );
 
-        assert!(store.note(0, 1_500).unwrap());
-        assert!(store.note(3, 1_500).unwrap());
-        assert!(store.note(storage::UPLOADED_NOTED - 1, 1_500).unwrap());
+        assert_eq!(store.note(0, 1_500).unwrap(), NoteChunkReply::Recorded);
+        assert_eq!(store.note(3, 1_500).unwrap(), NoteChunkReply::Recorded);
+        assert_eq!(
+            store.note(storage::UPLOADED_NOTED - 1, 1_500).unwrap(),
+            NoteChunkReply::Recorded
+        );
         // Re-noting the same bit is idempotent.
-        assert!(store.note(3, 1_600).unwrap());
-        // Chunks at or above UPLOADED_NOTED still return true for live rows without corrupting bits.
-        assert!(store.note(storage::UPLOADED_NOTED, 1_600).unwrap());
+        assert_eq!(store.note(3, 1_600).unwrap(), NoteChunkReply::Recorded);
+        // Chunks at or above UPLOADED_NOTED (still < chunks = 60) succeed without corrupting bits.
+        assert_eq!(
+            store.note(storage::UPLOADED_NOTED, 1_600).unwrap(),
+            NoteChunkReply::Recorded
+        );
+        // Chunk >= chunks is rejected.
+        assert_eq!(store.note(60, 1_600).unwrap(), NoteChunkReply::InvalidIndex);
 
         let row = store.get(1_600).unwrap().unwrap();
         let expected =
@@ -389,8 +751,11 @@ mod tests {
         let sql = TestSql::in_memory();
         let store = AttachmentStore::new(&sql, RETENTION_MS);
         let att = sample_attachment(0x44, 3);
-        assert!(store.prepare_add().unwrap());
-        assert!(store.insert_row(&att, 10_000).unwrap());
+        assert_eq!(store.prepare_add(&att).unwrap(), AddAttachmentReply::Added);
+        assert_eq!(
+            store.insert_row(&att, 10_000).unwrap(),
+            AddAttachmentReply::Added
+        );
 
         // Exactly at retention boundary (created_at == now - retention): still live.
         assert!(
@@ -399,14 +764,20 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(store.note(0, 10_000 + RETENTION_MS).unwrap());
+        assert_eq!(
+            store.note(0, 10_000 + RETENTION_MS).unwrap(),
+            NoteChunkReply::Recorded
+        );
 
         // 1 ms past retention: hidden from `load_row(true)` / `get` / `note`,
         // but still visible to `load_row(false)` for alarm R2 cleanup.
         let expired_now = 10_000 + RETENTION_MS + 1;
         assert!(store.load_row(true, expired_now).unwrap().is_none());
         assert!(store.get(expired_now).unwrap().is_none());
-        assert!(!store.note(1, expired_now).unwrap());
+        assert_eq!(
+            store.note(1, expired_now).unwrap(),
+            NoteChunkReply::NotFound
+        );
         let raw_expired = store
             .load_row(false, expired_now)
             .unwrap()
@@ -425,7 +796,7 @@ mod tests {
         // `get` / `note` immediately.
         assert!(store.load_row(true, 10_000).unwrap().is_none());
         assert!(store.get(10_000).unwrap().is_none());
-        assert!(!store.note(2, 10_000).unwrap());
+        assert_eq!(store.note(2, 10_000).unwrap(), NoteChunkReply::NotFound);
 
         // `load_row(false)` and subsequent `begin_delete()` retries still see the row until wipe.
         let retry = store
@@ -447,10 +818,13 @@ mod tests {
         let sql = TestSql::in_memory();
         let store = AttachmentStore::new(&sql, RETENTION_MS);
         let att = sample_attachment(0x55, 2);
-        assert!(store.prepare_add().unwrap());
-        assert!(store.insert_row(&att, 10_000).unwrap());
-        assert!(store.note(0, 10_100).unwrap());
-        assert!(store.note(1, 10_200).unwrap());
+        assert_eq!(store.prepare_add(&att).unwrap(), AddAttachmentReply::Added);
+        assert_eq!(
+            store.insert_row(&att, 10_000).unwrap(),
+            AddAttachmentReply::Added
+        );
+        assert_eq!(store.note(0, 10_100).unwrap(), NoteChunkReply::Recorded);
+        assert_eq!(store.note(1, 10_200).unwrap(), NoteChunkReply::Recorded);
         assert!(store.get(10_300).unwrap().unwrap().is_complete());
         assert!(store.begin_delete(true, 10_300).unwrap().is_none());
         // Still live and readable after the conditional delete!
@@ -463,12 +837,24 @@ mod tests {
         let sql2 = TestSql::in_memory();
         let store2 = AttachmentStore::new(&sql2, RETENTION_MS);
         let att2 = sample_attachment(0x66, 2);
-        assert!(store2.prepare_add().unwrap());
-        assert!(store2.insert_row(&att2, 10_000).unwrap());
-        assert!(store2.note(0, 10_100).unwrap());
+        assert_eq!(
+            store2.prepare_add(&att2).unwrap(),
+            AddAttachmentReply::Added
+        );
+        assert_eq!(
+            store2.insert_row(&att2, 10_000).unwrap(),
+            AddAttachmentReply::Added
+        );
+        assert_eq!(store2.note(0, 10_100).unwrap(), NoteChunkReply::Recorded);
         assert!(!store2.get(10_200).unwrap().unwrap().is_complete());
+        assert!(store2.peek_delete(true, 10_200).unwrap().is_some());
+        // Read-only `peek_delete` leaves the row live until `begin_delete` commits.
+        assert!(store2.get(10_200).unwrap().is_some());
         assert!(store2.begin_delete(true, 10_200).unwrap().is_some());
         assert!(store2.get(10_200).unwrap().is_none());
-        assert!(!store2.note(1, 10_200).unwrap());
+        assert_eq!(store2.note(1, 10_200).unwrap(), NoteChunkReply::NotFound);
+        // Persisting top-down deletion progress updates `chunks` on the deleting row.
+        store2.record_delete_progress(1).unwrap();
+        assert_eq!(store2.load_row(false, 10_200).unwrap().unwrap().chunks, 1);
     }
 }

@@ -13,7 +13,7 @@ pub(super) mod download;
 pub(super) mod machine;
 pub(super) mod upload;
 
-pub(super) use download::{FetchError, Fetching, Waiter};
+pub(super) use download::{ChunkOutcome, FetchError, Fetching, Waiter, run_cancellable2};
 
 use crate::content::AttachmentPointer;
 use crate::util::js_error;
@@ -21,7 +21,6 @@ use crate::vault::PendingUpload;
 use session::attachment::{self, CHUNK_SIZE, Upload};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-#[cfg(all(test, not(target_arch = "wasm32")))]
 use std::sync::Arc;
 use wasm_bindgen_futures::JsFuture;
 use zeroize::Zeroizing;
@@ -40,11 +39,12 @@ type ChunkReadGate = std::rc::Rc<
 #[derive(Clone)]
 pub(super) enum ChunkSource {
     File(web_sys::File),
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    /// In-memory zeroizing source bytes (used for browser-generated voice recordings restored
+    /// from encrypted Vault v4 upload-source records as well as native tests) (`Round 8e H2`).
     Bytes {
         name: String,
         mime: String,
-        data: Arc<Vec<u8>>,
+        data: Arc<Zeroizing<Vec<u8>>>,
     },
     #[cfg(all(test, not(target_arch = "wasm32")))]
     GatedBytes {
@@ -55,6 +55,7 @@ pub(super) enum ChunkSource {
     },
 }
 
+#[derive(Debug)]
 pub(super) enum ReadAllError {
     TooLarge(String),
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -62,17 +63,25 @@ pub(super) enum ReadAllError {
 }
 
 impl ChunkSource {
+    pub(super) fn from_zeroizing_bytes(
+        name: impl Into<String>,
+        mime: impl Into<String>,
+        data: Zeroizing<Vec<u8>>,
+    ) -> Self {
+        Self::Bytes {
+            name: name.into(),
+            mime: mime.into(),
+            data: Arc::new(data),
+        }
+    }
+
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn from_bytes(
         name: impl Into<String>,
         mime: impl Into<String>,
         data: impl Into<Vec<u8>>,
     ) -> Self {
-        Self::Bytes {
-            name: name.into(),
-            mime: mime.into(),
-            data: Arc::new(data.into()),
-        }
+        Self::from_zeroizing_bytes(name, mime, Zeroizing::new(data.into()))
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -103,24 +112,27 @@ impl ChunkSource {
     pub(super) fn name(&self) -> String {
         match self {
             Self::File(file) => file.name(),
+            Self::Bytes { name, .. } => name.clone(),
             #[cfg(all(test, not(target_arch = "wasm32")))]
-            Self::Bytes { name, .. } | Self::GatedBytes { name, .. } => name.clone(),
+            Self::GatedBytes { name, .. } => name.clone(),
         }
     }
 
     pub(super) fn mime(&self) -> String {
         match self {
             Self::File(file) => file.type_(),
+            Self::Bytes { mime, .. } => mime.clone(),
             #[cfg(all(test, not(target_arch = "wasm32")))]
-            Self::Bytes { mime, .. } | Self::GatedBytes { mime, .. } => mime.clone(),
+            Self::GatedBytes { mime, .. } => mime.clone(),
         }
     }
 
     pub(super) fn size(&self) -> u64 {
         match self {
             Self::File(file) => file.size() as u64,
+            Self::Bytes { data, .. } => data.len() as u64,
             #[cfg(all(test, not(target_arch = "wasm32")))]
-            Self::Bytes { data, .. } | Self::GatedBytes { data, .. } => data.len() as u64,
+            Self::GatedBytes { data, .. } => data.len() as u64,
         }
     }
 
@@ -129,7 +141,6 @@ impl ChunkSource {
     pub(super) fn is_same_handle(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::File(a), Self::File(b)) => js_sys::Object::is(a.as_ref(), b.as_ref()),
-            #[cfg(all(test, not(target_arch = "wasm32")))]
             (Self::Bytes { data: a, .. }, Self::Bytes { data: b, .. }) => Arc::ptr_eq(a, b),
             #[cfg(all(test, not(target_arch = "wasm32")))]
             (
@@ -140,7 +151,6 @@ impl ChunkSource {
                     data: b, gate: gb, ..
                 },
             ) => Arc::ptr_eq(a, b) && std::rc::Rc::ptr_eq(ga, gb),
-            #[cfg(all(test, not(target_arch = "wasm32")))]
             _ => false,
         }
     }
@@ -148,20 +158,20 @@ impl ChunkSource {
     pub(super) async fn read_all(&self) -> Result<Zeroizing<Vec<u8>>, ReadAllError> {
         match self {
             Self::File(file) => {
-                let buffer = JsFuture::from(file.array_buffer())
+                let safe_name = crate::util::sanitize_filename(&file.name());
+                let buffer = await_array_buffer_with_cancel_wipe(file.array_buffer())
                     .await
                     .map_err(|_| ReadAllError::Unreadable)?;
                 let arr = js_sys::Uint8Array::new(&buffer);
                 let len = usize::try_from(arr.length()).map_err(|_| {
                     arr.fill(0, 0, arr.length());
-                    ReadAllError::TooLarge(format!("{} is too large for this device", file.name()))
+                    ReadAllError::TooLarge(format!("{safe_name} is too large for this device"))
                 })?;
                 let mut bytes = Zeroizing::new(Vec::new());
                 if bytes.try_reserve_exact(len).is_err() {
                     arr.fill(0, 0, arr.length());
                     return Err(ReadAllError::TooLarge(format!(
-                        "{} is too large for this device",
-                        file.name()
+                        "{safe_name} is too large for this device"
                     )));
                 }
                 bytes.resize(len, 0);
@@ -169,19 +179,20 @@ impl ChunkSource {
                 arr.fill(0, 0, arr.length());
                 Ok(bytes)
             }
-            #[cfg(all(test, not(target_arch = "wasm32")))]
             Self::Bytes { name, data, .. } => {
+                let safe_name = crate::util::sanitize_filename(name);
                 let mut bytes = Zeroizing::new(Vec::new());
                 bytes.try_reserve_exact(data.len()).map_err(|_| {
-                    ReadAllError::TooLarge(format!("{name} is too large for this device"))
+                    ReadAllError::TooLarge(format!("{safe_name} is too large for this device"))
                 })?;
-                bytes.extend_from_slice(data);
+                bytes.extend_from_slice(data.as_slice());
                 Ok(bytes)
             }
             #[cfg(all(test, not(target_arch = "wasm32")))]
             Self::GatedBytes {
                 name, data, gate, ..
             } => {
+                let safe_name = crate::util::sanitize_filename(name);
                 let pending = gate.borrow_mut().take();
                 if let Some((entered_tx, release_rx)) = pending {
                     let _ = entered_tx.send(());
@@ -189,7 +200,7 @@ impl ChunkSource {
                 }
                 let mut bytes = Zeroizing::new(Vec::new());
                 bytes.try_reserve_exact(data.len()).map_err(|_| {
-                    ReadAllError::TooLarge(format!("{name} is too large for this device"))
+                    ReadAllError::TooLarge(format!("{safe_name} is too large for this device"))
                 })?;
                 bytes.extend_from_slice(data);
                 Ok(bytes)
@@ -233,21 +244,32 @@ pub(super) struct ResumeVerifier {
     digests: HashMap<u32, [u8; 32]>,
 }
 
+impl Drop for VerifiedResume {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for digest in self.digests.values_mut() {
+            digest.zeroize();
+        }
+    }
+}
+
+impl Drop for ResumeVerifier {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        for digest in self.digests.values_mut() {
+            digest.zeroize();
+        }
+    }
+}
+
 impl ResumeVerifier {
     pub(super) fn new(pending: &PendingUpload, file_size: u64) -> Result<Self, String> {
-        let other = || format!("that is not {}, or it changed", pending.name);
+        let safe_name = crate::util::sanitize_filename(&pending.name);
+        let other = || format!("that is not {safe_name}, or it changed");
+        let corrupt = || format!("the upload of {safe_name} is corrupt");
+        let chunks = pending.validate().map_err(|_| corrupt())?;
         if file_size != pending.size {
             return Err(other());
-        }
-        let chunks = u32::try_from(attachment::chunk_count(pending.size)).map_err(|_| other())?;
-        if pending.uploaded > pending.encrypted || pending.encrypted > chunks {
-            return Err(format!("the upload of {} is corrupt", pending.name));
-        }
-        if pending.encrypted > pending.uploaded
-            && !pending.sealed_chunk_hash.is_empty()
-            && pending.sealed_chunk_hash.len() != 32
-        {
-            return Err(format!("the upload of {} is corrupt", pending.name));
         }
         Ok(Self {
             uploaded: pending.uploaded,
@@ -257,7 +279,7 @@ impl ResumeVerifier {
             chunks,
             expected_prefix_hash: Zeroizing::new(pending.prefix_hash.clone()),
             expected_sealed_chunk_hash: Zeroizing::new(pending.sealed_chunk_hash.clone()),
-            name: pending.name.clone(),
+            name: safe_name,
             hasher: Sha256::new(),
             verified_chunks: HashMap::new(),
             digests: HashMap::new(),
@@ -290,7 +312,7 @@ impl ResumeVerifier {
         Ok(())
     }
 
-    pub(super) fn finish(self) -> Result<VerifiedResume, String> {
+    pub(super) fn finish(mut self) -> Result<VerifiedResume, String> {
         let other = || format!("that is not {}, or it changed", self.name);
         if self.next_index != self.encrypted {
             return Err(other());
@@ -299,9 +321,9 @@ impl ResumeVerifier {
             return Err(other());
         }
         Ok(VerifiedResume {
-            hasher: self.hasher,
-            verified_chunks: self.verified_chunks,
-            digests: self.digests,
+            hasher: self.hasher.clone(),
+            verified_chunks: std::mem::take(&mut self.verified_chunks),
+            digests: std::mem::take(&mut self.digests),
         })
     }
 }
@@ -345,32 +367,34 @@ pub(super) async fn read_chunk(
     let end = (start + CHUNK_SIZE as u64).min(size);
     match file {
         ChunkSource::File(file) => read_file_slice(file, start, end).await,
-        #[cfg(all(test, not(target_arch = "wasm32")))]
         ChunkSource::Bytes { name, data, .. } => {
+            let safe_name = crate::util::sanitize_filename(name);
             let start = usize::try_from(start)
-                .map_err(|_| format!("cannot read {name}: offset overflow"))?;
-            let end =
-                usize::try_from(end).map_err(|_| format!("cannot read {name}: offset overflow"))?;
-            data.get(start..end)
+                .map_err(|_| format!("cannot read {safe_name}: offset overflow"))?;
+            let end = usize::try_from(end)
+                .map_err(|_| format!("cannot read {safe_name}: offset overflow"))?;
+            data.as_slice()
+                .get(start..end)
                 .map(|slice| Zeroizing::new(slice.to_vec()))
-                .ok_or_else(|| format!("cannot read {name}: slice out of bounds"))
+                .ok_or_else(|| format!("cannot read {safe_name}: slice out of bounds"))
         }
         #[cfg(all(test, not(target_arch = "wasm32")))]
         ChunkSource::GatedBytes {
             name, data, gate, ..
         } => {
+            let safe_name = crate::util::sanitize_filename(name);
             let pending = gate.borrow_mut().take();
             if let Some((entered_tx, release_rx)) = pending {
                 let _ = entered_tx.send(());
                 let _ = release_rx.await;
             }
             let start = usize::try_from(start)
-                .map_err(|_| format!("cannot read {name}: offset overflow"))?;
-            let end =
-                usize::try_from(end).map_err(|_| format!("cannot read {name}: offset overflow"))?;
+                .map_err(|_| format!("cannot read {safe_name}: offset overflow"))?;
+            let end = usize::try_from(end)
+                .map_err(|_| format!("cannot read {safe_name}: offset overflow"))?;
             data.get(start..end)
                 .map(|slice| Zeroizing::new(slice.to_vec()))
-                .ok_or_else(|| format!("cannot read {name}: slice out of bounds"))
+                .ok_or_else(|| format!("cannot read {safe_name}: slice out of bounds"))
         }
     }
 }
@@ -381,9 +405,13 @@ pub(super) async fn verify_resume_source(
     file: &ChunkSource,
     aborted: &dyn Fn() -> bool,
 ) -> Result<Option<VerifiedResume>, String> {
+    let safe_name = crate::util::sanitize_filename(&pending.name);
+    if pending.validate().is_err() {
+        return Err(format!("the upload of {safe_name} is corrupt"));
+    }
     if pending.encrypted == 0 {
         if file.size() != pending.size {
-            return Err(format!("that is not {}, or it changed", pending.name));
+            return Err(format!("that is not {safe_name}, or it changed"));
         }
         return Ok(Some(VerifiedResume::fresh()));
     }
@@ -411,18 +439,14 @@ pub(super) fn expired(pointer: &AttachmentPointer, now: u64) -> bool {
     pointer.expires != 0 && pointer.expires <= now
 }
 
-/// Whether a server expiry timestamp (`0` = no expiry) has elapsed by `now`.
-pub(super) fn expires_elapsed(expires: u64, now: u64) -> bool {
-    expires != 0 && expires <= now
-}
-
 /// Construct a [`session::attachment::Upload`] from `pending` bound to verified chunk digests.
 pub(super) fn upload_of_with_digests(
     pending: &PendingUpload,
     digests: HashMap<u32, [u8; 32]>,
 ) -> Result<Upload, String> {
-    let corrupt = || format!("the upload of {} is corrupt", pending.name);
-    let chunks = u32::try_from(attachment::chunk_count(pending.size)).map_err(|_| corrupt())?;
+    let safe_name = crate::util::sanitize_filename(&pending.name);
+    let corrupt = || format!("the upload of {safe_name} is corrupt");
+    let chunks = pending.validate().map_err(|_| corrupt())?;
     let relay_id: [u8; 16] = pending
         .relay_id
         .as_slice()
@@ -442,17 +466,51 @@ pub(super) fn upload_of_with_digests(
     ))
 }
 
+/// Await a browser `Blob.arrayBuffer()` promise while guaranteeing that if the Rust future is
+/// dropped early (e.g. cooperative cancellation), any plaintext `ArrayBuffer` the promise
+/// eventually resolves to is still zero-filled immediately before being discarded (`P3-4`).
+async fn await_array_buffer_with_cancel_wipe(
+    promise: js_sys::Promise,
+) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+
+        let (tx, rx) = futures_channel::oneshot::channel::<
+            Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>,
+        >();
+        wasm_bindgen_futures::spawn_local(async move {
+            let res = JsFuture::from(promise).await;
+            if let Err(Ok(value)) = tx.send(res)
+                && value.is_instance_of::<js_sys::ArrayBuffer>()
+            {
+                let arr = js_sys::Uint8Array::new(&value);
+                arr.fill(0, 0, arr.length());
+            }
+        });
+        rx.await
+            .unwrap_or_else(|_| Err(wasm_bindgen::JsValue::from_str("file read cancelled")))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        JsFuture::from(promise).await
+    }
+}
+
 /// Read `file[start..end]` into `Zeroizing<Vec<u8>>` and immediately wipe the JS `ArrayBuffer`.
 async fn read_file_slice(
     file: &web_sys::File,
     start: u64,
     end: u64,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
-    let failed = |e| format!("cannot read {}: {}", file.name(), js_error(e));
+    let safe_name = crate::util::sanitize_filename(&file.name());
+    let failed = |e| format!("cannot read {safe_name}: {}", js_error(e));
     let part = file
         .slice_with_f64_and_f64(start as f64, end as f64)
         .map_err(failed)?;
-    let buffer = JsFuture::from(part.array_buffer()).await.map_err(failed)?;
+    let buffer = await_array_buffer_with_cancel_wipe(part.array_buffer())
+        .await
+        .map_err(failed)?;
     let arr = js_sys::Uint8Array::new(&buffer);
     let bytes = Zeroizing::new(arr.to_vec());
     arr.fill(0, 0, arr.length());

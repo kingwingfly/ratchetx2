@@ -148,12 +148,14 @@ test.describe('media-worker.js service worker', () => {
         }
 
         if (token === 'e2e-hang-range') {
-          // Withhold reply until the Service Worker aborts and posts `{ aborted: true }`.
+          // Withhold reply until the Service Worker aborts and posts `{ aborted: true }`, and
+          // signal receipt back to the SW so the test never relies on a fixed timeout (`Round 8d L10`).
           port.onmessage = (abortEvent: MessageEvent) => {
             if (abortEvent.data && abortEvent.data.aborted === true) {
               state.abortedTokens.push(token);
             }
           };
+          navigator.serviceWorker.controller?.postMessage({ e2eHungToken: token });
           return;
         }
 
@@ -170,6 +172,7 @@ test.describe('media-worker.js service worker', () => {
                 state.abortedTokens.push(token);
               }
             };
+            navigator.serviceWorker.controller?.postMessage({ e2eHungToken: token });
           }
         }
       });
@@ -272,15 +275,31 @@ test.describe('media-worker.js service worker', () => {
         await serveFn(makeReq('e2e-stream-40'), clientId, 'e2e-stream-40'),
       );
 
+      const waitForHungToken = (expectedToken: string) =>
+        new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(
+            () => reject(new Error(`timed out waiting for hung token ${expectedToken}`)),
+            5000,
+          );
+          const onMsg = (ev: MessageEvent) => {
+            if (ev.data && ev.data.e2eHungToken === expectedToken) {
+              clearTimeout(timer);
+              self.removeEventListener('message', onMsg);
+              resolve();
+            }
+          };
+          self.addEventListener('message', onMsg);
+        });
+
       // (e) AbortController.abort() while Range reply is in flight -> 499 + `{ aborted: true }`
       const rangeAbort = new AbortController();
+      const rangeHung = waitForHungToken('e2e-hang-range');
       const rangeAbortPromise = serveFn(
         makeReq('e2e-hang-range', { range: 'bytes=0-15', signal: rangeAbort.signal }),
         clientId,
         'e2e-hang-range',
       );
-      // Yield a macrotask so `page.postMessage` delivers port2 before aborting.
-      await new Promise((r) => setTimeout(r, 20));
+      await rangeHung;
       rangeAbort.abort();
       const abortedRangeResp = await readResp(await rangeAbortPromise);
 
@@ -293,8 +312,9 @@ test.describe('media-worker.js service worker', () => {
       );
       const reader = streamResp.body!.getReader();
       const firstChunk = await reader.read();
+      const streamHung = waitForHungToken('e2e-hang-stream');
       const secondReadPromise = reader.read();
-      await new Promise((r) => setTimeout(r, 20));
+      await streamHung;
       streamAbort.abort();
       let streamAbortedError = '';
       try {

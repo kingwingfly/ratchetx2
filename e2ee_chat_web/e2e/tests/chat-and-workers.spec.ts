@@ -98,7 +98,26 @@ test.describe('chat handshake, encrypted exchange, and compiled preview workers'
       expect(assetMeta.stylesheet).toMatch(/^\/assets\/style-[0-9a-f]+\.css$/);
       expect(assetMeta.swScriptUrl).toMatch(/\/media-worker\.js$/);
       expect(assetMeta.rootCacheControl).toBe('no-cache');
-      expect(assetMeta.rootCsp).toContain("script-src 'self' 'wasm-unsafe-eval'");
+      // Parse the complete CSP directive set instead of relying on a single substring (`Round 8d M12`).
+      const cspDirectives = new Map<string, string[]>();
+      for (const rawDirective of assetMeta.rootCsp.split(';')) {
+        const parts = rawDirective.trim().split(/\s+/).filter(Boolean);
+        if (parts.length > 0) {
+          cspDirectives.set(parts[0].toLowerCase(), parts.slice(1));
+        }
+      }
+      expect(cspDirectives.get('default-src')).toEqual(["'self'"]);
+      expect(cspDirectives.get('script-src')).toEqual(["'self'", "'wasm-unsafe-eval'"]);
+      expect(cspDirectives.get('script-src-elem')).toBeUndefined();
+      expect(cspDirectives.get('worker-src')).toEqual(["'self'"]);
+      expect(cspDirectives.get('style-src')).toEqual(["'self'"]);
+      expect(cspDirectives.get('style-src-elem')).toBeUndefined();
+      expect(cspDirectives.get('style-src-attr')).toBeUndefined();
+      expect(cspDirectives.get('object-src')).toEqual(["'none'"]);
+      expect(cspDirectives.get('base-uri')).toEqual(["'none'"]);
+      expect(cspDirectives.get('form-action')).toEqual(["'none'"]);
+      expect(cspDirectives.get('frame-src')).toEqual(["'none'"]);
+      expect(cspDirectives.get('frame-ancestors')).toEqual(["'none'"]);
       expect(assetMeta.swStatus).toBe(200);
       expect(assetMeta.swCacheControl).toBe('no-cache');
       expect(assetMeta.workerStatus).toBe(200);

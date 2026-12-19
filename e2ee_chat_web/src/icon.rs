@@ -82,6 +82,8 @@ pub enum Icon {
     Pause,
     /// Horizontal sliders: audio/video device picker.
     Sliders,
+    /// A speaker cone with sound waves: audio output device.
+    Speaker,
     /// Nested window inside a screen: browser Picture-in-Picture.
     Pip,
     /// Speech bubble: jump to in-call chat.
@@ -310,6 +312,11 @@ impl Icon {
                 "M4 12h2",
                 "M10 12h10",
                 "M6 10v4",
+            ],
+            Self::Speaker => &[
+                "M11 5L6 9H2v6h4l5 4V5z",
+                "M15.54 8.46a5 5 0 0 1 0 7.07",
+                "M19.07 4.93a10 10 0 0 1 0 14.14",
             ],
             Self::Pip => &[
                 "M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2z",

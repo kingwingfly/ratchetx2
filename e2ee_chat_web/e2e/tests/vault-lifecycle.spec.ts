@@ -6,7 +6,7 @@ import {
   establishChat,
   fixturePath,
   lockVault,
-  sendFiles,
+  sendFilesAndWaitUploaded,
   sendTextMessage,
   unlockVault,
 } from './helpers.ts';
@@ -36,6 +36,11 @@ async function inspectVaultIdb(page: Page): Promise<{ version: number; keys: str
       req.onsuccess = () => {
         const db = req.result;
         const version = db.version;
+        if (!db.objectStoreNames.contains('records')) {
+          db.close();
+          resolve({ version, keys: [] });
+          return;
+        }
         const tx = db.transaction('records', 'readonly');
         const keysReq = tx.objectStore('records').getAllKeys();
         keysReq.onerror = () => {
@@ -129,8 +134,7 @@ test.describe('vault lifecycle', () => {
       await sendTextMessage(alicePage, messageText);
       await expect(bobPage.locator('.messages .bubble', { hasText: messageText })).toBeVisible();
 
-      await sendFiles(alicePage, [fixturePath('sample.rs'), fixturePath('pixel.png')]);
-      await expect(alicePage.locator('.uploads .upload')).toHaveCount(0);
+      await sendFilesAndWaitUploaded(alicePage, [fixturePath('sample.rs'), fixturePath('pixel.png')]);
       await expect(bobPage.locator('.messages .file-card', { hasText: 'sample.rs' })).toBeVisible();
       await expect(bobPage.locator('.messages .inline-media button.thumb').first()).toBeVisible();
 
@@ -143,9 +147,38 @@ test.describe('vault lifecycle', () => {
   });
 
   test('vault_kdf worker manifest wiring, cancelable KDF UX during create & unlock, and real derivation', async ({
-    context,
-    page,
+    browser,
   }) => {
+    // Isolate KDF worker route interception from Service Worker ownership (`Round 8g diff P2-10`).
+    const context = await browser.newContext({ serviceWorkers: 'block' });
+    const page = await context.newPage();
+    try {
+    // Track dedicated `vault_kdf` Worker construction and termination in test instrumentation so
+    // cancellation assertions prove actual Worker lifecycle termination (`Round 8g M9`).
+    await context.addInitScript(() => {
+      const stats = { kdfCreated: 0, kdfTerminated: 0 };
+      (window as unknown as { __e2eKdfWorkerStats?: typeof stats }).__e2eKdfWorkerStats = stats;
+      const OrigWorker = window.Worker;
+      if (typeof OrigWorker === 'function') {
+        window.Worker = new Proxy(OrigWorker, {
+          construct(target, args) {
+            const scriptUrl = String(args[0] ?? '');
+            const isKdf = /\/assets\/vault_kdf-[^/]+_loader\.js/.test(scriptUrl);
+            const w = Reflect.construct(target, args) as Worker;
+            if (isKdf) {
+              stats.kdfCreated += 1;
+              const origTerminate = w.terminate.bind(w);
+              w.terminate = () => {
+                stats.kdfTerminated += 1;
+                return origTerminate();
+              };
+            }
+            return w;
+          },
+        });
+      }
+    });
+
     await page.goto('/');
     const dialog = page.locator('dialog.modal');
     await expect(dialog.getByRole('heading', { name: 'Create your vault' })).toBeVisible();
@@ -171,9 +204,9 @@ test.describe('vault lifecycle', () => {
       }
     }
 
-    // 2. Cancel during Create: pause the `vault_kdf` worker script fetch deterministically so we
-    //    can assert the accessible KDF spinner, status text, disabled inputs, and working Cancel
-    //    button regardless of host CPU speed.
+    // 2. Cancel during Create: pause the dedicated `vault_kdf` worker script fetch deterministically
+    //    (always releasing the route in `finally` even if an assertion throws) and verify Worker
+    //    termination, clean IndexedDB, and Create screen persistence across reload (`M9`).
     let releaseCreateRoute: (() => void) | null = null;
     const createRouteGate = new Promise<void>((resolve) => {
       releaseCreateRoute = resolve;
@@ -182,42 +215,67 @@ test.describe('vault lifecycle', () => {
     const holdCreateRoute = async (route: import('@playwright/test').Route) => {
       sawCreateKdfRequest = true;
       await createRouteGate;
-      // Clicking Cancel invokes `worker.terminate()`, which already aborts this intercepted fetch.
       await route.continue().catch(() => {});
     };
     await context.route('**/assets/vault_kdf-*_loader.js', holdCreateRoute);
+    try {
+      await dialog.locator('#name').fill('Alice KDF');
+      await dialog.locator('#password').fill(TEST_PASSPHRASE);
+      await dialog.locator('#repeat').fill(TEST_PASSPHRASE);
+      await dialog.getByRole('button', { name: 'Create', exact: true }).click();
 
-    await dialog.locator('#name').fill('Alice KDF');
-    await dialog.locator('#password').fill(TEST_PASSPHRASE);
-    await dialog.locator('#repeat').fill(TEST_PASSPHRASE);
-    await dialog.getByRole('button', { name: 'Create', exact: true }).click();
+      await expect(dialog.locator('.error.working')).toBeVisible();
+      await expect(dialog.locator('.error.working .kdf-spinner')).toBeVisible();
+      await expect(dialog.locator('.error.working')).toContainText(
+        'Generating post-quantum identity & deriving vault key…',
+      );
+      await expect(dialog.locator('#password')).toBeDisabled();
+      const cancelBtn = dialog.getByRole('button', { name: 'Cancel', exact: true });
+      await expect(cancelBtn).toBeVisible();
+      await expect
+        .poll(async () =>
+          page.evaluate(
+            () =>
+              (window as unknown as { __e2eKdfWorkerStats?: { kdfCreated: number } })
+                .__e2eKdfWorkerStats?.kdfCreated ?? 0,
+          ),
+        )
+        .toBeGreaterThanOrEqual(1);
+      await expect.poll(() => sawCreateKdfRequest).toBe(true);
 
-    await expect(dialog.locator('.error.working')).toBeVisible();
-    await expect(dialog.locator('.error.working .kdf-spinner')).toBeVisible();
-    await expect(dialog.locator('.error.working')).toContainText(
-      'Generating post-quantum identity & deriving vault key…',
-    );
-    await expect(dialog.locator('#password')).toBeDisabled();
-    const cancelBtn = dialog.getByRole('button', { name: 'Cancel', exact: true });
-    await expect(cancelBtn).toBeVisible();
-    await expect.poll(() => sawCreateKdfRequest).toBe(true);
+      // Click Cancel: terminates ephemeral worker immediately and returns to editable form cleanly.
+      await cancelBtn.click();
+      await expect(dialog.locator('#password')).toBeEnabled();
+      await expect(dialog.locator('.error.working')).toHaveCount(0);
+      await expect(dialog.getByRole('heading', { name: 'Create your vault' })).toBeVisible();
+      await expect
+        .poll(async () =>
+          page.evaluate(
+            () =>
+              (window as unknown as { __e2eKdfWorkerStats?: { kdfTerminated: number } })
+                .__e2eKdfWorkerStats?.kdfTerminated ?? 0,
+          ),
+        )
+        .toBeGreaterThanOrEqual(1);
+    } finally {
+      await context.unroute('**/assets/vault_kdf-*_loader.js', holdCreateRoute).catch(() => {});
+      releaseCreateRoute?.();
+    }
 
-    // Click Cancel: terminates ephemeral worker immediately and returns to editable form cleanly.
-    await cancelBtn.click();
-    await expect(dialog.locator('#password')).toBeEnabled();
-    await expect(dialog.locator('.error.working')).toHaveCount(0);
-    await expect(dialog.getByRole('heading', { name: 'Create your vault' })).toBeVisible();
-    await context.unroute('**/assets/vault_kdf-*_loader.js', holdCreateRoute);
-    releaseCreateRoute!();
-
-    // Confirm zero vault was written to IndexedDB after cancelled Create.
+    // Confirm zero vault was written to localStorage OR the real `e2ee-chat` IndexedDB database
+    // after cancelled Create, and reloading still lands on "Create your vault" (`M9 + diff P2-11`).
     const anchorAfterCancel = await page.evaluate(
       (key) => localStorage.getItem(key),
       ROLLBACK_ANCHOR_KEY,
     );
     expect(anchorAfterCancel).toBeNull();
+    const idbAfterCancel = await inspectVaultIdb(page);
+    expect(idbAfterCancel.keys, 'cancelled vault Create must leave e2ee-chat IDB empty').toEqual([]);
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await expect(dialog.getByRole('heading', { name: 'Create your vault' })).toBeVisible();
 
     // 3. Complete real vault creation via the ephemeral `vault_kdf` worker.
+    await dialog.locator('#name').fill('Alice KDF');
     await dialog.locator('#password').fill(TEST_PASSPHRASE);
     await dialog.locator('#repeat').fill(TEST_PASSPHRASE);
     await dialog.getByRole('button', { name: 'Create', exact: true }).click();
@@ -230,9 +288,14 @@ test.describe('vault lifecycle', () => {
     await dialog.getByRole('button', { name: 'Not now', exact: true }).click();
     await expect(signInHeading).toBeHidden();
 
-    // 4. Lock vault and verify Cancel during Unlock.
+    // 4. Lock vault and verify Cancel during Unlock (always releasing held route in `finally`).
     await lockVault(page);
 
+    const kdfTermsBeforeUnlock = await page.evaluate(
+      () =>
+        (window as unknown as { __e2eKdfWorkerStats?: { kdfTerminated: number } })
+          .__e2eKdfWorkerStats?.kdfTerminated ?? 0,
+    );
     let releaseUnlockRoute: (() => void) | null = null;
     const unlockRouteGate = new Promise<void>((resolve) => {
       releaseUnlockRoute = resolve;
@@ -244,28 +307,42 @@ test.describe('vault lifecycle', () => {
       await route.continue().catch(() => {});
     };
     await context.route('**/assets/vault_kdf-*_loader.js', holdUnlockRoute);
+    try {
+      await dialog.locator('#password').fill(TEST_PASSPHRASE);
+      await dialog.getByRole('button', { name: 'Unlock', exact: true }).click();
 
-    await dialog.locator('#password').fill(TEST_PASSPHRASE);
-    await dialog.getByRole('button', { name: 'Unlock', exact: true }).click();
+      await expect(dialog.locator('.error.working')).toBeVisible();
+      await expect(dialog.locator('.error.working .kdf-spinner')).toBeVisible();
+      await expect(dialog.locator('.error.working')).toContainText('Deriving encryption key…');
+      await expect(dialog.locator('#password')).toBeDisabled();
+      const unlockCancelBtn = dialog.getByRole('button', { name: 'Cancel', exact: true });
+      await expect(unlockCancelBtn).toBeVisible();
+      await expect.poll(() => sawUnlockKdfRequest).toBe(true);
 
-    await expect(dialog.locator('.error.working')).toBeVisible();
-    await expect(dialog.locator('.error.working .kdf-spinner')).toBeVisible();
-    await expect(dialog.locator('.error.working')).toContainText('Deriving encryption key…');
-    await expect(dialog.locator('#password')).toBeDisabled();
-    const unlockCancelBtn = dialog.getByRole('button', { name: 'Cancel', exact: true });
-    await expect(unlockCancelBtn).toBeVisible();
-    await expect.poll(() => sawUnlockKdfRequest).toBe(true);
-
-    await unlockCancelBtn.click();
-    await expect(dialog.locator('#password')).toBeEnabled();
-    await expect(dialog.locator('.error.working')).toHaveCount(0);
-    await expect(dialog.getByRole('button', { name: 'Forgot it: start over', exact: true })).toBeVisible();
-    await context.unroute('**/assets/vault_kdf-*_loader.js', holdUnlockRoute);
-    releaseUnlockRoute!();
+      await unlockCancelBtn.click();
+      await expect(dialog.locator('#password')).toBeEnabled();
+      await expect(dialog.locator('.error.working')).toHaveCount(0);
+      await expect(dialog.getByRole('button', { name: 'Forgot it: start over', exact: true })).toBeVisible();
+      await expect
+        .poll(async () =>
+          page.evaluate(
+            () =>
+              (window as unknown as { __e2eKdfWorkerStats?: { kdfTerminated: number } })
+                .__e2eKdfWorkerStats?.kdfTerminated ?? 0,
+          ),
+        )
+        .toBeGreaterThan(kdfTermsBeforeUnlock);
+    } finally {
+      await context.unroute('**/assets/vault_kdf-*_loader.js', holdUnlockRoute).catch(() => {});
+      releaseUnlockRoute?.();
+    }
 
     // 5. Complete real Unlock via the ephemeral `vault_kdf` worker.
     await unlockVault(page, TEST_PASSPHRASE);
     await expect(page.locator('.sidebar-foot .whoami strong')).toHaveText('Alice KDF');
+    } finally {
+      await context.close();
+    }
   });
 
   test('v4 rollback anchor rejection (stale revision & vault_id swap) and 2-step ConfirmGuard reset', async ({

@@ -1035,3 +1035,272 @@ async fn ephemeral_call_signaling_key_agreement_inband_rekey_and_voice_note() {
         .validate_voice_metadata()
         .expect("decoded voice metadata");
 }
+
+#[tokio::test]
+async fn crossed_start_early_reply_delivery_orders_and_outbound_preflight() {
+    use protocol::handshake_v3::LocalHandshakeV3 as _;
+
+    let env = TestEnv::new();
+    let mut alice = env.published_client(alice_root(), 16).await;
+    let mut bob = env.published_client(bob_root(), 16).await;
+
+    // 1. Outbound payload validation MUST fail BEFORE claiming peer inventory (OPK untouched!).
+    let bob_before = env
+        .handshake
+        .get_own_state_v3(bob.owner_state_request(AUDIENCE).unwrap())
+        .await
+        .unwrap();
+    let oversized = vec![0xAA; x3dh::MAX_USER_PAYLOAD_LEN + 1];
+    assert_eq!(
+        alice
+            .prepare_initiate_v3(AUDIENCE, &bob.root_pk(), &oversized, env.mailbox.clone())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitExceeded
+    );
+    let bad_hello = Content {
+        kind: Some(ContentKind::Hello(Hello {
+            name: "Alice".into(),
+            pq_capable: true,
+            max_version: protocol::PROTOCOL_VERSION,
+            session_seq: protocol::MAX_SAFE_INTEGER + 1,
+            offered_suites: vec![protocol::PROTOCOL_VERSION],
+            pq_ratchet_capable: true,
+        })),
+        ..Default::default()
+    }
+    .encode_to_vec();
+    assert_eq!(
+        alice
+            .prepare_initiate_v3(AUDIENCE, &bob.root_pk(), &bad_hello, env.mailbox.clone())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    let bob_after = env
+        .handshake
+        .get_own_state_v3(bob.owner_state_request(AUDIENCE).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_after.batches, bob_before.batches,
+        "invalid outbound initial payload must NOT consume peer OPK inventory"
+    );
+
+    // 2. Order A: Crossed simultaneous starts where the loser accepts the winner AND immediately
+    //    pushes an early reply on the winning session, while the winner drains its inbox BEFORE
+    //    decrypting the early mailbox reply -> both converge deterministically to `winning_id`!
+    let mut s_alice = alice
+        .initiate_v3(AUDIENCE, &bob.root_pk(), b"cross-a-1", env.mailbox.clone())
+        .await
+        .unwrap();
+    let mut s_bob = bob
+        .initiate_v3(
+            AUDIENCE,
+            &alice.root_pk(),
+            b"cross-b-1",
+            env.mailbox.clone(),
+        )
+        .await
+        .unwrap();
+    env.register_session_grant(&mut alice, &bob.account_id(), &s_alice)
+        .await;
+    env.register_session_grant(&mut bob, &alice.account_id(), &s_bob)
+        .await;
+
+    let alice_id = *s_alice.active_handshake_id().unwrap();
+    let bob_id = *s_bob.active_handshake_id().unwrap();
+    let winning_id = alice_id.max(bob_id);
+
+    // Arrange `(winner_client, winner_sess, loser_client, loser_sess)` deterministically.
+    let (winner, winner_sess, loser, loser_sess) = if alice_id > bob_id {
+        (&mut alice, &mut s_alice, &mut bob, &mut s_bob)
+    } else {
+        (&mut bob, &mut s_bob, &mut alice, &mut s_alice)
+    };
+
+    // Loser processes winner's initial -> switches to `winning_id`, registers grant, and pushes an
+    // early reply BEFORE winner has processed loser's initial!
+    let loser_listed = loser
+        .list_initial_messages_v3(AUDIENCE, 0, 0)
+        .await
+        .unwrap();
+    let loser_batch = loser
+        .accept_listed_v3(AUDIENCE, &loser_listed, env.mailbox.clone())
+        .await;
+    let loser_inc = loser_batch.accepted.into_iter().next().unwrap().session;
+    assert!(loser_sess.accept_replacement(loser_inc).unwrap());
+    loser
+        .ack_initial_messages_v3(AUDIENCE, loser_batch.ack_ids)
+        .await
+        .unwrap();
+    assert_eq!(loser_sess.active_handshake_id(), Some(&winning_id));
+
+    let early_reply = loser_sess.encrypt(b"early-reply-on-winner").unwrap();
+    loser_sess.push_v3(&early_reply).await.unwrap();
+
+    // Winner drains inbox FIRST (while `!winner_sess.is_known_by_peer()`), then decrypts mailbox:
+    assert!(!winner_sess.is_known_by_peer());
+    let winner_listed = winner
+        .list_initial_messages_v3(AUDIENCE, 0, 0)
+        .await
+        .unwrap();
+    let winner_batch = winner
+        .accept_listed_v3(AUDIENCE, &winner_listed, env.mailbox.clone())
+        .await;
+    let winner_inc = winner_batch.accepted.into_iter().next().unwrap().session;
+    assert!(
+        !winner_sess.accept_replacement(winner_inc).unwrap(),
+        "lower-ID crossed start must be archived when inbox drains before early reply"
+    );
+    winner
+        .ack_initial_messages_v3(AUDIENCE, winner_batch.ack_ids)
+        .await
+        .unwrap();
+    assert_eq!(winner_sess.active_handshake_id(), Some(&winning_id));
+
+    let page = winner
+        .fetch_mailbox_v3(&env.mailbox, AUDIENCE, 0, 0)
+        .await
+        .unwrap();
+    assert_eq!(page.messages.len(), 1);
+    let decrypted = winner_sess
+        .decrypt_envelope(page.messages[0].message.as_ref().unwrap())
+        .unwrap();
+    assert_eq!(decrypted.content, b"early-reply-on-winner");
+    assert!(!decrypted.earlier);
+    assert!(winner_sess.is_known_by_peer());
+    winner
+        .commit_mailbox_page(page.last_sequence().unwrap(), page.last_sequence().unwrap())
+        .unwrap();
+    winner.ack_mailbox_v3(&env.mailbox, AUDIENCE).await.unwrap();
+
+    // Also verify `prepare_start_again_v3` preflights invalid payloads before claiming!
+    let bob_before2 = env
+        .handshake
+        .get_own_state_v3(bob.owner_state_request(AUDIENCE).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        alice
+            .prepare_start_again_v3(AUDIENCE, &mut s_alice, &oversized)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::LimitExceeded
+    );
+    assert_eq!(
+        alice
+            .prepare_start_again_v3(AUDIENCE, &mut s_alice, &bad_hello)
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidArgument
+    );
+    let bob_after2 = env
+        .handshake
+        .get_own_state_v3(bob.owner_state_request(AUDIENCE).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(bob_after2.batches, bob_before2.batches);
+
+    // 3. Order B: Worst-case delayed initial arriving AFTER winner already confirmed `winning_id`
+    //    via early reply (`known_by_peer == true`): both peers keep decrypting via archived earlier
+    //    sessions and self-heal after `MAX_DIRECTION_CHANGES` without losing any message.
+    let env2 = TestEnv::new();
+    let mut c_alice = env2.published_client(alice_root(), 16).await;
+    let mut c_bob = env2.published_client(bob_root(), 16).await;
+    let mut sa = c_alice
+        .initiate_v3(AUDIENCE, &c_bob.root_pk(), b"delay-a", env2.mailbox.clone())
+        .await
+        .unwrap();
+    let mut sb = c_bob
+        .initiate_v3(
+            AUDIENCE,
+            &c_alice.root_pk(),
+            b"delay-b",
+            env2.mailbox.clone(),
+        )
+        .await
+        .unwrap();
+    env2.register_session_grant(&mut c_alice, &c_bob.account_id(), &sa)
+        .await;
+    env2.register_session_grant(&mut c_bob, &c_alice.account_id(), &sb)
+        .await;
+    let (w_cli, w_sess, l_cli, l_sess) =
+        if sa.active_handshake_id().unwrap() > sb.active_handshake_id().unwrap() {
+            (&mut c_alice, &mut sa, &mut c_bob, &mut sb)
+        } else {
+            (&mut c_bob, &mut sb, &mut c_alice, &mut sa)
+        };
+
+    // Loser accepts winner and sends early reply on winning session.
+    let ll = l_cli
+        .list_initial_messages_v3(AUDIENCE, 0, 0)
+        .await
+        .unwrap();
+    let lb = l_cli
+        .accept_listed_v3(AUDIENCE, &ll, env2.mailbox.clone())
+        .await;
+    assert!(
+        l_sess
+            .accept_replacement(lb.accepted.into_iter().next().unwrap().session)
+            .unwrap()
+    );
+    l_cli
+        .ack_initial_messages_v3(AUDIENCE, lb.ack_ids)
+        .await
+        .unwrap();
+    env2.register_session_grant(l_cli, &w_cli.account_id(), l_sess)
+        .await;
+
+    let early = env2
+        .send_and_receive(l_sess, w_cli, w_sess, b"early-before-inbox")
+        .await;
+    assert_eq!(early.content, b"early-before-inbox");
+    assert!(w_sess.is_known_by_peer());
+
+    // Delayed losing initial arrives AFTER `known_by_peer == true`.
+    let wl = w_cli
+        .list_initial_messages_v3(AUDIENCE, 0, 0)
+        .await
+        .unwrap();
+    let wb = w_cli
+        .accept_listed_v3(AUDIENCE, &wl, env2.mailbox.clone())
+        .await;
+    let _ = w_sess
+        .accept_replacement(wb.accepted.into_iter().next().unwrap().session)
+        .unwrap();
+    w_cli
+        .ack_initial_messages_v3(AUDIENCE, wb.ack_ids)
+        .await
+        .unwrap();
+    env2.register_session_grant(w_cli, &l_cli.account_id(), w_sess)
+        .await;
+
+    // Alternating messages still decrypt cleanly across earlier sessions until retirement triggers!
+    for turn in 0..=session::MAX_DIRECTION_CHANGES {
+        if w_sess.needs_new_session() || l_sess.needs_new_session() {
+            break;
+        }
+        let msg_w = format!("w-turn-{turn}");
+        let d_l = env2
+            .send_and_receive(w_sess, l_cli, l_sess, msg_w.as_bytes())
+            .await;
+        assert_eq!(d_l.content, msg_w.as_bytes());
+        if l_sess.needs_new_session() {
+            break;
+        }
+        let msg_l = format!("l-turn-{turn}");
+        let d_w = env2
+            .send_and_receive(l_sess, w_cli, w_sess, msg_l.as_bytes())
+            .await;
+        assert_eq!(d_w.content, msg_l.as_bytes());
+    }
+    assert!(
+        w_sess.needs_new_session() || l_sess.needs_new_session(),
+        "diverged delayed crossed start must self-heal via MAX_DIRECTION_CHANGES retirement"
+    );
+}
