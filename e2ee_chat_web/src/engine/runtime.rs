@@ -1017,6 +1017,17 @@ pub(super) type PendingDownloadReceipt = (
 /// expected_gen)` retained after a transient storage error on download/stream HTTP 404 (`P2-14`).
 pub(super) type PendingGoneMark = (AccountId, Option<u64>, [u8; 16], Option<u64>);
 
+/// Active single-flight background receipt-verification state keyed by
+/// `(peer, index, clock, conv_gen)` (`Round 8a #3`).
+struct StreamReceiptJob {
+    fetching: Rc<Fetching>,
+    from_server: bool,
+    dirty: bool,
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) type DeferredStreamReceiptJob = (u64, PendingDownloadReceiptKey, Rc<Fetching>, bool);
+
 /// Active service-worker media streams, bounded LRU plaintext chunk cache (zeroized on eviction or
 /// drop), and single-flight chunk download waiters.
 #[derive(Default)]
@@ -1040,6 +1051,9 @@ pub(super) struct MediaStreams {
     /// Single-flight waiters for full-file `all_kept` verification (`P3-15`).
     verifying_complete:
         RefCell<HashMap<ValidatedAttachmentSize, Vec<oneshot::Sender<super::streaming::AllKept>>>>,
+    /// Active decoupled background receipt verification jobs keyed by `(peer, index, clock, conv_gen)`
+    /// so ready range responses never block on cold full-file verification (`Round 8a #3`).
+    stream_receipt_jobs: RefCell<HashMap<PendingDownloadReceiptKey, StreamReceiptJob>>,
     /// Peer download receipts already confirmed persisted in history or queued, avoiding repeated
     /// IndexedDB entry reads during warm-cache playback (`P3-15`).
     receipts_notified: RefCell<HashSet<PendingDownloadReceiptKey>>,
@@ -1050,6 +1064,10 @@ pub(super) struct MediaStreams {
     /// Download/stream `NotFound` gone marks awaiting local persistence retry after a transient
     /// storage failure (`P2-14`).
     pending_gone_marks: RefCell<HashSet<PendingGoneMark>>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    defer_stream_receipt_jobs: Cell<bool>,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    deferred_stream_receipt_jobs: RefCell<VecDeque<DeferredStreamReceiptJob>>,
 }
 
 impl MediaStreams {
@@ -1249,6 +1267,91 @@ impl MediaStreams {
         }
     }
 
+    /// Claim single-flight ownership for a detached stream receipt-verification job (`Round 8a #3`).
+    /// Returns `true` if the caller should spawn/run the job, or `false` if a job for `key` is
+    /// already running (marking it dirty and upgrading `from_server` for a single follow-up pass).
+    pub(super) fn try_begin_stream_receipt_job(
+        &self,
+        key: PendingDownloadReceiptKey,
+        fetching: Rc<Fetching>,
+        from_server: bool,
+    ) -> bool {
+        let mut jobs = self.stream_receipt_jobs.borrow_mut();
+        match jobs.entry(key) {
+            hash_map::Entry::Occupied(mut existing) => {
+                let job = existing.get_mut();
+                job.fetching = fetching;
+                job.from_server |= from_server;
+                job.dirty = true;
+                false
+            }
+            hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(StreamReceiptJob {
+                    fetching,
+                    from_server,
+                    dirty: false,
+                });
+                true
+            }
+        }
+    }
+
+    /// Read any coalesced `from_server` upgrade recorded while the active receipt job was
+    /// running (`Round 8a diff #3`) so `Complete` and `TransientError` never drop fallback
+    /// eligibility when a network chunk finishes mid-verification.
+    pub(super) fn stream_receipt_job_from_server(&self, key: &PendingDownloadReceiptKey) -> bool {
+        self.stream_receipt_jobs
+            .borrow()
+            .get(key)
+            .is_some_and(|job| job.from_server)
+    }
+
+    /// Consume a coalesced follow-up trigger for an active stream receipt job, or `None` if clean.
+    pub(super) fn take_stream_receipt_job_dirty(
+        &self,
+        key: &PendingDownloadReceiptKey,
+    ) -> Option<(Rc<Fetching>, bool)> {
+        let mut jobs = self.stream_receipt_jobs.borrow_mut();
+        let job = jobs.get_mut(key)?;
+        if !job.dirty {
+            return None;
+        }
+        job.dirty = false;
+        Some((Rc::clone(&job.fetching), job.from_server))
+    }
+
+    /// Release active stream receipt-verification ownership for `key`.
+    pub(super) fn finish_stream_receipt_job(&self, key: &PendingDownloadReceiptKey) {
+        self.stream_receipt_jobs.borrow_mut().remove(key);
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn set_defer_stream_receipt_jobs(&self, defer: bool) {
+        self.defer_stream_receipt_jobs.set(defer);
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn should_defer_stream_receipt_jobs(&self) -> bool {
+        self.defer_stream_receipt_jobs.get()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn enqueue_deferred_stream_receipt_job(&self, job: DeferredStreamReceiptJob) {
+        self.deferred_stream_receipt_jobs
+            .borrow_mut()
+            .push_back(job);
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn pop_deferred_stream_receipt_job(&self) -> Option<DeferredStreamReceiptJob> {
+        self.deferred_stream_receipt_jobs.borrow_mut().pop_front()
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn deferred_stream_receipt_job_count(&self) -> usize {
+        self.deferred_stream_receipt_jobs.borrow().len()
+    }
+
     pub(super) fn is_download_receipt_notified(
         &self,
         peer: &AccountId,
@@ -1429,6 +1532,9 @@ impl MediaStreams {
         self.verifying_complete
             .borrow_mut()
             .retain(|(p, _, _, _, _), _| p != peer);
+        self.stream_receipt_jobs
+            .borrow_mut()
+            .retain(|(p, _, _, _), _| p != peer);
         self.receipts_notified
             .borrow_mut()
             .retain(|(p, _, _, _)| p != peer);
@@ -1457,6 +1563,9 @@ impl MediaStreams {
         self.loading.borrow_mut().clear();
         self.validated_complete_sizes.borrow_mut().clear();
         self.verifying_complete.borrow_mut().clear();
+        self.stream_receipt_jobs.borrow_mut().clear();
+        #[cfg(all(test, not(target_arch = "wasm32")))]
+        self.deferred_stream_receipt_jobs.borrow_mut().clear();
         self.receipts_notified.borrow_mut().clear();
         self.pending_download_receipts.borrow_mut().clear();
         self.pending_gone_marks.borrow_mut().clear();

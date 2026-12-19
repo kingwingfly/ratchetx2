@@ -43,14 +43,24 @@ thread_local! {
     /// Monotonic sequence number for [`find_latest`] so superseded search jobs queued behind an
     /// active worker call drop immediately without posting stale work to the search worker.
     static LATEST_SEARCH_SEQ: Cell<u64> = const { Cell::new(0) };
+    /// Wakeup signal for the currently active/queued [`find_latest`] slot (`Round 8a #17`).
+    /// Advancing `LATEST_SEARCH_SEQ` immediately cancels the superseded slot's signal so queued
+    /// searches release their waiter and borrowed inputs without waiting for the FIFO to advance.
+    static LATEST_SEARCH_SUPERSEDED: RefCell<Option<CancelSignal>> = const { RefCell::new(None) };
 }
 
-fn next_search_seq() -> u64 {
-    LATEST_SEARCH_SEQ.with(|seq| {
+fn claim_latest_search_slot() -> (u64, CancelSignal) {
+    let seq = LATEST_SEARCH_SEQ.with(|seq| {
         let next = seq.get().wrapping_add(1).max(1);
         seq.set(next);
         next
-    })
+    });
+    let superseded = CancelSignal::default();
+    let prev = LATEST_SEARCH_SUPERSEDED.with(|slot| slot.borrow_mut().replace(superseded.clone()));
+    if let Some(prev) = prev {
+        prev.cancel();
+    }
+    (seq, superseded)
 }
 
 enum TypedCallError {
@@ -240,6 +250,12 @@ impl FifoQueue {
         self.active.set(false);
     }
 
+    /// Remove cancelled waiter senders immediately while preserving strict FIFO order for live
+    /// waiters so repeated cancellations/supersessions cannot accumulate stale entries (`Round 8a #17`).
+    fn prune_closed(&self) {
+        self.waiters.borrow_mut().retain(|tx| !tx.is_canceled());
+    }
+
     async fn acquire(self: &Rc<Self>) -> FifoPermit {
         if !self.active.get() {
             self.active.set(true);
@@ -263,6 +279,8 @@ impl FifoQueue {
                     rx.close();
                     if rx.try_recv() == Ok(Some(())) {
                         self.queue.release();
+                    } else {
+                        self.queue.prune_closed();
                     }
                 }
             }
@@ -511,12 +529,24 @@ async fn call_typed<'a, C: RpcCall<'a>>(
     start: Option<u32>,
     call: C,
 ) -> Result<(C::Reply, u32), String> {
-    call_typed_with_cleanup(start, call, None, None, None)
+    call_typed_with_cleanup(start, call, None, None, None, None)
         .await
         .map_err(|err| match err {
             TypedCallError::Superseded => "preview call superseded".to_string(),
             TypedCallError::Failed(msg) => msg,
         })
+}
+
+async fn wait_either_cancelled(cancel: Option<&CancelSignal>, superseded: Option<&CancelSignal>) {
+    match (cancel, superseded) {
+        (Some(a), Some(b)) => {
+            let fa = std::pin::pin!(a.cancelled());
+            let fb = std::pin::pin!(b.cancelled());
+            let _ = select(fa, fb).await;
+        }
+        (Some(a), None) | (None, Some(a)) => a.cancelled().await,
+        (None, None) => std::future::pending::<()>().await,
+    }
 }
 
 async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
@@ -525,11 +555,20 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
     on_abandoned_ok: Option<fn(u32, JsValue)>,
     should_dispatch: Option<&dyn Fn() -> bool>,
     cancel: Option<&CancelSignal>,
+    superseded: Option<&CancelSignal>,
 ) -> Result<(C::Reply, u32), TypedCallError> {
     let lifecycle_gen = current_lifecycle_gen();
     let is_superseded = || {
         cancel.is_some_and(CancelSignal::is_cancelled)
+            || superseded.is_some_and(CancelSignal::is_cancelled)
             || should_dispatch.is_some_and(|check| !check())
+    };
+    let fail_or_superseded = |msg: String| {
+        if is_superseded() {
+            TypedCallError::Superseded
+        } else {
+            TypedCallError::Failed(msg)
+        }
     };
     if is_superseded() {
         return Err(TypedCallError::Superseded);
@@ -544,20 +583,20 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
             .with(|running| running.borrow().get(&kind).cloned())
             .filter(|running| running.start == start)
             .ok_or_else(|| {
-                TypedCallError::Failed("the preview restarted: open the file again".to_string())
+                fail_or_superseded("the preview restarted: open the file again".to_string())
             })?,
-        None => running(kind, lifecycle_gen).map_err(TypedCallError::Failed)?,
+        None => running(kind, lifecycle_gen).map_err(fail_or_superseded)?,
     };
-    let turn = match cancel {
-        Some(sig) => {
-            let cancel_fut = std::pin::pin!(sig.cancelled());
-            let acquire_fut = std::pin::pin!(running.queue.acquire());
-            match select(cancel_fut, acquire_fut).await {
-                Either::Left(_) => return Err(TypedCallError::Superseded),
-                Either::Right((permit, _)) => permit,
-            }
+    let has_wake = cancel.is_some() || superseded.is_some();
+    let turn = if has_wake {
+        let cancel_fut = std::pin::pin!(wait_either_cancelled(cancel, superseded));
+        let acquire_fut = std::pin::pin!(running.queue.acquire());
+        match select(cancel_fut, acquire_fut).await {
+            Either::Left(_) => return Err(TypedCallError::Superseded),
+            Either::Right((permit, _)) => permit,
         }
-        None => running.queue.acquire().await,
+    } else {
+        running.queue.acquire().await
     };
     if is_superseded() {
         return Err(TypedCallError::Superseded);
@@ -566,24 +605,21 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
         return Err(TypedCallError::Failed("page is closing".to_string()));
     }
     if let Some(reason) = running.calls.stopped.borrow().clone() {
-        return Err(TypedCallError::Failed(reason));
+        return Err(fail_or_superseded(reason));
     }
-    match cancel {
-        Some(sig) => {
-            let cancel_fut = std::pin::pin!(sig.cancelled());
-            let ready_fut = std::pin::pin!(JsFuture::from(running.ready.clone()));
-            match select(cancel_fut, ready_fut).await {
-                Either::Left(_) => return Err(TypedCallError::Superseded),
-                Either::Right((res, _)) => {
-                    res.map_err(|err| TypedCallError::Failed(failure(err)))?;
-                }
+    if has_wake {
+        let cancel_fut = std::pin::pin!(wait_either_cancelled(cancel, superseded));
+        let ready_fut = std::pin::pin!(JsFuture::from(running.ready.clone()));
+        match select(cancel_fut, ready_fut).await {
+            Either::Left(_) => return Err(TypedCallError::Superseded),
+            Either::Right((res, _)) => {
+                res.map_err(|err| fail_or_superseded(failure(err)))?;
             }
         }
-        None => {
-            JsFuture::from(running.ready.clone())
-                .await
-                .map_err(|err| TypedCallError::Failed(failure(err)))?;
-        }
+    } else {
+        JsFuture::from(running.ready.clone())
+            .await
+            .map_err(|err| fail_or_superseded(failure(err)))?;
     }
     if is_superseded() {
         return Err(TypedCallError::Superseded);
@@ -592,7 +628,7 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
         return Err(TypedCallError::Failed("page is closing".to_string()));
     }
     if let Some(reason) = running.calls.stopped.borrow().clone() {
-        return Err(TypedCallError::Failed(reason));
+        return Err(fail_or_superseded(reason));
     }
     let still_running = RUNNING.with(|all| {
         all.borrow()
@@ -600,7 +636,7 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
             .is_some_and(|current| Rc::ptr_eq(&current.calls, &running.calls))
     });
     if !still_running {
-        return Err(TypedCallError::Failed(
+        return Err(fail_or_superseded(
             "the preview restarted: open the file again".to_string(),
         ));
     }
@@ -664,37 +700,38 @@ async fn call_typed_with_cleanup<'a, C: RpcCall<'a>>(
         });
         let _ = result_tx.send(guarded);
     });
-    // Race the worker reply against caller cancellation so a disposed/superseded preview stops
-    // waiting immediately without decoding or retaining large reply buffers (`P2-06`). The
-    // spawned supervisor still keeps queue ownership, timeout supervision, and `GuardedReply`
-    // abandonment cleanup (e.g. closing an abandoned PDF doc handle) alive until the worker settles.
-    let guarded_reply = if let Some(cancel) = cancel {
-        if cancel.is_cancelled() {
+    // Race the worker reply against caller cancellation or supersession so a disposed/superseded
+    // preview stops waiting immediately without decoding or retaining large reply buffers
+    // (`P2-06`, `Round 8a #4`, `#17`). The spawned supervisor still keeps queue ownership, timeout
+    // supervision, and `GuardedReply` abandonment cleanup alive until the worker settles.
+    let guarded_reply = if has_wake {
+        if is_superseded() {
             return Err(TypedCallError::Superseded);
         }
-        let cancelled = std::pin::pin!(cancel.cancelled());
+        let cancelled = std::pin::pin!(wait_either_cancelled(cancel, superseded));
         match select(result_rx, cancelled).await {
             Either::Left((res, _)) => res
-                .map_err(|_| {
-                    TypedCallError::Failed("preview call supervisor cancelled".to_string())
-                })?
-                .map_err(TypedCallError::Failed)?,
+                .map_err(|_| fail_or_superseded("preview call supervisor cancelled".to_string()))?
+                .map_err(fail_or_superseded)?,
             Either::Right(((), _)) => return Err(TypedCallError::Superseded),
         }
     } else {
         result_rx
             .await
-            .map_err(|_| TypedCallError::Failed("preview call supervisor cancelled".to_string()))?
-            .map_err(TypedCallError::Failed)?
+            .map_err(|_| fail_or_superseded("preview call supervisor cancelled".to_string()))?
+            .map_err(fail_or_superseded)?
     };
-    if worker_lifecycle_closed(lifecycle_gen) {
-        return Err(TypedCallError::Failed("preview worker stopped".to_string()));
-    }
     if is_superseded() {
         return Err(TypedCallError::Superseded);
     }
+    if worker_lifecycle_closed(lifecycle_gen) {
+        return Err(TypedCallError::Failed("preview worker stopped".to_string()));
+    }
     let answer = guarded_reply.take();
-    let reply = C::decode_reply(answer).map_err(TypedCallError::Failed)?;
+    let reply = C::decode_reply(answer).map_err(fail_or_superseded)?;
+    if is_superseded() {
+        return Err(TypedCallError::Superseded);
+    }
     Ok((reply, running.start))
 }
 
@@ -703,7 +740,7 @@ async fn call_typed_cancellable<'a, C: RpcCall<'a>>(
     call: C,
     cancel: &CancelSignal,
 ) -> Result<Option<(C::Reply, u32)>, String> {
-    match call_typed_with_cleanup(start, call, None, None, Some(cancel)).await {
+    match call_typed_with_cleanup(start, call, None, None, Some(cancel), None).await {
         Ok(ok) => Ok(Some(ok)),
         Err(TypedCallError::Superseded) => Ok(None),
         Err(TypedCallError::Failed(msg)) => Err(msg),
@@ -840,7 +877,7 @@ pub async fn find(
 
 /// Like [`find`], but only the newest search request is dispatched when multiple calls queue
 /// behind an in-flight worker search; superseded or cancelled requests immediately drop out of
-/// the queue without retaining snapshots or posting to the worker.
+/// the queue without retaining snapshots or posting to the worker (`Round 8a #4`, `#17`).
 pub async fn find_latest(
     text: &str,
     pattern: &str,
@@ -849,13 +886,18 @@ pub async fn find_latest(
     cancel: &CancelSignal,
     is_current: impl Fn() -> bool,
 ) -> Result<Option<(Vec<(u32, u32)>, bool)>, String> {
+    // Check cancellation and caller freshness BEFORE advancing `LATEST_SEARCH_SEQ` so an already
+    // cancelled or obsolete poll can never invalidate an active newer search (`Round 8a #4`).
+    if cancel.is_cancelled() || !is_current() {
+        return Ok(None);
+    }
     if pattern.len() > PATTERN_MAX_BYTES {
         return Err("the search pattern is too long".to_string());
     }
     if text.len() > SEARCH_TEXT_MAX_BYTES {
         return Err("the text is too large to search".to_string());
     }
-    let my_seq = next_search_seq();
+    let (my_seq, superseded) = claim_latest_search_slot();
     let check = || LATEST_SEARCH_SEQ.get() == my_seq && is_current();
     match call_typed_with_cleanup(
         None,
@@ -868,12 +910,25 @@ pub async fn find_latest(
         None,
         Some(&check),
         Some(cancel),
+        Some(&superseded),
     )
     .await
     {
-        Ok((found, _)) => Ok(Some((found.matches, found.more))),
+        Ok((found, _)) => {
+            if cancel.is_cancelled() || superseded.is_cancelled() || !check() {
+                Ok(None)
+            } else {
+                Ok(Some((found.matches, found.more)))
+            }
+        }
         Err(TypedCallError::Superseded) => Ok(None),
-        Err(TypedCallError::Failed(err)) => Err(err),
+        Err(TypedCallError::Failed(err)) => {
+            if cancel.is_cancelled() || superseded.is_cancelled() || !check() {
+                Ok(None)
+            } else {
+                Err(err)
+            }
+        }
     }
 }
 
@@ -912,6 +967,7 @@ pub async fn open_pdf(data: &[u8]) -> Result<(Pdf, Vec<(f64, f64)>), String> {
         Some(close_abandoned_pdf),
         None,
         None,
+        None,
     )
     .await
     .map_err(|err| match err {
@@ -947,6 +1003,7 @@ pub async fn open_pdf_cancellable(
         Some(close_abandoned_pdf),
         None,
         Some(cancel),
+        None,
     )
     .await
     {
@@ -1082,6 +1139,91 @@ mod tests {
             Poll::Pending => panic!("p5 must inherit permit immediately when woken p4 drops"),
         };
         drop(permit5);
+        assert!(!queue.active.get());
+        assert_eq!(queue.waiters.borrow().len(), 0);
+    }
+
+    #[test]
+    fn fifo_queue_prunes_cancelled_waiters_and_search_supersession_wakes_immediately() {
+        use std::{
+            future::Future,
+            pin::Pin,
+            task::{Context, Poll, Waker},
+        };
+
+        let queue = Rc::new(FifoQueue::default());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut head = Box::pin(queue.acquire());
+        let permit = match Pin::new(&mut head).poll(&mut cx) {
+            Poll::Ready(p) => p,
+            Poll::Pending => panic!("head acquire should succeed immediately"),
+        };
+
+        // Round 8a #17: Dropping many queued/superseded waiters while head holds the permit must
+        // prune closed senders immediately instead of growing `waiters` unboundedly.
+        for _ in 0..64 {
+            let mut queued = Box::pin(queue.acquire());
+            assert!(Pin::new(&mut queued).poll(&mut cx).is_pending());
+            assert_eq!(queue.waiters.borrow().len(), 1);
+            drop(queued);
+            assert_eq!(
+                queue.waiters.borrow().len(),
+                0,
+                "cancelled waiter must be pruned immediately"
+            );
+        }
+
+        // Superseding a `find_latest` slot immediately cancels the prior slot's wakeup signal.
+        let (seq_a, sup_a) = claim_latest_search_slot();
+        assert!(!sup_a.is_cancelled());
+        let mut wait_a = Box::pin(wait_either_cancelled(None, Some(&sup_a)));
+        assert!(Pin::new(&mut wait_a).poll(&mut cx).is_pending());
+
+        // Round 8a #4: An already-cancelled or stale `find_latest` call returns Ok(None) WITHOUT
+        // advancing `LATEST_SEARCH_SEQ` or cancelling `sup_a`.
+        let pre_cancelled = CancelSignal::default();
+        pre_cancelled.cancel();
+        let mut cancelled_find = Box::pin(find_latest(
+            "hello",
+            "hello",
+            false,
+            false,
+            &pre_cancelled,
+            || true,
+        ));
+        assert!(matches!(
+            Pin::new(&mut cancelled_find).poll(&mut cx),
+            Poll::Ready(Ok(None))
+        ));
+        assert_eq!(LATEST_SEARCH_SEQ.get(), seq_a);
+        assert!(!sup_a.is_cancelled());
+
+        let live_cancel = CancelSignal::default();
+        let mut stale_find = Box::pin(find_latest(
+            "hello",
+            "hello",
+            false,
+            false,
+            &live_cancel,
+            || false,
+        ));
+        assert!(matches!(
+            Pin::new(&mut stale_find).poll(&mut cx),
+            Poll::Ready(Ok(None))
+        ));
+        assert_eq!(LATEST_SEARCH_SEQ.get(), seq_a);
+        assert!(!sup_a.is_cancelled());
+
+        // Claiming a newer search slot immediately wakes and supersedes slot A.
+        let (seq_b, sup_b) = claim_latest_search_slot();
+        assert_ne!(seq_b, seq_a);
+        assert!(sup_a.is_cancelled());
+        assert!(!sup_b.is_cancelled());
+        assert!(Pin::new(&mut wait_a).poll(&mut cx).is_ready());
+
+        drop(permit);
         assert!(!queue.active.get());
     }
 

@@ -19772,4 +19772,180 @@ mod round5c2_tests {
             }
         });
     }
+
+    #[test]
+    fn round8a2_stream_range_does_not_block_on_cold_receipt_verification() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let vault = Rc::new(MemoryVault::default());
+            let rid = [0xF1; 16];
+            let key = [0xF2; 32];
+            let chunk0 = vec![0xAA; session::attachment::CHUNK_SIZE];
+            let chunk1 = vec![0xBB; 128];
+            let total_size = (chunk0.len() + chunk1.len()) as u64;
+            let ct0 = attachment::encrypt_chunk(&key, &rid, 0, false, &chunk0);
+            let ct1 = attachment::encrypt_chunk(&key, &rid, 1, true, &chunk1);
+            let ptr = AttachmentPointer {
+                id: rid.to_vec(),
+                key: key.to_vec(),
+                size: total_size,
+                name: "movie.mp4".into(),
+                mime: "video/mp4".into(),
+                expires: now_ms + 3_600_000,
+                voice_note: false,
+                duration_ms: 0,
+                waveform: Vec::new(),
+            };
+            let (engine, bob_peer) =
+                make_engine_for_bob(now_ms, Rc::clone(&vault), Vec::new(), 1, Vec::new());
+            vault.entries.borrow_mut().insert(
+                (bob_peer, 0),
+                HistoryEntry {
+                    outgoing: false,
+                    at: now_ms,
+                    content: Some(Content {
+                        clock: 21,
+                        kind: Some(Kind::Attachment(ptr.clone())),
+                        ..Default::default()
+                    }),
+                    delivery: Delivery::Received.into(),
+                    ..Default::default()
+                },
+            );
+            vault
+                .chunks
+                .borrow_mut()
+                .insert((bob_peer, rid.to_vec(), 0), ct0);
+            vault
+                .chunks
+                .borrow_mut()
+                .insert((bob_peer, rid.to_vec(), 1), ct1);
+
+            engine.media.set_defer_stream_receipt_jobs(true);
+            let url =
+                futures::executor::block_on(engine.stream_for_gen(bob_peer, 1, 0, &ptr, 21))
+                    .expect("open stream");
+            let token = url.strip_prefix("/media/").expect("media url").to_string();
+
+            vault.chunk_read_count.set(0);
+            let not_aborted = || false;
+            // Requesting chunk 0 must return immediately after reading ONLY chunk 0 (never
+            // blocking on cold full-file verification of chunk 1).
+            let served0 = futures::executor::block_on(engine.stream_chunk_cancellable(
+                &token,
+                0,
+                &not_aborted,
+                None,
+            ))
+            .expect("chunk 0 ok")
+            .expect("chunk 0 bytes");
+            assert_eq!(served0.as_slice(), chunk0.as_slice());
+            assert_eq!(
+                vault.chunk_read_count.get(),
+                1,
+                "Round 8a #3: ready range must not wait on cold full-file chunk verification"
+            );
+            assert!(
+                !vault
+                    .entries
+                    .borrow()
+                    .get(&(bob_peer, 0))
+                    .unwrap()
+                    .downloaded_notified,
+                "receipt must not be issued before verification completes"
+            );
+            assert_eq!(engine.media.deferred_stream_receipt_job_count(), 1);
+
+            // Repeated seeks and closing the stream must coalesce onto the single queued job.
+            let _ = futures::executor::block_on(engine.stream_chunk_cancellable(
+                &token,
+                0,
+                &not_aborted,
+                None,
+            ))
+            .expect("cached chunk 0 ok");
+            engine.end_stream(&url);
+            assert_eq!(
+                engine.media.deferred_stream_receipt_job_count(),
+                1,
+                "seeking/re-reading while receipt job is active must not spawn duplicate jobs"
+            );
+
+            // Draining the independently owned receipt job after stream close verifies all chunks
+            // once and persists the download receipt cleanly.
+            vault.chunk_read_count.set(0);
+            futures::executor::block_on(engine.drain_deferred_stream_receipt_jobs());
+            assert_eq!(vault.chunk_read_count.get(), 2);
+            assert!(
+                vault
+                    .entries
+                    .borrow()
+                    .get(&(bob_peer, 0))
+                    .unwrap()
+                    .downloaded_notified,
+                "detached verification must persist download receipt after stream closes"
+            );
+
+            // Round 8a diff #3: A cached first request (`from_server=false`) whose active job
+            // receives a coalesced server-sourced chunk (`from_server=true`) MUST observe the
+            // merged `from_server=true` flag after `all_kept`, preserving missing-row fallback
+            // receipt queuing when the history entry is unavailable.
+            let rid2 = [0xF3; 16];
+            let key2 = [0xF4; 32];
+            let plain2 = b"coalesced-from-server-upgrade".to_vec();
+            let ct2 = attachment::encrypt_chunk(&key2, &rid2, 0, true, &plain2);
+            let ptr2 = AttachmentPointer {
+                id: rid2.to_vec(),
+                key: key2.to_vec(),
+                size: plain2.len() as u64,
+                name: "clip.mp4".into(),
+                mime: "video/mp4".into(),
+                expires: now_ms + 3_600_000,
+                voice_note: false,
+                duration_ms: 0,
+                waveform: Vec::new(),
+            };
+            vault
+                .chunks
+                .borrow_mut()
+                .insert((bob_peer, rid2.to_vec(), 0), ct2);
+            // Note: history entry index 5 is intentionally absent so receipt queuing relies on
+            // `allow_missing_row_fallback = from_server = true`.
+            let fetching2 = Rc::new(
+                futures::executor::block_on(engine.fetching_with_clock_for_gen(
+                    bob_peer,
+                    Some(1),
+                    5,
+                    &ptr2,
+                    22,
+                ))
+                .expect("fetching2"),
+            );
+            let key_receipt = (bob_peer, 5, 22, 1);
+            assert!(engine.media.try_begin_stream_receipt_job(
+                key_receipt,
+                Rc::clone(&fetching2),
+                false
+            ));
+            // Simulate a network-fetched final chunk coalescing `from_server = true` into the
+            // already-active job before/during `all_kept`.
+            assert!(!engine.media.try_begin_stream_receipt_job(
+                key_receipt,
+                Rc::clone(&fetching2),
+                true
+            ));
+            engine.media.enqueue_deferred_stream_receipt_job((
+                engine.vault_gen(),
+                key_receipt,
+                fetching2,
+                false,
+            ));
+            futures::executor::block_on(engine.drain_deferred_stream_receipt_jobs());
+            assert!(
+                engine.media.is_download_receipt_notified(&bob_peer, 5, 22, 1),
+                "Round 8a diff #3: merged from_server=true must preserve fallback receipt queuing when history row is missing"
+            );
+        });
+    }
 }

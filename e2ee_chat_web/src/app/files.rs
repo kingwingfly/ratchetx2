@@ -281,7 +281,7 @@ impl FileItemModel {
     fn reactive_state(
         &self,
         peer: AccountId,
-        deleted: RwSignal<HashSet<u64>>,
+        deleted: RwSignal<HashSet<(u64, u64)>>,
         listed_gone: Memo<HashSet<(u64, u64)>>,
         ui: Ui,
     ) -> FileItemState {
@@ -292,10 +292,12 @@ impl FileItemModel {
         let failed = self.failed;
         let deletable = self.deletable;
         let outgoing = self.outgoing;
-        let gone = Signal::derive(move || {
+        // Memoize the per-item boolean so unrelated file deletions updating shared sets never
+        // re-run this row's delete control branch or reset its confirmation/busy state (`Round 8a #6`).
+        let gone = Memo::new(move |_| {
             initial_gone
                 || listed_gone.with(|gone| gone.contains(&(conversation_gen, index)))
-                || deleted.with(|deleted| deleted.contains(&index))
+                || deleted.with(|deleted| deleted.contains(&(conversation_gen, index)))
                 || ui.gone.with(|gone| gone.contains(&(peer, index)))
         });
         let status = Signal::derive(move || {
@@ -308,7 +310,7 @@ impl FileItemModel {
 /// Reactive lifecycle signals shared by [`file_tile`] and [`file_row`].
 #[derive(Clone, Copy)]
 struct FileItemState {
-    gone: Signal<bool>,
+    gone: Memo<bool>,
     status: Signal<Option<&'static str>>,
 }
 
@@ -372,6 +374,60 @@ enum FilesListStatus {
     Ready,
 }
 
+/// Pure non-starving scan scheduler for [`FileBrowser`] (`Round 8a #7`): lets an active scan
+/// finish and publish a valid snapshot while coalescing all revisions that arrived mid-scan into
+/// one follow-up pass, canceling immediately ONLY on teardown or conversation invalidation.
+#[derive(Debug, Default)]
+struct FileScanScheduler {
+    in_flight: bool,
+    followup_queued: bool,
+    active_gen: u64,
+}
+
+impl FileScanScheduler {
+    /// Record a `files_revision` update. Returns `Some(scan_gen)` if a new scan loop should start,
+    /// or `None` if an active scan is already running (which will run one coalesced follow-up).
+    fn on_revision(&mut self) -> Option<u64> {
+        self.followup_queued = true;
+        if self.in_flight {
+            return None;
+        }
+        self.in_flight = true;
+        self.followup_queued = false;
+        self.active_gen = self.active_gen.wrapping_add(1).max(1);
+        Some(self.active_gen)
+    }
+
+    /// Whether a completed scan for `scan_gen` should publish its result (true as long as it was
+    /// not invalidated by teardown or conversation replacement — even when a follow-up is queued).
+    fn should_publish(&self, scan_gen: u64, cancelled: bool) -> bool {
+        !cancelled && self.in_flight && self.active_gen == scan_gen
+    }
+
+    /// Finish the current scan iteration and return `Some(next_gen)` if a coalesced follow-up is
+    /// queued, or `None` to go idle.
+    fn finish_iteration(&mut self, scan_gen: u64) -> Option<u64> {
+        if !self.in_flight || self.active_gen != scan_gen {
+            return None;
+        }
+        if self.followup_queued {
+            self.followup_queued = false;
+            self.active_gen = self.active_gen.wrapping_add(1).max(1);
+            Some(self.active_gen)
+        } else {
+            self.in_flight = false;
+            None
+        }
+    }
+
+    /// Immediately invalidate any active scan (on teardown or conversation generation change).
+    fn invalidate(&mut self) {
+        self.followup_queued = false;
+        self.in_flight = false;
+        self.active_gen = self.active_gen.wrapping_add(1).max(1);
+    }
+}
+
 /// The files of the chat with `peer`, on shelves by their sort, which their contents tell as
 /// well as their names, and by month, newest first. Media shows as a grid, images as thumbnails;
 /// the rest as a list. Each opens in the viewer.
@@ -384,70 +440,103 @@ pub(super) fn FileBrowser(peer: AccountId) -> impl IntoView {
         .unwrap_or_default();
     let files = RwSignal::new(None::<Result<Vec<FileView>, String>>);
     let here = StoredValue::new(());
-    let active_scan_cancel = StoredValue::new_local(None::<CancelSignal>);
-    let scan_in_flight = StoredValue::new(false);
-    let rescan_queued = StoredValue::new(false);
+    // Tag the active cancellation handle with its `scan_gen` so an invalidated scan completing
+    // late can never clear a successor scan's cancel signal (`Round 8a diff #10`).
+    let active_scan_cancel = StoredValue::new_local(None::<(u64, CancelSignal)>);
+    let scheduler = StoredValue::new_local(FileScanScheduler::default());
+    let current_conv_gen = Memo::new(move |_| ui.contact(&peer).map(|c| c.conversation_gen));
 
-    // Coalesce bursty `files_revision` bumps and cancel obsolete paginated scans between history
-    // pages so repeated refreshes never run overlapping full-history walks (`P2-12`).
-    Effect::new(move |_| {
+    // Coalesce bursty `files_revision` bumps without starving: let the active paginated scan
+    // complete and publish its snapshot, then run one follow-up pass for any accumulated revisions
+    // (`P2-12`, `Round 8a #7`). Cancel immediately ONLY on teardown or conversation invalidation.
+    Effect::new(move |prev_conv: Option<Option<u64>>| {
         let _rev = ui.files_revision.get();
-        let _ = rescan_queued.try_set_value(true);
-        if let Some(Some(sig)) = active_scan_cancel.try_update_value(Option::take) {
-            sig.cancel();
+        let next_conv = current_conv_gen.get();
+        let conversation_changed = prev_conv.is_some_and(|prev| prev != next_conv);
+        if conversation_changed {
+            if let Some(Some((_, sig))) = active_scan_cancel.try_update_value(Option::take) {
+                sig.cancel();
+            }
+            let _ = scheduler.try_update_value(FileScanScheduler::invalidate);
         }
-        if scan_in_flight.try_get_value() == Some(true) {
-            return;
-        }
-        let _ = scan_in_flight.try_set_value(true);
+        let Some(first_gen) = scheduler
+            .try_update_value(FileScanScheduler::on_revision)
+            .flatten()
+        else {
+            return next_conv;
+        };
         spawn_local(async move {
-            while rescan_queued.try_update_value(|queued| std::mem::replace(queued, false))
-                == Some(true)
-            {
+            let mut scan_gen = first_gen;
+            loop {
                 if here.try_get_value().is_none() {
+                    let _ = scheduler.try_update_value(FileScanScheduler::invalidate);
+                    break;
+                }
+                let still_owner = scheduler
+                    .try_with_value(|s| s.should_publish(scan_gen, false))
+                    .unwrap_or(false);
+                if !still_owner {
                     break;
                 }
                 let cancel = CancelSignal::default();
-                let _ = active_scan_cancel.try_set_value(Some(cancel.clone()));
+                let _ = active_scan_cancel.try_set_value(Some((scan_gen, cancel.clone())));
                 match engine().files_cancellable(peer, Some(&cancel)).await {
                     Ok(Some(listed)) => {
-                        if here.try_get_value().is_some()
-                            && !cancel.is_cancelled()
-                            && rescan_queued.try_get_value() != Some(true)
-                        {
+                        let publish = here.try_get_value().is_some()
+                            && scheduler
+                                .try_with_value(|s| {
+                                    s.should_publish(scan_gen, cancel.is_cancelled())
+                                })
+                                .unwrap_or(false);
+                        if publish {
                             let _ = files.try_set(Some(Ok(listed)));
                         }
                     }
                     Ok(None) => {
-                        // Obsolete scan cancelled by a newer revision or cleanup.
+                        // Scan cancelled by cleanup or conversation invalidation.
                     }
                     Err(err) => {
-                        if here.try_get_value().is_some()
-                            && !cancel.is_cancelled()
-                            && rescan_queued.try_get_value() != Some(true)
-                        {
+                        let publish = here.try_get_value().is_some()
+                            && scheduler
+                                .try_with_value(|s| {
+                                    s.should_publish(scan_gen, cancel.is_cancelled())
+                                })
+                                .unwrap_or(false);
+                        if publish {
                             let _ = files.try_set(Some(Err(err)));
                         }
                     }
                 }
+                let Some(next_gen) = scheduler
+                    .try_update_value(|s| s.finish_iteration(scan_gen))
+                    .flatten()
+                else {
+                    let _ = active_scan_cancel.try_update_value(|slot| {
+                        if slot.as_ref().is_some_and(|(gen_id, _)| *gen_id == scan_gen) {
+                            *slot = None;
+                        }
+                    });
+                    break;
+                };
+                scan_gen = next_gen;
             }
-            let _ = active_scan_cancel.try_set_value(None);
-            let _ = scan_in_flight.try_set_value(false);
         });
+        next_conv
     });
 
     // Closing Files invalidates any in-flight history scan or preview setup started from it.
     on_cleanup(move || {
-        let _ = rescan_queued.try_set_value(false);
-        if let Some(Some(sig)) = active_scan_cancel.try_update_value(Option::take) {
+        let _ = scheduler.try_update_value(FileScanScheduler::invalidate);
+        if let Some(Some((_, sig))) = active_scan_cancel.try_update_value(Option::take) {
             sig.cancel();
         }
         cancel_pending_previews();
     });
 
-    // What was deleted from the server since, by history entry, which `files` does not say:
-    // listed again, as the shelf changes, it stays deleted.
-    let deleted = RwSignal::new(HashSet::<u64>::new());
+    // What was deleted from the server since, keyed by `(conversation_gen, index)`, plus active
+    // in-flight deletions preserved across shelf switches and unrelated file updates (`Round 8a #6`).
+    let deleted = RwSignal::new(HashSet::<(u64, u64)>::new());
+    let deleting = RwSignal::new(HashSet::<(u64, u64)>::new());
     let shelf = RwSignal::new(Shelf::All);
     let from = label.clone();
 
@@ -569,7 +658,9 @@ pub(super) fn FileBrowser(peer: AccountId) -> impl IntoView {
                                 <For
                                     each=move || month_items.get()
                                     key=|item| item.item_key()
-                                    children=move |item| file_tile(peer, item, deleted, listed_gone)
+                                    children=move |item| {
+                                        file_tile(peer, item, deleted, deleting, listed_gone)
+                                    }
                                 />
                             </div>
                         }
@@ -580,7 +671,9 @@ pub(super) fn FileBrowser(peer: AccountId) -> impl IntoView {
                                 <For
                                     each=move || month_items.get()
                                     key=|item| item.item_key()
-                                    children=move |item| file_row(peer, item, deleted, listed_gone)
+                                    children=move |item| {
+                                        file_row(peer, item, deleted, deleting, listed_gone)
+                                    }
                                 />
                             </div>
                         }
@@ -646,30 +739,32 @@ pub(super) fn file_status_suffix(
 
 fn delete_button(
     target: Option<DeleteTarget>,
-    gone: Signal<bool>,
-    deleted: RwSignal<HashSet<u64>>,
+    gone: Memo<bool>,
+    deleted: RwSignal<HashSet<(u64, u64)>>,
+    deleting: RwSignal<HashSet<(u64, u64)>>,
     described_by: String,
     return_focus_to: NodeRef<html::Button>,
     restore_focus_raf: RafSlot,
-) -> Option<impl Fn() -> Option<AnyView> + 'static> {
+) -> Option<AnyView> {
     target.map(|target| {
-        move || {
-            (!gone.get()).then(|| {
-                view! {
-                    <DeleteFromServer
-                        peer=target.peer
-                        index=target.index
-                        conversation_gen=target.conversation_gen
-                        pointer=target.pointer.clone()
-                        deleted
-                        described_by=described_by.clone()
-                        return_focus_to
-                        restore_focus_raf
-                    />
-                }
-                .into_any()
-            })
+        let pointer = StoredValue::new(target.pointer);
+        let described_by = StoredValue::new(described_by);
+        view! {
+            <Show when=move || !gone.get()>
+                <DeleteFromServer
+                    peer=target.peer
+                    index=target.index
+                    conversation_gen=target.conversation_gen
+                    pointer=pointer.get_value()
+                    deleted
+                    deleting
+                    described_by=described_by.get_value()
+                    return_focus_to
+                    restore_focus_raf
+                />
+            </Show>
         }
+        .into_any()
     })
 }
 
@@ -679,7 +774,8 @@ fn delete_button(
 fn file_tile(
     peer: AccountId,
     item: Arc<FileItemModel>,
-    deleted: RwSignal<HashSet<u64>>,
+    deleted: RwSignal<HashSet<(u64, u64)>>,
+    deleting: RwSignal<HashSet<(u64, u64)>>,
     listed_gone: Memo<HashSet<(u64, u64)>>,
 ) -> AnyView {
     let state = item.reactive_state(peer, deleted, listed_gone, ui());
@@ -700,6 +796,7 @@ fn file_tile(
         item.delete_target.clone(),
         state.gone,
         deleted,
+        deleting,
         name_id.clone(),
         open_btn,
         restore_focus_raf,
@@ -752,7 +849,8 @@ fn file_tile(
 fn file_row(
     peer: AccountId,
     item: Arc<FileItemModel>,
-    deleted: RwSignal<HashSet<u64>>,
+    deleted: RwSignal<HashSet<(u64, u64)>>,
+    deleting: RwSignal<HashSet<(u64, u64)>>,
     listed_gone: Memo<HashSet<(u64, u64)>>,
 ) -> AnyView {
     let state = item.reactive_state(peer, deleted, listed_gone, ui());
@@ -783,6 +881,7 @@ fn file_row(
         item.delete_target.clone(),
         state.gone,
         deleted,
+        deleting,
         name_id.clone(),
         open_btn,
         restore_focus_raf,
@@ -818,13 +917,15 @@ fn DeleteFromServer(
     index: u64,
     conversation_gen: u64,
     pointer: content::AttachmentPointer,
-    deleted: RwSignal<HashSet<u64>>,
+    deleted: RwSignal<HashSet<(u64, u64)>>,
+    deleting: RwSignal<HashSet<(u64, u64)>>,
     described_by: String,
     return_focus_to: NodeRef<html::Button>,
     restore_focus_raf: RafSlot,
 ) -> impl IntoView {
+    let delete_key = (conversation_gen, index);
     let confirm = ConfirmGuard::new();
-    let deleting = RwSignal::new(false);
+    let is_deleting = Memo::new(move |_| deleting.with(|set| set.contains(&delete_key)));
     let btn_ref = NodeRef::<html::Button>::new();
     let safe_name = sanitize_filename(&pointer.name);
     let label = ui()
@@ -832,7 +933,7 @@ fn DeleteFromServer(
         .map(|contact| contact.label())
         .unwrap_or_default();
     let what = move || {
-        if deleting.get() {
+        if is_deleting.get() {
             "Deleting it from the server…".to_string()
         } else if confirm.is_armed() {
             format!("Delete it from the server, for you and {label}?")
@@ -841,7 +942,7 @@ fn DeleteFromServer(
         }
     };
     let click = move |event: ev::MouseEvent| {
-        if deleting.get_untracked() {
+        if is_deleting.get_untracked() {
             return;
         }
         // Ignore the second click of an accidental double-click while already armed (`P3-07`).
@@ -861,16 +962,24 @@ fn DeleteFromServer(
                 .flatten()
                 .is_some_and(|btn| active.is_same_node(Some(btn.as_ref())))
         });
-        deleting.set(true);
+        let inserted = deleting
+            .try_update(|set| set.insert(delete_key))
+            .unwrap_or(false);
+        if !inserted {
+            return;
+        }
         let pointer = pointer.clone();
         let safe_name = safe_name.clone();
         spawn_local(async move {
-            match engine()
+            let result = engine()
                 .delete_attachment_for_gen(peer, index, conversation_gen, &pointer)
-                .await
-            {
+                .await;
+            let _ = deleting.try_update(|set| {
+                set.remove(&delete_key);
+            });
+            match result {
                 Ok(()) => {
-                    deleted.try_update(|deleted| deleted.insert(index));
+                    let _ = deleted.try_update(|deleted| deleted.insert(delete_key));
                     ui().notify(format!("{safe_name} is deleted from the server"));
                     // Recover focus onto the surviving sibling row/tile trigger via the row's
                     // `RafSlot` when removing this button would otherwise drop focus to `<body>`,
@@ -897,7 +1006,6 @@ fn DeleteFromServer(
                     }
                 }
                 Err(e) => {
-                    deleting.try_set(false);
                     ui().notify(e);
                 }
             }
@@ -912,7 +1020,7 @@ fn DeleteFromServer(
             title=what.clone()
             aria-label=what
             aria-describedby=described_by
-            disabled=move || deleting.get()
+            disabled=move || is_deleting.get()
             on:keydown=ignore_repeated_activation
             on:click=click
         >
@@ -1263,5 +1371,34 @@ mod tests {
         assert!(active_element_allows_focus_restore(Some("BUTTON"), true));
         assert!(!active_element_allows_focus_restore(Some("BUTTON"), false));
         assert!(!active_element_allows_focus_restore(Some("INPUT"), false));
+    }
+
+    #[test]
+    fn file_scan_scheduler_publishes_without_starvation_and_coalesces_followups() {
+        let mut sched = FileScanScheduler::default();
+        let gen1 = sched
+            .on_revision()
+            .expect("first revision starts active scan");
+
+        // Continuous revisions arriving mid-scan must NOT start overlapping scans or suppress
+        // publishing the completed snapshot (`Round 8a #7`).
+        assert_eq!(sched.on_revision(), None);
+        assert_eq!(sched.on_revision(), None);
+        assert!(sched.should_publish(gen1, false));
+        assert!(!sched.should_publish(gen1, true));
+
+        // Finishing gen1 transitions to exactly one coalesced follow-up scan (`gen2`).
+        let gen2 = sched
+            .finish_iteration(gen1)
+            .expect("coalesced follow-up scan scheduled");
+        assert_ne!(gen2, gen1);
+        assert!(sched.should_publish(gen2, false));
+        assert_eq!(sched.finish_iteration(gen2), None);
+
+        // Teardown / conversation invalidation immediately suppresses publishing stale results.
+        let gen3 = sched.on_revision().expect("new scan after idle");
+        sched.invalidate();
+        assert!(!sched.should_publish(gen3, false));
+        assert_eq!(sched.finish_iteration(gen3), None);
     }
 }

@@ -1,6 +1,8 @@
 //! Top-layer incoming call popover, host-layer ownership resolution, modal coordination, and
 //! focus lifecycle (`P2.9`).
 
+use std::cell::Cell;
+
 use leptos::{ev, html, prelude::*};
 use wasm_bindgen::{JsCast, JsValue};
 
@@ -15,6 +17,25 @@ use crate::app::{
     media::cancel_pending_previews,
     ui,
 };
+
+thread_local! {
+    /// Tracks an `Escape` press already consumed by the incoming-call popover until the matching
+    /// `keyup` or window `blur`, preventing held `Escape` repeats from dismissing an underlying
+    /// modal `<dialog>` right after the popover unmounts (`Round 8a diff #5`).
+    static INCOMING_ESCAPE_HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(in crate::app) fn mark_incoming_escape_consumed() {
+    INCOMING_ESCAPE_HELD.with(|held| held.set(true));
+}
+
+pub(in crate::app) fn is_incoming_escape_held() -> bool {
+    INCOMING_ESCAPE_HELD.with(Cell::get)
+}
+
+pub(in crate::app) fn release_incoming_escape_hold() {
+    INCOMING_ESCAPE_HELD.with(|held| held.set(false));
+}
 
 /// Which top-layer host should mount [`IncomingCallPopover`] so the incoming call card is always a
 /// DOM descendant of the topmost active modal `<dialog>` (preventing modal inertness from blocking
@@ -218,12 +239,13 @@ fn IncomingCallPopoverHost(layer: IncomingCallLayer) -> impl IntoView {
             data-testid="incoming-call-card"
             on:keydown=move |ev: ev::KeyboardEvent| {
                 // Explicit Escape dismissal declines without accidentally accepting a call.
-                // Always consume Escape inside the incoming-call popover (even on key repeat or
-                // while an action is already in flight) so it never leaks into a parent `<dialog>`
-                // (`Round 8a #15`).
+                // Always consume Escape inside the incoming-call popover and mark the hold active
+                // until keyup/blur so holding Escape after unmount never leaks into a parent
+                // `<dialog>` (`Round 8a #15`, `Round 8a diff #5`).
                 if ev.key() == "Escape" && !ev.is_composing() {
                     ev.prevent_default();
                     ev.stop_propagation();
+                    mark_incoming_escape_consumed();
                     if !ev.repeat() && !action_busy.get_untracked() {
                         act_while(action_busy, async move { engine().decline_call().await });
                     }

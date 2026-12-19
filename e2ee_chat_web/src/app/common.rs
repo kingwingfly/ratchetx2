@@ -516,6 +516,26 @@ pub(super) async fn flash_copied(copied_gen: RwSignal<u32>) {
     });
 }
 
+/// Like [`flash_copied`], but gates timeout clearing on a separate monotonic `timer_gen` counter
+/// so resetting `copied_gen` to `0` on value changes can never reuse a generation ID and let an
+/// older timer clear a newer copy's feedback (`Round 8a diff #11`).
+pub(super) async fn flash_copied_with_timer_gen(
+    copied_gen: RwSignal<u32>,
+    timer_gen: StoredValue<u64>,
+) {
+    let Some(my_gen) = timer_gen.try_update_value(|g| {
+        *g = g.wrapping_add(1).max(1);
+        *g
+    }) else {
+        return;
+    };
+    let _ = copied_gen.try_set(1);
+    sleep(COPIED_SHOWN).await;
+    if timer_gen.try_get_value() == Some(my_gen) {
+        let _ = copied_gen.try_set(0);
+    }
+}
+
 /// Trigger a browser download of `data` via `anchor`, sanitizing `filename` and revoking the
 /// temporary blob URL after a grace period. Returns `false` if the anchor is unmounted or blob
 /// creation fails.

@@ -26,13 +26,15 @@ use crate::{
 };
 
 use super::{
-    common::{RafSlot, act_while},
+    common::{RafSlot, act_while, ignore_repeated_activation},
     composer::is_touch_device,
     engine, history, ui,
 };
 
 pub(super) use controls::call_disabled_reason;
-pub(super) use incoming::{IncomingCallLayer, IncomingCallPopover};
+pub(super) use incoming::{
+    IncomingCallLayer, IncomingCallPopover, is_incoming_escape_held, release_incoming_escape_hold,
+};
 pub(super) use media::CallMediaSink;
 
 #[cfg(test)]
@@ -637,6 +639,7 @@ where
                     aria-label="Hide preview"
                     title="Hide preview"
                     on:pointerdown=move |ev: ev::PointerEvent| ev.stop_propagation()
+                    on:keydown=ignore_repeated_activation
                     on:click=move |ev: ev::MouseEvent| {
                         ev.stop_propagation();
                         let keyboard = ev.detail() == 0;
@@ -1330,7 +1333,7 @@ fn ActiveCallOverlayBody(
             <div class="call-stage" node_ref=stage_ref on:click=on_stage_click>
                 <div class="call-stage-banners">
                     {move || {
-                        slices.call_error.get().map(|err| {
+                        slices.call_error.get().or_else(|| fullscreen.error_notice.get()).map(|err| {
                             view! {
                                 <div
                                     class="call-error-banner"
@@ -1434,6 +1437,7 @@ fn ActiveCallOverlayBody(
                         data-testid="call-reset-layout-btn"
                         aria-label="Reset call layout"
                         title="Reset positions, sizes, visibility, and focus"
+                        on:keydown=ignore_repeated_activation
                         on:click=move |ev: ev::MouseEvent| {
                             ev.stop_propagation();
                             let keyboard = ev.detail() == 0;
@@ -1502,6 +1506,7 @@ fn ActiveCallOverlayBody(
                                             data-testid=format!("call-preview-show-btn-{slot}")
                                             aria-label=restore_label
                                             title=restore_label
+                                            on:keydown=ignore_repeated_activation
                                             on:click=move |ev: ev::MouseEvent| {
                                                 ev.stop_propagation();
                                                 let keyboard = ev.detail() == 0;

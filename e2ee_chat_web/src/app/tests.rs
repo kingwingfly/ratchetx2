@@ -4346,8 +4346,8 @@ fn round8a1_call_safety_focus_pip_devices_fullscreen_and_reduced_motion_invarian
     );
     assert!(
         css.contains("container-type: size;")
-            && css.contains("--pip-cap-w: max(0px, min(calc(100cqw - var(--pip-pad-l) - var(--pip-pad-r)), calc((100cqh - var(--pip-pad-t) - var(--pip-pad-b)) * 16 / 9)))"),
-        ".call-stage-pip must cap CSS width bounds against usable stage container dimensions"
+            && css.contains("--pip-cap-w: max(0px, min(100cqw, calc(100cqh * 16 / 9)))"),
+        ".call-stage-pip must cap CSS width bounds against content-box cqw/cqh without double-subtracting padding"
     );
 
     // 3. Round 8a #9 (P2): Keyboard focus transfers only when focus was stranded/hidden/retiring.
@@ -4395,10 +4395,14 @@ fn round8a1_call_safety_focus_pip_devices_fullscreen_and_reduced_motion_invarian
         "@media (hover: hover) and (prefers-reduced-motion: no-preference) {\n  .theme-card:hover { transform: translateY(-1px); }\n}"
     ));
     assert!(css.contains(
+        "@media (prefers-reduced-motion: no-preference) {\n  .btn:not(:disabled):active { transform: scale(.98); }\n}"
+    ));
+    assert!(css.contains(
         "@media (prefers-reduced-motion: no-preference) {\n  .btn.icon.call-ctrl:not(:disabled):active { transform: scale(.95); }\n}"
     ));
 
-    // 6. Round 8a #13 (P3): Fullscreen error events never release Promise-backed or unrelated operations.
+    // 6. Round 8a #13 & diff #7: Fullscreen error events never release Promise-backed or unrelated
+    //    operations, while EventOnly accepts overlay or document targets for both enter and exit.
     assert_eq!(
         should_settle_fullscreen_error_event(
             FullscreenInFlight::Promise {
@@ -4417,9 +4421,20 @@ fn round8a1_call_safety_focus_pip_devices_fullscreen_and_reduced_motion_invarian
                 entering: true,
             },
             false,
-            true
+            false
         ),
         None
+    );
+    assert_eq!(
+        should_settle_fullscreen_error_event(
+            FullscreenInFlight::EventOnly {
+                gen_id: 2,
+                entering: true,
+            },
+            false,
+            true
+        ),
+        Some(true)
     );
     assert_eq!(
         should_settle_fullscreen_error_event(
@@ -4498,4 +4513,151 @@ fn round8a1_call_safety_focus_pip_devices_fullscreen_and_reduced_motion_invarian
         other => panic!("unexpected resize transition: {other:?}"),
     }
     assert!(!rs.is_resizing());
+
+    // Round 8a diff #9: A stationary corner press/release or collapsed width range (`max_w <= min_w`)
+    // must return `EndResize` without overwriting saved PiP geometry.
+    assert!(rs.on_pointerdown(
+        PipResizeCorner::Nw,
+        3,
+        true,
+        0,
+        100.0,
+        100.0,
+        100.0,
+        100.0,
+        103.0,
+        58.0,
+        stage,
+        103.0,
+        103.0
+    ));
+    assert_eq!(rs.on_pointerup(3, 100.0, 100.0), PipResizeAction::EndResize);
+    assert!(!rs.is_resizing());
+}
+
+#[test]
+fn round8a2_dialogs_files_sidebar_contrast_and_sw_invariants() {
+    use super::dialogs::{
+        ModalScreen, should_apply_qr_copy_completion, should_auto_close_after_name_save,
+        should_reopen_disarmed_confirm_close,
+    };
+
+    // 1. Round 8a #5: Name-saving dialogs auto-close only when the submitted draft & input remain
+    //    unchanged while persistence was in flight.
+    assert!(should_auto_close_after_name_save(
+        false,
+        true,
+        Some(1),
+        Some(1),
+        "Alice",
+        "Alice"
+    ));
+    assert!(!should_auto_close_after_name_save(
+        false,
+        true,
+        Some(1),
+        Some(2),
+        "Alice",
+        "Alice B"
+    ));
+    assert!(!should_auto_close_after_name_save(
+        false, true, None, None, "Alice", "Alice B"
+    ));
+    assert!(!should_auto_close_after_name_save(
+        true,
+        true,
+        Some(1),
+        Some(1),
+        "Alice",
+        "Alice"
+    ));
+    assert!(!should_auto_close_after_name_save(
+        false,
+        false,
+        Some(1),
+        Some(1),
+        "Alice",
+        "Alice"
+    ));
+
+    // 2. Round 8a #16: Non-cancelable native close reopens only the exact screen whose destructive
+    //    confirmation was just disarmed.
+    let peer = AccountId::from_bytes([0x42; 32]);
+    assert!(should_reopen_disarmed_confirm_close(
+        Some(ModalScreen::Contact(peer)),
+        ModalScreen::Contact(peer)
+    ));
+    assert!(!should_reopen_disarmed_confirm_close(
+        Some(ModalScreen::Contact(peer)),
+        ModalScreen::Settings
+    ));
+    assert!(!should_reopen_disarmed_confirm_close(
+        Some(ModalScreen::None),
+        ModalScreen::None
+    ));
+    assert!(!should_reopen_disarmed_confirm_close(
+        None,
+        ModalScreen::Contact(peer)
+    ));
+
+    // 3. Round 8a #19: QR image clipboard completion ignores stale generations, changed links,
+    //    and disposed dialogs.
+    assert!(should_apply_qr_copy_completion(
+        false,
+        2,
+        2,
+        "https://chat.example/#key-a",
+        "https://chat.example/#key-a"
+    ));
+    assert!(!should_apply_qr_copy_completion(
+        true,
+        2,
+        2,
+        "https://chat.example/#key-a",
+        "https://chat.example/#key-a"
+    ));
+    assert!(!should_apply_qr_copy_completion(
+        false,
+        1,
+        2,
+        "https://chat.example/#key-a",
+        "https://chat.example/#key-a"
+    ));
+    assert!(!should_apply_qr_copy_completion(
+        false,
+        2,
+        2,
+        "https://chat.example/#key-a",
+        "https://chat.example/#key-b"
+    ));
+
+    // 4. Round 8a #6, #11 (files), #12, #20: Memoized per-item `gone`, shared `deleting` ownership,
+    //    inset `.tile-open` focus ring, high-contrast Sakura Aqua Neko selection + checkmark, and
+    //    independent unread badge alongside call indicators in sidebar.
+    let files_src = include_str!("files.rs");
+    assert!(files_src.contains("let gone = Memo::new("));
+    assert!(files_src.contains("<Show when=move || !gone.get()>"));
+    let sidebar_src = include_str!("sidebar.rs");
+    assert!(sidebar_src.contains("class=\"chat-trail\""));
+    let dialogs_src = include_str!("dialogs.rs");
+    assert!(dialogs_src.contains("class=\"share-option-check\""));
+
+    let css = include_str!("../../style.css");
+    assert!(css.contains(".tile:has(.tile-open:focus-visible)::after {"));
+    assert!(css.contains("--accent-line: #c84b7d;"));
+    assert!(css.contains(".share-option.selected { border-color: var(--accent);"));
+    assert!(css.contains(
+        ".theme-mode-btn.active { background: var(--raised-strong); border-color: var(--accent);"
+    ));
+    assert!(css.contains(".chat-trail { flex: none; display: inline-flex;"));
+
+    // 5. Round 8a #2, #18 & diff #1, #2: Service worker tracks exact prior-generation cache names
+    //    at activation, never deletes newer installs or evicts another open tab's cache, and
+    //    re-verifies shell completeness on online fetches.
+    let sw_src = include_str!("../../media-worker.js");
+    assert!(sw_src.contains("preserveForOpenClients: true"));
+    assert!(sw_src.contains("prunableOldCaches"));
+    assert!(sw_src.contains("remainingOtherWindows"));
+    assert!(sw_src.contains("maybePruneDeferredShellCaches"));
+    assert!(sw_src.contains("verifyCurrentShellComplete"));
 }

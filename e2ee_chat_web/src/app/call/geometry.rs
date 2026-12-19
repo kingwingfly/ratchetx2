@@ -277,6 +277,9 @@ pub(in crate::app) enum PipResizeState {
     Active {
         corner: PipResizeCorner,
         pointer_id: i32,
+        start_client_x: f64,
+        start_client_y: f64,
+        moved: bool,
         anchor: ClientPoint,
         grab_dx: f64,
         grab_dy: f64,
@@ -403,6 +406,9 @@ impl PipResizeState {
         *self = Self::Active {
             corner,
             pointer_id,
+            start_client_x: client_x,
+            start_client_y: client_y,
+            moved: false,
             anchor,
             grab_dx: dragged_corner.x - client_x,
             grab_dy: dragged_corner.y - client_y,
@@ -429,6 +435,9 @@ impl PipResizeState {
         let Self::Active {
             corner,
             pointer_id: active,
+            start_client_x,
+            start_client_y,
+            ref mut moved,
             anchor,
             grab_dx,
             grab_dy,
@@ -441,6 +450,14 @@ impl PipResizeState {
             return PipResizeAction::None;
         };
         if active != pointer_id {
+            return PipResizeAction::None;
+        }
+        if (client_x - start_client_x).abs() > 0.5 || (client_y - start_client_y).abs() > 0.5 {
+            *moved = true;
+        }
+        // If the width range collapsed (`max_w <= min_w`, e.g. ultra-short viewport), do not
+        // clobber the user's saved `w_step` with `0` (`Round 8a diff #9`).
+        if max_w <= min_w {
             return PipResizeAction::None;
         }
         let (w_step, x, y) = compute_corner_resize(
@@ -465,6 +482,9 @@ impl PipResizeState {
         let Self::Active {
             corner,
             pointer_id: active,
+            start_client_x,
+            start_client_y,
+            moved,
             anchor,
             grab_dx,
             grab_dy,
@@ -480,21 +500,25 @@ impl PipResizeState {
             return PipResizeAction::None;
         }
         *self = Self::Idle;
-        if client_x.is_finite() && client_y.is_finite() {
-            let (w_step, x, y) = compute_corner_resize(
-                corner,
-                client_x + grab_dx,
-                client_y + grab_dy,
-                anchor,
-                aspect,
-                stage_box,
-                min_w,
-                max_w,
-            );
-            PipResizeAction::EndResizeAt { w_step, x, y }
-        } else {
-            PipResizeAction::EndResize
+        let stationary = !moved
+            && (client_x - start_client_x).abs() <= 0.5
+            && (client_y - start_client_y).abs() <= 0.5;
+        // Preserve saved geometry on a stationary press-and-release or collapsed width range
+        // (`Round 8a diff #9`).
+        if stationary || max_w <= min_w || !client_x.is_finite() || !client_y.is_finite() {
+            return PipResizeAction::EndResize;
         }
+        let (w_step, x, y) = compute_corner_resize(
+            corner,
+            client_x + grab_dx,
+            client_y + grab_dy,
+            anchor,
+            aspect,
+            stage_box,
+            min_w,
+            max_w,
+        );
+        PipResizeAction::EndResizeAt { w_step, x, y }
     }
 
     pub(in crate::app) fn on_pointercancel(&mut self, pointer_id: i32) -> PipResizeAction {

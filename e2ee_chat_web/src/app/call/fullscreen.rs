@@ -4,7 +4,16 @@ use leptos::{html, prelude::*, task::spawn_local};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
-use crate::app::{Ui, ui};
+use crate::{
+    app::{Ui, ui},
+    util::Timeout,
+};
+
+/// Recovery timeout for legacy event-only fullscreen requests (e.g. void-returning WebKit) so a
+/// silent failure can never permanently lock the fullscreen toggle (`Round 8a diff #7`).
+const EVENT_ONLY_FULLSCREEN_TIMEOUT_MS: i32 = 1_500;
+/// Duration an in-overlay fullscreen error banner stays visible before auto-clearing (`Round 8a diff #8`).
+const FULLSCREEN_BANNER_TIMEOUT_MS: i32 = 4_000;
 
 /// Pure capability gate for showing the Fullscreen toggle button (requires either standard or
 /// prefixed WebKit fullscreen support AND a matching requestFullscreen method).
@@ -35,7 +44,7 @@ impl FullscreenInFlight {
 
 /// Pure correlation check deciding whether a window-level `fullscreenerror` /
 /// `webkitfullscreenerror` event should settle and report the current fullscreen operation
-/// (`Round 8a #13`).
+/// (`Round 8a #13`, `Round 8a diff #7`).
 pub(in crate::app) fn should_settle_fullscreen_error_event(
     in_flight: FullscreenInFlight,
     target_is_overlay: bool,
@@ -44,12 +53,7 @@ pub(in crate::app) fn should_settle_fullscreen_error_event(
     let FullscreenInFlight::EventOnly { entering, .. } = in_flight else {
         return None;
     };
-    let correlated = if entering {
-        target_is_overlay
-    } else {
-        target_is_overlay || target_is_document
-    };
-    correlated.then_some(entering)
+    (target_is_overlay || target_is_document).then_some(entering)
 }
 
 /// Matched standard vs WebKit fullscreen API backend selected consistently for enable check,
@@ -150,16 +154,21 @@ fn call_request_fullscreen_promise(
 }
 
 /// Lifecycle-owned fullscreen controller with operation-generation serialization, explicit Promise
-/// rejection handling, correlated change/error listeners, user-facing failure feedback, and
-/// idempotent overlay-scoped cleanup (`P2.12`, `Round 8a #13`).
+/// rejection handling, correlated change/error listeners, recovery timeouts for event-only WebKit,
+/// in-overlay failure banners when fullscreen obscures the root toast, and idempotent cleanup
+/// (`P2.12`, `Round 8a #13`, `Round 8a diff #7`, `#8`).
 #[derive(Clone, Copy)]
 pub(super) struct FullscreenController {
     overlay_ref: NodeRef<html::Section>,
     ui: Ui,
     pub(super) supported: bool,
     pub(super) is_fullscreen: RwSignal<bool>,
+    /// Visible inside `.call-stage-banners` when fullscreen top-layer stacking would hide `.toast`.
+    pub(super) error_notice: RwSignal<Option<String>>,
     op_gen: StoredValue<u64>,
     in_flight: StoredValue<FullscreenInFlight>,
+    event_timeout: StoredValue<Option<Timeout>, LocalStorage>,
+    banner_timeout: StoredValue<Option<Timeout>, LocalStorage>,
     disposed: StoredValue<bool>,
 }
 
@@ -170,8 +179,11 @@ impl FullscreenController {
             ui: ui(),
             supported: document_fullscreen_enabled(&document()),
             is_fullscreen: RwSignal::new(false),
+            error_notice: RwSignal::new(None),
             op_gen: StoredValue::new(0),
             in_flight: StoredValue::new(FullscreenInFlight::Idle),
+            event_timeout: StoredValue::new_local(None),
+            banner_timeout: StoredValue::new_local(None),
             disposed: StoredValue::new(false),
         };
         let fs_change = window_event_listener_untyped("fullscreenchange", move |_| {
@@ -188,6 +200,8 @@ impl FullscreenController {
         });
         on_cleanup(move || {
             let _ = ctrl.disposed.try_set_value(true);
+            let _ = ctrl.event_timeout.try_set_value(None);
+            let _ = ctrl.banner_timeout.try_set_value(None);
             fs_change.remove();
             webkit_fs_change.remove();
             fs_err.remove();
@@ -195,6 +209,32 @@ impl FullscreenController {
             ctrl.exit_if_owned();
         });
         ctrl
+    }
+
+    fn arm_event_only_timeout(self, gen_id: u64, entering: bool, silent: bool) {
+        let _ = self.event_timeout.try_set_value(Some(Timeout::new(
+            EVENT_ONLY_FULLSCREEN_TIMEOUT_MS,
+            move || {
+                if self.disposed.try_get_value() == Some(true)
+                    || self.op_gen.try_get_value() != Some(gen_id)
+                {
+                    return;
+                }
+                if !matches!(
+                    self.in_flight.try_get_value(),
+                    Some(FullscreenInFlight::EventOnly { gen_id: cur, .. }) if cur == gen_id
+                ) {
+                    return;
+                }
+                let _ = self.in_flight.try_set_value(FullscreenInFlight::Idle);
+                let _ = self.event_timeout.try_set_value(None);
+                self.reconcile();
+                let active = self.is_fullscreen.try_get_untracked().unwrap_or(false);
+                if !silent && active != entering {
+                    self.notify_failure(entering);
+                }
+            },
+        )));
     }
 
     fn handle_error_event(self, event: &web_sys::Event) {
@@ -221,6 +261,7 @@ impl FullscreenController {
         if let Some(entering) =
             should_settle_fullscreen_error_event(current, target_is_overlay, target_is_document)
         {
+            let _ = self.event_timeout.try_set_value(None);
             let _ = self.in_flight.try_set_value(FullscreenInFlight::Idle);
             self.reconcile();
             self.notify_failure(entering);
@@ -236,7 +277,26 @@ impl FullscreenController {
         } else {
             "Could not exit fullscreen."
         };
-        self.ui.notify(message);
+        let overlay_fullscreen = self
+            .overlay_ref
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|el| overlay_in_fullscreen(&el));
+        if overlay_fullscreen {
+            // Root `.toast` sits behind the browser's fullscreen top layer; surface the failure
+            // inside the overlay banner instead without duplicating live announcements (`Round 8a diff #8`).
+            let _ = self.error_notice.try_set(Some(message.to_string()));
+            let _ = self.banner_timeout.try_set_value(Some(Timeout::new(
+                FULLSCREEN_BANNER_TIMEOUT_MS,
+                move || {
+                    let _ = self.error_notice.try_set(None);
+                },
+            )));
+        } else {
+            let _ = self.banner_timeout.try_set_value(None);
+            let _ = self.error_notice.try_set(None);
+            self.ui.notify(message);
+        }
     }
 
     pub(super) fn reconcile(self) {
@@ -246,9 +306,14 @@ impl FullscreenController {
             .flatten()
             .is_some_and(|el| overlay_in_fullscreen(&el));
         let _ = self.is_fullscreen.try_set(active);
+        if !active {
+            let _ = self.banner_timeout.try_set_value(None);
+            let _ = self.error_notice.try_set(None);
+        }
         if let Some(FullscreenInFlight::EventOnly { entering, .. }) = self.in_flight.try_get_value()
             && active == entering
         {
+            let _ = self.event_timeout.try_set_value(None);
             let _ = self.in_flight.try_set_value(FullscreenInFlight::Idle);
         }
     }
@@ -305,12 +370,14 @@ impl FullscreenController {
             }
             Ok(None) => {
                 // Legacy event-only WebKit backend: settle via correlated fullscreenchange /
-                // webkitfullscreenerror unless the transition already applied synchronously.
+                // webkitfullscreenerror or recover after `EVENT_ONLY_FULLSCREEN_TIMEOUT_MS`
+                // unless the transition already applied synchronously (`Round 8a diff #7`).
                 if !overlay_in_fullscreen(&el) {
                     let _ = self.in_flight.try_set_value(FullscreenInFlight::EventOnly {
                         gen_id: next_gen,
                         entering: true,
                     });
+                    self.arm_event_only_timeout(next_gen, true, false);
                 }
                 self.reconcile();
             }
@@ -367,6 +434,7 @@ impl FullscreenController {
                         gen_id,
                         entering: false,
                     });
+                    self.arm_event_only_timeout(gen_id, false, silent);
                 }
                 self.reconcile();
             }

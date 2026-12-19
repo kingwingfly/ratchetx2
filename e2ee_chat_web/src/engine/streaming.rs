@@ -313,35 +313,12 @@ impl<V: VaultStore> Engine<V> {
                 if index == 0 {
                     self.media.sniff_stream_mime(token, &fetching, &chunk);
                 }
-                // R34-P3-2 + R35-P2-7 + R35-P3-3 + R39-P3-3 + P3-15: Skip `all_kept` and history
-                // reads once this `(peer, index, clock, conv_gen)` receipt is already confirmed
-                // notified during this session.
-                if clock > 0
-                    && self.is_live(vgen)
-                    && !self.media.is_download_receipt_notified(
-                        &fetching.peer,
-                        fetching.index,
-                        clock,
-                        fetching.conversation_gen,
-                    )
-                {
-                    match self.all_kept(vgen, &fetching).await {
-                        AllKept::Complete if self.is_live(vgen) => {
-                            self.queue_stream_download_receipt(vgen, &fetching, clock, false)
-                                .await;
-                        }
-                        AllKept::TransientError if self.is_live(vgen) => {
-                            self.media.record_pending_download_receipt_unverified(
-                                fetching.peer,
-                                fetching.index,
-                                clock,
-                                fetching.conversation_gen,
-                                fetching.clone(),
-                                false,
-                            );
-                        }
-                        _ => {}
-                    }
+                // R34-P3-2 + R35-P2-7 + R35-P3-3 + R39-P3-3 + P3-15 + Round 8a #3: Kick off
+                // detached single-flight receipt verification without blocking ready range delivery
+                // on cold full-file decryption.
+                if clock > 0 && self.is_live(vgen) {
+                    self.schedule_stream_download_receipt_check(vgen, &fetching, clock, false)
+                        .await;
                 }
                 if aborted()
                     || !self.is_live(vgen)
@@ -385,37 +362,15 @@ impl<V: VaultStore> Engine<V> {
             LoadedStreamChunk::CancelledAfterPersist { from_server } => (None, from_server),
             LoadedStreamChunk::Cancelled => return Ok(None),
         };
-        // R32-P3-8 + R33-P3-7 + R35-P2-7 + R36-P3-3 + R37-P3-3 + P3-15 + Round 5c-2 Fix 7:
-        // Once all chunks are durably kept in IndexedDB for a peer attachment (`clock > 0`),
-        // durably queue the peer's download receipt locally and trigger non-blocking delivery as
-        // long as the vault is live (`is_live(vgen)`), even if the player aborted its range
-        // request or closed the stream mid-commit.
-        if clock > 0
-            && self.is_live(vgen)
-            && !self.media.is_download_receipt_notified(
-                &fetching.peer,
-                fetching.index,
-                clock,
-                fetching.conversation_gen,
-            )
-        {
-            match self.all_kept(vgen, &fetching).await {
-                AllKept::Complete if self.is_live(vgen) => {
-                    self.queue_stream_download_receipt(vgen, &fetching, clock, fetched)
-                        .await;
-                }
-                AllKept::TransientError if self.is_live(vgen) => {
-                    self.media.record_pending_download_receipt_unverified(
-                        fetching.peer,
-                        fetching.index,
-                        clock,
-                        fetching.conversation_gen,
-                        fetching.clone(),
-                        fetched,
-                    );
-                }
-                _ => {}
-            }
+        // R32-P3-8 + R33-P3-7 + R35-P2-7 + R36-P3-3 + R37-P3-3 + P3-15 + Round 5c-2 Fix 7 +
+        // Round 8a #3: Once a peer attachment chunk persists (`clock > 0`), schedule one
+        // independently owned, single-flight verification + receipt persistence task without
+        // blocking the ready range response on cold full-file decryption. Even if the player
+        // aborted or closed the stream mid-commit (`CancelledAfterPersist`), the detached task
+        // still completes while `is_live(vgen)`.
+        if clock > 0 && self.is_live(vgen) {
+            self.schedule_stream_download_receipt_check(vgen, &fetching, clock, fetched)
+                .await;
         }
         let Some(chunk) = maybe_chunk else {
             return Ok(None);
@@ -431,6 +386,133 @@ impl<V: VaultStore> Engine<V> {
             return Ok(None);
         }
         Ok(Some(chunk))
+    }
+
+    /// Schedule one independently owned, single-flight verification and download-receipt
+    /// persistence pass for `(fetching.peer, fetching.index, clock, fetching.conversation_gen)`
+    /// (`Round 8a #3`). On `wasm32`, spawns immediately so range delivery never blocks on cold
+    /// full-file verification; on host tests, runs inline by default or defers when
+    /// `set_defer_stream_receipt_jobs(true)` is enabled to test non-blocking delivery explicitly.
+    async fn schedule_stream_download_receipt_check(
+        &self,
+        vgen: u64,
+        fetching: &Rc<Fetching>,
+        clock: u64,
+        from_server: bool,
+    ) {
+        let key = (
+            fetching.peer,
+            fetching.index,
+            clock,
+            fetching.conversation_gen,
+        );
+        if !self.is_live(vgen)
+            || self
+                .media
+                .is_download_receipt_notified(&key.0, key.1, key.2, key.3)
+            || !self
+                .media
+                .try_begin_stream_receipt_job(key, Rc::clone(fetching), from_server)
+        {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let Some(engine) = self.handle.upgrade() else {
+                self.media.finish_stream_receipt_job(&key);
+                return;
+            };
+            let fetching = Rc::clone(fetching);
+            leptos::task::spawn_local(async move {
+                engine
+                    .run_stream_download_receipt_job(vgen, key, fetching, from_server)
+                    .await;
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            #[cfg(test)]
+            if self.media.should_defer_stream_receipt_jobs() {
+                self.media.enqueue_deferred_stream_receipt_job((
+                    vgen,
+                    key,
+                    Rc::clone(fetching),
+                    from_server,
+                ));
+                return;
+            }
+            self.run_stream_download_receipt_job(vgen, key, Rc::clone(fetching), from_server)
+                .await;
+        }
+    }
+
+    /// Drain all deferred stream receipt verification jobs queued under host test deferral mode.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) async fn drain_deferred_stream_receipt_jobs(&self) {
+        while let Some((vgen, key, fetching, from_server)) =
+            self.media.pop_deferred_stream_receipt_job()
+        {
+            self.run_stream_download_receipt_job(vgen, key, fetching, from_server)
+                .await;
+        }
+    }
+
+    /// Single-flight verification + receipt persistence body for one peer attachment message.
+    /// Never issues a receipt before cryptographic verification (`all_kept == Complete`).
+    async fn run_stream_download_receipt_job(
+        &self,
+        vgen: u64,
+        key: (AccountId, u64, u64, u64),
+        mut fetching: Rc<Fetching>,
+        mut from_server: bool,
+    ) {
+        let _job_guard = scopeguard::guard(key, |k| {
+            self.media.finish_stream_receipt_job(&k);
+        });
+        loop {
+            if !self.is_live(vgen)
+                || self
+                    .media
+                    .is_download_receipt_notified(&key.0, key.1, key.2, key.3)
+            {
+                return;
+            }
+            let verified = self.all_kept(vgen, &fetching).await;
+            // Merge any `from_server=true` upgrade that coalesced into this job while `all_kept`
+            // was awaiting vault I/O (`Round 8a diff #3`).
+            from_server |= self.media.stream_receipt_job_from_server(&key);
+            match verified {
+                AllKept::Complete if self.is_live(vgen) => {
+                    self.queue_stream_download_receipt(vgen, &fetching, key.2, from_server)
+                        .await;
+                    if self
+                        .media
+                        .is_download_receipt_notified(&key.0, key.1, key.2, key.3)
+                    {
+                        return;
+                    }
+                }
+                AllKept::TransientError if self.is_live(vgen) => {
+                    self.media.record_pending_download_receipt_unverified(
+                        fetching.peer,
+                        fetching.index,
+                        key.2,
+                        fetching.conversation_gen,
+                        fetching.clone(),
+                        from_server,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+            let Some((next_fetching, next_from_server)) =
+                self.media.take_stream_receipt_job_dirty(&key)
+            else {
+                return;
+            };
+            fetching = next_fetching;
+            from_server |= next_from_server;
+        }
     }
 
     /// Persist a completed stream's download receipt locally and schedule asynchronous delivery

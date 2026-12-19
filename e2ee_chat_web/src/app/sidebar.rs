@@ -354,30 +354,50 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
                 </span>
             </span>
             {move || {
-                if ringing.get() {
+                let is_ringing = ringing.get();
+                let is_in_call = in_call.get();
+                let count = unread.get();
+                if is_ringing || is_in_call {
+                    // Render call indicator and unread count independently so unread messages
+                    // remain visible and screen-reader announced during active/ringing calls
+                    // (`Round 8a #20`).
                     view! {
-                        <span
-                            class="chat-call-indicator ringing"
-                            role="img"
-                            aria-label="Incoming call"
-                        >
-                            {icon(Icon::PhoneIncoming)}
+                        <span class="chat-trail">
+                            {if is_ringing {
+                                view! {
+                                    <span
+                                        class="chat-call-indicator ringing"
+                                        role="img"
+                                        aria-label="Incoming call"
+                                    >
+                                        {icon(Icon::PhoneIncoming)}
+                                    </span>
+                                }
+                                .into_any()
+                            } else {
+                                view! {
+                                    <span
+                                        class="chat-call-indicator active"
+                                        role="img"
+                                        aria-label="In call"
+                                    >
+                                        {icon(Icon::Phone)}
+                                    </span>
+                                }
+                                .into_any()
+                            }}
+                            {(count != 0).then(|| {
+                                view! {
+                                    <span class="badge">
+                                        <span aria-hidden="true">{count}</span>
+                                        <span class="sr-only">{format_unread_label(count)}</span>
+                                    </span>
+                                }
+                            })}
                         </span>
                     }
                     .into_any()
-                } else if in_call.get() {
-                    view! {
-                        <span
-                            class="chat-call-indicator active"
-                            role="img"
-                            aria-label="In call"
-                        >
-                            {icon(Icon::Phone)}
-                        </span>
-                    }
-                    .into_any()
-                } else if unread.get() != 0 {
-                    let count = unread.get();
+                } else if count != 0 {
                     view! {
                         <span class="badge">
                             <span aria-hidden="true">{count}</span>

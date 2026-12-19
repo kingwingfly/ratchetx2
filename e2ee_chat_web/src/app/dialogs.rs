@@ -21,14 +21,17 @@ use wasm_bindgen::JsCast;
 use super::{
     ActivityList, Toast,
     auth::{CreateVault, Elsewhere, IncompatibleVault, SignInDialog, Unavailable, UnlockVault},
-    call::{IncomingCallLayer, IncomingCallPopover},
+    call::{
+        IncomingCallLayer, IncomingCallPopover, is_incoming_escape_held,
+        release_incoming_escape_hold,
+    },
     chat::security_badge,
     common::{
         ConfirmGuard, ContactKey, CopyButton, CopyFeedbackButton, Copyable, DestructiveConfirm,
         InvitationLink, MODAL_HEADING_ID, ModalControls, Progress, RafSlot, act_while,
-        avatar_letters, close_dialog, default_shared_contact_name, download_blob, flash_copied,
-        ignore_repeated_activation, invitation_link, send_tracked_contact,
-        writable_share_recipients,
+        avatar_letters, close_dialog, default_shared_contact_name, download_blob,
+        flash_copied_with_timer_gen, ignore_repeated_activation, invitation_link,
+        send_tracked_contact, writable_share_recipients,
     },
     engine,
     files::FileBrowser,
@@ -37,11 +40,46 @@ use super::{
     ui,
 };
 
+/// Whether a name-saving dialog (`Identity` or `ContactInfo`) may auto-close after persistence
+/// succeeds (`Round 8a #5`): requires the component to stay live, the same dialog to remain open,
+/// and neither the draft revision nor the live input value to have diverged during the save.
+pub(in crate::app) fn should_auto_close_after_name_save(
+    disposed: bool,
+    dialog_matches: bool,
+    submitted_rev: Option<u64>,
+    current_rev: Option<u64>,
+    submitted_name: &str,
+    current_name: &str,
+) -> bool {
+    !disposed && dialog_matches && submitted_rev == current_rev && submitted_name == current_name
+}
+
+/// Whether a non-cancelable native `<dialog>` close should immediately reopen after disarming a
+/// destructive confirmation (`Round 8a #16`).
+pub(in crate::app) fn should_reopen_disarmed_confirm_close(
+    reopen_screen: Option<ModalScreen>,
+    current_screen: ModalScreen,
+) -> bool {
+    reopen_screen.is_some_and(|saved| saved != ModalScreen::None && saved == current_screen)
+}
+
+/// Whether an async QR image clipboard copy completion is still owned by the live dialog & link
+/// (`Round 8a #19`).
+pub(in crate::app) fn should_apply_qr_copy_completion(
+    disposed: bool,
+    request_gen: u64,
+    current_gen: u64,
+    captured_link: &str,
+    current_link: &str,
+) -> bool {
+    !disposed && request_gen != 0 && request_gen == current_gen && captured_link == current_link
+}
+
 /// Coarse screen identity inside the shared `<dialog>` so internal transitions (e.g.
 /// `Identity -> InviteQr -> Back`, `Contact -> Share -> Back`) manage focus, scroll position,
 /// and parent-screen draft lifetimes predictably (`P2 #8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ModalScreen {
+pub(in crate::app) enum ModalScreen {
     None,
     Create,
     Locked,
@@ -111,12 +149,16 @@ pub(super) fn VaultDialog() -> impl IntoView {
     });
     let shown = move || screen.get() != ModalScreen::None;
     let restored_new_chat_non_cancelable = StoredValue::new(false);
+    let disarmed_confirm_non_cancelable = StoredValue::new(None::<ModalScreen>);
     let backdrop_pointer_down = StoredValue::new(false);
     let focus_raf = RafSlot::new();
     Effect::new(move |prev_screen: Option<ModalScreen>| {
         let next = screen.get();
         let prev = prev_screen.unwrap_or(ModalScreen::None);
         backdrop_pointer_down.set_value(false);
+        if prev != next {
+            disarmed_confirm_non_cancelable.set_value(None);
+        }
 
         // Preserve parent-screen drafts across nested transitions (`Identity <-> InviteQr` and
         // `Contact(peer) <-> ShareContact(peer)`), and clear them once leaving that family.
@@ -139,9 +181,11 @@ pub(super) fn VaultDialog() -> impl IntoView {
             let is_shown = next != ModalScreen::None;
             if is_shown && !dialog_el.open() {
                 restored_new_chat_non_cancelable.set_value(false);
+                disarmed_confirm_non_cancelable.set_value(None);
                 let _ = dialog_el.show_modal();
             } else if !is_shown && dialog_el.open() {
                 restored_new_chat_non_cancelable.set_value(false);
+                disarmed_confirm_non_cancelable.set_value(None);
                 controls.clear_all_drafts();
                 dialog_el.close();
             }
@@ -209,12 +253,42 @@ pub(super) fn VaultDialog() -> impl IntoView {
         next
     });
 
+    // Keep held Escape repeats from dismissing an underlying `<dialog>` right after an
+    // incoming-call popover declines and unmounts mid-hold (`Round 8a diff #5`).
+    let esc_keydown_guard = window_event_listener(ev::keydown, move |event: ev::KeyboardEvent| {
+        if event.key() == "Escape" && event.repeat() && is_incoming_escape_held() {
+            event.prevent_default();
+            event.stop_propagation();
+        }
+    });
+    let esc_keyup_guard = window_event_listener(ev::keyup, move |event: ev::KeyboardEvent| {
+        if event.key() == "Escape" {
+            release_incoming_escape_hold();
+        }
+    });
+    let esc_blur_guard = window_event_listener(ev::blur, move |_| {
+        release_incoming_escape_hold();
+    });
+    on_cleanup(move || {
+        esc_keydown_guard.remove();
+        esc_keyup_guard.remove();
+        esc_blur_guard.remove();
+        release_incoming_escape_hold();
+    });
+
     // Shared dismissal policy invoked by native Escape (`on_cancel`) and outside-backdrop clicks
     // on optional dialogs (`P1 #1`, `P2 #5`, `P2 #6`, `P2 #8`). Returns `true` if dismissal should
-    // be prevented (either mandatory dialog, disarmed confirmation, busy Settings, or SignIn
-    // restored a preserved NewChat draft).
+    // be prevented (either mandatory dialog, held incoming-call Escape, disarmed confirmation,
+    // busy Settings, or SignIn restored a preserved NewChat draft).
     let handle_dismiss_request = move |cancelable: bool, from_backdrop: bool| -> bool {
         restored_new_chat_non_cancelable.set_value(false);
+        disarmed_confirm_non_cancelable.set_value(None);
+        if !from_backdrop && is_incoming_escape_held() {
+            if !cancelable {
+                disarmed_confirm_non_cancelable.set_value(Some(screen.get_untracked()));
+            }
+            return true;
+        }
         if ui.phase.get_untracked() != Phase::Unlocked {
             if !from_backdrop {
                 if controls.try_disarm_confirm() {
@@ -228,6 +302,9 @@ pub(super) fn VaultDialog() -> impl IntoView {
             return true;
         }
         if controls.try_disarm_confirm() {
+            if !cancelable {
+                disarmed_confirm_non_cancelable.set_value(Some(screen.get_untracked()));
+            }
             return true;
         }
         if ui
@@ -280,13 +357,17 @@ pub(super) fn VaultDialog() -> impl IntoView {
         backdrop_pointer_down.set_value(false);
         let reopen_restored_new_chat = restored_new_chat_non_cancelable.get_value();
         restored_new_chat_non_cancelable.set_value(false);
+        let reopen_disarmed_confirm = disarmed_confirm_non_cancelable
+            .try_update_value(Option::take)
+            .flatten();
         // Ignore stale queued close events if a new modal dialog has already opened.
         if let Some(d) = dialog.get_untracked()
             && !d.open()
         {
             // Non-cancelable CloseWatcher dismissals ignore `prevent_default()` in `on_cancel`
             // and close `<dialog>` anyway. Re-open immediately for mandatory vault phases, busy
-            // Settings, or a restored `NewChat` draft so the modal cannot permanently vanish.
+            // Settings, a restored `NewChat` draft, or a just-disarmed destructive confirmation
+            // (`Round 8a #16`) so the modal and its drafts cannot silently vanish.
             if matches!(
                 ui.phase.get_untracked(),
                 Phase::Create
@@ -310,6 +391,11 @@ pub(super) fn VaultDialog() -> impl IntoView {
                 && ui
                     .dialog
                     .with_untracked(|current| matches!(current, Some(Dialog::NewChat { .. })))
+            {
+                let _ = d.show_modal();
+                return;
+            }
+            if should_reopen_disarmed_confirm_close(reopen_disarmed_confirm, screen.get_untracked())
             {
                 let _ = d.show_modal();
                 return;
@@ -707,6 +793,7 @@ fn Identity() -> impl IntoView {
         event.prevent_default();
         let engine = engine();
         let next_name = name.get_untracked();
+        let submitted_name = next_name.clone();
         let submitted_rev = draft_rev.get_value();
         act_while(busy, async move {
             engine.set_name(next_name).await?;
@@ -715,12 +802,20 @@ fn Identity() -> impl IntoView {
             {
                 c.clear_identity_draft_if(owner_id, Some(rev));
             }
-            if !busy.is_disposed()
-                && engine
-                    .ui()
-                    .dialog
-                    .with_untracked(|dialog| *dialog == Some(Dialog::Identity))
-            {
+            let dialog_matches = engine
+                .ui()
+                .dialog
+                .with_untracked(|dialog| *dialog == Some(Dialog::Identity));
+            let current_rev = draft_rev.try_get_value().flatten();
+            let current_name = name.try_get_untracked().unwrap_or_default();
+            if should_auto_close_after_name_save(
+                busy.is_disposed(),
+                dialog_matches,
+                submitted_rev,
+                current_rev,
+                &submitted_name,
+                &current_name,
+            ) {
                 engine.ui().dialog.set(None);
             }
             Ok(())
@@ -833,6 +928,7 @@ fn ContactInfo(peer: AccountId) -> impl IntoView {
         let req = is_request();
         let engine = engine();
         let next_name = name.get_untracked();
+        let submitted_name = next_name.clone();
         let submitted_rev = draft_rev.get_value();
         act_while(busy, async move {
             if req {
@@ -849,12 +945,20 @@ fn ContactInfo(peer: AccountId) -> impl IntoView {
             {
                 c.clear_contact_draft_if(Some(owner_id), peer, initial_conv_gen, Some(rev));
             }
-            if !busy.is_disposed()
-                && engine
-                    .ui()
-                    .dialog
-                    .with_untracked(|dialog| *dialog == Some(Dialog::Contact(peer)))
-            {
+            let dialog_matches = engine
+                .ui()
+                .dialog
+                .with_untracked(|dialog| *dialog == Some(Dialog::Contact(peer)));
+            let current_rev = draft_rev.try_get_value().flatten();
+            let current_name = name.try_get_untracked().unwrap_or_default();
+            if should_auto_close_after_name_save(
+                busy.is_disposed(),
+                dialog_matches,
+                submitted_rev,
+                current_rev,
+                &submitted_name,
+                &current_name,
+            ) {
                 engine.ui().dialog.set(None);
             }
             Ok(())
@@ -1298,6 +1402,9 @@ fn ShareContact(subject: AccountId) -> impl IntoView {
                                         <span>{short(&peer)}</span>
                                     </span>
                                     {move || live.get().map(|c| security_badge(&c, false))}
+                                    <span class="share-option-check" aria-hidden="true">
+                                        {icon(Icon::Tick)}
+                                    </span>
                                 </button>
                             }
                         }
@@ -1345,28 +1452,57 @@ fn InviteQr(from_identity: bool) -> impl IntoView {
     let has_qr = Signal::derive(move || qr.with(|code| matches!(code, Some(Ok(_)))));
     let link_empty = Signal::derive(move || link.with(String::is_empty));
     let copied_image_gen = RwSignal::new(0u32);
+    let copied_image_timer_gen = StoredValue::new(0u64);
+    let copy_image_req_gen = StoredValue::new(0u64);
     let download_anchor = NodeRef::<html::A>::new();
 
+    Effect::new(move || {
+        let _ = link.get();
+        let _ = copy_image_req_gen.try_update_value(|g| *g = g.wrapping_add(1));
+        let _ = copied_image_timer_gen.try_update_value(|g| *g = g.wrapping_add(1).max(1));
+        let _ = copied_image_gen.try_set(0);
+    });
+
     let on_copy_image = move |_| {
+        let captured_link = link.get_untracked();
+        if captured_link.is_empty() {
+            return;
+        }
         let Some(png) = qr.with_untracked(|code| match code {
             Some(Ok(code)) => Some(code.to_export_png()),
             _ => None,
         }) else {
             return;
         };
+        let mut req_gen = 0u64;
+        let _ = copy_image_req_gen.try_update_value(|g| {
+            *g = g.wrapping_add(1).max(1);
+            req_gen = *g;
+        });
         let promise = start_copy_png(&png);
         spawn_local(async move {
             let ok = match promise {
                 Some(promise) => JsFuture::from(promise).await.is_ok(),
                 None => false,
             };
+            let current_gen = copy_image_req_gen.try_get_value().unwrap_or(0);
+            let current_link = link.try_get_untracked().unwrap_or_default();
+            if !should_apply_qr_copy_completion(
+                copied_image_gen.is_disposed(),
+                req_gen,
+                current_gen,
+                &captured_link,
+                &current_link,
+            ) {
+                return;
+            }
             if !ok {
                 ui.notify(
                     "The browser would not copy the QR code image; download the PNG instead.",
                 );
                 return;
             }
-            flash_copied(copied_image_gen).await;
+            flash_copied_with_timer_gen(copied_image_gen, copied_image_timer_gen).await;
         });
     };
 

@@ -28,6 +28,15 @@ const HASHED_CORE_ASSET_RE =
 // Lazily verified once per worker lifetime so offline shell repair survives SW restarts.
 let shellVerifiedComplete = false;
 let shellRepairPromise = null;
+// Set when activated via `SKIP_WAITING` or while existing window clients are open so older
+// clients can keep loading their immutable hashed assets from the prior shell cache until a safe
+// lifecycle point (`Round 8a #2`).
+let activatedViaSkipWaiting = false;
+let pendingOldCachePrune = false;
+// Specific prior-generation cache names observed when THIS service worker activated, so deferred
+// pruning can NEVER delete caches installed by a newer build C (`Round 8a diff #1`).
+const prunableOldCaches = new Set();
+const MAX_RETAINED_PREVIOUS_CACHES = 2;
 
 const SECURITY_HEADERS = {
   'Cache-Control': 'no-store',
@@ -150,8 +159,45 @@ async function precacheAppShell({ isRepair = false } = {}) {
   }
 }
 
-function scheduleShellRepair(event) {
-  if (shellVerifiedComplete || shellRepairPromise || !APP_SHELL_CACHE) {
+function isExpectedCurrentShellPath(path) {
+  return path === '/' || path === '/manifest.webmanifest' || APP_SHELL_ASSET_SET.has(path);
+}
+
+async function verifyCurrentShellComplete(event, expectedPath = null) {
+  if (!APP_SHELL_CACHE || typeof self.caches === 'undefined') {
+    return;
+  }
+  try {
+    if (!(await self.caches.has(APP_SHELL_CACHE))) {
+      shellVerifiedComplete = false;
+      scheduleShellRepair(event);
+      return;
+    }
+    const cache = await self.caches.open(APP_SHELL_CACHE);
+    const pathsToCheck =
+      expectedPath !== null ? [expectedPath] : ['/', '/manifest.webmanifest', ...APP_SHELL_ASSETS];
+    const hits = await Promise.all(pathsToCheck.map((path) => cache.match(path)));
+    if (!hits.every(Boolean)) {
+      shellVerifiedComplete = false;
+      scheduleShellRepair(event);
+    }
+  } catch {
+    // Ignore transient CacheStorage errors during background completeness probes.
+  }
+}
+
+function scheduleShellRepair(event, { checkPath = null } = {}) {
+  if (!APP_SHELL_CACHE) {
+    return;
+  }
+  if (shellVerifiedComplete) {
+    const check = verifyCurrentShellComplete(event, checkPath);
+    if (event && typeof event.waitUntil === 'function') {
+      event.waitUntil(check);
+    }
+    return;
+  }
+  if (shellRepairPromise) {
     return;
   }
   const repair = precacheAppShell({ isRepair: true }).finally(() => {
@@ -163,7 +209,7 @@ function scheduleShellRepair(event) {
   }
 }
 
-async function pruneOldShellCaches() {
+async function pruneOldShellCaches({ preserveForOpenClients = false } = {}) {
   if (!APP_SHELL_CACHE || typeof self.caches === 'undefined') {
     return;
   }
@@ -171,14 +217,88 @@ async function pruneOldShellCaches() {
     if (!(await self.caches.has(APP_SHELL_CACHE))) {
       return;
     }
-    const names = await self.caches.keys();
-    await Promise.all(
-      names
-        .filter((name) => name.startsWith(APP_SHELL_CACHE_PREFIX) && name !== APP_SHELL_CACHE)
-        .map((name) => self.caches.delete(name)),
+    const oldNames = (await self.caches.keys()).filter(
+      (name) => name.startsWith(APP_SHELL_CACHE_PREFIX) && name !== APP_SHELL_CACHE,
     );
+    if (oldNames.length === 0) {
+      prunableOldCaches.clear();
+      pendingOldCachePrune = false;
+      return;
+    }
+    let hasOpenClients = false;
+    if (preserveForOpenClients && self.clients && typeof self.clients.matchAll === 'function') {
+      const openWindows = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+      hasOpenClients = openWindows.length > 0;
+    }
+    if (preserveForOpenClients && (activatedViaSkipWaiting || hasOpenClients)) {
+      // Keep the most recent prior immutable asset caches while existing tabs from an older build
+      // may still lazy-load hashed assets (`Round 8a #2`), recording ONLY those exact prior-build
+      // names in `prunableOldCaches` so a later build C's cache can never be deleted by B
+      // (`Round 8a diff #1`).
+      pendingOldCachePrune = true;
+      const toDelete =
+        oldNames.length > MAX_RETAINED_PREVIOUS_CACHES
+          ? oldNames.slice(0, oldNames.length - MAX_RETAINED_PREVIOUS_CACHES)
+          : [];
+      const toRetain = oldNames.slice(toDelete.length);
+      prunableOldCaches.clear();
+      for (const name of toRetain) {
+        prunableOldCaches.add(name);
+      }
+      await Promise.all(toDelete.map((name) => self.caches.delete(name)));
+      return;
+    }
+    prunableOldCaches.clear();
+    pendingOldCachePrune = false;
+    await Promise.all(oldNames.map((name) => self.caches.delete(name)));
   } catch {
     // Never block `clients.claim()` if CacheStorage is restricted.
+  }
+}
+
+async function maybePruneDeferredShellCaches(event) {
+  if (!pendingOldCachePrune || !APP_SHELL_CACHE || typeof self.caches === 'undefined') {
+    return;
+  }
+  if (prunableOldCaches.size === 0) {
+    pendingOldCachePrune = false;
+    return;
+  }
+  try {
+    if (self.clients && typeof self.clients.matchAll === 'function') {
+      const openWindows = await self.clients.matchAll({
+        type: 'window',
+        includeUncontrolled: true,
+      });
+      // Only prune when zero other window clients remain (excluding at most the positively
+      // identified client being replaced by this navigation), so opening `/` in a new tab never
+      // evicts an older open tab's cached lazy assets (`Round 8a diff #2`).
+      const replacedClientId = event && typeof event.clientId === 'string' && event.clientId
+        ? event.clientId
+        : null;
+      const remainingOtherWindows = openWindows.filter(
+        (client) => !replacedClientId || client.id !== replacedClientId,
+      );
+      if (remainingOtherWindows.length > 0) {
+        return;
+      }
+    } else {
+      return;
+    }
+    // Never prune while a newer build is already installing or waiting.
+    if (self.registration && (self.registration.installing || self.registration.waiting)) {
+      return;
+    }
+    const targets = Array.from(prunableOldCaches).filter((name) => name !== APP_SHELL_CACHE);
+    prunableOldCaches.clear();
+    pendingOldCachePrune = false;
+    activatedViaSkipWaiting = false;
+    await Promise.all(targets.map((name) => self.caches.delete(name)));
+  } catch {
+    // Ignore transient client/cache enumeration errors.
   }
 }
 
@@ -230,16 +350,27 @@ async function networkFirstShell(request, cacheKey, event) {
       if (cached) {
         return cached;
       }
+      if (isExpectedCurrentShellPath(cacheKey)) {
+        shellVerifiedComplete = false;
+      }
       return response;
     }
     if (response.ok) {
-      scheduleShellRepair(event);
+      // Full shell completeness check on online navigation catches externally evicted cache entries
+      // during a long-lived worker (`Round 8a #18`), and prunes deferred older caches once safe.
+      scheduleShellRepair(event, { checkPath: cacheKey === '/' ? null : cacheKey });
+      if (cacheKey === '/' && pendingOldCachePrune && event && typeof event.waitUntil === 'function') {
+        event.waitUntil(maybePruneDeferredShellCaches(event));
+      }
     }
     return response;
   } catch (err) {
     const cached = await matchCurrentShellCache(cacheKey);
     if (cached) {
       return cached;
+    }
+    if (isExpectedCurrentShellPath(cacheKey)) {
+      shellVerifiedComplete = false;
     }
     throw err;
   }
@@ -256,16 +387,26 @@ async function networkFirstHashedAsset(request, cacheKey, event) {
       if (cached) {
         return cached;
       }
+      if (isExpectedCurrentShellPath(cacheKey)) {
+        shellVerifiedComplete = false;
+      }
       return response;
     }
     if (response.ok) {
-      scheduleShellRepair(event);
+      if (APP_SHELL_ASSET_SET.has(cacheKey)) {
+        scheduleShellRepair(event, { checkPath: cacheKey });
+      } else if (!shellVerifiedComplete) {
+        scheduleShellRepair(event, { checkPath: null });
+      }
     }
     return response;
   } catch (err) {
     const cached = await matchAnyShellAsset(cacheKey);
     if (cached) {
       return cached;
+    }
+    if (isExpectedCurrentShellPath(cacheKey)) {
+      shellVerifiedComplete = false;
     }
     throw err;
   }
@@ -283,12 +424,15 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'SKIP_WAITING') {
+    activatedViaSkipWaiting = true;
     self.skipWaiting();
   }
 });
 
 self.addEventListener('activate', (event) => {
-  event.waitUntil(pruneOldShellCaches().then(() => self.clients.claim()));
+  event.waitUntil(
+    pruneOldShellCaches({ preserveForOpenClients: true }).then(() => self.clients.claim()),
+  );
 });
 
 self.addEventListener('fetch', (event) => {
