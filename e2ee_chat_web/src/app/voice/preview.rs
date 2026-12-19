@@ -51,7 +51,7 @@ pub(in crate::app) fn VoicePreviewPlayer(
         if core
             .phase
             .try_get_untracked()
-            .is_some_and(VoicePlaybackPhase::is_playing)
+            .is_some_and(|p| p.is_playing() || p.is_loading())
         {
             core.pause_user();
             return;
@@ -65,7 +65,7 @@ pub(in crate::app) fn VoicePreviewPlayer(
                 .try_set(Some("Could not preview voice message.".to_string()));
             return;
         };
-        let _ = core.phase.try_set(VoicePlaybackPhase::Paused);
+        let _ = core.phase.try_set(VoicePlaybackPhase::Buffering);
         core.play_current_element(attempt, src_gen, false);
     };
 
@@ -87,6 +87,7 @@ pub(in crate::app) fn VoicePreviewPlayer(
         <div
             class="voice-preview-player"
             class:playing=move || core.is_playing()
+            class:loading=move || core.is_loading()
         >
             <audio
                 node_ref=core.audio_ref
@@ -97,6 +98,9 @@ pub(in crate::app) fn VoicePreviewPlayer(
                 on:durationchange=move |_| core.on_durationchange()
                 on:timeupdate=move |_| core.on_timeupdate()
                 on:play=move |_| core.on_play()
+                on:playing=move |_| core.on_playing()
+                on:waiting=move |_| core.on_waiting()
+                on:stalled=move |_| core.on_waiting()
                 on:pause=move |_| core.on_pause()
                 on:ended=move |_| {
                     let _ = core.on_ended_reset();
@@ -113,8 +117,11 @@ pub(in crate::app) fn VoicePreviewPlayer(
                 class="btn icon primary voice-preview-play-btn"
                 data-testid="voice-preview-play-btn"
                 disabled=move || core.call_active()
+                aria-busy=move || core.is_loading().then_some("true")
                 aria-label=move || {
-                    if core.is_playing() {
+                    if core.is_loading() {
+                        "Cancel loading voice preview"
+                    } else if core.is_playing() {
                         "Pause voice preview"
                     } else {
                         "Play voice preview"
@@ -123,6 +130,8 @@ pub(in crate::app) fn VoicePreviewPlayer(
                 title=move || {
                     if core.call_active() {
                         "Unavailable during an active call"
+                    } else if core.is_loading() {
+                        "Cancel loading preview"
                     } else if core.is_playing() {
                         "Pause preview"
                     } else {
@@ -132,7 +141,10 @@ pub(in crate::app) fn VoicePreviewPlayer(
                 on:click=move |_| toggle_play()
             >
                 {move || {
-                    if core.is_playing() {
+                    if core.is_loading() {
+                        view! { <span class="kdf-spinner voice-spinner" aria-hidden="true"></span> }
+                            .into_any()
+                    } else if core.is_playing() {
                         icon(Icon::Pause).into_any()
                     } else {
                         icon(Icon::Resume).into_any()

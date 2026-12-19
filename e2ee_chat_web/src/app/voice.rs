@@ -436,12 +436,14 @@ mod tests {
         assert!(!is_voice_callback_current(false, true, 3, 3));
         assert!(!is_voice_callback_current(true, false, 3, 3));
 
-        // Explicit phase helpers reflect loading vs playing accurately.
+        // Explicit phase helpers reflect loading/buffering vs active playing accurately (`Round 8d M5`).
         assert!(VoicePlaybackPhase::Preparing.is_loading());
         assert!(VoicePlaybackPhase::PreparingFallback.is_loading());
-        assert!(!VoicePlaybackPhase::Streaming.is_loading());
+        assert!(VoicePlaybackPhase::Streaming.is_loading());
+        assert!(VoicePlaybackPhase::Buffering.is_loading());
         assert!(!VoicePlaybackPhase::Playing.is_loading());
         assert!(VoicePlaybackPhase::Playing.is_playing());
+        assert!(!VoicePlaybackPhase::Buffering.is_playing());
         assert!(!VoicePlaybackPhase::Paused.is_playing());
         assert!(!VoicePlaybackPhase::Failed.is_playing());
     }

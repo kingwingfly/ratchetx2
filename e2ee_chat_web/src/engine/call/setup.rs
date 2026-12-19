@@ -24,8 +24,6 @@ impl<V: VaultStore> Engine<V> {
             return Err("Another call is already in progress.".to_string());
         }
 
-        self.clear_voice_playback_for_call();
-
         let (
             conversation_gen,
             ctx,
@@ -92,6 +90,10 @@ impl<V: VaultStore> Engine<V> {
                 pref_audio_out,
             )
         };
+
+        // Only interrupt active voice playback/capture once the target contact and session have
+        // passed validation so a rejected outgoing call never disrupts recording (`Round 8d H1`).
+        self.clear_voice_playback_for_call();
 
         let (seq, cancel) = {
             let mut state = self.call.inner.borrow_mut();

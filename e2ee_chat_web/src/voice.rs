@@ -14,8 +14,9 @@
 //! **MIME single source of truth:** [`VOICE_MIME_CANDIDATES`] and [`normalize_voice_mime`] are the
 //! sole candidate-priority and MIME/extension rules executed at runtime and covered by unit tests.
 
+use std::cell::Cell;
 #[cfg(target_arch = "wasm32")]
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 #[cfg(target_arch = "wasm32")]
 use js_sys::{Array, Date, Reflect, Uint8Array};
@@ -200,6 +201,33 @@ thread_local! {
     static NEXT_RECORDING_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
+thread_local! {
+    /// Tracks whether `stop_and_collect()` is currently awaiting `MediaRecorder` finalization so
+    /// call setup (`cancel_active_unless_finalizing`) does not wipe recorded chunks mid-stop
+    /// (`Round 8d H1`).
+    static VOICE_FINALIZING_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct FinalizingGuard;
+
+impl FinalizingGuard {
+    fn enter() -> Self {
+        VOICE_FINALIZING_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for FinalizingGuard {
+    fn drop(&mut self) {
+        VOICE_FINALIZING_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Whether `stop_and_collect()` is currently finalizing a stopped recording into a `Blob`/`File`.
+pub fn is_finalizing() -> bool {
+    VOICE_FINALIZING_DEPTH.with(|depth| depth.get() > 0)
+}
+
 #[cfg(any(target_arch = "wasm32", test))]
 const fn should_clear_closures_for_gen(current_gen: u64, captured_gen: u64) -> bool {
     current_gen == captured_gen
@@ -364,6 +392,7 @@ pub async fn start_recording(
 /// quantized 40-bar waveform peaks, and explicit [`VoiceStopStatus`].
 #[allow(dead_code)]
 pub async fn stop_and_collect() -> Result<RecordedVoice, String> {
+    let _finalizing = FinalizingGuard::enter();
     #[cfg(target_arch = "wasm32")]
     {
         let rec_gen = NEXT_RECORDING_GEN.with(Cell::get);
@@ -448,6 +477,16 @@ pub fn cancel_active() {
         js_voice_cancel_active();
         clear_closures_deferred();
     }
+}
+
+/// Abort active microphone capture for an incoming/outgoing call unless the recorder is already
+/// finalizing (`stop_and_collect` in flight), letting the stopped clip settle safely into preview
+/// instead of discarding collected chunks (`Round 8d H1`).
+pub fn cancel_active_unless_finalizing() {
+    if is_finalizing() {
+        return;
+    }
+    cancel_active();
 }
 
 /// Downsample arbitrary raw level samples (`0..=255`) into `bars` quantized peak bars (`0..=255`).

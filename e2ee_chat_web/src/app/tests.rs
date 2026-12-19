@@ -4723,3 +4723,100 @@ fn round8d1_css_accessibility_sidebar_and_composer_invariants() {
     assert!(auth_src.contains("create-passphrase-hint"));
     assert!(auth_src.contains("minlength=\"8\""));
 }
+
+#[test]
+fn round8d2_voice_finalizing_recovery_pool_and_buffering_invariants() {
+    use super::composer::{MAX_TOTAL_VOICE_COMMITS, VaultVoiceCommitPool, VoiceFailureResolution};
+    use super::voice::VoicePlaybackPhase;
+
+    // 1. H1: Call setup uses `cancel_active_unless_finalizing` and validates contact/session
+    //    BEFORE interrupting voice recording/playback.
+    let call_src = include_str!("../engine/call.rs");
+    assert!(call_src.contains("crate::voice::cancel_active_unless_finalizing()"));
+    let setup_src = include_str!("../engine/call/setup.rs");
+    let validate_pos = setup_src
+        .find("if contact.session.has_pending_active_grant()")
+        .expect("outgoing call validation");
+    let clear_pos = setup_src
+        .find("self.clear_voice_playback_for_call();")
+        .expect("outgoing clear_voice_playback_for_call");
+    assert!(
+        clear_pos > validate_pos,
+        "outgoing call setup must validate contact & session before clearing voice playback/recording"
+    );
+    assert!(!crate::voice::is_finalizing());
+
+    // 2. H2: VaultVoiceCommitPool retains pending/failed entries across A -> B -> A chat
+    //    navigation, keeps entry intact when `try_take_prepared` returns `None` (e.g. failed
+    //    blob URL creation), enforces per-chat and global caps, and clears cleanly on peer
+    //    deletion, conversation-gen change, and vault lock/reset.
+    let peer_a = AccountId::from_bytes([0xA1; 32]);
+    let peer_b = AccountId::from_bytes([0xB2; 32]);
+    let mut pool = VaultVoiceCommitPool::<&'static str>::default();
+    pool.reserve(1, peer_a, 10, 101, 4_200, "audio-a1").unwrap();
+    // Navigating to chat B while commit is pending -> commit fails (`same_live_conversation=true`,
+    // `can_restore_now=false`) -> retained as Failed!
+    assert_eq!(
+        pool.on_commit_failed(101, true, false, "quota exceeded".into()),
+        VoiceFailureResolution::RetainedAsFailed
+    );
+    let summaries = pool.failed_summaries();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].peer, peer_a);
+    assert_eq!(summaries[0].conversation_gen, 10);
+
+    // Failed blob-URL preparation does NOT consume the entry!
+    assert!(
+        pool.try_take_prepared::<String>(101, 1, peer_a, 10, |_| None)
+            .is_none()
+    );
+    assert_eq!(pool.failed_summaries().len(), 1);
+
+    // Wrong vault_gen or conversation_gen cannot steal the entry.
+    assert!(
+        pool.try_take_prepared(101, 2, peer_a, 10, |_| Some("blob:ok"))
+            .is_none()
+    );
+    assert!(
+        pool.try_take_prepared(101, 1, peer_a, 11, |_| Some("blob:ok"))
+            .is_none()
+    );
+
+    // Succeeding preparation consumes and returns `(recorded, blob_url)`.
+    assert_eq!(
+        pool.try_take_prepared(101, 1, peer_a, 10, |_| Some("blob:ok")),
+        Some(("audio-a1", "blob:ok"))
+    );
+    assert!(pool.failed_summaries().is_empty());
+
+    // Global cap (`MAX_TOTAL_VOICE_COMMITS`) bounds memory across chats, and peer deletion /
+    // conversation-gen change / vault lock clear affected entries.
+    for i in 0..MAX_TOTAL_VOICE_COMMITS {
+        let p = AccountId::from_bytes([0x10 + (i as u8); 32]);
+        pool.reserve(1, p, 1, 200 + i as u64, 1_000, "clip")
+            .unwrap();
+    }
+    assert_eq!(
+        pool.reserve(1, peer_b, 1, 999, 1_000, "overflow"),
+        Err("overflow")
+    );
+    assert!(pool.clear_peer(AccountId::from_bytes([0x10; 32])));
+    pool.reserve(1, peer_b, 5, 300, 1_500, "b-clip").unwrap();
+    assert!(pool.prune_peer_except_gen(1, peer_b, 6));
+    assert!(pool.take(300).is_none());
+    pool.clear_all();
+    assert!(pool.failed_summaries().is_empty());
+
+    // 3. M5: VoicePlaybackPhase treats Preparing, PreparingFallback, Streaming, and Buffering as
+    //    loading (busy), and only Playing as actively playing.
+    assert!(VoicePlaybackPhase::Preparing.is_loading());
+    assert!(VoicePlaybackPhase::PreparingFallback.is_loading());
+    assert!(VoicePlaybackPhase::Streaming.is_loading());
+    assert!(VoicePlaybackPhase::Buffering.is_loading());
+    assert!(!VoicePlaybackPhase::Playing.is_loading());
+    assert!(!VoicePlaybackPhase::Paused.is_loading());
+    assert!(!VoicePlaybackPhase::Idle.is_loading());
+    assert!(VoicePlaybackPhase::Playing.is_playing());
+    assert!(!VoicePlaybackPhase::Buffering.is_playing());
+    assert!(!VoicePlaybackPhase::Streaming.is_playing());
+}

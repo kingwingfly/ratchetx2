@@ -158,9 +158,10 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
-    /// Enforce mutual exclusion with voice recording and inline voice playback.
+    /// Enforce mutual exclusion with active voice capture and inline voice playback while allowing
+    /// an already-stopping voice recording to finish safely into preview (`Round 8d H1`).
     pub(super) fn clear_voice_playback_for_call(&self) {
-        crate::voice::cancel_active();
+        crate::voice::cancel_active_unless_finalizing();
         self.ui.clear_active_voice(true);
     }
 

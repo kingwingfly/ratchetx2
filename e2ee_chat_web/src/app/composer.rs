@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use leptos::{ev, html, prelude::*, task::spawn_local};
 use pq_identity::AccountId;
@@ -7,7 +7,7 @@ use wasm_bindgen::JsCast;
 use crate::{
     engine::AttachmentTarget,
     icon::{Icon, icon},
-    state::{FailedDraft, Phase, format_duration_ms},
+    state::{FailedDraft, FailedVoiceCommitSummary, Phase, Ui, format_duration_ms},
     util::hex,
 };
 
@@ -216,6 +216,7 @@ pub(super) const MAX_PENDING_VOICE_COMMITS: usize = 2;
 
 /// Summary surfaced in `.draft-recovery-list` for a voice clip whose local save failed while the
 /// user was busy recording or previewing another clip.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FailedVoiceSummary {
     pub(super) token: u64,
@@ -229,6 +230,7 @@ enum VoiceCommitState {
     Failed { error: String },
 }
 
+#[cfg(test)]
 struct VoiceCommitEntry<T> {
     token: u64,
     conversation_gen: u64,
@@ -237,25 +239,27 @@ struct VoiceCommitEntry<T> {
     state: VoiceCommitState,
 }
 
-/// Outcome of recording a pre-commit storage failure inside [`VoiceCommitTracker`].
+/// Outcome of recording a pre-commit storage failure inside [`VoiceCommitTracker`] /
+/// [`VaultVoiceCommitPool`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum VoiceFailureResolution<T> {
     /// Composer is currently idle; restore `T` directly into Preview.
+    #[allow(dead_code)]
     RestoreNow(T),
-    /// Composer is currently busy; entry remains retained as `Failed` until restored or dismissed.
+    /// Composer is currently busy or not open on this chat; entry remains retained as `Failed`
+    /// until restored, dismissed, or invalidated.
     RetainedAsFailed,
-    /// Entry was already cleared (chat switched, vault locked, or conversation changed).
+    /// Entry was already cleared (vault locked or conversation changed/deleted).
     Missing,
 }
 
 /// Strict bounded recovery pool for queued and failed voice messages (`Round 7d #2`).
-/// Reserves slots before submission (applying backpressure rather than silently evicting older
-/// recordings) and retains failed clips until explicitly recovered, dismissed, or invalidated by
-/// conversation change / lock / unmount.
+#[cfg(test)]
 pub(super) struct VoiceCommitTracker<T> {
     entries: Vec<VoiceCommitEntry<T>>,
 }
 
+#[cfg(test)]
 impl<T> Default for VoiceCommitTracker<T> {
     fn default() -> Self {
         Self {
@@ -264,6 +268,7 @@ impl<T> Default for VoiceCommitTracker<T> {
     }
 }
 
+#[cfg(test)]
 impl<T> VoiceCommitTracker<T> {
     pub(super) fn reserve(
         &mut self,
@@ -321,13 +326,6 @@ impl<T> VoiceCommitTracker<T> {
         }
     }
 
-    pub(super) fn entry_conversation_gen(&self, token: u64) -> Option<u64> {
-        self.entries
-            .iter()
-            .find(|entry| entry.token == token)
-            .map(|entry| entry.conversation_gen)
-    }
-
     pub(super) fn failed_summaries(&self) -> Vec<FailedVoiceSummary> {
         self.entries
             .iter()
@@ -341,9 +339,197 @@ impl<T> VoiceCommitTracker<T> {
             })
             .collect()
     }
+}
 
-    pub(super) fn clear(&mut self) {
+/// Global bounded cap on vault-scoped memory-only voice commit backups across all open/visited
+/// chats so navigating away during slow saves never grows unbounded (`Round 8d H2`).
+pub(super) const MAX_TOTAL_VOICE_COMMITS: usize = 8;
+
+struct ScopedVoiceCommitEntry<T> {
+    token: u64,
+    vault_gen: u64,
+    peer: AccountId,
+    conversation_gen: u64,
+    duration_ms: u32,
+    recorded: T,
+    state: VoiceCommitState,
+}
+
+/// Vault-scoped bounded recovery pool for pending and failed voice commits surviving A -> B -> A
+/// chat navigation while staying strictly memory-only and cleared on lock, teardown, peer
+/// deletion, or conversation-generation change (`Round 8d H2`).
+pub(super) struct VaultVoiceCommitPool<T> {
+    entries: Vec<ScopedVoiceCommitEntry<T>>,
+}
+
+impl<T> Default for VaultVoiceCommitPool<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<T> VaultVoiceCommitPool<T> {
+    pub(super) fn reserve(
+        &mut self,
+        vault_gen: u64,
+        peer: AccountId,
+        conversation_gen: u64,
+        token: u64,
+        duration_ms: u32,
+        recorded: T,
+    ) -> Result<(), T> {
+        let per_chat = self
+            .entries
+            .iter()
+            .filter(|e| {
+                e.vault_gen == vault_gen && e.peer == peer && e.conversation_gen == conversation_gen
+            })
+            .count();
+        if per_chat >= MAX_PENDING_VOICE_COMMITS || self.entries.len() >= MAX_TOTAL_VOICE_COMMITS {
+            return Err(recorded);
+        }
+        self.entries.push(ScopedVoiceCommitEntry {
+            token,
+            vault_gen,
+            peer,
+            conversation_gen,
+            duration_ms,
+            recorded,
+            state: VoiceCommitState::Pending,
+        });
+        Ok(())
+    }
+
+    pub(super) fn take(&mut self, token: u64) -> Option<(u64, AccountId, u64, T)> {
+        self.entries
+            .iter()
+            .position(|entry| entry.token == token)
+            .map(|idx| {
+                let entry = self.entries.remove(idx);
+                (
+                    entry.vault_gen,
+                    entry.peer,
+                    entry.conversation_gen,
+                    entry.recorded,
+                )
+            })
+    }
+
+    /// Prepare restoration (e.g. creating a preview `blob:` URL) while borrowing the stored audio
+    /// BEFORE removing the entry, so a preparation failure leaves the recovery card intact
+    /// (`Round 8d H2`).
+    pub(super) fn try_take_prepared<R>(
+        &mut self,
+        token: u64,
+        expected_vault_gen: u64,
+        expected_peer: AccountId,
+        expected_conv_gen: u64,
+        prepare: impl FnOnce(&T) -> Option<R>,
+    ) -> Option<(T, R)> {
+        let idx = self.entries.iter().position(|e| {
+            e.token == token
+                && e.vault_gen == expected_vault_gen
+                && e.peer == expected_peer
+                && e.conversation_gen == expected_conv_gen
+        })?;
+        let prepared = prepare(&self.entries[idx].recorded)?;
+        let entry = self.entries.remove(idx);
+        Some((entry.recorded, prepared))
+    }
+
+    pub(super) fn on_commit_failed(
+        &mut self,
+        token: u64,
+        same_live_conversation: bool,
+        can_restore_now: bool,
+        error: String,
+    ) -> VoiceFailureResolution<T> {
+        let Some(idx) = self.entries.iter().position(|entry| entry.token == token) else {
+            return VoiceFailureResolution::Missing;
+        };
+        if !same_live_conversation {
+            self.entries.remove(idx);
+            return VoiceFailureResolution::Missing;
+        }
+        if can_restore_now {
+            let entry = self.entries.remove(idx);
+            VoiceFailureResolution::RestoreNow(entry.recorded)
+        } else {
+            self.entries[idx].state = VoiceCommitState::Failed { error };
+            VoiceFailureResolution::RetainedAsFailed
+        }
+    }
+
+    pub(super) fn failed_summaries(&self) -> Vec<FailedVoiceCommitSummary> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match &entry.state {
+                VoiceCommitState::Failed { error } => Some(FailedVoiceCommitSummary {
+                    token: entry.token,
+                    peer: entry.peer,
+                    conversation_gen: entry.conversation_gen,
+                    duration_ms: entry.duration_ms,
+                    error: error.clone(),
+                }),
+                VoiceCommitState::Pending => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn clear_peer(&mut self, peer: AccountId) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.peer != peer);
+        self.entries.len() != before
+    }
+
+    pub(super) fn prune_peer_except_gen(
+        &mut self,
+        vault_gen: u64,
+        peer: AccountId,
+        live_conv_gen: u64,
+    ) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| {
+            entry.vault_gen == vault_gen
+                && (entry.peer != peer || entry.conversation_gen == live_conv_gen)
+        });
+        self.entries.len() != before
+    }
+
+    pub(super) fn clear_all(&mut self) {
         self.entries.clear();
+    }
+}
+
+thread_local! {
+    static VAULT_VOICE_COMMITS: RefCell<VaultVoiceCommitPool<crate::voice::RecordedVoice>> =
+        RefCell::new(VaultVoiceCommitPool::default());
+}
+
+fn sync_vault_voice_summaries(ui: Ui) {
+    let summaries = VAULT_VOICE_COMMITS.with(|pool| pool.borrow().failed_summaries());
+    let _ = ui.failed_voice_commits.try_set(summaries);
+}
+
+pub(crate) fn clear_all_voice_commits() {
+    VAULT_VOICE_COMMITS.with(|pool| pool.borrow_mut().clear_all());
+}
+
+pub(crate) fn clear_voice_commits_for_peer(peer: AccountId) {
+    VAULT_VOICE_COMMITS.with(|pool| {
+        let _ = pool.borrow_mut().clear_peer(peer);
+    });
+}
+
+fn prune_voice_commits_for_peer_gen(ui: Ui, vault_gen: u64, peer: AccountId, live_conv_gen: u64) {
+    let changed = VAULT_VOICE_COMMITS.with(|pool| {
+        pool.borrow_mut()
+            .prune_peer_except_gen(vault_gen, peer, live_conv_gen)
+    });
+    if changed {
+        sync_vault_voice_summaries(ui);
     }
 }
 
@@ -439,9 +625,15 @@ pub(super) fn Composer(
     let rec_bars = RwSignal::new(vec![0u8; LIVE_WAVEFORM_BARS]);
     let rec_gen = StoredValue::new(0u64);
     let preview_voice = StoredValue::new_local(None::<PreviewVoice>);
-    let voice_commits =
-        StoredValue::new_local(VoiceCommitTracker::<crate::voice::RecordedVoice>::default());
-    let failed_voice_commits = RwSignal::new(Vec::<FailedVoiceSummary>::new());
+    let failed_voice_commits = Memo::new(move |_| {
+        let conv_gen = current_conv_gen();
+        ui.failed_voice_commits.with(|list| {
+            list.iter()
+                .filter(|item| item.peer == peer && item.conversation_gen == conv_gen)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
     let voice_supported = StoredValue::new(crate::voice::is_supported());
     let last_voice_idle_reason = StoredValue::new(VoiceIdleReason::Discarded);
     let next_preview_announcement = StoredValue::new(None::<&'static str>);
@@ -472,26 +664,12 @@ pub(super) fn Composer(
         }
     };
 
-    let sync_failed_voice_summaries = move || {
-        let summaries = voice_commits
-            .try_with_value(VoiceCommitTracker::failed_summaries)
-            .unwrap_or_default();
-        let _ = failed_voice_commits.try_set(summaries);
-    };
-
-    let clear_pending_commits = move || {
-        let _ = voice_commits.try_update_value(VoiceCommitTracker::clear);
-        let _ = failed_voice_commits.try_set(Vec::new());
-    };
-
     let take_pending_commit = move |token: u64| -> Option<(u64, crate::voice::RecordedVoice)> {
-        let taken = voice_commits
-            .try_update_value(|tracker| tracker.take(token))
-            .flatten();
+        let taken = VAULT_VOICE_COMMITS.with(|pool| pool.borrow_mut().take(token));
         if taken.is_some() {
-            sync_failed_voice_summaries();
+            sync_vault_voice_summaries(ui);
         }
-        taken
+        taken.map(|(_, _, conv_gen, recorded)| (conv_gen, recorded))
     };
 
     let cancel_active_capture_only = move || {
@@ -522,7 +700,7 @@ pub(super) fn Composer(
         if draft_conv_gen.get_value() != next_gen {
             draft_conv_gen.set_value(next_gen);
             text.set(ui.draft(peer, next_gen));
-            clear_pending_commits();
+            prune_voice_commits_for_peer_gen(ui, engine().current_vault_gen(), peer, next_gen);
             if rec_phase.get_untracked() != RecorderPhase::Idle
                 || preview_voice.try_with_value(Option::is_some) == Some(true)
             {
@@ -551,6 +729,31 @@ pub(super) fn Composer(
         }
         _ => {}
     };
+
+    let enter_preview_with_blob =
+        move |recorded: crate::voice::RecordedVoice,
+              blob_url: String,
+              my_gen: u64,
+              incomplete_notice: Option<&'static str>,
+              status_announcement: Option<&'static str>| {
+            clear_preview();
+            if in_call_untracked() {
+                ui.clear_active_voice(true);
+            }
+            let player_id = format!("voice-preview:{}:{my_gen}", hex(peer.as_bytes()));
+            let _ = preview_voice.try_set_value(Some(PreviewVoice {
+                recorded,
+                blob_url,
+                player_id,
+            }));
+            let _ = next_preview_announcement.try_set_value(status_announcement);
+            let _ = rec_elapsed_ms.try_set(0);
+            let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
+            let _ = rec_phase.try_set(RecorderPhase::Preview);
+            if let Some(notice) = incomplete_notice {
+                ui.notify(notice);
+            }
+        };
 
     let enter_preview = move |recorded: crate::voice::RecordedVoice,
                               my_gen: u64,
@@ -584,86 +787,98 @@ pub(super) fn Composer(
             ui.notify("Could not prepare voice preview.");
             return;
         };
-        clear_preview();
-        if in_call_untracked() {
-            ui.clear_active_voice(true);
-        }
-        let player_id = format!("voice-preview:{}:{my_gen}", hex(peer.as_bytes()));
-        let _ = preview_voice.try_set_value(Some(PreviewVoice {
+        enter_preview_with_blob(
             recorded,
             blob_url,
-            player_id,
-        }));
-        let _ = next_preview_announcement.try_set_value(status_announcement);
-        let _ = rec_elapsed_ms.try_set(0);
-        let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
-        let _ = rec_phase.try_set(RecorderPhase::Preview);
-        if let Some(notice) = incomplete_notice {
-            ui.notify(notice);
-        }
+            my_gen,
+            incomplete_notice,
+            status_announcement,
+        );
     };
 
     let await_voice_commit =
-        move |token: u64, commit_rx: futures_channel::oneshot::Receiver<Result<(), String>>| {
+        move |token: u64,
+              expected_vault_gen: u64,
+              expected_conv_gen: u64,
+              commit_rx: futures_channel::oneshot::Receiver<Result<(), String>>| {
             spawn_local(async move {
                 match commit_rx.await {
                     Ok(Ok(())) => {
                         if let Some((conv_gen, _)) = take_pending_commit(token)
                             && ui.phase.try_get_untracked() == Some(Phase::Unlocked)
+                            && engine().current_vault_gen() == expected_vault_gen
                             && ui.open.try_get_untracked().flatten() == Some(peer)
-                            && current_conv_gen() == conv_gen
+                            && ui
+                                .contact(&peer)
+                                .is_some_and(|c| c.conversation_gen == conv_gen)
                         {
                             let _ = voice_status_announcement
                                 .try_set("Voice message queued for upload.");
                         }
                     }
                     Ok(Err(err_msg)) => {
-                        let expected_gen = voice_commits
-                            .try_with_value(|tracker| tracker.entry_conversation_gen(token))
-                            .flatten();
-                        let same_live_chat = expected_gen.is_some_and(|conv_gen| {
-                            ui.phase.try_get_untracked() == Some(Phase::Unlocked)
-                                && ui.open.try_get_untracked().flatten() == Some(peer)
-                                && current_conv_gen() == conv_gen
-                        });
-                        let can_restore = same_live_chat
+                        let same_live_conversation = ui.phase.try_get_untracked()
+                            == Some(Phase::Unlocked)
+                            && engine().current_vault_gen() == expected_vault_gen
+                            && ui.contact(&peer).is_some_and(|c| {
+                                c.conversation_gen == expected_conv_gen && !c.request
+                            });
+                        let composer_is_live_idle = same_live_conversation
+                            && ui.open.try_get_untracked().flatten() == Some(peer)
                             && disabled.try_get_untracked() == Some(false)
                             && rec_phase.try_get_untracked() == Some(RecorderPhase::Idle)
                             && preview_voice.try_with_value(Option::is_none) == Some(true);
-                        let resolution = voice_commits
-                            .try_update_value(|tracker| {
-                                tracker.on_commit_failed(
+                        // Only restore immediately if creating the preview blob URL also succeeds;
+                        // otherwise retain the failed entry in the vault-scoped pool (`Round 8d H2`).
+                        let restored_with_url = if composer_is_live_idle {
+                            VAULT_VOICE_COMMITS.with(|pool| {
+                                pool.borrow_mut().try_take_prepared(
                                     token,
-                                    same_live_chat,
-                                    can_restore,
-                                    err_msg.clone(),
+                                    expected_vault_gen,
+                                    peer,
+                                    expected_conv_gen,
+                                    |rec| file_blob_url(&rec.file),
                                 )
                             })
-                            .unwrap_or(VoiceFailureResolution::Missing);
-                        sync_failed_voice_summaries();
-                        match resolution {
-                            VoiceFailureResolution::RestoreNow(recorded) => {
-                                let next_gen = rec_gen
-                                    .try_update_value(|g| {
-                                        *g = g.wrapping_add(1).max(1);
-                                        *g
-                                    })
-                                    .unwrap_or(1);
-                                enter_preview(
-                                    recorded,
-                                    next_gen,
-                                    None,
-                                    Some("Voice message could not be saved. Preview restored."),
-                                );
-                            }
-                            VoiceFailureResolution::RetainedAsFailed => {
+                        } else {
+                            None
+                        };
+                        if let Some((recorded, blob_url)) = restored_with_url {
+                            sync_vault_voice_summaries(ui);
+                            let next_gen = rec_gen
+                                .try_update_value(|g| {
+                                    *g = g.wrapping_add(1).max(1);
+                                    *g
+                                })
+                                .unwrap_or(1);
+                            enter_preview_with_blob(
+                                recorded,
+                                blob_url,
+                                next_gen,
+                                None,
+                                Some("Voice message could not be saved. Preview restored."),
+                            );
+                        } else {
+                            let resolution = VAULT_VOICE_COMMITS.with(|pool| {
+                                pool.borrow_mut().on_commit_failed(
+                                    token,
+                                    same_live_conversation,
+                                    false,
+                                    err_msg.clone(),
+                                )
+                            });
+                            sync_vault_voice_summaries(ui);
+                            if matches!(resolution, VoiceFailureResolution::RetainedAsFailed)
+                                && ui.open.try_get_untracked().flatten() == Some(peer)
+                            {
                                 let _ = voice_status_announcement.try_set(
                                     "Voice message could not be saved. Use Restore to recover it.",
                                 );
                             }
-                            VoiceFailureResolution::Missing => {}
                         }
-                        if ui.phase.try_get_untracked() == Some(Phase::Unlocked) {
+                        if ui.phase.try_get_untracked() == Some(Phase::Unlocked)
+                            && engine().current_vault_gen() == expected_vault_gen
+                        {
                             ui.notify(err_msg);
                         }
                     }
@@ -760,20 +975,27 @@ pub(super) fn Composer(
                         return;
                     }
                     let token = next_draft_id();
+                    let expected_vault_gen = engine().current_vault_gen();
                     let file_clone = recorded.file.clone();
                     let duration_ms = recorded.duration_ms;
                     let waveform_clone = recorded.waveform.clone();
-                    let reserved = voice_commits.try_update_value(|tracker| {
-                        tracker.reserve(token, expected_conv_gen, duration_ms, recorded)
+                    let reserved = VAULT_VOICE_COMMITS.with(|pool| {
+                        pool.borrow_mut().reserve(
+                            expected_vault_gen,
+                            peer,
+                            expected_conv_gen,
+                            token,
+                            duration_ms,
+                            recorded,
+                        )
                     });
                     match reserved {
-                        Some(Ok(())) => {}
-                        Some(Err(recorded)) => {
+                        Ok(()) => {}
+                        Err(recorded) => {
                             enter_preview(recorded, my_gen, None, None);
                             ui.notify(VOICE_CAPACITY_BACKPRESSURE_MSG);
                             return;
                         }
-                        None => return,
                     }
                     match engine().send_voice_note_tracked(
                         peer,
@@ -783,7 +1005,12 @@ pub(super) fn Composer(
                         waveform_clone,
                     ) {
                         Ok(commit_rx) => {
-                            await_voice_commit(token, commit_rx);
+                            await_voice_commit(
+                                token,
+                                expected_vault_gen,
+                                expected_conv_gen,
+                                commit_rx,
+                            );
                             let _ = last_voice_idle_reason.try_set_value(VoiceIdleReason::Queued);
                             let _ = rec_phase.try_set(RecorderPhase::Idle);
                             let _ = rec_elapsed_ms.try_set(0);
@@ -842,26 +1069,29 @@ pub(super) fn Composer(
             return;
         }
         let token = next_draft_id();
+        let expected_vault_gen = engine().current_vault_gen();
         let file_clone = prev.recorded.file.clone();
         let duration_ms = prev.recorded.duration_ms;
         let waveform_clone = prev.recorded.waveform.clone();
-        let reserved = voice_commits.try_update_value(|tracker| {
-            tracker.reserve(token, expected_conv_gen, duration_ms, prev.recorded)
+        let reserved = VAULT_VOICE_COMMITS.with(|pool| {
+            pool.borrow_mut().reserve(
+                expected_vault_gen,
+                peer,
+                expected_conv_gen,
+                token,
+                duration_ms,
+                prev.recorded,
+            )
         });
         match reserved {
-            Some(Ok(())) => {}
-            Some(Err(recorded)) => {
+            Ok(()) => {}
+            Err(recorded) => {
                 let _ = preview_voice.try_set_value(Some(PreviewVoice {
                     recorded,
                     blob_url: prev.blob_url,
                     player_id: prev.player_id,
                 }));
                 ui.notify(VOICE_CAPACITY_BACKPRESSURE_MSG);
-                return;
-            }
-            None => {
-                ui.clear_active_voice_if_key(&prev.player_id, false);
-                release(&prev.blob_url);
                 return;
             }
         }
@@ -876,7 +1106,7 @@ pub(super) fn Composer(
                 let _ = rec_gen.try_update_value(|g| *g = g.wrapping_add(1));
                 ui.clear_active_voice_if_key(&prev.player_id, false);
                 release(&prev.blob_url);
-                await_voice_commit(token, commit_rx);
+                await_voice_commit(token, expected_vault_gen, expected_conv_gen, commit_rx);
                 let _ = last_voice_idle_reason.try_set_value(VoiceIdleReason::Queued);
                 let _ = rec_phase.try_set(RecorderPhase::Idle);
                 let _ = rec_elapsed_ms.try_set(0);
@@ -986,9 +1216,6 @@ pub(super) fn Composer(
         let open_now = ui.open.get();
         let unlocked_now = ui.phase.get() == Phase::Unlocked;
         let disabled_now = disabled.get();
-        if !unlocked_now || open_now != Some(peer) || disabled_now {
-            clear_pending_commits();
-        }
         let phase_now = rec_phase.get_untracked();
         let has_preview = preview_voice.try_with_value(Option::is_some) == Some(true);
         match composer_context_action(
@@ -1098,7 +1325,8 @@ pub(super) fn Composer(
 
     on_cleanup(move || {
         rec_key_listener.remove();
-        clear_pending_commits();
+        // Keep vault-scoped pending/failed voice commits across chat switches (`Round 8d H2`);
+        // vault lock, pagehide, and peer deletion scrub them centrally via `Ui`.
         if rec_phase.try_get_untracked().unwrap_or(RecorderPhase::Idle) != RecorderPhase::Idle
             || preview_voice.try_with_value(Option::is_some) == Some(true)
         {
@@ -1352,8 +1580,8 @@ pub(super) fn Composer(
             <div class="draft-recovery-list" role="region" aria-label="Unsent messages">
                 <For
                     each=move || failed_voice_commits.get()
-                    key=|item: &FailedVoiceSummary| item.token
-                    children=move |item: FailedVoiceSummary| {
+                    key=|item: &FailedVoiceCommitSummary| item.token
+                    children=move |item: FailedVoiceCommitSummary| {
                         let token = item.token;
                         let err = item.error;
                         let summary = format!("Voice message ({})", format_duration_ms(item.duration_ms));
@@ -1378,21 +1606,43 @@ pub(super) fn Composer(
                                                 );
                                                 return;
                                             }
-                                            if let Some((conv_gen, recorded)) = take_pending_commit(token)
-                                                && current_conv_gen() == conv_gen
-                                            {
+                                            let conv_gen = current_conv_gen();
+                                            let vgen = engine().current_vault_gen();
+                                            // Prepare preview blob URL BEFORE consuming the entry
+                                            // so a blob-URL failure never loses the clip (`Round 8d H2`).
+                                            let prepared = VAULT_VOICE_COMMITS.with(|pool| {
+                                                pool.borrow_mut().try_take_prepared(
+                                                    token,
+                                                    vgen,
+                                                    peer,
+                                                    conv_gen,
+                                                    |rec| {
+                                                        if rec.duration_ms < MIN_VOICE_DURATION_MS
+                                                            || rec.file.size() == 0.0
+                                                        {
+                                                            return None;
+                                                        }
+                                                        file_blob_url(&rec.file)
+                                                    },
+                                                )
+                                            });
+                                            if let Some((recorded, blob_url)) = prepared {
+                                                sync_vault_voice_summaries(ui);
                                                 let next_gen = rec_gen
                                                     .try_update_value(|g| {
                                                         *g = g.wrapping_add(1).max(1);
                                                         *g
                                                     })
                                                     .unwrap_or(1);
-                                                enter_preview(
+                                                enter_preview_with_blob(
                                                     recorded,
+                                                    blob_url,
                                                     next_gen,
                                                     None,
                                                     Some("Unsent voice message restored to preview."),
                                                 );
+                                            } else {
+                                                ui.notify("Could not prepare voice preview.");
                                             }
                                         }
                                     >

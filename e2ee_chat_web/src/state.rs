@@ -1570,6 +1570,17 @@ impl SettingsOpsState {
     }
 }
 
+/// Volatile summary of a voice clip whose local IndexedDB save failed, persisted in memory for
+/// the current vault session so switching chats never discards unsent recordings (`Round 8d H2`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedVoiceCommitSummary {
+    pub token: u64,
+    pub peer: AccountId,
+    pub conversation_gen: u64,
+    pub duration_ms: u32,
+    pub error: String,
+}
+
 /// Volatile record of a text message that was admitted to the send queue but failed local
 /// validation or IndexedDB persistence, enabling one-click Restore or Retry without data loss.
 #[derive(Clone, PartialEq, Eq)]
@@ -1682,6 +1693,9 @@ pub struct Ui {
     pub drafts: RwSignal<HashMap<(AccountId, u64), String>>,
     /// Volatile failed text submissions awaiting user Restore/Retry/Dismiss, cleared on lock/delete.
     pub failed_drafts: RwSignal<Vec<FailedDraft>>,
+    /// Volatile failed voice submissions awaiting user Restore/Dismiss across chat switches,
+    /// cleared on lock/delete/conversation reset (`Round 8d H2`).
+    pub failed_voice_commits: RwSignal<Vec<FailedVoiceCommitSummary>>,
     /// Number of in-flight draft-tracked text submissions holding reserved recovery capacity.
     pub pending_draft_sends: RwSignal<usize>,
     pub contacts: RwSignal<Vec<ContactView>>,
@@ -1779,6 +1793,7 @@ impl Ui {
             settings_ops: RwSignal::new(SettingsOpsState::default()),
             drafts: RwSignal::new(HashMap::new()),
             failed_drafts: RwSignal::new(vec![]),
+            failed_voice_commits: RwSignal::new(vec![]),
             pending_draft_sends: RwSignal::new(0),
             contacts: RwSignal::new(vec![]),
             contact_order: RwSignal::new(vec![]),
@@ -2415,7 +2430,8 @@ impl Ui {
         removed
     }
 
-    /// Scrub all volatile drafts and failed-draft items for `peer` (e.g. on chat deletion).
+    /// Scrub all volatile drafts, failed drafts, and unsent voice recoveries for `peer`
+    /// (e.g. on chat deletion).
     pub fn clear_drafts_for_peer(&self, peer: &AccountId) {
         let _ = self
             .drafts
@@ -2423,13 +2439,20 @@ impl Ui {
         let _ = self
             .failed_drafts
             .try_update(|list| list.retain(|d| d.peer != *peer));
+        crate::app::clear_voice_commits_for_peer(*peer);
+        let _ = self
+            .failed_voice_commits
+            .try_update(|list| list.retain(|item| item.peer != *peer));
     }
 
-    /// Scrub all volatile drafts, failed drafts, and Settings op state on lock / teardown.
+    /// Scrub all volatile drafts, failed drafts, unsent voice recoveries, and Settings op state
+    /// on lock / teardown.
     pub fn clear_volatile_session_state(&self) {
         let _ = self.settings_ops.try_set(SettingsOpsState::default());
         let _ = self.drafts.try_set(HashMap::new());
         let _ = self.failed_drafts.try_set(vec![]);
+        crate::app::clear_all_voice_commits();
+        let _ = self.failed_voice_commits.try_set(vec![]);
         let _ = self.pending_draft_sends.try_set(0);
         let _ = self.sign_in_busy.try_set(false);
     }

@@ -17,13 +17,14 @@ use super::{
 };
 
 /// Explicit playback lifecycle state for both chat voice bubbles and composer voice previews
-/// (`P2-02`).
+/// (`P2-02`, `Round 8d M5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) enum VoicePlaybackPhase {
     Idle,
     Preparing,
     Streaming,
     PreparingFallback,
+    Buffering,
     Playing,
     Paused,
     Failed,
@@ -31,7 +32,10 @@ pub(in crate::app) enum VoicePlaybackPhase {
 
 impl VoicePlaybackPhase {
     pub(in crate::app) fn is_loading(self) -> bool {
-        matches!(self, Self::Preparing | Self::PreparingFallback)
+        matches!(
+            self,
+            Self::Preparing | Self::PreparingFallback | Self::Streaming | Self::Buffering
+        )
     }
 
     pub(in crate::app) fn is_playing(self) -> bool {
@@ -247,26 +251,40 @@ impl VoicePlayerCore {
         // preparation whenever another voice player claims a newer attempt generation or a call
         // begins (`P2-01`, `P2-04`).
         Effect::new(move || {
-            let active_id = self.ui.active_voice_id.get();
             let active_gen = self.ui.active_voice_gen.get();
             let in_call = self.call_active();
             let my_attempt = self.attempt_gen.try_get_value().unwrap_or(0);
             let owns_active = my_attempt != 0
                 && active_gen == my_attempt
-                && self
-                    .player_key
-                    .try_with_value(|k| active_id.as_deref() == Some(k.as_str()))
-                    == Some(true);
+                && self.ui.active_voice_id.with(|active_id| {
+                    self.player_key
+                        .try_with_value(|k| active_id.as_deref() == Some(k.as_str()))
+                        == Some(true)
+                });
             if in_call || !owns_active {
+                let current_phase = self.phase.try_get_untracked();
+                if my_attempt == 0
+                    && matches!(
+                        current_phase,
+                        None | Some(
+                            VoicePlaybackPhase::Idle
+                                | VoicePlaybackPhase::Paused
+                                | VoicePlaybackPhase::Failed
+                        )
+                    )
+                {
+                    return;
+                }
                 if my_attempt != 0 {
                     let _ = self.attempt_gen.try_set_value(0);
                     self.cancel_preparation();
                     if matches!(
-                        self.phase.try_get_untracked(),
+                        current_phase,
                         Some(
                             VoicePlaybackPhase::Preparing
                                 | VoicePlaybackPhase::PreparingFallback
                                 | VoicePlaybackPhase::Streaming
+                                | VoicePlaybackPhase::Buffering
                                 | VoicePlaybackPhase::Playing
                         )
                     ) {
@@ -278,8 +296,12 @@ impl VoicePlayerCore {
                 {
                     let _ = audio.pause();
                 }
-                match self.phase.try_get_untracked() {
-                    Some(VoicePlaybackPhase::Playing | VoicePlaybackPhase::Streaming) => {
+                match current_phase {
+                    Some(
+                        VoicePlaybackPhase::Playing
+                        | VoicePlaybackPhase::Streaming
+                        | VoicePlaybackPhase::Buffering,
+                    ) => {
                         let _ = self.phase.try_set(VoicePlaybackPhase::Paused);
                     }
                     Some(VoicePlaybackPhase::Preparing | VoicePlaybackPhase::PreparingFallback) => {
@@ -356,7 +378,7 @@ impl VoicePlayerCore {
                 let _ = self.phase.try_set(if is_sw_stream {
                     VoicePlaybackPhase::Streaming
                 } else {
-                    VoicePlaybackPhase::Paused
+                    VoicePlaybackPhase::Buffering
                 });
                 self.play_current_element(attempt, installed_gen, false);
             } else {
@@ -451,6 +473,14 @@ impl VoicePlayerCore {
             }
         }
 
+        // Keep busy/buffering state visible until `playing` confirms media progress (`Round 8d M5`).
+        if !matches!(
+            self.phase.try_get_untracked(),
+            Some(VoicePlaybackPhase::Streaming | VoicePlaybackPhase::Playing)
+        ) {
+            let _ = self.phase.try_set(VoicePlaybackPhase::Buffering);
+        }
+
         match audio.play() {
             Ok(promise) => {
                 spawn_local(async move {
@@ -497,11 +527,28 @@ impl VoicePlayerCore {
     }
 
     pub(super) fn pause_user(self) {
+        let was_preparing = matches!(
+            self.phase.try_get_untracked(),
+            Some(VoicePlaybackPhase::Preparing | VoicePlaybackPhase::PreparingFallback)
+        );
+        self.cancel_preparation();
+        if was_preparing
+            || matches!(
+                self.phase.try_get_untracked(),
+                Some(VoicePlaybackPhase::Streaming | VoicePlaybackPhase::Buffering)
+            )
+        {
+            self.bump_source_gen();
+        }
         if let Some(audio) = self.audio_ref.try_get_untracked().flatten() {
             let _ = audio.pause();
         }
         let _ = self.release_attempt(false);
-        let _ = self.phase.try_set(VoicePlaybackPhase::Paused);
+        let _ = self.phase.try_set(if was_preparing {
+            VoicePlaybackPhase::Idle
+        } else {
+            VoicePlaybackPhase::Paused
+        });
     }
 
     pub(super) fn seek_to_secs(self, target_secs: f64) {
@@ -628,15 +675,72 @@ impl VoicePlayerCore {
             }
             return;
         }
-        let _ = self.phase.try_set(VoicePlaybackPhase::Playing);
+        let ready = self
+            .audio_ref
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|audio| audio.ready_state() >= 3);
+        let _ = self.phase.try_set(if ready {
+            VoicePlaybackPhase::Playing
+        } else {
+            VoicePlaybackPhase::Buffering
+        });
         let _ = self.error_msg.try_set(None);
         if self.clear_autoplay_on_play {
             let _ = self.ui.voice_autoplay_next.try_set(None);
         }
     }
 
+    /// DOM `playing` handler: media playback is actively advancing (`Round 8d M5`).
+    pub(super) fn on_playing(self) {
+        if !self.is_alive() {
+            return;
+        }
+        let my_attempt = self.attempt_gen.try_get_value().unwrap_or(0);
+        let blocked = should_block_voice_playback(
+            self.call_active_untracked(),
+            crate::voice::is_recording(),
+            crate::voice::is_paused(),
+        )
+        .is_some();
+        if blocked || !self.is_current_attempt(my_attempt) {
+            if let Some(audio) = self.audio_ref.try_get_untracked().flatten()
+                && !audio.paused()
+            {
+                let _ = audio.pause();
+            }
+            return;
+        }
+        let _ = self.phase.try_set(VoicePlaybackPhase::Playing);
+        let _ = self.error_msg.try_set(None);
+    }
+
+    /// DOM `waiting`/`stalled` handler: keep busy state visible while an active playback attempt
+    /// stalls waiting for bytes (`Round 8d M5`).
+    pub(super) fn on_waiting(self) {
+        if !self.is_alive() {
+            return;
+        }
+        let my_attempt = self.attempt_gen.try_get_value().unwrap_or(0);
+        if self.is_current_attempt(my_attempt)
+            && matches!(
+                self.phase.try_get_untracked(),
+                Some(VoicePlaybackPhase::Playing | VoicePlaybackPhase::Streaming)
+            )
+        {
+            let _ = self.phase.try_set(VoicePlaybackPhase::Buffering);
+        }
+    }
+
     pub(super) fn on_pause(self) {
-        if self.phase.try_get_untracked() == Some(VoicePlaybackPhase::Playing) {
+        if matches!(
+            self.phase.try_get_untracked(),
+            Some(
+                VoicePlaybackPhase::Playing
+                    | VoicePlaybackPhase::Streaming
+                    | VoicePlaybackPhase::Buffering
+            )
+        ) {
             let _ = self.phase.try_set(VoicePlaybackPhase::Paused);
         }
     }

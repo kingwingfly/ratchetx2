@@ -17,6 +17,7 @@ mod tests;
 mod viewer;
 mod voice;
 
+pub(crate) use composer::{clear_all_voice_commits, clear_voice_commits_for_peer};
 pub(crate) use media::{cancel_pending_previews, revoke_all_blob_urls};
 
 use std::{cell::OnceCell, rc::Rc};

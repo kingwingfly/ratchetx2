@@ -179,8 +179,10 @@ pub(in crate::app) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
     {
         let msg_id = msg_id.clone();
         Effect::new(move || {
-            let queued = ui.voice_autoplay_next.get();
-            if queued.as_deref() == Some(msg_id.as_str()) {
+            let matches = ui
+                .voice_autoplay_next
+                .with(|queued| queued.as_deref() == Some(msg_id.as_str()));
+            if matches {
                 let _ = ui.voice_autoplay_next.try_set(None);
                 start_play(true);
             }
@@ -199,7 +201,7 @@ pub(in crate::app) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
         if core
             .phase
             .try_get_untracked()
-            .is_some_and(VoicePlaybackPhase::is_playing)
+            .is_some_and(|p| p.is_playing() || p.is_loading())
         {
             core.pause_user();
             return;
@@ -301,6 +303,9 @@ pub(in crate::app) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                 on:durationchange=move |_| core.on_durationchange()
                 on:timeupdate=move |_| core.on_timeupdate()
                 on:play=move |_| core.on_play()
+                on:playing=move |_| core.on_playing()
+                on:waiting=move |_| core.on_waiting()
+                on:stalled=move |_| core.on_waiting()
                 on:pause=move |_| core.on_pause()
                 on:ended=on_ended
                 on:error=on_audio_error
@@ -315,11 +320,12 @@ pub(in crate::app) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                 class="btn icon primary voice-play-btn"
                 data-testid="voice-play-btn"
                 disabled=move || waiting_upload || core.call_active()
+                aria-busy=move || core.is_loading().then_some("true")
                 aria-label=move || {
                     if waiting_upload {
                         "Voice message waiting to upload"
                     } else if core.is_loading() {
-                        "Loading voice message"
+                        "Cancel loading voice message"
                     } else if core.is_playing() {
                         "Pause voice message"
                     } else {
@@ -331,6 +337,8 @@ pub(in crate::app) fn VoiceMessageBubble(remote: RemoteFile) -> impl IntoView {
                         "Waiting for upload to start…"
                     } else if core.call_active() {
                         "Unavailable during an active call"
+                    } else if core.is_loading() {
+                        "Cancel loading"
                     } else if core.is_playing() {
                         "Pause"
                     } else {
