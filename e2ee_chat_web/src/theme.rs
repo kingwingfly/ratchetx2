@@ -517,15 +517,22 @@ pub fn os_prefers_dark() -> bool {
 }
 
 /// Apply `resolved` to `document.documentElement[data-theme]` and `<meta name="theme-color">`
-/// without touching inline styles.
+/// without touching inline styles, skipping redundant DOM writes when the attribute already
+/// matches (`Round 8d L6`).
 pub fn apply_to_document(resolved: ResolvedTheme) {
     #[cfg(target_arch = "wasm32")]
     if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
-        if let Some(root) = doc.document_element() {
-            let _ = root.set_attribute("data-theme", resolved.as_slug());
+        let slug = resolved.as_slug();
+        if let Some(root) = doc.document_element()
+            && root.get_attribute("data-theme").as_deref() != Some(slug)
+        {
+            let _ = root.set_attribute("data-theme", slug);
         }
-        if let Ok(Some(meta)) = doc.query_selector("meta[name='theme-color']") {
-            let _ = meta.set_attribute("content", resolved.theme_color());
+        let color = resolved.theme_color();
+        if let Ok(Some(meta)) = doc.query_selector("meta[name='theme-color']")
+            && meta.get_attribute("content").as_deref() != Some(color)
+        {
+            let _ = meta.set_attribute("content", color);
         }
     }
     #[cfg(not(target_arch = "wasm32"))]

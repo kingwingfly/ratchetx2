@@ -1951,7 +1951,7 @@ mod cert_rotation_recovery_tests {
                     .log
                     .get_untracked()
                     .iter()
-                    .any(|(_, line)| line.contains("delegation certificate revoked"))
+                    .any(|(_, _, line)| line.contains("delegation certificate revoked"))
             );
             response.replace(sender);
             engine.take_initial_messages().await.unwrap();
@@ -1968,7 +1968,7 @@ mod cert_rotation_recovery_tests {
                     .log
                     .get_untracked()
                     .iter()
-                    .any(|(_, line)| line.contains("invalid initial message"))
+                    .any(|(_, _, line)| line.contains("invalid initial message"))
             );
 
             // An expired enqueue time and a certificate that cannot authenticate this
@@ -2024,7 +2024,7 @@ mod cert_rotation_recovery_tests {
                     .log
                     .get_untracked()
                     .iter()
-                    .any(|(_, line)| line.contains("delegation certificate revoked"))
+                    .any(|(_, _, line)| line.contains("delegation certificate revoked"))
             );
             // A higher floor actually revokes the contact's pinned certificate.
             let mut revoked_seq4 =

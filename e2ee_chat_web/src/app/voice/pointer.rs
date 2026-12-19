@@ -589,6 +589,33 @@ pub(super) fn VoiceWaveformSlider(
                         })
                         .collect_view()
                 })}
+                {
+                    let vb_parts: Vec<&str> = view_box.split_whitespace().collect();
+                    let vb_w: f64 = vb_parts
+                        .get(2)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(200.0);
+                    let vb_h: f64 = vb_parts
+                        .get(3)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(32.0);
+                    let y2_attr = format!("{:.2}", (vb_h - 1.0).max(2.0));
+                    move || {
+                        let pct = progress();
+                        (pct > 0.0).then(|| {
+                            let x_attr = format!("{:.2}", (pct * vb_w).clamp(1.0, vb_w - 1.0));
+                            view! {
+                                <line
+                                    class="voice-playhead"
+                                    x1=x_attr.clone()
+                                    x2=x_attr
+                                    y1="1.00"
+                                    y2=y2_attr.clone()
+                                />
+                            }
+                        })
+                    }
+                }
             </svg>
         </div>
     }

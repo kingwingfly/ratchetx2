@@ -28,6 +28,7 @@ pub(super) fn SignInDialog() -> impl IntoView {
     let alive = StoredValue::new_local(Rc::new(Cell::new(true)));
     on_cleanup(move || {
         let _ = alive.try_with_value(|flag| flag.set(false));
+        let _ = engine().ui().sign_in_busy.try_set(false);
         password_input.clear();
         if let Some((auto_start_id, reservation)) =
             active_submit.try_update_value(Option::take).flatten()
@@ -64,9 +65,11 @@ pub(super) fn SignInDialog() -> impl IntoView {
             active_submit.set_value(Some((id, res)));
         }
         let alive = alive.get_value();
+        let _ = engine.ui().sign_in_busy.try_set(true);
         progress.start("Signing in…");
         spawn_local(async move {
             let result = engine.sign_in(&secret).await;
+            let _ = engine.ui().sign_in_busy.try_set(false);
             drop(secret);
             let clear_active = |target_id: Option<u64>| {
                 if let Some(target_id) = target_id {
@@ -294,9 +297,12 @@ pub(super) fn CreateVault() -> impl IntoView {
     });
     let page_origin = origin();
     let invited = invited_server();
-    let cross_origin_invited = invited
-        .as_ref()
-        .is_some_and(|inv| !same_server(inv, &page_origin));
+    let invited_third_party = StoredValue::new(
+        invited
+            .as_ref()
+            .filter(|inv| !same_server(inv, &page_origin))
+            .cloned(),
+    );
     let server = RwSignal::new(invited.unwrap_or_else(|| page_origin.clone()));
     let progress = Progress::new();
     let cancel_kdf = move || {
@@ -387,10 +393,13 @@ pub(super) fn CreateVault() -> impl IntoView {
                 id="password"
                 type="password"
                 autocomplete="new-password"
+                minlength="8"
+                aria-describedby="create-passphrase-hint"
                 required
                 disabled=move || progress.working.get()
                 node_ref=passphrase_input.node
             />
+            <p id="create-passphrase-hint" class="hint">"At least 8 characters."</p>
             <label for="repeat">"Passphrase, again"</label>
             <input
                 id="repeat"
@@ -409,14 +418,22 @@ pub(super) fn CreateVault() -> impl IntoView {
                 bind:value=server
             />
             <Show when=is_third_party>
-                <p class="warning" role="alert">
-                    {if cross_origin_invited {
-                        "Warning: this invitation link pre-filled a third-party relay server ("
-                    } else {
-                        "Warning: this is a third-party relay server ("
-                    }}
-                    {move || server.get()}
-                    "). Creating your vault permanently binds your identity to that relay and cannot be changed later. "
+                <p class="warning">
+                    <span role="alert">
+                        {move || {
+                            let cur = server.get();
+                            if invited_third_party.with_value(|inv| {
+                                inv.as_ref().is_some_and(|inv| same_server(&cur, inv))
+                            }) {
+                                "Warning: this invitation link pre-filled a third-party relay server."
+                            } else {
+                                "Warning: this is a third-party relay server."
+                            }
+                        }}
+                    </span>
+                    " ("
+                    <span aria-live="off">{move || server.get()}</span>
+                    ") Creating your vault permanently binds your identity to that relay and cannot be changed later. "
                     <button
                         type="button"
                         class="link"

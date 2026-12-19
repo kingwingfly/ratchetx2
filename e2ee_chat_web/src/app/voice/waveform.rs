@@ -88,19 +88,36 @@ pub(in crate::app) fn preview_waveform_peaks(peaks: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Precomputed `(y, height)` SVG attribute strings for every 8-bit live meter sample (`0..=255`)
+/// at the fixed `28.0` live-waveform viewBox height, avoiding per-tick `format!` allocations
+/// (`Round 8d L1`).
+fn live_bar_attr_table() -> &'static [(String, String)] {
+    use std::sync::OnceLock;
+    static TABLE: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        (0u8..=255)
+            .map(|peak| {
+                let (y, h) = waveform_bar_vertical_metrics(peak, 28.0);
+                (format!("{y:.2}"), format!("{h:.2}"))
+            })
+            .collect()
+    })
+}
+
 /// Live scrolling SVG waveform meter rendered inside the composer recording bar.
 ///
 /// Mounts [`LIVE_WAVEFORM_BARS`] stable `<rect>` elements once and updates only their `y` and
-/// `height` attributes on each 100 ms level tick so recording never churns SVG DOM nodes (`P3-10`).
+/// `height` attributes on each 100 ms level tick using a precomputed 256-entry lookup table so
+/// recording never churns SVG DOM nodes or formats strings per tick (`P3-10`, `Round 8d L1`).
 #[component]
 pub(in crate::app) fn LiveWaveformMeter(bars: RwSignal<Vec<u8>>) -> impl IntoView {
     const VIEW_WIDTH: f64 = 192.0;
-    const VIEW_HEIGHT: f64 = 28.0;
     const FALLBACK_PEAK: u8 = 44;
 
     let slot = VIEW_WIDTH / LIVE_WAVEFORM_BARS as f64;
     let bar_w = (slot * 0.62).clamp(1.6, 4.2);
     let width_attr = format!("{bar_w:.2}");
+    let table = live_bar_attr_table();
 
     view! {
         <svg
@@ -115,7 +132,7 @@ pub(in crate::app) fn LiveWaveformMeter(bars: RwSignal<Vec<u8>>) -> impl IntoVie
                     let x = i as f64 * slot + (slot - bar_w) * 0.5;
                     let x_attr = format!("{x:.2}");
                     let width_attr = width_attr.clone();
-                    let sample_at = move || {
+                    let sample = Memo::new(move |_| {
                         bars.with(|samples| {
                             if samples.is_empty() {
                                 FALLBACK_PEAK
@@ -123,20 +140,14 @@ pub(in crate::app) fn LiveWaveformMeter(bars: RwSignal<Vec<u8>>) -> impl IntoVie
                                 samples.get(i).copied().unwrap_or(0)
                             }
                         })
-                    };
+                    });
                     view! {
                         <rect
                             class="voice-live-bar"
                             x=x_attr
-                            y=move || {
-                                let (y, _) = waveform_bar_vertical_metrics(sample_at(), VIEW_HEIGHT);
-                                format!("{y:.2}")
-                            }
+                            y=move || table[usize::from(sample.get())].0.as_str()
                             width=width_attr
-                            height=move || {
-                                let (_, h) = waveform_bar_vertical_metrics(sample_at(), VIEW_HEIGHT);
-                                format!("{h:.2}")
-                            }
+                            height=move || table[usize::from(sample.get())].1.as_str()
                             rx="1.5"
                         />
                     }

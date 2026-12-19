@@ -4661,3 +4661,65 @@ fn round8a2_dialogs_files_sidebar_contrast_and_sw_invariants() {
     assert!(sw_src.contains("maybePruneDeferredShellCaches"));
     assert!(sw_src.contains("verifyCurrentShellComplete"));
 }
+
+#[test]
+fn round8d1_css_accessibility_sidebar_and_composer_invariants() {
+    use super::composer::should_consume_repeated_composer_enter;
+    use super::sidebar::{format_unread_badge, format_unread_label};
+
+    // Unread visual badge caps at `99+` while accessible label keeps exact count (`Round 8d M10`).
+    assert_eq!(format_unread_badge(1), "1");
+    assert_eq!(format_unread_badge(99), "99");
+    assert_eq!(format_unread_badge(100), "99+");
+    assert_eq!(format_unread_badge(1_234), "99+");
+    assert_eq!(format_unread_label(1), "1 unread message");
+    assert_eq!(format_unread_label(100), "100 unread messages");
+
+    // Repeated plain desktop Enter is consumed without inserting blank lines (`Round 8d L3`).
+    assert!(should_consume_repeated_composer_enter(
+        true, "Enter", false, true, false, false, false, false, false
+    ));
+    assert!(!should_consume_repeated_composer_enter(
+        true, "Enter", false, false, false, false, false, false, false
+    ));
+    assert!(!should_consume_repeated_composer_enter(
+        true, "Enter", false, true, false, true, false, false, false
+    ));
+    assert!(!should_consume_repeated_composer_enter(
+        false, "Enter", false, true, false, false, false, false, false
+    ));
+    assert!(!should_consume_repeated_composer_enter(
+        true, "Enter", false, true, true, false, false, false, false
+    ));
+
+    // CSS polish & accessibility invariants (`Round 8d M2, M3, M4, M10`).
+    let css = include_str!("../../style.css");
+    assert!(css.contains(".kdf-spinner.voice-spinner {"));
+    assert!(css.contains(".voice-playhead {"));
+    assert!(css.contains(".call-stage-pip:has(:focus-visible) { z-index: 86; }"));
+    assert!(css.contains(".search input:focus-visible { outline: 2px solid var(--accent);"));
+    assert!(
+        css.contains(".search.invalid input:focus-visible { outline: 2px solid var(--danger);")
+    );
+    assert!(css.contains(".search input:focus-visible { outline: 2px solid Highlight;"));
+    assert!(css.contains(
+        ".banner span { flex: 1; min-width: min(220px, 100%); overflow-wrap: anywhere; }"
+    ));
+    assert!(css.contains("--voice-preview-play-size:"));
+
+    // Settings server-status checking state + retry button (`Round 8d M8`).
+    let settings_src = include_str!("settings.rs");
+    assert!(settings_src.contains("server_sign_in_checking"));
+    assert!(settings_src.contains("settings-server-retry"));
+    assert!(settings_src.contains("Refreshing sign-in status…"));
+
+    // Sign-in dismissal consistency (`Round 8d M7`) and ShareContact active-query preservation (`L5`).
+    let dialogs_src = include_str!("dialogs.rs");
+    assert!(dialogs_src.contains("ui.sign_in_busy.get_untracked()"));
+    assert!(dialogs_src.contains("!query.with(String::is_empty)"));
+
+    // Passphrase hint & dynamic third-party warning (`Round 8d L4`).
+    let auth_src = include_str!("auth.rs");
+    assert!(auth_src.contains("create-passphrase-hint"));
+    assert!(auth_src.contains("minlength=\"8\""));
+}

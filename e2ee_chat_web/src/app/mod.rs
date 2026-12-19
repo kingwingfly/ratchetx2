@@ -109,32 +109,46 @@ pub fn App() -> impl IntoView {
     spawn_local(async move { engine().start().await });
 
     // Unread messages and requests show in the tab's title and OS app badge only while unlocked
-    // and live.
+    // and live; memoize the last published `(title, badge)` to avoid redundant DOM/badge writes on
+    // unrelated contact updates (`Round 8d L6`).
+    let last_title = StoredValue::new(String::new());
+    let last_badge = StoredValue::new(None::<Option<u32>>);
     Effect::new(move || {
-        if crate::glue::lock_released() || is_shutting_down() || ui.phase.get() != Phase::Unlocked {
-            document().set_title("E2EE Chat");
-            crate::glue::clear_app_badge();
-            return;
-        }
-        let unread: u32 = ui.contacts.with(|contacts| {
-            contacts.iter().fold(0u32, |acc, contact| {
-                acc.saturating_add(contact.unread)
-                    .saturating_add(u32::from(contact.request))
-            })
-        });
-        let incoming = ui.incoming_call.get();
-        if let Some(incoming) = incoming {
-            document().set_title(&format!(
-                "Incoming call · {} · ratchetx2 chat",
-                incoming.peer_label
-            ));
+        let (title, badge) = if crate::glue::lock_released()
+            || is_shutting_down()
+            || ui.phase.get() != Phase::Unlocked
+        {
+            ("E2EE Chat".to_string(), None)
         } else {
-            document().set_title(&match unread {
-                0 => "ratchetx2 chat".to_string(),
-                unread => format!("({unread}) ratchetx2 chat"),
+            let unread: u32 = ui.contacts.with(|contacts| {
+                contacts.iter().fold(0u32, |acc, contact| {
+                    acc.saturating_add(contact.unread)
+                        .saturating_add(u32::from(contact.request))
+                })
             });
+            let title = ui.incoming_call.with(|incoming| {
+                if let Some(incoming) = incoming {
+                    format!("Incoming call · {} · ratchetx2 chat", incoming.peer_label)
+                } else {
+                    match unread {
+                        0 => "ratchetx2 chat".to_string(),
+                        unread => format!("({unread}) ratchetx2 chat"),
+                    }
+                }
+            });
+            (title, Some(unread))
+        };
+        if last_title.try_with_value(|prev| prev != &title) == Some(true) {
+            document().set_title(&title);
+            let _ = last_title.try_set_value(title);
         }
-        crate::glue::set_app_badge(unread);
+        if last_badge.try_get_value() != Some(Some(badge)) {
+            match badge {
+                Some(count) => crate::glue::set_app_badge(count),
+                None => crate::glue::clear_app_badge(),
+            }
+            let _ = last_badge.try_set_value(Some(badge));
+        }
     });
     // Capture browser PWA installability quietly (for Settings) and handle `launchQueue` URLs so
     // `focus-existing` relaunches and captured `#chat=` invites reuse this open window.
@@ -449,10 +463,9 @@ fn ActivityList() -> impl IntoView {
     view! {
         <ul class="activity">
             <For
-                each=move || ui.log.get().into_iter().enumerate()
-                // With the line too: once the oldest line goes, every index shifts.
-                key=|(index, line)| (*index, line.clone())
-                children=|(_, (at, text))| {
+                each=move || ui.log.get()
+                key=|(id, _, _)| *id
+                children=|(_, at, text)| {
                     view! {
                         <li>
                             <time>{clock(at)}</time>
@@ -747,6 +760,11 @@ fn Dropzone() -> impl IntoView {
     // modal/viewer/call state, or vault phase changes mid-drag without clearing nested `depth`
     // (`P1 #2`).
     Effect::new(move || {
+        // Check active drag state FIRST so this effect subscribes only to `drag_state` when no
+        // file drag is active (`Round 8d L6`).
+        let Some(target) = drag_state.with(|s| s.captured().map(|(t, _)| t)) else {
+            return;
+        };
         let open_peer = ui.open.get();
         let phase = ui.phase.get();
         let dialog_open = ui.dialog.with(Option::is_some);
@@ -755,9 +773,6 @@ fn Dropzone() -> impl IntoView {
         let streaming = ui.streaming.with(Option::is_some);
         let call_expanded = ui.call.with(|c| c.as_ref().is_some_and(|c| !c.minimized));
         let contact = open_peer.and_then(|peer| ui.contact(&peer));
-        let Some(target) = drag_state.with(|s| s.captured().map(|(t, _)| t)) else {
-            return;
-        };
         let still_valid = phase == Phase::Unlocked
             && !dialog_open
             && !viewer_open

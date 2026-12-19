@@ -102,30 +102,36 @@ pub(super) fn security_badge(contact: &ContactView, detailed: bool) -> AnyView {
 #[component]
 pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
     let ui = ui();
-    let contact = move || ui.contact(&peer);
-    let label = move || contact().map(|contact| contact.label()).unwrap_or_default();
-    let request = move || contact().is_some_and(|contact| contact.request);
-    let greeting_unsent = move || contact().is_some_and(|contact| contact.greeting_unsent);
-    let greeting_uncertain = move || contact().is_some_and(|contact| contact.greeting_uncertain);
-    let greeting_unconfirmed = move || greeting_unsent() || greeting_uncertain();
-    let awaiting_acceptance = move || contact().is_some_and(|contact| contact.awaiting_acceptance);
-    let composer_disabled = request;
-    let composer_placeholder = move || {
-        if request() {
+    // Memoize the contact projection and scalar flags once per chat so unrelated contact updates
+    // do not clone `ContactView` across 6 separate closures (`Round 8d M14`).
+    let contact = Memo::new(move |_| ui.contact(&peer));
+    let label = Memo::new(move |_| {
+        contact.with(|c| c.as_ref().map(ContactView::label).unwrap_or_default())
+    });
+    let request = Memo::new(move |_| contact.with(|c| c.as_ref().is_some_and(|c| c.request)));
+    let greeting_unsent =
+        Memo::new(move |_| contact.with(|c| c.as_ref().is_some_and(|c| c.greeting_unsent)));
+    let greeting_uncertain =
+        Memo::new(move |_| contact.with(|c| c.as_ref().is_some_and(|c| c.greeting_uncertain)));
+    let awaiting_acceptance =
+        Memo::new(move |_| contact.with(|c| c.as_ref().is_some_and(|c| c.awaiting_acceptance)));
+    let composer_placeholder = Memo::new(move |_| {
+        if request.get() {
             "Accept the request to write"
-        } else if greeting_unconfirmed() || awaiting_acceptance() {
+        } else if greeting_unsent.get() || greeting_uncertain.get() || awaiting_acceptance.get() {
             "Write a message (delivers once accepted)"
         } else {
             "Write a message"
         }
-    };
+    });
     let sec_busy = RwSignal::new(false);
     let call_starting = RwSignal::new(false);
     let call_caps = StoredValue::new(crate::call::bridge::check_capabilities());
     let call_disabled = Memo::new(move |_| {
         let has_call = ui.call.with(Option::is_some) || ui.incoming_call.with(Option::is_some);
-        let current = contact();
-        call_caps.with_value(|caps| call_disabled_reason(current.as_ref(), has_call, caps))
+        contact.with(|current| {
+            call_caps.with_value(|caps| call_disabled_reason(current.as_ref(), has_call, caps))
+        })
     });
     view! {
         <section class="pane">
@@ -140,16 +146,18 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
                 </button>
                 <span class="avatar" aria-hidden="true">
                     {move || {
-                        contact()
-                            .map(|c| avatar_letters(&c.name, &peer))
-                            .unwrap_or_else(|| hex(&peer.as_bytes()[..1]))
+                        contact.with(|c| {
+                            c.as_ref()
+                                .map(|c| avatar_letters(&c.name, &peer))
+                                .unwrap_or_else(|| hex(&peer.as_bytes()[..1]))
+                        })
                     }}
                 </span>
                 <div class="pane-title">
                     <strong dir="auto">{label}</strong>
                     <div class="pane-sub">
                         <span class="pane-peer-id">{short(&peer)}</span>
-                        {move || contact().map(|c| security_badge(&c, false))}
+                        {move || contact.with(|c| c.as_ref().map(|c| security_badge(c, false)))}
                     </div>
                 </div>
                 <button
@@ -212,9 +220,12 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
                 </button>
             </header>
             {move || {
-                let c = contact()?;
-                let conv_gen = c.conversation_gen;
-                let (banner_class, message) = match c.alert {
+                let (alert, conv_gen) = contact.with(|c| {
+                    c.as_ref()
+                        .map(|c| (c.alert, c.conversation_gen))
+                        .unwrap_or((SecurityAlert::None, 0))
+                });
+                let (banner_class, message) = match alert {
                     SecurityAlert::None => return None,
                     SecurityAlert::CertRevoked => (
                         "banner danger",
@@ -260,7 +271,7 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
                     .into_any(),
                 )
             }}
-            <Show when=request>
+            <Show when=move || request.get()>
                 <div class="banner">
                     <span>
                         {format!(
@@ -276,37 +287,37 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
                     </button>
                 </div>
             </Show>
-            <Show when=move || greeting_unsent() && !request()>
+            <Show when=move || greeting_unsent.get() && !request.get()>
                 <div class="banner awaiting-acceptance" role="status">
                     <span>
                         {move || {
                             format!(
                                 "Sending chat request to {}… It hasn't reached the server yet and will retry automatically once connected.",
-                                label(),
+                                label.get(),
                             )
                         }}
                     </span>
                 </div>
             </Show>
-            <Show when=move || greeting_uncertain() && !request()>
+            <Show when=move || greeting_uncertain.get() && !request.get()>
                 <div class="banner awaiting-acceptance" role="status">
                     <span>
                         {move || {
                             format!(
                                 "Sending chat request to {}… Delivery hasn't been confirmed yet. Retrying automatically.",
-                                label(),
+                                label.get(),
                             )
                         }}
                     </span>
                 </div>
             </Show>
-            <Show when=move || awaiting_acceptance() && !request()>
+            <Show when=move || awaiting_acceptance.get() && !request.get()>
                 <div class="banner awaiting-acceptance" role="status">
                     <span>
                         {move || {
                             format!(
                                 "Waiting for {} to accept your chat request. Messages you send stay queued here and will deliver automatically once they accept.",
-                                label(),
+                                label.get(),
                             )
                         }}
                     </span>
@@ -314,19 +325,19 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
             </Show>
             <Messages
                 peer
-                label=Signal::derive(label)
-                greeting_unsent=Signal::derive(greeting_unsent)
-                greeting_uncertain=Signal::derive(greeting_uncertain)
-                awaiting_acceptance=Signal::derive(awaiting_acceptance)
+                label=Signal::from(label)
+                greeting_unsent=Signal::from(greeting_unsent)
+                greeting_uncertain=Signal::from(greeting_uncertain)
+                awaiting_acceptance=Signal::from(awaiting_acceptance)
                 call_disabled=Signal::from(call_disabled)
                 call_starting
             />
             <Uploads peer />
             <Composer
                 peer
-                label=Signal::derive(label)
-                disabled=Signal::derive(composer_disabled)
-                placeholder=Signal::derive(composer_placeholder)
+                label=Signal::from(label)
+                disabled=Signal::from(request)
+                placeholder=Signal::from(composer_placeholder)
             />
         </section>
     }
@@ -427,39 +438,71 @@ pub(super) fn collapse_visibility_batch(
     (added, removed)
 }
 
-/// Format a screen-reader announcement covering one or more newly arrived incoming messages so
-/// multi-message batches are never silently dropped (`P3`).
-pub(super) fn format_incoming_batch_announcement(sender: &str, items: &[&Body]) -> Option<String> {
-    let announcements: Vec<String> = items
-        .iter()
-        .filter_map(|body| incoming_announcement(sender, body))
-        .collect();
-    match announcements.as_slice() {
-        [] => None,
-        [single] => Some(single.clone()),
-        [.., latest] => Some(format!(
-            "{} new messages from {sender}. Latest: {latest}",
-            announcements.len()
-        )),
+fn format_incoming_count_and_latest(
+    sender: &str,
+    count: usize,
+    latest_body: &Body,
+) -> Option<String> {
+    let latest = incoming_announcement(sender, latest_body)?;
+    if count == 1 {
+        Some(latest)
+    } else {
+        Some(format!(
+            "{count} new messages from {sender}. Latest: {latest}"
+        ))
     }
 }
 
-/// Capture the topmost visible `[data-index]` row offset relative to `.messages` using the
-/// `IntersectionObserver`-maintained visible set in O(1), falling back to a DOM scan only if the
-/// set has not populated yet (`P2 #11`).
+/// Format a screen-reader announcement covering one or more newly arrived incoming messages so
+/// multi-message batches are never silently dropped (`P3`, `Round 8d M14`).
+#[cfg(test)]
+pub(super) fn format_incoming_batch_announcement(sender: &str, items: &[&Body]) -> Option<String> {
+    let mut count = 0usize;
+    let mut latest_body: Option<&Body> = None;
+    for &body in items {
+        if is_announceable_incoming(body) {
+            count += 1;
+            latest_body = Some(body);
+        }
+    }
+    format_incoming_count_and_latest(sender, count, latest_body?)
+}
+
+fn is_announceable_incoming(body: &Body) -> bool {
+    matches!(
+        body,
+        Body::Text(_) | Body::File(_) | Body::Remote(_) | Body::Contact(_)
+    )
+}
+
+/// Capture the topmost visually intersecting `[data-index]` row offset relative to `.messages`
+/// using the `IntersectionObserver`-maintained visible set, falling back to a DOM scan only if
+/// the set has not populated yet (`P2 #11`, `Round 8d M9`).
 fn capture_visible_anchor(
     list: &web_sys::Element,
     visible_rows: &BTreeSet<u64>,
 ) -> Option<(String, f64)> {
-    let list_top = list.get_bounding_client_rect().top();
+    let list_rect = list.get_bounding_client_rect();
+    let list_top = list_rect.top();
+    let list_bottom = list_rect.bottom();
+    let mut best: Option<(f64, String, f64)> = None;
     for &idx in visible_rows {
         let selector = format!("[data-index=\"{idx}\"]");
         if let Ok(Some(el)) = list.query_selector(&selector) {
             let rect = el.get_bounding_client_rect();
-            if rect.bottom() > list_top {
-                return Some((idx.to_string(), rect.top() - list_top));
+            if rect.bottom() > list_top && rect.top() < list_bottom {
+                let offset = rect.top() - list_top;
+                if best
+                    .as_ref()
+                    .is_none_or(|(best_top, _, _)| rect.top() < *best_top)
+                {
+                    best = Some((rect.top(), idx.to_string(), offset));
+                }
             }
         }
+    }
+    if let Some((_, idx, offset)) = best {
+        return Some((idx, offset));
     }
     let nodes = list.query_selector_all("[data-index]").ok()?;
     for i in 0..nodes.length() {
@@ -471,12 +514,19 @@ fn capture_visible_anchor(
         };
         let rect = el.get_bounding_client_rect();
         if rect.bottom() > list_top
+            && rect.top() < list_bottom
             && let Some(index) = el.get_attribute("data-index")
         {
-            return Some((index, rect.top() - list_top));
+            let offset = rect.top() - list_top;
+            if best
+                .as_ref()
+                .is_none_or(|(best_top, _, _)| rect.top() < *best_top)
+            {
+                best = Some((rect.top(), index, offset));
+            }
         }
     }
-    None
+    best.map(|(_, index, offset)| (index, offset))
 }
 
 /// Restore the previously visible message row's offset relative to the scroll viewport after
@@ -546,9 +596,17 @@ fn Messages(
     let awaiting_earlier = StoredValue::new(false);
     let scroll_raf = RafSlot::new();
     // Incremented on genuine user scroll events so an obsolete prepend restoration cannot jump
-    // back after the user has scrolled again (`P2 #11`).
+    // back after the user has scrolled again (`P2 #11`, `Round 8d M9`).
     let user_scroll_gen = StoredValue::new(0u64);
-    let programmatic_scroll = StoredValue::new(false);
+    let programmatic_scroll_target = StoredValue::new(None::<i32>);
+    let programmatic_scroll_clear_raf = RafSlot::new();
+    let record_programmatic_scroll = move |el: &web_sys::Element| {
+        let settled = el.scroll_top();
+        let _ = programmatic_scroll_target.try_set_value(Some(settled));
+        programmatic_scroll_clear_raf.schedule(move || {
+            let _ = programmatic_scroll_target.try_set_value(None);
+        });
+    };
     let visible_rows = StoredValue::new_local(Rc::new(RefCell::new(BTreeSet::<u64>::new())));
     let observers = StoredValue::new_local(None::<TranscriptObservers>);
     let read_flush_scheduled = StoredValue::new(false);
@@ -593,17 +651,15 @@ fn Messages(
                 .flatten();
             match follow.try_get_value() {
                 Some(true) => {
-                    let _ = programmatic_scroll.try_set_value(true);
                     el.set_scroll_top(el.scroll_height());
-                    let _ = programmatic_scroll.try_set_value(false);
+                    record_programmatic_scroll(&el);
                 }
                 Some(false) => {
                     if let Some((idx, offset, captured_gen)) = restore
                         && user_scroll_gen.try_get_value() == Some(captured_gen)
                     {
-                        let _ = programmatic_scroll.try_set_value(true);
                         restore_visible_anchor(&el, &(idx, offset));
-                        let _ = programmatic_scroll.try_set_value(false);
+                        record_programmatic_scroll(&el);
                     }
                 }
                 None => {}
@@ -627,9 +683,8 @@ fn Messages(
         // Position the transcript at the bottom synchronously BEFORE observing rows so the
         // observer's initial intersection pass reflects only actually visible bottom rows (`P1 #1`).
         if follow.try_get_value() == Some(true) {
-            let _ = programmatic_scroll.try_set_value(true);
             el.set_scroll_top(el.scroll_height());
-            let _ = programmatic_scroll.try_set_value(false);
+            record_programmatic_scroll(&el);
         }
         let _ = initial_positioned.try_set_value(true);
 
@@ -924,9 +979,8 @@ fn Messages(
                 pending_anchor.set_value(None);
                 pending_restore_anchor.set_value(None);
                 if let Some(el) = list.try_get_untracked().flatten() {
-                    let _ = programmatic_scroll.try_set_value(true);
                     el.set_scroll_top(el.scroll_height());
-                    let _ = programmatic_scroll.try_set_value(false);
+                    record_programmatic_scroll(&el);
                     initial_positioned.set_value(true);
                 } else {
                     initial_positioned.set_value(false);
@@ -953,21 +1007,30 @@ fn Messages(
                 if outgoing {
                     follow.set_value(true);
                 } else {
-                    // Announce all genuinely newly arrived incoming messages in the batch (`P2 #9`, `P3`).
+                    // Announce all genuinely newly arrived incoming messages in a single borrowed
+                    // pass without sorting or formatting intermediate rows (`P2 #9`, `Round 8d M14`).
                     let prev_max = announced_max_index.get_value();
+                    let sender_name = label.get_untracked();
                     let announcement = ui.messages.with_untracked(|msgs| {
-                        let mut new_incoming: Vec<&MessageRow> = msgs
-                            .iter()
-                            .filter(|m| !m.outgoing && prev_max.is_none_or(|p| m.index > p))
-                            .collect();
-                        new_incoming.sort_by_key(|m| m.index);
-                        let bodies: Vec<&Body> =
-                            new_incoming.iter().map(|m| m.body.as_ref()).collect();
-                        let max_idx = msgs.iter().map(|m| m.index).max();
-                        (
-                            max_idx,
-                            format_incoming_batch_announcement(&label.get_untracked(), &bodies),
-                        )
+                        let mut max_idx: Option<u64> = None;
+                        let mut count = 0usize;
+                        let mut latest: Option<(u64, &Body)> = None;
+                        for m in msgs {
+                            max_idx = Some(max_idx.map_or(m.index, |p| p.max(m.index)));
+                            if !m.outgoing
+                                && prev_max.is_none_or(|p| m.index > p)
+                                && is_announceable_incoming(m.body.as_ref())
+                            {
+                                count += 1;
+                                if latest.is_none_or(|(best_idx, _)| m.index > best_idx) {
+                                    latest = Some((m.index, m.body.as_ref()));
+                                }
+                            }
+                        }
+                        let text = latest.and_then(|(_, body)| {
+                            format_incoming_count_and_latest(&sender_name, count, body)
+                        });
+                        (max_idx, text)
                     });
                     if let Some(max_idx) = announcement.0 {
                         announced_max_index.set_value(Some(max_idx));
@@ -1013,12 +1076,17 @@ fn Messages(
     });
 
     let scrolled = move |_| {
-        if programmatic_scroll.try_get_value() == Some(true) {
-            return;
-        }
-        let _ = user_scroll_gen.try_update_value(|g| *g = g.wrapping_add(1));
         if let Some(el) = list.try_get_untracked().flatten() {
-            let below = el.scroll_height() - el.scroll_top() - el.client_height();
+            let current_top = el.scroll_top();
+            if let Some(expected) = programmatic_scroll_target.try_get_value().flatten()
+                && (current_top - expected).abs() <= 2
+            {
+                let _ = programmatic_scroll_target.try_set_value(None);
+                return;
+            }
+            let _ = programmatic_scroll_target.try_set_value(None);
+            let _ = user_scroll_gen.try_update_value(|g| *g = g.wrapping_add(1));
+            let below = el.scroll_height() - current_top - el.client_height();
             follow.try_set_value(below < FOLLOW_SLACK);
             if awaiting_earlier.try_get_value() == Some(true) {
                 let anchor = visible_rows

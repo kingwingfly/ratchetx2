@@ -318,6 +318,9 @@ pub(super) fn VaultDialog() -> impl IntoView {
             .dialog
             .with_untracked(|dialog| matches!(dialog, Some(Dialog::SignIn)))
         {
+            if ui.sign_in_busy.get_untracked() {
+                return true;
+            }
             if engine().dismiss_sign_in() {
                 history::retain_active_reservation();
                 if !cancelable {
@@ -1271,16 +1274,23 @@ fn ShareContact(subject: AccountId) -> impl IntoView {
             return;
         }
         let key = event.key();
-        let list = filtered_peers.get_untracked();
-        if list.is_empty() {
+        if !matches!(
+            key.as_str(),
+            "ArrowDown" | "ArrowUp" | "Home" | "End" | " " | "Enter"
+        ) {
             return;
         }
-        let current_idx = active_option
-            .get_untracked()
-            .and_then(|peer| list.iter().position(|p| *p == peer));
-        if let Some(next_idx) = next_listbox_index(list.len(), current_idx, &key) {
+        let next_peer = filtered_peers.with_untracked(|list| {
+            if list.is_empty() {
+                return None;
+            }
+            let current_idx = active_option
+                .get_untracked()
+                .and_then(|peer| list.iter().position(|p| *p == peer));
+            next_listbox_index(list.len(), current_idx, &key).map(|idx| list[idx])
+        });
+        if let Some(next_peer) = next_peer {
             event.prevent_default();
-            let next_peer = list[next_idx];
             focused_peer.set(Some(next_peer));
             if let Some(container) = listbox_ref.try_get_untracked().flatten() {
                 let selector = format!("[data-peer-hex=\"{}\"]", hex(next_peer.as_bytes()));
@@ -1319,7 +1329,9 @@ fn ShareContact(subject: AccountId) -> impl IntoView {
                 })
             }}
             <label id="share-list-label">"Send to"</label>
-            <Show when=move || candidates.with(|list| list.len() > 5)>
+            <Show when=move || {
+                candidates.with(|list| list.len() > 5) || !query.with(String::is_empty)
+            }>
                 <label for="share-filter" class="sr-only">"Filter chats"</label>
                 <input
                     id="share-filter"

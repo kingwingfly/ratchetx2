@@ -520,9 +520,16 @@ pub(super) fn Settings() -> impl IntoView {
     };
 
     // Whether this browser is signed in to the server (only possible on the server's own origin).
-    // Cached in vault-scoped `ui.settings_ops` with a unique per-probe generation so concurrent
-    // open/close cycles and sign-out mutations can never overwrite newer results (`P2 #12`).
-    if can_sign_in_here && let Some(probe_gen) = ui.begin_server_sign_in_probe() {
+    // Cached in vault-scoped `ui.settings_ops` with a unique per-probe generation and explicit
+    // `server_sign_in_checking` state so stale status never looks actionable while refreshing and
+    // failed probes offer an inline Retry (`P2 #12`, `Round 8d M8`).
+    let refresh_server_sign_in = move || {
+        if !can_sign_in_here {
+            return;
+        }
+        let Some(probe_gen) = ui.begin_server_sign_in_probe() else {
+            return;
+        };
         let engine = engine();
         let vgen = engine.current_vault_gen();
         spawn_local(async move {
@@ -532,7 +539,8 @@ pub(super) fn Settings() -> impl IntoView {
             }
             engine.ui().finish_server_sign_in_probe(probe_gen, checked);
         });
-    }
+    };
+    refresh_server_sign_in();
     let sign_out = move |_| {
         if actions_disabled.get_untracked() {
             return;
@@ -541,6 +549,7 @@ pub(super) fn Settings() -> impl IntoView {
         let vgen = engine.current_vault_gen();
         ui.settings_ops.update(|ops| {
             ops.sign_out_busy = true;
+            ops.server_sign_in_checking = false;
             ops.server_sign_in_gen = ops.server_sign_in_gen.wrapping_add(1).max(1);
         });
         spawn_local(async move {
@@ -662,10 +671,16 @@ pub(super) fn Settings() -> impl IntoView {
             }
             .into_any();
         }
-        let signing_out = ui.settings_ops.with(|ops| ops.sign_out_busy);
+        let (signing_out, checking, current_sign_in) = ui.settings_ops.with(|ops| {
+            (
+                ops.sign_out_busy,
+                ops.server_sign_in_checking,
+                ops.server_sign_in.clone(),
+            )
+        });
         if signing_out {
             return view! {
-                <div class="settings-server-row">
+                <div class="settings-server-row" role="status" aria-live="polite">
                     <div class="settings-copy">
                         <span class="settings-muted">"Signing out…"</span>
                     </div>
@@ -673,10 +688,24 @@ pub(super) fn Settings() -> impl IntoView {
             }
             .into_any();
         }
-        let current_sign_in = ui.settings_ops.with(|ops| ops.server_sign_in.clone());
+        if checking {
+            let label = if current_sign_in.is_some() {
+                "Refreshing sign-in status…"
+            } else {
+                "Checking sign-in status…"
+            };
+            return view! {
+                <div class="settings-server-row" role="status" aria-live="polite">
+                    <div class="settings-copy">
+                        <span class="settings-muted">{label}</span>
+                    </div>
+                </div>
+            }
+            .into_any();
+        }
         match current_sign_in {
             None => view! {
-                <div class="settings-server-row">
+                <div class="settings-server-row" role="status" aria-live="polite">
                     <div class="settings-copy">
                         <span class="settings-muted">"Checking sign-in status…"</span>
                     </div>
@@ -719,9 +748,18 @@ pub(super) fn Settings() -> impl IntoView {
             .into_any(),
             Some(Err(e)) => view! {
                 <div class="settings-server-row">
-                    <div class="settings-copy">
+                    <div class="settings-copy" role="status" aria-live="polite">
                         <span class="settings-error">{format!("Cannot reach server: {e}")}</span>
                     </div>
+                    <button
+                        type="button"
+                        class="btn small"
+                        data-testid="settings-server-retry"
+                        disabled=move || actions_disabled.get()
+                        on:click=move |_| refresh_server_sign_in()
+                    >
+                        "Retry"
+                    </button>
                 </div>
             }
             .into_any(),

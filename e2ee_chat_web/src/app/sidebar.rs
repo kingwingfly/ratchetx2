@@ -17,6 +17,11 @@ pub(super) fn Sidebar() -> impl IntoView {
     let ui = ui();
     let me = move || ui.me.get();
     let peers = ui.contact_order;
+    // Share call-peer projections across all mounted rows instead of subscribing every `ChatItem`
+    // directly to `ui.call` / `ui.incoming_call` (`Round 8d M15`).
+    let active_call_peer = Memo::new(move |_| ui.call.with(|call| call.as_ref().map(|c| c.peer)));
+    let incoming_call_peer =
+        Memo::new(move |_| ui.incoming_call.with(|inc| inc.as_ref().map(|c| c.peer)));
     view! {
         <aside class="sidebar">
             <div class="sidebar-head">
@@ -44,7 +49,9 @@ pub(super) fn Sidebar() -> impl IntoView {
                 <For
                     each=move || peers.get()
                     key=|peer| *peer
-                    children=move |peer| view! { <ChatItem peer /> }
+                    children=move |peer| {
+                        view! { <ChatItem peer active_call_peer incoming_call_peer /> }
+                    }
                 />
                 <Show when=move || peers.with(Vec::is_empty)>
                     <p class="chats-empty">
@@ -259,6 +266,16 @@ pub(super) fn chat_item_meta(contact: &ContactView) -> ChatItemMeta {
     }
 }
 
+/// Compact visual badge text for a chat's unread count (`99+` above 99) while preserving the
+/// exact accessible count via [`format_unread_label`] (`Round 8d M10`).
+pub(super) fn format_unread_badge(count: u32) -> String {
+    if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    }
+}
+
 /// Descriptive accessible label for a chat's unread count badge (`P2 #9`).
 pub(super) fn format_unread_label(count: u32) -> String {
     if count == 1 {
@@ -269,7 +286,11 @@ pub(super) fn format_unread_label(count: u32) -> String {
 }
 
 #[component]
-fn ChatItem(peer: AccountId) -> impl IntoView {
+fn ChatItem(
+    peer: AccountId,
+    active_call_peer: Memo<Option<AccountId>>,
+    incoming_call_peer: Memo<Option<AccountId>>,
+) -> impl IntoView {
     let ui = ui();
     let contact = Memo::new(move |_| ui.contact(&peer));
     let label = Memo::new(move |_| contact.with(|c| c.as_ref().map(ContactView::label)));
@@ -283,14 +304,8 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
             (at > 0).then(|| clock(at))
         })
     });
-    let ringing = Memo::new(move |_| {
-        ui.incoming_call
-            .with(|inc| inc.as_ref().is_some_and(|c| c.peer == peer))
-    });
-    let in_call = Memo::new(move |_| {
-        ui.call
-            .with(|call| call.as_ref().is_some_and(|c| c.peer == peer))
-    });
+    let ringing = Memo::new(move |_| incoming_call_peer.get() == Some(peer));
+    let in_call = Memo::new(move |_| active_call_peer.get() == Some(peer));
     view! {
         <button
             class="chat-item"
@@ -389,7 +404,7 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
                             {(count != 0).then(|| {
                                 view! {
                                     <span class="badge">
-                                        <span aria-hidden="true">{count}</span>
+                                        <span aria-hidden="true">{format_unread_badge(count)}</span>
                                         <span class="sr-only">{format_unread_label(count)}</span>
                                     </span>
                                 }
@@ -400,7 +415,7 @@ fn ChatItem(peer: AccountId) -> impl IntoView {
                 } else if count != 0 {
                     view! {
                         <span class="badge">
-                            <span aria-hidden="true">{count}</span>
+                            <span aria-hidden="true">{format_unread_badge(count)}</span>
                             <span class="sr-only">{format_unread_label(count)}</span>
                         </span>
                     }

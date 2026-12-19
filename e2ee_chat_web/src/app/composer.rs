@@ -72,6 +72,31 @@ pub(super) fn should_submit_composer_keydown(
         && !meta
 }
 
+/// Whether a repeated bare desktop `Enter` keydown should be consumed without submitting or
+/// inserting stray blank lines into the cleared textarea (`Round 8d L3`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn should_consume_repeated_composer_enter(
+    autofocus_enabled: bool,
+    key: &str,
+    default_prevented: bool,
+    repeat: bool,
+    is_composing: bool,
+    shift: bool,
+    ctrl: bool,
+    alt: bool,
+    meta: bool,
+) -> bool {
+    autofocus_enabled
+        && key == "Enter"
+        && !default_prevented
+        && repeat
+        && !is_composing
+        && !shift
+        && !ctrl
+        && !alt
+        && !meta
+}
+
 /// Lifecycle state of the in-composer voice message recorder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RecorderPhase {
@@ -1153,19 +1178,24 @@ pub(super) fn Composer(
     };
 
     let on_keydown = move |event: ev::KeyboardEvent| {
+        let auto = autofocus_allowed();
+        let key = event.key();
+        let prevented = event.default_prevented();
+        let repeat = event.repeat();
+        let composing = event.is_composing();
+        let shift = event.shift_key();
+        let ctrl = event.ctrl_key();
+        let alt = event.alt_key();
+        let meta = event.meta_key();
         if should_submit_composer_keydown(
-            autofocus_allowed(),
-            &event.key(),
-            event.default_prevented(),
-            event.repeat(),
-            event.is_composing(),
-            event.shift_key(),
-            event.ctrl_key(),
-            event.alt_key(),
-            event.meta_key(),
+            auto, &key, prevented, repeat, composing, shift, ctrl, alt, meta,
         ) {
             event.prevent_default();
             submit();
+        } else if should_consume_repeated_composer_enter(
+            auto, &key, prevented, repeat, composing, shift, ctrl, alt, meta,
+        ) {
+            event.prevent_default();
         }
     };
 
@@ -1389,11 +1419,8 @@ pub(super) fn Composer(
                     key=|item: &FailedDraft| item.id
                     children=move |item: FailedDraft| {
                         let id = item.id;
-                        let saved_text = item.text.clone();
-                        let saved_for_restore = saved_text.clone();
-                        let saved_for_retry = saved_text.clone();
-                        let err = item.error.clone();
-                        let preview = crate::util::sanitize_preview_text(&saved_text, 80);
+                        let err = item.error;
+                        let preview = crate::util::sanitize_preview_text(&item.text, 80);
                         view! {
                             <div class="draft-recovery" role="alert">
                                 <div class="draft-recovery-copy">
@@ -1406,14 +1433,17 @@ pub(super) fn Composer(
                                         type="button"
                                         class="btn small"
                                         on:click=move |_| {
-                                            ui.remove_failed_draft(id);
-                                            let merged = merge_restored_draft(
-                                                &saved_for_restore,
-                                                &text.get_untracked(),
-                                            );
-                                            set_draft_text(merged);
-                                            if let Some(ta) = textarea.try_get_untracked().flatten() {
-                                                let _ = ta.focus();
+                                            if let Some(removed) = ui.remove_failed_draft(id) {
+                                                let merged = merge_restored_draft(
+                                                    &removed.text,
+                                                    &text.get_untracked(),
+                                                );
+                                                set_draft_text(merged);
+                                                if let Some(ta) =
+                                                    textarea.try_get_untracked().flatten()
+                                                {
+                                                    let _ = ta.focus();
+                                                }
                                             }
                                         }
                                     >
@@ -1426,11 +1456,10 @@ pub(super) fn Composer(
                                         on:click=move |_| {
                                             // Release this card's recovery slot before reserving a
                                             // fresh one so retrying when at capacity still succeeds.
-                                            let removed = ui.remove_failed_draft(id);
-                                            if !submit_text(saved_for_retry.clone(), false)
-                                                && let Some(prev) = removed
+                                            if let Some(removed) = ui.remove_failed_draft(id)
+                                                && !submit_text(removed.text.clone(), false)
                                             {
-                                                ui.push_failed_draft(prev);
+                                                ui.push_failed_draft(removed);
                                             }
                                         }
                                     >

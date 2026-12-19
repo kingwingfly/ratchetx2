@@ -1553,6 +1553,8 @@ pub struct SettingsOpsState {
     pub install_busy: bool,
     /// Cached server sign-in status observed on this origin (`None` until fetched or invalidated).
     pub server_sign_in: Option<Result<Option<SignIn>, String>>,
+    /// Whether an asynchronous `/auth` status probe is currently in flight (`Round 8d M8`).
+    pub server_sign_in_checking: bool,
     /// Monotonic token invalidating in-flight `/auth` status checks when sign-in/sign-out mutates.
     pub server_sign_in_gen: u64,
 }
@@ -1699,8 +1701,12 @@ pub struct Ui {
     /// Monotonic deletion notification `(seq, peer)` so browser history invalidates deleted-chat
     /// tokens even when the user navigated away before the vault deletion committed.
     pub deleted_peer: RwSignal<Option<(u64, AccountId)>>,
-    /// What happened, and when, for the activity list.
-    pub log: RwSignal<Vec<(u64, String)>>,
+    /// What happened, when, and its monotonic entry ID `(id, timestamp_ms, text)` for the
+    /// activity list (`Round 8d L6`).
+    pub log: RwSignal<Vec<(u64, u64, String)>>,
+    /// Whether an in-flight server sign-in credential request is active inside `Dialog::SignIn`
+    /// so Escape and backdrop dismissal match the disabled "Not now" button (`Round 8d M7`).
+    pub sign_in_busy: RwSignal<bool>,
     /// A message for the notice, and its number, so that a newer one is not hidden early.
     pub notice: RwSignal<Option<(u64, String)>>,
     /// Set when the server rejects this client's protocol (e.g. a confirmed
@@ -1783,6 +1789,7 @@ impl Ui {
             has_older_messages: RwSignal::new(false),
             deleted_peer: RwSignal::new(None),
             log: RwSignal::new(vec![]),
+            sign_in_busy: RwSignal::new(false),
             notice: RwSignal::new(None),
             update_required: RwSignal::new(None),
             install_available: RwSignal::new(false),
@@ -1909,20 +1916,24 @@ impl Ui {
     /// Add `text` to the activity list, sanitizing control/BiDi characters and enforcing both
     /// entry-count and cumulative UTF-8 byte limits.
     pub fn log(&self, text: impl Into<String>) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_LOG_ID: AtomicU64 = AtomicU64::new(1);
+
         let sanitized = sanitize_preview_text(&text.into(), MAX_ACTIVITY_LOG_ENTRY_CHARS);
         if sanitized.is_empty() {
             return;
         }
-        let line = (now(), sanitized);
+        let id = NEXT_LOG_ID.fetch_add(1, Ordering::Relaxed);
+        let line = (id, now(), sanitized);
         let _ = self.log.try_update(|log| {
             log.push(line);
             while log.len() > MAX_ACTIVITY_LOG_ENTRIES {
                 log.remove(0);
             }
-            let mut total_bytes: usize = log.iter().map(|(_, s)| s.len()).sum();
+            let mut total_bytes: usize = log.iter().map(|(_, _, s)| s.len()).sum();
             while log.len() > 1 && total_bytes > MAX_ACTIVITY_LOG_BYTES {
                 let removed = log.remove(0);
-                total_bytes = total_bytes.saturating_sub(removed.1.len());
+                total_bytes = total_bytes.saturating_sub(removed.2.len());
             }
         });
     }
@@ -2420,15 +2431,18 @@ impl Ui {
         let _ = self.drafts.try_set(HashMap::new());
         let _ = self.failed_drafts.try_set(vec![]);
         let _ = self.pending_draft_sends.try_set(0);
+        let _ = self.sign_in_busy.try_set(false);
     }
 
-    /// Start a versioned `/auth` status probe for Settings, returning its unique probe generation
-    /// unless a sign-out is already in flight (`P2 #12`).
+    /// Start a versioned `/auth` status probe for Settings, publishing `server_sign_in_checking`
+    /// and returning its unique probe generation unless a sign-out is already in flight
+    /// (`P2 #12`, `Round 8d M8`).
     pub fn begin_server_sign_in_probe(&self) -> Option<u64> {
         let mut started = None;
-        let _ = self.settings_ops.try_update_untracked(|ops| {
+        let _ = self.settings_ops.try_update(|ops| {
             if !ops.sign_out_busy {
                 ops.server_sign_in_gen = ops.server_sign_in_gen.wrapping_add(1).max(1);
+                ops.server_sign_in_checking = true;
                 started = Some(ops.server_sign_in_gen);
             }
         });
@@ -2436,7 +2450,7 @@ impl Ui {
     }
 
     /// Commit the result of a Settings `/auth` probe only if no newer probe, sign-in, or sign-out
-    /// has superseded `probe_gen` (`P2 #12`).
+    /// has superseded `probe_gen` (`P2 #12`, `Round 8d M8`).
     pub fn finish_server_sign_in_probe(
         &self,
         probe_gen: u64,
@@ -2445,6 +2459,7 @@ impl Ui {
         let _ = self.settings_ops.try_update(|ops| {
             if ops.server_sign_in_gen == probe_gen && !ops.sign_out_busy {
                 ops.server_sign_in = Some(status);
+                ops.server_sign_in_checking = false;
             }
         });
     }
@@ -2469,6 +2484,7 @@ impl Ui {
         let _ = self.settings_ops.try_update(|ops| {
             ops.server_sign_in_gen = ops.server_sign_in_gen.wrapping_add(1).max(1);
             ops.server_sign_in = Some(status);
+            ops.server_sign_in_checking = false;
         });
     }
 }
@@ -3195,13 +3211,16 @@ mod tests {
             for i in 0..120 {
                 ui.log(format!("entry-{i} {}", "x".repeat(300)));
             }
-            let (count, total_bytes) = ui.log.with_untracked(|entries| {
+            let (count, total_bytes, ids_strictly_ascending) = ui.log.with_untracked(|entries| {
+                let asc = entries.windows(2).all(|w| w[0].0 < w[1].0);
                 (
                     entries.len(),
-                    entries.iter().map(|(_, s)| s.len()).sum::<usize>(),
+                    entries.iter().map(|(_, _, s)| s.len()).sum::<usize>(),
+                    asc,
                 )
             });
             assert!(count <= MAX_ACTIVITY_LOG_ENTRIES);
+            assert!(ids_strictly_ascending);
             assert!(
                 total_bytes <= MAX_ACTIVITY_LOG_BYTES,
                 "total_bytes={total_bytes}"
