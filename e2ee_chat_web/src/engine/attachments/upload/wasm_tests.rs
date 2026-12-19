@@ -73,6 +73,17 @@ impl VaultStore for FailingUploadVault {
     async fn save_upload(&self, _: &AccountId, _: &PendingUpload) -> crate::vault::Result<()> {
         Ok(())
     }
+    async fn put_chunk_and_write_upload(
+        &self,
+        _: &AccountId,
+        _: &[u8],
+        _: u32,
+        _: &[u8],
+        _: &[u8],
+        _: Option<&PendingUpload>,
+    ) -> crate::vault::Result<()> {
+        Ok(())
+    }
     async fn commit_upload_tx<'a>(
         &self,
         _: &AppState,

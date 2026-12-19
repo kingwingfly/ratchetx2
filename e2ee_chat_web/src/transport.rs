@@ -513,6 +513,7 @@ impl LocalPost for Fetch {
                 let headers_seen = headers_seen.clone();
                 let ended = ended.clone();
                 let req = request.clone();
+                let upload_ref = upload.clone();
                 let server = self.server.clone();
                 Closure::<dyn FnMut()>::new(move || {
                     if req.ready_state() == XmlHttpRequest::HEADERS_RECEIVED
@@ -524,10 +525,7 @@ impl LocalPost for Fetch {
                             && let Ok(parsed) = cl.trim().parse::<u64>()
                             && parsed > MAX_CONNECT_RESPONSE_BYTES as u64
                         {
-                            let _ = req.abort();
-                            if let Some(ended) = ended.take() {
-                                let _ = ended.send(XhrOutcome::Oversized);
-                            }
+                            abort_oversized_xhr(&req, Some(&upload_ref), &ended);
                         }
                     }
                 })
@@ -536,6 +534,7 @@ impl LocalPost for Fetch {
                 let moved = moved.clone();
                 let ended = ended.clone();
                 let req = request.clone();
+                let upload_ref = upload.clone();
                 Closure::<dyn FnMut(ProgressEvent)>::new(move |event: ProgressEvent| {
                     moved.set(monotonic_now_ms());
                     let loaded = event.loaded();
@@ -547,10 +546,7 @@ impl LocalPost for Fetch {
                     if loaded > MAX_CONNECT_RESPONSE_BYTES as f64
                         || total > MAX_CONNECT_RESPONSE_BYTES as f64
                     {
-                        let _ = req.abort();
-                        if let Some(ended) = ended.take() {
-                            let _ = ended.send(XhrOutcome::Oversized);
-                        }
+                        abort_oversized_xhr(&req, Some(&upload_ref), &ended);
                     }
                 })
             };
@@ -706,6 +702,43 @@ impl Drop for Handlers<'_> {
 #[cfg(any(target_arch = "wasm32", not(test)))]
 const CALL_TIMEOUT: u32 = 30_000;
 
+#[cfg(any(target_arch = "wasm32", not(test)))]
+/// Detach all XHR event listeners and settle `XhrOutcome::Oversized` BEFORE calling `req.abort()`
+/// so synchronous `readystatechange` / `error` / `abort` dispatches inside `abort()` can never
+/// re-enter an active `wasm_bindgen` `Closure<dyn FnMut()>` (`Round 8e L2`).
+fn abort_oversized_xhr(
+    req: &XmlHttpRequest,
+    upload: Option<&XmlHttpRequestUpload>,
+    ended: &Cell<Option<oneshot::Sender<XhrOutcome>>>,
+) {
+    req.set_onreadystatechange(None);
+    req.set_onprogress(None);
+    req.set_onload(None);
+    req.set_onerror(None);
+    req.set_ontimeout(None);
+    if let Some(upload) = upload {
+        upload.set_onprogress(None);
+    }
+    if let Some(tx) = ended.take() {
+        let _ = tx.send(XhrOutcome::Oversized);
+    }
+    let _ = req.abort();
+}
+
+/// Decode a sensitive response buffer into a [`Zeroizing<String>`], immediately zeroizing the
+/// underlying bytes if UTF-8 decoding fails (`Round 8e L3`).
+fn decode_utf8_zeroizing(mut bytes: Zeroizing<Vec<u8>>) -> Result<Zeroizing<String>, String> {
+    let raw = std::mem::take(&mut *bytes);
+    match String::from_utf8(raw) {
+        Ok(text) => Ok(Zeroizing::new(text)),
+        Err(err) => {
+            let mut bad = err.into_bytes();
+            zeroize::Zeroize::zeroize(&mut bad);
+            Err("the server's response was not valid UTF-8".to_string())
+        }
+    }
+}
+
 /// Check that a non-Connect auxiliary response body length does not exceed
 /// [`MAX_CALL_RESPONSE_BYTES`].
 fn check_call_response_size(len: u64) -> Result<(), String> {
@@ -723,7 +756,7 @@ fn check_call_response_size(len: u64) -> Result<(), String> {
 #[derive(Clone, PartialEq, Eq)]
 pub struct CallResponse {
     pub status: u16,
-    pub body: String,
+    pub body: Zeroizing<String>,
     pub content_type: ObservedHeader,
     pub retry_after_ms: Option<u64>,
 }
@@ -766,7 +799,7 @@ pub async fn call(
         });
         let resp = fut.await.map_err(|e| e.to_string())?;
         check_call_response_size(resp.body.len() as u64)?;
-        let text = String::from_utf8(resp.body).map_err(|e| e.to_string())?;
+        let text = decode_utf8_zeroizing(Zeroizing::new(resp.body))?;
         Ok(CallResponse {
             status: resp.status,
             body: text,
@@ -805,10 +838,7 @@ pub async fn call(
                         && let Ok(parsed) = cl.trim().parse::<u64>()
                         && parsed > MAX_CALL_RESPONSE_BYTES as u64
                     {
-                        let _ = req.abort();
-                        if let Some(ended) = ended.take() {
-                            let _ = ended.send(XhrOutcome::Oversized);
-                        }
+                        abort_oversized_xhr(&req, None, &ended);
                     }
                 }
             })
@@ -825,10 +855,7 @@ pub async fn call(
                 };
                 if loaded > MAX_CALL_RESPONSE_BYTES as f64 || total > MAX_CALL_RESPONSE_BYTES as f64
                 {
-                    let _ = req.abort();
-                    if let Some(ended) = ended.take() {
-                        let _ = ended.send(XhrOutcome::Oversized);
-                    }
+                    abort_oversized_xhr(&req, None, &ended);
                 }
             })
         };
@@ -881,9 +908,11 @@ pub async fn call(
             .dyn_into()
             .map_err(|_| "unexpected response buffer type".to_string())?;
         check_call_response_size(u64::from(buf.byte_length()))?;
-        let bytes = Uint8Array::new(&buf).to_vec();
-        let text = String::from_utf8(bytes)
-            .map_err(|_| "the server's response was not valid UTF-8".to_string())?;
+        let view = Uint8Array::new(&buf);
+        let mut bytes = Zeroizing::new(vec![0u8; view.length() as usize]);
+        view.copy_to(&mut bytes);
+        view.fill(0, 0, view.length());
+        let text = decode_utf8_zeroizing(bytes)?;
         Ok(CallResponse {
             status,
             body: text,
@@ -1078,7 +1107,7 @@ mod tests {
     fn call_response_debug_redacts_body_text() {
         let resp = CallResponse {
             status: 200,
-            body: r#"{"credential":"super-secret-turn-token"}"#.to_string(),
+            body: Zeroizing::new(r#"{"credential":"super-secret-turn-token"}"#.to_string()),
             content_type: ObservedHeader::Observed(Some("application/json".into())),
             retry_after_ms: Some(5_000),
         };
@@ -1086,5 +1115,15 @@ mod tests {
         assert!(formatted.contains("status: 200"));
         assert!(formatted.contains("body_len:"));
         assert!(!formatted.contains("super-secret-turn-token"));
+    }
+
+    #[test]
+    fn round8e3_l3_decode_utf8_zeroizing_handles_valid_and_invalid() {
+        let ok = decode_utf8_zeroizing(Zeroizing::new(b"{\"iceServers\":[]}".to_vec()))
+            .expect("valid UTF-8");
+        assert_eq!(ok.as_str(), "{\"iceServers\":[]}");
+        let err = decode_utf8_zeroizing(Zeroizing::new(vec![0xFF, 0xFE, 0xFD]))
+            .expect_err("invalid UTF-8 must fail");
+        assert!(err.contains("UTF-8"));
     }
 }

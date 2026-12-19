@@ -2956,8 +2956,7 @@ impl<V: VaultStore> Engine<V> {
                         (proto::SessionState, ContactState),
                     > = HashMap::new();
 
-                    let mut per_peer_entries: BTreeMap<AccountId, Vec<(u64, HistoryEntry)>> =
-                        BTreeMap::new();
+                    let mut per_peer_entries = crate::vault::ZeroizingHistoryMap::new();
                     let mut per_peer_steps: BTreeMap<AccountId, Vec<super::contact::ReceiptStep>> =
                         BTreeMap::new();
                     let mut per_peer_settled: BTreeMap<
@@ -3153,11 +3152,10 @@ impl<V: VaultStore> Engine<V> {
                         should_break = true;
                         round_exhausted_with_more = true;
                     } else {
-                        let mut all_records: Vec<(AccountId, u64, HistoryEntry)> = Vec::new();
+                        let mut all_records = crate::vault::ZeroizingHistoryRecords::new();
                         let mut all_outbox_updates: Vec<(AccountId, u64, Option<OutgoingRecord>)> =
                             Vec::new();
-                        let mut per_peer_changed: BTreeMap<AccountId, Vec<(u64, HistoryEntry)>> =
-                            BTreeMap::new();
+                        let mut per_peer_changed = crate::vault::ZeroizingHistoryMap::new();
                         let mut requeued_outcomes: Vec<(AccountId, RequeueOutcome)> = Vec::new();
                         let mut corrupt_receipt_indices: Vec<(AccountId, Vec<u64>)> = Vec::new();
 
@@ -3178,7 +3176,7 @@ impl<V: VaultStore> Engine<V> {
                             let steps = per_peer_steps.remove(peer).unwrap_or_default();
                             let settled = per_peer_settled.remove(peer).unwrap_or_default();
                             let deleted = peer_deleted.contains(peer);
-                            let mut changed = BTreeMap::new();
+                            let mut changed = crate::vault::ZeroizingHistoryBTree::new();
                             if !steps.is_empty() {
                                 match inner.step(peer, &mut changed, steps).await {
                                     Ok(skipped) if !skipped.is_empty() => {
@@ -3279,7 +3277,7 @@ impl<V: VaultStore> Engine<V> {
                                     }
                                 }
                             }
-                            let changed_vec: Vec<_> = changed.into_iter().collect();
+                            let changed_vec = changed.into_vec();
                             if let Some(entries) = per_peer_entries.get(peer) {
                                 all_records.extend(records(peer, entries));
                             }
@@ -3924,7 +3922,7 @@ impl<V: VaultStore> Engine<V> {
             .collect();
 
         let mut replayed_peers: BTreeSet<AccountId> = BTreeSet::new();
-        let mut per_peer_entries: BTreeMap<AccountId, Vec<(u64, HistoryEntry)>> = BTreeMap::new();
+        let mut per_peer_entries = crate::vault::ZeroizingHistoryMap::new();
         let mut per_peer_steps: BTreeMap<AccountId, Vec<super::contact::ReceiptStep>> =
             BTreeMap::new();
         let mut per_peer_settled: BTreeMap<AccountId, Vec<super::contact::SettledOutbox>> =
@@ -4020,9 +4018,9 @@ impl<V: VaultStore> Engine<V> {
             return Err(reason);
         }
 
-        let mut all_records: Vec<(AccountId, u64, HistoryEntry)> = Vec::new();
+        let mut all_records = crate::vault::ZeroizingHistoryRecords::new();
         let mut all_outbox_updates: Vec<(AccountId, u64, Option<OutgoingRecord>)> = Vec::new();
-        let mut per_peer_changed: BTreeMap<AccountId, Vec<(u64, HistoryEntry)>> = BTreeMap::new();
+        let mut per_peer_changed = crate::vault::ZeroizingHistoryMap::new();
         let mut requeued_outcomes: Vec<(AccountId, RequeueOutcome)> = Vec::new();
         let mut corrupt_receipt_indices: Vec<(AccountId, Vec<u64>)> = Vec::new();
 
@@ -4042,7 +4040,7 @@ impl<V: VaultStore> Engine<V> {
                     .entry(*peer)
                     .or_insert_with(|| c.snapshot());
             }
-            let mut changed = BTreeMap::new();
+            let mut changed = crate::vault::ZeroizingHistoryBTree::new();
             if !steps.is_empty() {
                 mutated = true;
                 match inner.step(peer, &mut changed, steps).await {
@@ -4148,7 +4146,7 @@ impl<V: VaultStore> Engine<V> {
                     }
                 }
             }
-            let changed_vec: Vec<_> = changed.into_iter().collect();
+            let changed_vec = changed.into_vec();
             if let Some(entries) = per_peer_entries.get(peer) {
                 all_records.extend(records(peer, entries));
             }

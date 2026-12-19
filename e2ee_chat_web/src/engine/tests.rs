@@ -295,6 +295,9 @@ struct MemoryVault {
     #[cfg(not(target_arch = "wasm32"))]
     put_chunk_dropped_early: Cell<bool>,
     save_count: Cell<usize>,
+    put_chunk_count: Cell<usize>,
+    upload_write_count: Cell<usize>,
+    put_chunk_and_write_upload_count: Cell<usize>,
     outgoing_read_count: Cell<usize>,
     chunk_read_count: Cell<usize>,
     entry_read_count: Cell<usize>,
@@ -519,6 +522,7 @@ impl VaultStore for MemoryVault {
                 "injected put_chunk I/O failure".into(),
             ));
         }
+        self.put_chunk_count.set(self.put_chunk_count.get() + 1);
         self.chunks
             .borrow_mut()
             .insert((*peer, id.to_vec(), index), bytes.to_vec());
@@ -546,9 +550,62 @@ impl VaultStore for MemoryVault {
         peer: &AccountId,
         upload: &PendingUpload,
     ) -> crate::vault::Result<()> {
+        self.upload_write_count
+            .set(self.upload_write_count.get() + 1);
         self.uploads
             .borrow_mut()
             .insert((*peer, upload.attempt_id.clone()), upload.clone());
+        Ok(())
+    }
+
+    async fn put_chunk_and_write_upload(
+        &self,
+        peer: &AccountId,
+        id: &[u8],
+        index: u32,
+        chunk: &[u8],
+        attempt_id: &[u8],
+        upload: Option<&PendingUpload>,
+    ) -> crate::vault::Result<()> {
+        if self.invalidated.get() {
+            return Err(crate::vault::Error::Storage(
+                "vault handle invalidated".into(),
+            ));
+        }
+        if self.fail_put_chunk_conflict.get() {
+            return Err(crate::vault::Error::Conflict {
+                expected: 1,
+                actual: 2,
+            });
+        }
+        if self.fail_put_chunk.get() {
+            return Err(crate::vault::Error::Storage(
+                "injected put_chunk I/O failure".into(),
+            ));
+        }
+        self.put_chunk_and_write_upload_count
+            .set(self.put_chunk_and_write_upload_count.get() + 1);
+        self.chunks
+            .borrow_mut()
+            .insert((*peer, id.to_vec(), index), chunk.to_vec());
+        match upload {
+            Some(pending) => {
+                self.uploads
+                    .borrow_mut()
+                    .insert((*peer, pending.attempt_id.clone()), pending.clone());
+            }
+            None => {
+                self.uploads
+                    .borrow_mut()
+                    .remove(&(*peer, attempt_id.to_vec()));
+                self.upload_sources
+                    .borrow_mut()
+                    .retain(|(p, aid, _), _| !(p == peer && aid.as_slice() == attempt_id));
+                self.corrupt_uploads
+                    .borrow_mut()
+                    .remove(&(*peer, attempt_id.to_vec()));
+            }
+        }
         Ok(())
     }
 
@@ -622,6 +679,8 @@ impl VaultStore for MemoryVault {
     }
 
     async fn forget_upload(&self, peer: &AccountId, attempt_id: &[u8]) -> crate::vault::Result<()> {
+        self.upload_write_count
+            .set(self.upload_write_count.get() + 1);
         self.uploads
             .borrow_mut()
             .remove(&(*peer, attempt_id.to_vec()));
@@ -20932,6 +20991,110 @@ mod round5c2_tests {
                 "Round 8e M6: earliest durable receipt (clock 1) must NOT be silently evicted"
             );
             assert_eq!(downloaded.last().copied(), Some(1000));
+        });
+    }
+
+    #[test]
+    fn round8e3_l4_upload_combines_chunk_cache_and_checkpoint_and_falls_back_on_quota() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+
+            // 1. Happy path: 1-chunk upload uses ONE combined `put_chunk_and_write_upload`
+            //    post-PUT transaction instead of separate `put_chunk` + `forget_upload`.
+            let vault_ok = Rc::new(MemoryVault::default());
+            let (engine_ok, bob_peer) =
+                make_engine_for_bob(now_ms, Rc::clone(&vault_ok), Vec::new(), 1, Vec::new());
+            let rid = [0xC1u8; 16];
+            let token = [0xC2u8; 16];
+            let _mock = mock_fetch(move |_server, path, _body| {
+                if path.ends_with("StartUpload") {
+                    Ok((
+                        200,
+                        prost::Message::encode_to_vec(
+                            &session::protocol::attachment::StartUploadResponse {
+                                id: rid.to_vec().into(),
+                                upload_token: token.to_vec().into(),
+                                expires: now_ms + 3_600_000,
+                            },
+                        ),
+                    ))
+                } else if path.ends_with("PutChunk") {
+                    Ok((
+                        200,
+                        prost::Message::encode_to_vec(
+                            &session::protocol::attachment::PutChunkResponse {},
+                        ),
+                    ))
+                } else {
+                    Ok((
+                        200,
+                        prost::Message::encode_to_vec(
+                            &session::protocol::mailbox_v3::PushV3Response { sequence: 1 },
+                        ),
+                    ))
+                }
+            });
+            let file = crate::engine::attachments::ChunkSource::from_bytes(
+                "combined.bin",
+                "application/octet-stream",
+                vec![0xABu8; 64],
+            );
+            futures::executor::block_on(engine_ok.send_attachment_with_voice(bob_peer, file, None))
+                .expect("upload succeeds");
+            assert_eq!(
+                vault_ok.put_chunk_and_write_upload_count.get(),
+                1,
+                "Round 8e L4: post-PUT chunk cache + checkpoint removal must share one transaction"
+            );
+            assert_eq!(
+                vault_ok.put_chunk_count.get(),
+                0,
+                "Round 8e L4: must not perform a separate standalone put_chunk transaction"
+            );
+            assert_eq!(
+                vault_ok.upload_write_count.get(),
+                1,
+                "only the mandatory pre-encryption PrepareEncrypt checkpoint uses save_upload"
+            );
+            assert!(
+                vault_ok
+                    .chunks
+                    .borrow()
+                    .contains_key(&(bob_peer, rid.to_vec(), 0)),
+                "chunk 0 must be cached locally by the combined transaction"
+            );
+            assert!(vault_ok.uploads.borrow().is_empty());
+
+            // 2. Recoverable cache failure (`Error::Storage`): falls back cleanly to checkpoint-only
+            //    `forget_upload` without failing the upload!
+            let vault_quota = Rc::new(MemoryVault::default());
+            vault_quota.fail_put_chunk.set(true);
+            let (engine_quota, bob_peer_q) =
+                make_engine_for_bob(now_ms, Rc::clone(&vault_quota), Vec::new(), 1, Vec::new());
+            let file_q = crate::engine::attachments::ChunkSource::from_bytes(
+                "fallback.bin",
+                "application/octet-stream",
+                vec![0xCDu8; 64],
+            );
+            futures::executor::block_on(
+                engine_quota.send_attachment_with_voice(bob_peer_q, file_q, None),
+            )
+            .expect("upload must still succeed when local chunk cache hits quota");
+            assert_eq!(vault_quota.put_chunk_and_write_upload_count.get(), 0);
+            assert_eq!(
+                vault_quota.upload_write_count.get(),
+                2,
+                "PrepareEncrypt save_upload + quota-fallback forget_upload"
+            );
+            assert!(
+                vault_quota.chunks.borrow().is_empty(),
+                "cache write skipped after quota error"
+            );
+            assert!(
+                vault_quota.uploads.borrow().is_empty(),
+                "checkpoint cleanly retired via fallback"
+            );
         });
     }
 }

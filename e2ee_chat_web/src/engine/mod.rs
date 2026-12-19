@@ -494,7 +494,8 @@ pub(super) struct Inner<V = Vault> {
     /// History records that a save failed to write after what they record could not be undone:
     /// initial messages, which the server deleted once taken, and the greeting of a chat started.
     /// Each save writes them too, until one succeeds, so that the history has no gap.
-    unsaved: Vec<(AccountId, u64, HistoryEntry)>,
+    /// RAII-zeroized on drop (`Round 8e L3`).
+    unsaved: crate::vault::ZeroizingHistoryRecords,
     /// Requeued outbox records that a save failed to write after an accepted replacement session
     /// reset `outbox[*].sealed = false` in memory. Each save writes them before any caller
     /// `outgoing` updates until one succeeds so `seal_next` never reads stale empty-content
@@ -3495,6 +3496,15 @@ pub(crate) trait VaultStore: 'static {
         peer: &AccountId,
         upload: &PendingUpload,
     ) -> crate::vault::Result<()>;
+    async fn put_chunk_and_write_upload(
+        &self,
+        peer: &AccountId,
+        id: &[u8],
+        index: u32,
+        chunk: &[u8],
+        attempt_id: &[u8],
+        upload: Option<&PendingUpload>,
+    ) -> crate::vault::Result<()>;
     async fn commit_upload_tx<'a>(
         &self,
         state: &AppState,
@@ -3647,6 +3657,17 @@ impl VaultStore for Vault {
         upload: &PendingUpload,
     ) -> crate::vault::Result<()> {
         Vault::save_upload(self, peer, upload).await
+    }
+    async fn put_chunk_and_write_upload(
+        &self,
+        peer: &AccountId,
+        id: &[u8],
+        index: u32,
+        chunk: &[u8],
+        attempt_id: &[u8],
+        upload: Option<&PendingUpload>,
+    ) -> crate::vault::Result<()> {
+        Vault::put_chunk_and_write_upload(self, peer, id, index, chunk, attempt_id, upload).await
     }
     async fn commit_upload_tx<'a>(
         &self,
@@ -3877,7 +3898,7 @@ impl<V: VaultStore> Inner<V> {
             unsaved_state: false,
             deferred_acks_after_save: vec![],
             contacts_dirty_late: false,
-            unsaved: vec![],
+            unsaved: crate::vault::ZeroizingHistoryRecords::new(),
             unsaved_outbox: vec![],
             saved_late: vec![],
             in_flight_push: HashMap::new(),
@@ -5199,15 +5220,17 @@ pub(super) fn normalize_update_reason(raw: &str) -> String {
     }
 }
 
-/// The typed records of `entries` of the chat with `peer`.
+/// The typed records of `entries` of the chat with `peer`, RAII-zeroized on drop (`Round 8e L3`).
 fn records(
     peer: &AccountId,
     entries: &[(u64, HistoryEntry)],
-) -> Vec<(AccountId, u64, HistoryEntry)> {
-    entries
-        .iter()
-        .map(|(index, entry)| (*peer, *index, entry.clone()))
-        .collect()
+) -> crate::vault::ZeroizingHistoryRecords {
+    crate::vault::ZeroizingHistoryRecords(
+        entries
+            .iter()
+            .map(|(index, entry)| (*peer, *index, entry.clone()))
+            .collect(),
+    )
 }
 
 /// The page's origin, e.g. `https://chat.example.com`.

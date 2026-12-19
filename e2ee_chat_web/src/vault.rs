@@ -452,6 +452,138 @@ impl Drop for ZeroizingHistoryEntry {
     }
 }
 
+/// RAII collection of `(peer, index, HistoryEntry)` records that wipes every entry's plaintext
+/// and attachment key buffers on drop, including on save failures and early returns (`Round 8e L3`).
+#[derive(Default)]
+pub struct ZeroizingHistoryRecords(pub Vec<(AccountId, u64, HistoryEntry)>);
+
+impl ZeroizingHistoryRecords {
+    pub fn new() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl std::ops::Deref for ZeroizingHistoryRecords {
+    type Target = Vec<(AccountId, u64, HistoryEntry)>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingHistoryRecords {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<'a> IntoIterator for &'a ZeroizingHistoryRecords {
+    type Item = &'a (AccountId, u64, HistoryEntry);
+    type IntoIter = std::slice::Iter<'a, (AccountId, u64, HistoryEntry)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut ZeroizingHistoryRecords {
+    type Item = &'a mut (AccountId, u64, HistoryEntry);
+    type IntoIter = std::slice::IterMut<'a, (AccountId, u64, HistoryEntry)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter_mut()
+    }
+}
+
+impl IntoIterator for ZeroizingHistoryRecords {
+    type Item = (AccountId, u64, HistoryEntry);
+    type IntoIter = std::vec::IntoIter<(AccountId, u64, HistoryEntry)>;
+
+    fn into_iter(mut self) -> Self::IntoIter {
+        std::mem::take(&mut self.0).into_iter()
+    }
+}
+
+impl Drop for ZeroizingHistoryRecords {
+    fn drop(&mut self) {
+        for (_, _, entry) in &mut self.0 {
+            entry.zeroize_secrets();
+        }
+    }
+}
+
+/// RAII per-peer history batch map that wipes every remaining [`HistoryEntry`] on drop
+/// (`Round 8e L3`).
+#[derive(Default)]
+pub struct ZeroizingHistoryMap(pub BTreeMap<AccountId, Vec<(u64, HistoryEntry)>>);
+
+impl ZeroizingHistoryMap {
+    pub fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+
+impl std::ops::Deref for ZeroizingHistoryMap {
+    type Target = BTreeMap<AccountId, Vec<(u64, HistoryEntry)>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingHistoryMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingHistoryMap {
+    fn drop(&mut self) {
+        for entries in self.0.values_mut() {
+            for (_, entry) in entries {
+                entry.zeroize_secrets();
+            }
+        }
+    }
+}
+
+/// RAII per-index modified history map that wipes every remaining [`HistoryEntry`] on drop
+/// (`Round 8e L3`).
+#[derive(Default)]
+pub struct ZeroizingHistoryBTree(pub BTreeMap<u64, HistoryEntry>);
+
+impl ZeroizingHistoryBTree {
+    pub fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    pub fn into_vec(mut self) -> Vec<(u64, HistoryEntry)> {
+        std::mem::take(&mut self.0).into_iter().collect()
+    }
+}
+
+impl std::ops::Deref for ZeroizingHistoryBTree {
+    type Target = BTreeMap<u64, HistoryEntry>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingHistoryBTree {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingHistoryBTree {
+    fn drop(&mut self) {
+        for entry in self.0.values_mut() {
+            entry.zeroize_secrets();
+        }
+    }
+}
+
 /// Serialize `kind` into a `Zeroizing<Vec<u8>>` temporary and compute its [`content_kind_digest`]
 /// so attachment pointer keys and plaintext are wiped immediately on drop (`R45-P3-3`).
 pub fn content_kind_digest_of(kind: &crate::content::Kind) -> Vec<u8> {
@@ -561,6 +693,9 @@ impl RollbackAnchor {
             return None;
         }
         let max_revision: u64 = parts.next()?.parse().ok()?;
+        if max_revision == 0 {
+            return None;
+        }
         let vault_id_hex = parts.next()?.to_ascii_lowercase();
         if parts.next().is_some() {
             return None;
@@ -585,6 +720,11 @@ pub fn check_unlock_against_anchor(
     let Some(anchor) = anchor else {
         return Ok(());
     };
+    if anchor.max_revision == 0 {
+        return Err(Error::Corrupt(
+            "vault rollback anchor has invalid revision 0".into(),
+        ));
+    }
     let current_id = hex(&header.vault_id);
     if anchor.vault_id_hex != current_id {
         return Err(Error::Corrupt(
@@ -4498,7 +4638,23 @@ impl Vault {
     /// Keep `upload` in the chat with `peer`, replacing any previous copy under `upload.attempt_id`,
     /// and bind its checkpoint and commit revision into `STATE` in the same transaction.
     pub async fn save_upload(&self, peer: &AccountId, upload: &PendingUpload) -> Result<()> {
-        self.write_upload(peer, &upload.attempt_id, Some(upload))
+        self.write_upload_with_chunk(peer, &upload.attempt_id, Some(upload), None)
+            .await
+    }
+
+    /// Atomically cache uploaded encrypted `chunk` (and set its `peer_storage` bitmap bit) while
+    /// advancing or removing the `PendingUpload` checkpoint in ONE checked Vault v4 transaction
+    /// (`Round 8e L4`), avoiding a redundant full-`STATE` rewrite per uploaded chunk.
+    pub async fn put_chunk_and_write_upload(
+        &self,
+        peer: &AccountId,
+        id: &[u8],
+        index: u32,
+        chunk: &[u8],
+        attempt_id: &[u8],
+        upload: Option<&PendingUpload>,
+    ) -> Result<()> {
+        self.write_upload_with_chunk(peer, attempt_id, upload, Some((id, index, chunk)))
             .await
     }
 
@@ -4518,23 +4674,36 @@ impl Vault {
 
     /// Forget the upload `attempt_id`, removing its checkpoint from `STATE` in the same tx.
     pub async fn forget_upload(&self, peer: &AccountId, attempt_id: &[u8]) -> Result<()> {
-        self.write_upload(peer, attempt_id, None).await
+        self.write_upload_with_chunk(peer, attempt_id, None, None)
+            .await
     }
 
-    /// Advance the revision, seal `upload` under `next.revision` (if `Some`), update
+    /// Advance the revision, seal `upload` under `next.revision` (if `Some`), optionally cache
+    /// an encrypted attachment chunk and set its `peer_storage` bit, update
     /// `AppState.upload_checkpoints`, and rebind `STATE` to the new header in one atomic RW tx.
-    async fn write_upload(
+    async fn write_upload_with_chunk(
         &self,
         peer: &AccountId,
         attempt_id: &[u8],
         upload: Option<&PendingUpload>,
+        chunk_opt: Option<(&[u8], u32, &[u8])>,
     ) -> Result<()> {
+        if let Some((_, _, chunk)) = chunk_opt
+            && chunk.len() > MAX_RECORD_BYTES
+        {
+            return Err(Error::Storage(format!(
+                "attachment chunk size {} exceeds maximum vault record bound {MAX_RECORD_BYTES}",
+                chunk.len()
+            )));
+        }
         let key = opaque_upload_key(&self.keys.idb_mac_key, peer, attempt_id);
         let src_key = opaque_upload_source_key(&self.keys.idb_mac_key, peer, attempt_id);
-        let (next_checkpoints, next) = self
+        let chunk_key = chunk_opt
+            .map(|(id, index, _)| opaque_chunk_key(&self.keys.idb_mac_key, peer, id, index));
+        let ((next_checkpoints, updated_peer_storage), next) = self
             .mutate_state_in_tx(true, |app_state, next| {
                 let mut next_checkpoints = self.upload_checkpoints.borrow().clone();
-                let mut aux_ops = Vec::with_capacity(2);
+                let mut aux_ops = Vec::with_capacity(3);
                 match upload {
                     Some(pending) => {
                         upsert_upload_checkpoint(
@@ -4560,18 +4729,46 @@ impl Vault {
                         aux_ops.push((src_key, None));
                     }
                 };
+                let updated_peer_storage = if let Some((id, index, chunk)) = chunk_opt {
+                    let mut next_peer_storage = self.peer_storage.borrow().clone();
+                    let mut next_gen = self
+                        .next_conversation_gen
+                        .get()
+                        .max(app_state.next_conversation_gen)
+                        .max(1);
+                    set_peer_chunk_bit(
+                        &mut next_peer_storage,
+                        &mut next_gen,
+                        &app_state.contacts,
+                        *peer,
+                        id,
+                        index,
+                    )?;
+                    if let Some(ckey) = chunk_key.clone() {
+                        aux_ops.push((ckey, Some(chunk.to_vec())));
+                    }
+                    app_state.next_conversation_gen = app_state.next_conversation_gen.max(next_gen);
+                    app_state.peer_storage = peer_storage_to_proto(&next_peer_storage);
+                    Some((next_peer_storage, next_gen))
+                } else {
+                    app_state.next_conversation_gen = app_state
+                        .next_conversation_gen
+                        .max(self.next_conversation_gen.get());
+                    app_state.peer_storage = peer_storage_to_proto(&self.peer_storage.borrow());
+                    None
+                };
                 app_state.record_epoch = self.record_epoch;
-                app_state.next_conversation_gen = app_state
-                    .next_conversation_gen
-                    .max(self.next_conversation_gen.get());
                 app_state.upload_checkpoints = upload_checkpoints_to_proto(&next_checkpoints);
                 app_state.outbox_revisions =
                     outbox_revisions_to_proto(&self.outbox_revisions.borrow());
-                app_state.peer_storage = peer_storage_to_proto(&self.peer_storage.borrow());
-                Ok((next_checkpoints, aux_ops))
+                Ok(((next_checkpoints, updated_peer_storage), aux_ops))
             })
             .await?;
         *self.upload_checkpoints.borrow_mut() = next_checkpoints;
+        if let Some((next_peer_storage, next_gen)) = updated_peer_storage {
+            *self.peer_storage.borrow_mut() = next_peer_storage;
+            self.next_conversation_gen.set(next_gen);
+        }
         self.commit_header_and_anchor(next);
         Ok(())
     }
@@ -6528,6 +6725,64 @@ mod tests {
             matches!(err, Error::Corrupt(ref msg) if msg.contains("does not match contact generation 2")),
             "expected Corrupt mismatch error, got {err:?}"
         );
+    }
+
+    #[test]
+    fn round8e3_l1_rollback_anchor_rejects_revision_zero() {
+        let (header, _) = test_header_and_keys(b"anchor-zero");
+        let vid_hex = hex(&header.vault_id);
+        assert!(
+            RollbackAnchor::parse(&format!("v4:0:{vid_hex}")).is_none(),
+            "Round 8e L1: RollbackAnchor::parse must reject impossible v4 revision 0"
+        );
+        assert_eq!(
+            RollbackAnchor::parse(&format!("v4:1:{vid_hex}")),
+            Some(RollbackAnchor {
+                max_revision: 1,
+                vault_id_hex: vid_hex.clone(),
+            })
+        );
+        let fabricated_zero = RollbackAnchor {
+            max_revision: 0,
+            vault_id_hex: vid_hex,
+        };
+        assert!(
+            matches!(
+                check_unlock_against_anchor(Some(&fabricated_zero), &header),
+                Err(Error::Corrupt(msg)) if msg.contains("revision 0")
+            ),
+            "Round 8e L1: structured anchor validation must reject revision 0"
+        );
+    }
+
+    #[test]
+    fn round8e3_l3_zeroizing_history_collections_expose_and_clean_entries() {
+        let peer = AccountId::from_bytes([0x44u8; 32]);
+        let make_entry = |msg: &str| HistoryEntry {
+            outgoing: false,
+            at: 123,
+            content: Some(Content {
+                clock: 1,
+                kind: Some(Kind::Text(msg.to_string())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut recs = ZeroizingHistoryRecords::new();
+        recs.push((peer, 0, make_entry("secret-a")));
+        assert_eq!(recs.len(), 1);
+        let mut map = ZeroizingHistoryMap::new();
+        map.entry(peer)
+            .or_default()
+            .push((1, make_entry("secret-b")));
+        assert_eq!(map.get(&peer).unwrap().len(), 1);
+        let mut tree = ZeroizingHistoryBTree::new();
+        tree.insert(2, make_entry("secret-c"));
+        let moved = tree.into_vec();
+        assert_eq!(moved.len(), 1);
+        drop(recs);
+        drop(map);
     }
 }
 

@@ -348,7 +348,23 @@ impl<V: VaultStore> Inner<V> {
         let server_now = self.client.clock().now();
         let mut outcome = RequeueOutcome {
             resend_after_delete_positions,
-            ..RequeueOutcome::default()
+            outbox: Vec::new(),
+            history: Vec::new(),
+            dropped_missing: BTreeSet::new(),
+            dropped_non_gone_attachments: Vec::new(),
+            dropped_history_writes: Vec::new(),
+            dropped_attachment_ids: Vec::new(),
+            protected_dropped_attachment_ids: Vec::new(),
+            gone_indices: BTreeSet::new(),
+            gone_attachment_ids: Vec::new(),
+            dropped_attempt_ids: Vec::new(),
+            staged_deletes: false,
+            sealed_updates: BTreeMap::new(),
+            previously_announced_backfills: BTreeSet::new(),
+            blob_may_be_announced_backfills: BTreeSet::new(),
+            expiry_backfills: BTreeMap::new(),
+            removed_positions: BTreeSet::new(),
+            spliced_again: Vec::new(),
         };
         let mut claimed_outbox_indices: BTreeSet<u64> = BTreeSet::new();
         let mut superseded_sealed_positions: BTreeSet<usize> = BTreeSet::new();
@@ -1273,6 +1289,14 @@ pub(in crate::engine) struct RequeueOutcome {
     expiry_backfills: BTreeMap<usize, u64>,
     removed_positions: BTreeSet<usize>,
     spliced_again: Vec<Outgoing>,
+}
+
+impl Drop for RequeueOutcome {
+    fn drop(&mut self) {
+        for (_, entry) in &mut self.history {
+            entry.zeroize_secrets();
+        }
+    }
 }
 
 struct StageItemInput<'a> {

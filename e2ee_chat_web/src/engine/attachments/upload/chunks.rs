@@ -595,12 +595,10 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(());
             }
 
-            // 5. Cache encrypted chunk locally so sender previews work offline too.
-            let _ = self
-                .keep_chunk_for_gen(&peer, &relay_id, index, &ciphertext, Some(conv_gen))
-                .await;
-
-            // 6. Commit `ChunkUploaded(index)` under `Engine::inner` (`P2-2`, `#18`, `#28`).
+            // 5 + 6. Combine local encrypted chunk caching and `ChunkUploaded(index)` checkpoint
+            //    advancement/removal into ONE checked Vault v4 transaction under `Engine::inner`
+            //    (`Round 8e L4`, `P2-2`, `#18`, `#28`), falling back to checkpoint-only persistence
+            //    on recoverable local cache quota errors.
             let state_after_put = AttemptState::Uploading {
                 history_index: pending.history_index,
                 total_chunks,
@@ -645,47 +643,84 @@ impl<V: VaultStore> Engine<V> {
                         // `#18` & `#28`: Only scan outbox when we will actually flush
                         // (`finished || pending_flush_after_reconcile`), and support relocated
                         // outbox rows at fresh indices!
+                        let matching_contact = inner
+                            .contacts
+                            .iter()
+                            .find(|c| c.peer == peer && c.state.conversation_gen == conv_gen);
+                        let cache_allowed = matching_contact.is_some_and(|c| {
+                            !c.is_attachment_deleted(&relay_id)
+                                && !inner.state.pending_attachment_deletes.iter().any(|d| {
+                                    d.id.as_slice() == relay_id.as_slice() && !d.only_if_incomplete
+                                })
+                        });
                         let undispatched_index = if finished || pending_flush_after_reconcile {
-                            inner
-                                .contacts
-                                .iter()
-                                .find(|c| c.peer == peer && c.state.conversation_gen == conv_gen)
-                                .and_then(|c| {
-                                    c.state
-                                        .outbox
-                                        .iter()
-                                        .find(|o| {
+                            matching_contact.and_then(|c| {
+                                c.state
+                                    .outbox
+                                    .iter()
+                                    .find(|o| {
+                                        !o.dispatched
+                                            && outbox_row_matches_attempt(
+                                                o,
+                                                pending.history_index,
+                                                &attempt_id,
+                                                &pending.relay_id,
+                                                false,
+                                            )
+                                    })
+                                    .or_else(|| {
+                                        c.state.outbox.iter().find(|o| {
                                             !o.dispatched
-                                                && outbox_row_matches_attempt(
+                                                && outbox_row_matches_attempt_any_index(
                                                     o,
-                                                    pending.history_index,
                                                     &attempt_id,
                                                     &pending.relay_id,
                                                     false,
                                                 )
                                         })
-                                        .or_else(|| {
-                                            c.state.outbox.iter().find(|o| {
-                                                !o.dispatched
-                                                    && outbox_row_matches_attempt_any_index(
-                                                        o,
-                                                        &attempt_id,
-                                                        &pending.relay_id,
-                                                        false,
-                                                    )
-                                            })
-                                        })
-                                        .map(|o| o.history_index)
-                                })
+                                    })
+                                    .map(|o| o.history_index)
+                            })
                         } else {
                             None
                         };
-                        let res = if finished {
-                            inner.vault.forget_upload(&peer, &attempt_id).await
-                        } else {
+                        if !finished {
                             pending.uploaded = index + 1;
                             pending.clear_sealed_chunk_hash();
-                            inner.vault.save_upload(&peer, &pending).await
+                        }
+                        let upload_opt = (!finished).then_some(&pending);
+                        let res = if cache_allowed {
+                            match inner
+                                .vault
+                                .put_chunk_and_write_upload(
+                                    &peer,
+                                    &relay_id,
+                                    index,
+                                    &ciphertext,
+                                    &attempt_id,
+                                    upload_opt,
+                                )
+                                .await
+                            {
+                                Ok(()) => Ok(()),
+                                Err(e)
+                                    if self.is_live(vgen)
+                                        && inner.is_recoverable_cache_error(&e) =>
+                                {
+                                    // Recoverable local cache quota failure: retry checkpoint-only
+                                    // write so upload progress never fails due to cache exhaustion.
+                                    if let Some(pending_ref) = upload_opt {
+                                        inner.vault.save_upload(&peer, pending_ref).await
+                                    } else {
+                                        inner.vault.forget_upload(&peer, &attempt_id).await
+                                    }
+                                }
+                                Err(e) => Err(e),
+                            }
+                        } else if let Some(pending_ref) = upload_opt {
+                            inner.vault.save_upload(&peer, pending_ref).await
+                        } else {
+                            inner.vault.forget_upload(&peer, &attempt_id).await
                         };
                         match res {
                             Ok(()) => PostPutOutcome::Committed { undispatched_index },
