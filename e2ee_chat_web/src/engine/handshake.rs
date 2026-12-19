@@ -1254,6 +1254,39 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
+        // Round 8e M2: If this new contact replaces a skipped/quarantined contact, atomically
+        // retire its previous storage generation via `vault.forget` BEFORE writing the fresh
+        // contact at history index 0 so storage generations remain strictly isolated.
+        if new_contact && live.quarantined_contact_gen(&peer).is_some() {
+            live.retire_quarantined_peer(&peer)
+                .await
+                .map_err(|e| describe(&e))?;
+            if !self.is_live(vgen) {
+                return Err("locked".into());
+            }
+            if let Some(prospective) = state
+                .contacts
+                .iter_mut()
+                .find(|c| c.peer.as_slice() == peer.as_bytes())
+                && prospective.conversation_gen < live.state.next_conversation_gen
+            {
+                let fresh_gen = live.allocate_conversation_gen();
+                if fresh_gen == u64::MAX {
+                    return Err("conversation generation overflow".into());
+                }
+                prospective.conversation_gen = fresh_gen;
+                if let Some(planned) = candidate.contacts.last_mut() {
+                    planned.state.conversation_gen = fresh_gen;
+                }
+                candidate.state.next_conversation_gen = candidate
+                    .state
+                    .next_conversation_gen
+                    .max(live.state.next_conversation_gen);
+                state.next_conversation_gen = state
+                    .next_conversation_gen
+                    .max(live.state.next_conversation_gen);
+            }
+        }
         live.save_snapshot(state, &deferred, &entries, outbox)
             .await
             .map_err(|e| describe(&e))?;
@@ -3230,6 +3263,18 @@ impl<V: VaultStore> Engine<V> {
                 ..HistoryEntry::default()
             };
             let last_message = Some(super::contact::preview_for_entry(&entry));
+            // Round 8e M2: Before creating a fresh contact for a peer that still has a
+            // skipped/quarantined record, explicitly retire the previous generation via
+            // `vault.forget` so the fresh contact never reuses/collides with the old storage index.
+            if inner.quarantined_contact_gen(&peer).is_some() {
+                inner
+                    .retire_quarantined_peer(&peer)
+                    .await
+                    .map_err(|e| StartChatError::Other(describe(&e)))?;
+                if !self.is_live(vgen) {
+                    return Err(StartChatError::Cancelled);
+                }
+            }
             let conversation_gen = inner.allocate_conversation_gen();
             inner.contacts.push(Contact {
                 peer,

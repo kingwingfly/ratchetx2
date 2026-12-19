@@ -94,6 +94,8 @@ const FILE_V4_AAD_PREFIX: &[u8] = b"file/v4\0";
 const OUTBOX_V4_AAD_PREFIX: &[u8] = b"outbox/v4\0";
 /// Prefix for `upload` per-record AAD.
 const UPLOAD_V4_AAD_PREFIX: &[u8] = b"upload/v4\0";
+/// Prefix for `upload-source` (persisted browser-generated voice recording) per-record AAD.
+const UPLOAD_SOURCE_V4_AAD_PREFIX: &[u8] = b"upload-source/v4\0";
 /// Prefix for `deferred` per-record AAD and SHA-256 digest.
 const DEFERRED_V4_PREFIX: &[u8] = b"deferred/v4\0";
 /// Prefix for authenticated SHA-256 digest binding outbox/awaiting entries to history/file content.
@@ -275,6 +277,12 @@ pub fn opaque_outbox_key(idb_mac_key: &[u8; 32], peer: &AccountId, index: u64) -
 
 pub fn opaque_upload_key(idb_mac_key: &[u8; 32], peer: &AccountId, id: &[u8]) -> String {
     opaque_idb_key(idb_mac_key, b"upload", &[peer.as_bytes(), id])
+}
+
+/// Opaque IndexedDB key for a persisted encrypted upload source blob (browser-generated voice
+/// recording), disjoint from `opaque_upload_key` (`Round 8e H2`).
+pub fn opaque_upload_source_key(idb_mac_key: &[u8; 32], peer: &AccountId, id: &[u8]) -> String {
+    opaque_idb_key(idb_mac_key, b"upload-source", &[peer.as_bytes(), id])
 }
 
 pub fn opaque_chunk_key(idb_mac_key: &[u8; 32], peer: &AccountId, id: &[u8], index: u32) -> String {
@@ -470,6 +478,23 @@ pub fn upload_aad(peer: &AccountId, id: &[u8], epoch: u64, revision: u64) -> Vec
     aad.extend_from_slice(id);
     aad.extend_from_slice(&epoch.to_be_bytes());
     aad.extend_from_slice(&revision.to_be_bytes());
+    aad
+}
+
+/// Conversation-generation-bound AAD for persisted voice upload source records:
+/// `b"upload-source/v4\0" || peer || id || epoch_be || conv_gen_be` (`Round 8e H2`).
+pub fn upload_source_aad(
+    peer: &AccountId,
+    id: &[u8],
+    epoch: u64,
+    conversation_gen: u64,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(UPLOAD_SOURCE_V4_AAD_PREFIX.len() + 32 + id.len() + 16);
+    aad.extend_from_slice(UPLOAD_SOURCE_V4_AAD_PREFIX);
+    aad.extend_from_slice(peer.as_bytes());
+    aad.extend_from_slice(id);
+    aad.extend_from_slice(&epoch.to_be_bytes());
+    aad.extend_from_slice(&conversation_gen.to_be_bytes());
     aad
 }
 
@@ -2464,7 +2489,15 @@ pub enum UploadMutation<'a> {
         peer: AccountId,
         upload: &'a PendingUpload,
     },
-    /// Delete the upload record and checkpoint at `(peer, attempt_id)`.
+    /// Upsert `upload` together with an encrypted browser-generated recording source blob
+    /// (`Round 8e H2`) atomically in the same IndexedDB transaction.
+    UpsertWithSource {
+        peer: AccountId,
+        upload: &'a PendingUpload,
+        source_bytes: &'a [u8],
+    },
+    /// Delete the upload record, any persisted upload source blob, and checkpoint at
+    /// `(peer, attempt_id)`.
     Delete {
         peer: AccountId,
         attempt_id: [u8; 16],
@@ -3176,6 +3209,29 @@ fn allocate_peer_conversation_gen(
     }
 }
 
+fn validate_occupied_peer_storage_gen(
+    ps: &PeerStorageIndex,
+    contacts: &[ContactState],
+    peer: &AccountId,
+) -> Result<()> {
+    if ps.conversation_gen == 0 {
+        return Ok(());
+    }
+    if let Some(contact_gen) = contacts
+        .iter()
+        .find(|c| c.peer.as_slice() == peer.as_bytes())
+        .map(|c| c.conversation_gen)
+        .filter(|&g| g > 0)
+        && ps.conversation_gen != contact_gen
+    {
+        return Err(Error::Corrupt(format!(
+            "peer storage generation {} does not match contact generation {contact_gen}",
+            ps.conversation_gen
+        )));
+    }
+    Ok(())
+}
+
 fn record_peer_entry(
     storage: &mut BTreeMap<AccountId, PeerStorageIndex>,
     next_gen: &mut u64,
@@ -3189,7 +3245,11 @@ fn record_peer_entry(
         .filter(|&len| len <= session::protocol::MAX_SAFE_INTEGER)
         .ok_or_else(|| Error::Corrupt("history index exceeds supported bound".into()))?;
     let ps = match storage.entry(peer) {
-        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            let ps = entry.into_mut();
+            validate_occupied_peer_storage_gen(ps, contacts, &peer)?;
+            ps
+        }
         std::collections::btree_map::Entry::Vacant(entry) => {
             let conversation_gen = allocate_peer_conversation_gen(next_gen, contacts, &peer)?;
             entry.insert(PeerStorageIndex {
@@ -3222,7 +3282,11 @@ fn set_peer_chunk_bit(
         ));
     }
     let ps = match storage.entry(peer) {
-        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Occupied(entry) => {
+            let ps = entry.into_mut();
+            validate_occupied_peer_storage_gen(ps, contacts, &peer)?;
+            ps
+        }
         std::collections::btree_map::Entry::Vacant(entry) => {
             let conversation_gen = allocate_peer_conversation_gen(next_gen, contacts, &peer)?;
             entry.insert(PeerStorageIndex {
@@ -3775,8 +3839,9 @@ impl Vault {
             }
         }
 
-        let upload_op: Option<(String, Option<Vec<u8>>)> = match upload {
-            UploadMutation::None => None,
+        let mut upload_ops: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        match upload {
+            UploadMutation::None => {}
             UploadMutation::Upsert { peer, upload } => {
                 if let Err(e) = upsert_upload_checkpoint(
                     &mut next_checkpoints,
@@ -3795,21 +3860,81 @@ impl Vault {
                     ),
                     upload,
                 ) {
-                    Ok(sealed) => Some((
+                    Ok(sealed) => upload_ops.push((
                         opaque_upload_key(&self.keys.idb_mac_key, &peer, &upload.attempt_id),
                         Some(sealed),
                     )),
                     Err(e) => return tx.abort_and_err(e),
                 }
             }
+            UploadMutation::UpsertWithSource {
+                peer,
+                upload,
+                source_bytes,
+            } => {
+                if source_bytes.len().saturating_add(NONCE_LEN + TAG_LEN) > MAX_RECORD_BYTES {
+                    return tx.abort_and_err(Error::Storage(format!(
+                        "upload source size {} exceeds maximum vault record bound {MAX_RECORD_BYTES}",
+                        source_bytes.len()
+                    )));
+                }
+                if let Err(e) = upsert_upload_checkpoint(
+                    &mut next_checkpoints,
+                    &peer,
+                    upload,
+                    next_header.revision,
+                ) {
+                    return tx.abort_and_err(e);
+                }
+                match self.seal_record(
+                    &upload_aad(
+                        &peer,
+                        &upload.attempt_id,
+                        self.record_epoch,
+                        next_header.revision,
+                    ),
+                    upload,
+                ) {
+                    Ok(sealed) => upload_ops.push((
+                        opaque_upload_key(&self.keys.idb_mac_key, &peer, &upload.attempt_id),
+                        Some(sealed),
+                    )),
+                    Err(e) => return tx.abort_and_err(e),
+                }
+                if let Err(e) =
+                    check_sealed_size(source_bytes.len(), MAX_RECORD_BYTES, "upload source")
+                {
+                    return tx.abort_and_err(e);
+                }
+                match try_seal_bytes(
+                    &self.keys.record_key,
+                    &upload_source_aad(
+                        &peer,
+                        &upload.attempt_id,
+                        self.record_epoch,
+                        upload.conversation_gen,
+                    ),
+                    source_bytes,
+                ) {
+                    Ok(sealed_source) => upload_ops.push((
+                        opaque_upload_source_key(&self.keys.idb_mac_key, &peer, &upload.attempt_id),
+                        Some(sealed_source),
+                    )),
+                    Err(e) => return tx.abort_and_err(e),
+                }
+            }
             UploadMutation::Delete { peer, attempt_id } => {
                 remove_upload_checkpoint(&mut next_checkpoints, &peer, &attempt_id);
-                Some((
+                upload_ops.push((
                     opaque_upload_key(&self.keys.idb_mac_key, &peer, &attempt_id),
                     None,
-                ))
+                ));
+                upload_ops.push((
+                    opaque_upload_source_key(&self.keys.idb_mac_key, &peer, &attempt_id),
+                    None,
+                ));
             }
-        };
+        }
 
         let sealed_state = match self.prepare_state_for_commit(
             state,
@@ -3851,9 +3976,12 @@ impl Vault {
                 for attempt_id in &forgotten_upload_ids {
                     let key = opaque_upload_key(&self.keys.idb_mac_key, peer, attempt_id);
                     store.delete(JsValue::from_str(&key))?;
+                    let src_key =
+                        opaque_upload_source_key(&self.keys.idb_mac_key, peer, attempt_id);
+                    store.delete(JsValue::from_str(&src_key))?;
                 }
             }
-            if let Some((ref key, ref maybe_sealed)) = upload_op {
+            for (key, maybe_sealed) in &upload_ops {
                 match maybe_sealed {
                     Some(sealed) => {
                         store.put(&bytes(sealed), Some(&key.as_str().into()))?;
@@ -4191,7 +4319,7 @@ impl Vault {
         mutate: impl FnOnce(
             &mut GuardedAppState,
             &VaultHeader,
-        ) -> Result<(T, (String, Option<Vec<u8>>))>,
+        ) -> Result<(T, Vec<(String, Option<Vec<u8>>)>)>,
     ) -> Result<(T, VaultHeader)> {
         let (mut tx, store, trusted) = self.begin_checked_rw_tx(strict).await?;
         let state_req = PendingIdbRequest::new(store.get(JsValue::from_str(STATE))?.into());
@@ -4235,7 +4363,7 @@ impl Vault {
             )));
         }
         // Complete ALL validation and encryption BEFORE marking writes submitted or touching IDB.
-        let (output, (aux_key, aux_value)) = match mutate(&mut app_state, &next) {
+        let (output, aux_ops) = match mutate(&mut app_state, &next) {
             Ok(res) => res,
             Err(e) => return tx.abort_and_err(e),
         };
@@ -4246,13 +4374,15 @@ impl Vault {
         drop(app_state);
         tx.mark_writes_submitted();
         let write_res: Result<()> = (|| {
-            let aux_key_js = JsValue::from_str(&aux_key);
-            match aux_value {
-                Some(ref data) => {
-                    store.put(&bytes(data), Some(&aux_key_js))?;
-                }
-                None => {
-                    store.delete(aux_key_js)?;
+            for (aux_key, aux_value) in &aux_ops {
+                let aux_key_js = JsValue::from_str(aux_key);
+                match aux_value {
+                    Some(data) => {
+                        store.put(&bytes(data), Some(&aux_key_js))?;
+                    }
+                    None => {
+                        store.delete(aux_key_js)?;
+                    }
                 }
             }
             store.put(&bytes(&sealed), Some(&STATE.into()))?;
@@ -4323,7 +4453,10 @@ impl Vault {
                 app_state.outbox_revisions =
                     outbox_revisions_to_proto(&self.outbox_revisions.borrow());
                 app_state.peer_storage = peer_storage_to_proto(&next_peer_storage);
-                Ok(((next_peer_storage, next_gen), (key, Some(chunk.to_vec()))))
+                Ok((
+                    (next_peer_storage, next_gen),
+                    vec![(key, Some(chunk.to_vec()))],
+                ))
             })
             .await?;
         *self.peer_storage.borrow_mut() = next_peer_storage;
@@ -4397,10 +4530,12 @@ impl Vault {
         upload: Option<&PendingUpload>,
     ) -> Result<()> {
         let key = opaque_upload_key(&self.keys.idb_mac_key, peer, attempt_id);
+        let src_key = opaque_upload_source_key(&self.keys.idb_mac_key, peer, attempt_id);
         let (next_checkpoints, next) = self
             .mutate_state_in_tx(true, |app_state, next| {
                 let mut next_checkpoints = self.upload_checkpoints.borrow().clone();
-                let sealed_upload = match upload {
+                let mut aux_ops = Vec::with_capacity(2);
+                match upload {
                     Some(pending) => {
                         upsert_upload_checkpoint(
                             &mut next_checkpoints,
@@ -4408,7 +4543,7 @@ impl Vault {
                             pending,
                             next.revision,
                         )?;
-                        Some(self.seal_record(
+                        let sealed = self.seal_record(
                             &upload_aad(
                                 peer,
                                 &pending.attempt_id,
@@ -4416,11 +4551,13 @@ impl Vault {
                                 next.revision,
                             ),
                             pending,
-                        )?)
+                        )?;
+                        aux_ops.push((key, Some(sealed)));
                     }
                     None => {
                         remove_upload_checkpoint(&mut next_checkpoints, peer, attempt_id);
-                        None
+                        aux_ops.push((key, None));
+                        aux_ops.push((src_key, None));
                     }
                 };
                 app_state.record_epoch = self.record_epoch;
@@ -4431,12 +4568,36 @@ impl Vault {
                 app_state.outbox_revisions =
                     outbox_revisions_to_proto(&self.outbox_revisions.borrow());
                 app_state.peer_storage = peer_storage_to_proto(&self.peer_storage.borrow());
-                Ok((next_checkpoints, (key, sealed_upload)))
+                Ok((next_checkpoints, aux_ops))
             })
             .await?;
         *self.upload_checkpoints.borrow_mut() = next_checkpoints;
         self.commit_header_and_anchor(next);
         Ok(())
+    }
+
+    /// Load and authenticate the persisted encrypted upload source bytes for a browser-generated
+    /// voice recording tied to `(peer, attempt_id, conversation_gen)` (`Round 8e H2`).
+    pub async fn upload_source(
+        &self,
+        peer: &AccountId,
+        attempt_id: &[u8],
+        conversation_gen: u64,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.ensure_lock_owned()?;
+        let key = opaque_upload_source_key(&self.keys.idb_mac_key, peer, attempt_id);
+        let sealed = get(&self.database, &key, MAX_RECORD_BYTES).await?;
+        self.ensure_lock_owned()?;
+        let Some(sealed) = sealed else {
+            return Ok(None);
+        };
+        let plain = open_bytes(
+            &self.keys.record_key,
+            &upload_source_aad(peer, attempt_id, self.record_epoch, conversation_gen),
+            &sealed,
+        )
+        .ok_or_else(|| Error::Corrupt("upload source record failed authentication".into()))?;
+        Ok(Some(plain))
     }
 
     /// The upload `id`, in the chat with `peer`, if kept and matching its `STATE` checkpoint.
@@ -6288,6 +6449,84 @@ mod tests {
         assert_eq!(
             decoded_corrupt.theme_preference(),
             ThemePreference::default()
+        );
+    }
+
+    #[test]
+    fn round8e2_h2_upload_source_key_and_aad_domain_separation() {
+        let mac_key = [0x42u8; 32];
+        let peer_a = AccountId::from_bytes([0x11u8; 32]);
+        let peer_b = AccountId::from_bytes([0x22u8; 32]);
+        let attempt_a = [0xAAu8; 16];
+        let attempt_b = [0xBBu8; 16];
+
+        let upload_key = opaque_upload_key(&mac_key, &peer_a, &attempt_a);
+        let src_key = opaque_upload_source_key(&mac_key, &peer_a, &attempt_a);
+        assert_ne!(
+            upload_key, src_key,
+            "upload source key must be disjoint from upload metadata key"
+        );
+        assert_ne!(
+            src_key,
+            opaque_upload_source_key(&mac_key, &peer_b, &attempt_a)
+        );
+        assert_ne!(
+            src_key,
+            opaque_upload_source_key(&mac_key, &peer_a, &attempt_b)
+        );
+
+        let aad_gen1 = upload_source_aad(&peer_a, &attempt_a, 7, 1);
+        let aad_gen2 = upload_source_aad(&peer_a, &attempt_a, 7, 2);
+        let meta_aad = upload_aad(&peer_a, &attempt_a, 7, 1);
+        assert_ne!(aad_gen1, aad_gen2, "upload source AAD must bind conv_gen");
+        assert_ne!(
+            aad_gen1, meta_aad,
+            "upload source AAD must be domain-separated from upload metadata AAD"
+        );
+
+        // Encrypt & authenticate round-trip fails if conversation_gen mismatches.
+        let rec_key = [0x77u8; 32];
+        let sealed = try_seal_bytes(&rec_key, &aad_gen1, b"voice-payload").expect("seal");
+        assert_eq!(
+            open_bytes(&rec_key, &aad_gen1, &sealed)
+                .expect("open")
+                .as_slice(),
+            b"voice-payload"
+        );
+        assert!(
+            open_bytes(&rec_key, &aad_gen2, &sealed).is_none(),
+            "wrong conversation_gen must fail authentication"
+        );
+    }
+
+    #[test]
+    fn round8e2_m2_validate_occupied_peer_storage_gen_fails_closed() {
+        let peer = AccountId::from_bytes([0x33u8; 32]);
+        let ps = PeerStorageIndex {
+            peer: peer.as_bytes().to_vec(),
+            max_history_len: 3,
+            file_indices: Vec::new(),
+            kept_chunks: Vec::new(),
+            conversation_gen: 1,
+        };
+        let matching = [ContactState {
+            peer: peer.as_bytes().to_vec(),
+            conversation_gen: 1,
+            ..Default::default()
+        }];
+        validate_occupied_peer_storage_gen(&ps, &matching, &peer)
+            .expect("matching conversation_gen must succeed");
+
+        let mismatched = [ContactState {
+            peer: peer.as_bytes().to_vec(),
+            conversation_gen: 2,
+            ..Default::default()
+        }];
+        let err = validate_occupied_peer_storage_gen(&ps, &mismatched, &peer)
+            .expect_err("occupied peer_storage gen mismatch must fail closed");
+        assert!(
+            matches!(err, Error::Corrupt(ref msg) if msg.contains("does not match contact generation 2")),
+            "expected Corrupt mismatch error, got {err:?}"
         );
     }
 }

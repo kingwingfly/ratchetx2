@@ -2052,10 +2052,17 @@ impl Engine<Vault> {
         }
         let pruned_carried_ts = handshake::prune_carried_timestamps_for_contacts(
             &mut deferred.carried_timestamps,
-            contacts.iter().map(|c| &c.state),
+            contacts
+                .iter()
+                .map(|c| &c.state)
+                .chain(preserved_invalid.iter()),
         );
-        let pruned_envelopes =
-            sync::prune_deferred_envelopes(&mut deferred.envelopes, &mut contacts, now_ms);
+        let pruned_envelopes = sync::prune_deferred_envelopes(
+            &mut deferred.envelopes,
+            &mut contacts,
+            &preserved_invalid,
+            now_ms,
+        );
         let mut inner = Inner::new(
             Rc::new(vault),
             address,
@@ -3502,6 +3509,15 @@ pub(crate) trait VaultStore: 'static {
         peer: &AccountId,
         id: &[u8],
     ) -> crate::vault::Result<Option<PendingUpload>>;
+    async fn upload_source(
+        &self,
+        peer: &AccountId,
+        attempt_id: &[u8],
+        conversation_gen: u64,
+    ) -> crate::vault::Result<Option<Zeroizing<Vec<u8>>>> {
+        let _ = (peer, attempt_id, conversation_gen);
+        Ok(None)
+    }
     async fn uploads(
         &self,
         peer: Option<&AccountId>,
@@ -3651,6 +3667,14 @@ impl VaultStore for Vault {
         id: &[u8],
     ) -> crate::vault::Result<Option<PendingUpload>> {
         Vault::upload(self, peer, id).await
+    }
+    async fn upload_source(
+        &self,
+        peer: &AccountId,
+        attempt_id: &[u8],
+        conversation_gen: u64,
+    ) -> crate::vault::Result<Option<Zeroizing<Vec<u8>>>> {
+        Vault::upload_source(self, peer, attempt_id, conversation_gen).await
     }
     async fn uploads(
         &self,
@@ -4157,7 +4181,12 @@ impl<V: VaultStore> Inner<V> {
             self.contacts
                 .iter()
                 .filter(|c| c.peer != *peer)
-                .map(|c| &c.state),
+                .map(|c| &c.state)
+                .chain(
+                    self.preserved_invalid_contacts
+                        .iter()
+                        .filter(|c| c.peer.as_slice() != peer.as_bytes()),
+                ),
         );
         let envelopes = self
             .deferred_envelopes
@@ -4170,6 +4199,76 @@ impl<V: VaultStore> Inner<V> {
             carried_timestamps,
             envelopes,
         }
+    }
+
+    /// Return the preserved `conversation_gen` of a skipped/quarantined contact for `peer`
+    /// (excluding peers that already have an active contact), so unlock and upload restoration
+    /// preserve recoverable quarantined data without activating or deleting it (`Round 8e M1`).
+    pub(in crate::engine) fn quarantined_contact_gen(&self, peer: &AccountId) -> Option<u64> {
+        if self.contacts.iter().any(|c| c.peer == *peer) {
+            return None;
+        }
+        self.preserved_invalid_contacts
+            .iter()
+            .find(|c| c.peer.as_slice() == peer.as_bytes())
+            .map(|c| c.conversation_gen)
+    }
+
+    /// Atomically retire any skipped/quarantined contact for `peer` using Vault v4 `forget`
+    /// BEFORE creating a replacement conversation at a fresh generation, ensuring the new
+    /// conversation gets a clean `PeerStorageIndex` instead of reusing/colliding with the prior
+    /// storage generation (`Round 8e M2`).
+    pub(in crate::engine) async fn retire_quarantined_peer(
+        &mut self,
+        peer: &AccountId,
+    ) -> crate::vault::Result<bool> {
+        let Some(quarantined_gen) = self.quarantined_contact_gen(peer) else {
+            return Ok(false);
+        };
+        let next_gen = self
+            .state
+            .next_conversation_gen
+            .max(quarantined_gen.saturating_add(1))
+            .max(1);
+        let mut state = self.app_state();
+        state
+            .contacts
+            .retain(|c| c.peer.as_slice() != peer.as_bytes());
+        state.next_conversation_gen = state.next_conversation_gen.max(next_gen);
+        let deferred = self.deferred_record_without_peer(peer);
+        let unsaved = self
+            .unsaved
+            .iter()
+            .filter(|(unsaved, _, _)| unsaved != peer);
+        let unsaved_outbox = self
+            .unsaved_outbox
+            .iter()
+            .filter(|(unsaved, _, _)| unsaved != peer);
+        self.vault
+            .forget(&state, &deferred, peer, unsaved, unsaved_outbox)
+            .await?;
+        self.state.next_conversation_gen = self
+            .state
+            .next_conversation_gen
+            .max(state.next_conversation_gen)
+            .max(next_gen);
+        self.preserved_invalid_contacts
+            .retain(|c| c.peer.as_slice() != peer.as_bytes());
+        self.deferred_initials = deferred.entries;
+        self.carried_deferred_timestamps = deferred.carried_timestamps;
+        self.deferred_envelopes = deferred.envelopes;
+        if let Some(index) = self.history_attachment_ids.as_mut() {
+            index.remove_peer(peer);
+        }
+        if let Some(builder) = self.history_attachment_ids_builder.as_mut() {
+            builder.index.remove_peer(peer);
+            builder.pending.retain(|unit| unit.peer() != *peer);
+            builder.committed_slots.retain(|(p, _, _)| p != peer);
+            builder
+                .invalidated_peers
+                .insert((*peer, quarantined_gen, true));
+        }
+        Ok(true)
     }
 
     fn finish_state_save(&mut self, committed_acks: Vec<u64>) {

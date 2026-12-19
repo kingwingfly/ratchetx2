@@ -48,21 +48,28 @@ pub(super) const MAX_TOTAL_DEFERRED_ENVELOPES: usize = 256;
 const MAX_MAILBOX_PAGES: usize = 20;
 
 /// Prune expired (`> DEFERRED_REPLAY_WINDOW_MS`), malformed, duplicate, or unknown-peer
-/// `DeferredEnvelope`s on unlock or before replay. Returns how many entries were removed.
+/// `DeferredEnvelope`s on unlock or before replay, while preserving envelopes belonging to
+/// quarantined (skipped) contacts so unrelated unlocks never destroy recoverable sidecar data
+/// (`Round 8e M1`). Returns how many entries were removed.
 pub(super) fn prune_deferred_envelopes(
     envelopes: &mut Vec<DeferredEnvelope>,
     contacts: &mut [Contact],
+    preserved_invalid: &[ContactState],
     now_ms: u64,
 ) -> usize {
     let before = envelopes.len();
     let mut seen: BTreeSet<(AccountId, u64)> = BTreeSet::new();
     let mut per_peer: HashMap<AccountId, usize> = HashMap::new();
     let mut total: usize = 0;
+    let quarantined_peers: HashSet<AccountId> = preserved_invalid
+        .iter()
+        .filter_map(|c| AccountId::from_slice(c.peer.as_slice()).ok())
+        .collect();
     envelopes.retain(|env| {
         let Ok(peer) = AccountId::from_slice(env.peer.as_slice()) else {
             return false;
         };
-        if !contacts.iter().any(|c| c.peer == peer) {
+        if !contacts.iter().any(|c| c.peer == peer) && !quarantined_peers.contains(&peer) {
             return false;
         }
         if env.deferred_at != 0

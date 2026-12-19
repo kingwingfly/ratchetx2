@@ -534,46 +534,71 @@ impl<V: VaultStore> Engine<V> {
                             .mark_download_receipt_notified(peer, index, clock, conv_gen);
                         Ok(false)
                     } else {
-                        entry.downloaded_notified = true;
                         let prev_events = inner
                             .contact(&peer)
                             .and_then(|contact| contact.state.events.clone());
-                        let _ = inner
+                        match inner
                             .contact(&peer)
-                            .is_some_and(|contact| contact.tell_downloaded(clock));
-                        // P2-22: Avoid intermediate `records()` clone — pass the single owned
-                        // record directly to `inner.save` and zeroize it immediately afterward.
-                        let mut to_save = [(peer, index, entry_guard.take().unwrap())];
-                        let save_res = inner.save(&to_save).await;
-                        for (_, _, saved_entry) in &mut to_save {
-                            saved_entry.zeroize_secrets();
-                        }
-                        if let Err(e) = save_res {
-                            if let Some(contact) = inner.contact(&peer) {
-                                contact.state.events = prev_events;
+                            .map(|contact| contact.tell_downloaded(clock))
+                        {
+                            Some(crate::engine::contact::QueueDownloadReceiptOutcome::Full) => {
+                                // Round 8e M6: Never silently evict an older durable receipt or
+                                // prematurely mark `downloaded_notified = true` when the bounded
+                                // wire batch is full; keep retryable until the batch drains.
+                                if self.is_live(vgen) {
+                                    self.media.record_pending_download_receipt(
+                                        peer,
+                                        index,
+                                        clock,
+                                        conv_gen,
+                                        true,
+                                        expected_id,
+                                        expected_key_hash,
+                                    );
+                                }
+                                Ok(false)
                             }
-                            // P2-6: Never repopulate cleared runtime registries after teardown.
-                            if self.is_live(vgen) {
-                                self.media.record_pending_download_receipt(
-                                    peer,
-                                    index,
-                                    clock,
-                                    conv_gen,
-                                    true,
-                                    expected_id,
-                                    expected_key_hash,
-                                );
+                            Some(
+                                crate::engine::contact::QueueDownloadReceiptOutcome::Queued
+                                | crate::engine::contact::QueueDownloadReceiptOutcome::AlreadyQueued,
+                            ) => {
+                                entry.downloaded_notified = true;
+                                // P2-22: Avoid intermediate `records()` clone — pass the single
+                                // owned record directly to `inner.save` and zeroize it immediately.
+                                let mut to_save = [(peer, index, entry_guard.take().unwrap())];
+                                let save_res = inner.save(&to_save).await;
+                                for (_, _, saved_entry) in &mut to_save {
+                                    saved_entry.zeroize_secrets();
+                                }
+                                if let Err(e) = save_res {
+                                    if let Some(contact) = inner.contact(&peer) {
+                                        contact.state.events = prev_events;
+                                    }
+                                    // P2-6: Never repopulate cleared runtime registries after teardown.
+                                    if self.is_live(vgen) {
+                                        self.media.record_pending_download_receipt(
+                                            peer,
+                                            index,
+                                            clock,
+                                            conv_gen,
+                                            true,
+                                            expected_id,
+                                            expected_key_hash,
+                                        );
+                                    }
+                                    return Err(describe(&e));
+                                }
+                                if !self.is_live(vgen) {
+                                    return Err("locked".into());
+                                }
+                                self.media
+                                    .clear_pending_download_receipt(&peer, index, clock, conv_gen);
+                                self.media
+                                    .mark_download_receipt_notified(peer, index, clock, conv_gen);
+                                Ok(true)
                             }
-                            return Err(describe(&e));
+                            None => Err("no such chat".into()),
                         }
-                        if !self.is_live(vgen) {
-                            return Err("locked".into());
-                        }
-                        self.media
-                            .clear_pending_download_receipt(&peer, index, clock, conv_gen);
-                        self.media
-                            .mark_download_receipt_notified(peer, index, clock, conv_gen);
-                        Ok(true)
                     }
                 } else {
                     // P2-15: Readable conflicting entry (wrong direction, clock, or attachment
@@ -635,14 +660,45 @@ impl<V: VaultStore> Engine<V> {
             let prev_events = inner
                 .contact(&peer)
                 .and_then(|contact| contact.state.events.clone());
-            let queued = inner
+            match inner
                 .contact(&peer)
-                .is_some_and(|contact| contact.tell_downloaded(clock));
-            if queued {
-                if let Err(e) = inner.save_state().await {
-                    if let Some(contact) = inner.contact(&peer) {
-                        contact.state.events = prev_events;
+                .map(|contact| contact.tell_downloaded(clock))
+            {
+                Some(crate::engine::contact::QueueDownloadReceiptOutcome::Queued) => {
+                    if let Err(e) = inner.save_state().await {
+                        if let Some(contact) = inner.contact(&peer) {
+                            contact.state.events = prev_events;
+                        }
+                        if self.is_live(vgen) {
+                            self.media.record_pending_download_receipt(
+                                peer,
+                                index,
+                                clock,
+                                conv_gen,
+                                true,
+                                expected_id,
+                                expected_key_hash,
+                            );
+                        }
+                        return Err(describe(&e));
                     }
+                    if !self.is_live(vgen) {
+                        return Err("locked".into());
+                    }
+                    self.media
+                        .clear_pending_download_receipt(&peer, index, clock, conv_gen);
+                    self.media
+                        .mark_download_receipt_notified(peer, index, clock, conv_gen);
+                    Ok(true)
+                }
+                Some(crate::engine::contact::QueueDownloadReceiptOutcome::AlreadyQueued) => {
+                    self.media
+                        .clear_pending_download_receipt(&peer, index, clock, conv_gen);
+                    self.media
+                        .mark_download_receipt_notified(peer, index, clock, conv_gen);
+                    Ok(false)
+                }
+                Some(crate::engine::contact::QueueDownloadReceiptOutcome::Full) => {
                     if self.is_live(vgen) {
                         self.media.record_pending_download_receipt(
                             peer,
@@ -654,22 +710,9 @@ impl<V: VaultStore> Engine<V> {
                             expected_key_hash,
                         );
                     }
-                    return Err(describe(&e));
+                    Ok(false)
                 }
-                if !self.is_live(vgen) {
-                    return Err("locked".into());
-                }
-                self.media
-                    .clear_pending_download_receipt(&peer, index, clock, conv_gen);
-                self.media
-                    .mark_download_receipt_notified(peer, index, clock, conv_gen);
-                Ok(true)
-            } else {
-                self.media
-                    .clear_pending_download_receipt(&peer, index, clock, conv_gen);
-                self.media
-                    .mark_download_receipt_notified(peer, index, clock, conv_gen);
-                Ok(false)
+                None => Err("no such chat".into()),
             }
         } else {
             self.media
@@ -906,7 +949,25 @@ impl<V: VaultStore> Engine<V> {
                     plaintext,
                     from_server,
                 } => (plaintext, from_server),
-                ChunkOutcome::CancelledAfterPersist { .. } | ChunkOutcome::Cancelled => {
+                ChunkOutcome::CancelledAfterPersist { from_server } => {
+                    // Round 8e M5: If the viewer closed while the final chunk committed to
+                    // IndexedDB, reuse the detached generation-pinned verification task so the
+                    // sender still receives the download receipt while suppressing plaintext
+                    // delivery to the cancelled viewer.
+                    fetched |= from_server;
+                    if clock > 0 && self.is_live(vgen) {
+                        let fetching_rc = std::rc::Rc::new(fetching);
+                        self.schedule_stream_download_receipt_check(
+                            vgen,
+                            &fetching_rc,
+                            clock,
+                            fetched,
+                        )
+                        .await;
+                    }
+                    return Ok(None);
+                }
+                ChunkOutcome::Cancelled => {
                     return Ok(None);
                 }
             };

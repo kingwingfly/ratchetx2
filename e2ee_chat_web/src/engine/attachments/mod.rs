@@ -21,7 +21,6 @@ use crate::vault::PendingUpload;
 use session::attachment::{self, CHUNK_SIZE, Upload};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-#[cfg(all(test, not(target_arch = "wasm32")))]
 use std::sync::Arc;
 use wasm_bindgen_futures::JsFuture;
 use zeroize::Zeroizing;
@@ -40,11 +39,12 @@ type ChunkReadGate = std::rc::Rc<
 #[derive(Clone)]
 pub(super) enum ChunkSource {
     File(web_sys::File),
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    /// In-memory zeroizing source bytes (used for browser-generated voice recordings restored
+    /// from encrypted Vault v4 upload-source records as well as native tests) (`Round 8e H2`).
     Bytes {
         name: String,
         mime: String,
-        data: Arc<Vec<u8>>,
+        data: Arc<Zeroizing<Vec<u8>>>,
     },
     #[cfg(all(test, not(target_arch = "wasm32")))]
     GatedBytes {
@@ -55,6 +55,7 @@ pub(super) enum ChunkSource {
     },
 }
 
+#[derive(Debug)]
 pub(super) enum ReadAllError {
     TooLarge(String),
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -62,17 +63,25 @@ pub(super) enum ReadAllError {
 }
 
 impl ChunkSource {
+    pub(super) fn from_zeroizing_bytes(
+        name: impl Into<String>,
+        mime: impl Into<String>,
+        data: Zeroizing<Vec<u8>>,
+    ) -> Self {
+        Self::Bytes {
+            name: name.into(),
+            mime: mime.into(),
+            data: Arc::new(data),
+        }
+    }
+
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn from_bytes(
         name: impl Into<String>,
         mime: impl Into<String>,
         data: impl Into<Vec<u8>>,
     ) -> Self {
-        Self::Bytes {
-            name: name.into(),
-            mime: mime.into(),
-            data: Arc::new(data.into()),
-        }
+        Self::from_zeroizing_bytes(name, mime, Zeroizing::new(data.into()))
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -103,24 +112,27 @@ impl ChunkSource {
     pub(super) fn name(&self) -> String {
         match self {
             Self::File(file) => file.name(),
+            Self::Bytes { name, .. } => name.clone(),
             #[cfg(all(test, not(target_arch = "wasm32")))]
-            Self::Bytes { name, .. } | Self::GatedBytes { name, .. } => name.clone(),
+            Self::GatedBytes { name, .. } => name.clone(),
         }
     }
 
     pub(super) fn mime(&self) -> String {
         match self {
             Self::File(file) => file.type_(),
+            Self::Bytes { mime, .. } => mime.clone(),
             #[cfg(all(test, not(target_arch = "wasm32")))]
-            Self::Bytes { mime, .. } | Self::GatedBytes { mime, .. } => mime.clone(),
+            Self::GatedBytes { mime, .. } => mime.clone(),
         }
     }
 
     pub(super) fn size(&self) -> u64 {
         match self {
             Self::File(file) => file.size() as u64,
+            Self::Bytes { data, .. } => data.len() as u64,
             #[cfg(all(test, not(target_arch = "wasm32")))]
-            Self::Bytes { data, .. } | Self::GatedBytes { data, .. } => data.len() as u64,
+            Self::GatedBytes { data, .. } => data.len() as u64,
         }
     }
 
@@ -129,7 +141,6 @@ impl ChunkSource {
     pub(super) fn is_same_handle(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::File(a), Self::File(b)) => js_sys::Object::is(a.as_ref(), b.as_ref()),
-            #[cfg(all(test, not(target_arch = "wasm32")))]
             (Self::Bytes { data: a, .. }, Self::Bytes { data: b, .. }) => Arc::ptr_eq(a, b),
             #[cfg(all(test, not(target_arch = "wasm32")))]
             (
@@ -140,7 +151,6 @@ impl ChunkSource {
                     data: b, gate: gb, ..
                 },
             ) => Arc::ptr_eq(a, b) && std::rc::Rc::ptr_eq(ga, gb),
-            #[cfg(all(test, not(target_arch = "wasm32")))]
             _ => false,
         }
     }
@@ -169,14 +179,13 @@ impl ChunkSource {
                 arr.fill(0, 0, arr.length());
                 Ok(bytes)
             }
-            #[cfg(all(test, not(target_arch = "wasm32")))]
             Self::Bytes { name, data, .. } => {
                 let safe_name = crate::util::sanitize_filename(name);
                 let mut bytes = Zeroizing::new(Vec::new());
                 bytes.try_reserve_exact(data.len()).map_err(|_| {
                     ReadAllError::TooLarge(format!("{safe_name} is too large for this device"))
                 })?;
-                bytes.extend_from_slice(data);
+                bytes.extend_from_slice(data.as_slice());
                 Ok(bytes)
             }
             #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -358,14 +367,14 @@ pub(super) async fn read_chunk(
     let end = (start + CHUNK_SIZE as u64).min(size);
     match file {
         ChunkSource::File(file) => read_file_slice(file, start, end).await,
-        #[cfg(all(test, not(target_arch = "wasm32")))]
         ChunkSource::Bytes { name, data, .. } => {
             let safe_name = crate::util::sanitize_filename(name);
             let start = usize::try_from(start)
                 .map_err(|_| format!("cannot read {safe_name}: offset overflow"))?;
             let end = usize::try_from(end)
                 .map_err(|_| format!("cannot read {safe_name}: offset overflow"))?;
-            data.get(start..end)
+            data.as_slice()
+                .get(start..end)
                 .map(|slice| Zeroizing::new(slice.to_vec()))
                 .ok_or_else(|| format!("cannot read {safe_name}: slice out of bounds"))
         }

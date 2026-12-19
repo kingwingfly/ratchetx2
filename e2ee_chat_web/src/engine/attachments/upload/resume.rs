@@ -161,6 +161,28 @@ impl<V: VaultStore> Engine<V> {
                 // P2-2: Reject and settle already-expired uploads BEFORE reading/verifying file.
                 ResumeLookup::Expired(peer, pending)
             } else {
+                // Round 8e H2: If a voice upload was resumed before `restore_uploads_from_vault`
+                // ran, lazily restore its persisted encrypted source bytes from Vault v4.
+                if pending.voice_note
+                    && provided_file.is_none()
+                    && !self.uploads.has_upload_file(&attempt_id)
+                    && let Ok(Some(bytes)) = inner
+                        .vault
+                        .upload_source(&peer, &attempt_id, pending.conversation_gen)
+                        .await
+                    && self.is_live(vgen)
+                    && bytes.len() as u64 == pending.size
+                {
+                    let restored = ChunkSource::from_zeroizing_bytes(
+                        pending.name.clone(),
+                        pending.mime.clone(),
+                        bytes,
+                    );
+                    self.uploads.insert_upload_file(attempt_id, peer, restored);
+                }
+                if !self.is_live(vgen) {
+                    return Err("locked".into());
+                }
                 ResumeLookup::Ready(peer, pending)
             }
         };

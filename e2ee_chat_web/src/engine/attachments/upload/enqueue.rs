@@ -146,6 +146,11 @@ impl<V: VaultStore> Engine<V> {
 
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let voice_source_bytes = if voice.is_some() {
+                Some(read_voice_source_bytes(&file).await?)
+            } else {
+                None
+            };
             // `#21`: Generate `attempt_id`, claim `active_guard`, and acquire `_transfer_permit`
             // BEFORE allocating on the relay so cancellation while waiting on permits NEVER
             // leaves an unchecked relay allocation!
@@ -421,12 +426,23 @@ impl<V: VaultStore> Engine<V> {
                                                 );
                                                 let outgoing_recs =
                                                     [(peer, index, Some(outgoing_rec))];
-                                                let tx_res = inner
-                                                    .commit_upload_tx(
-                                                        UploadMutation::Upsert {
+                                                let upload_mutation =
+                                                    match voice_source_bytes.as_deref() {
+                                                        Some(source_bytes) => {
+                                                            UploadMutation::UpsertWithSource {
+                                                                peer,
+                                                                upload: &pending,
+                                                                source_bytes,
+                                                            }
+                                                        }
+                                                        None => UploadMutation::Upsert {
                                                             peer,
                                                             upload: &pending,
                                                         },
+                                                    };
+                                                let tx_res = inner
+                                                    .commit_upload_tx(
+                                                        upload_mutation,
                                                         &*entries,
                                                         &outgoing_recs,
                                                     )
@@ -592,6 +608,11 @@ impl<V: VaultStore> Engine<V> {
         hold_for_sign_in: bool,
         voice: Option<VoiceNoteMeta>,
     ) -> Result<[u8; 16], String> {
+        let voice_source_bytes = if voice.is_some() {
+            Some(read_voice_source_bytes(&file).await?)
+        } else {
+            None
+        };
         let attempt_id = new_attempt_id()?;
         let mut guard = self.lock_inner().await;
         if !self.is_live(vgen) {
@@ -700,15 +721,19 @@ impl<V: VaultStore> Engine<V> {
             }
         });
         let outgoing_recs = [(peer, index, Some(outgoing_rec))];
+        let upload_mutation = match voice_source_bytes.as_deref() {
+            Some(source_bytes) => UploadMutation::UpsertWithSource {
+                peer,
+                upload: &pending,
+                source_bytes,
+            },
+            None => UploadMutation::Upsert {
+                peer,
+                upload: &pending,
+            },
+        };
         let tx_res = inner
-            .commit_upload_tx(
-                UploadMutation::Upsert {
-                    peer,
-                    upload: &pending,
-                },
-                &*entries,
-                &outgoing_recs,
-            )
+            .commit_upload_tx(upload_mutation, &*entries, &outgoing_recs)
             .await;
         drop(entries);
         if let Err(e) = tx_res {
@@ -755,4 +780,19 @@ impl<V: VaultStore> Engine<V> {
         }
         Ok(attempt_id)
     }
+}
+
+async fn read_voice_source_bytes(
+    file: &ChunkSource,
+) -> Result<zeroize::Zeroizing<Vec<u8>>, String> {
+    let bytes = file.read_all().await.map_err(|e| match e {
+        crate::engine::attachments::ReadAllError::TooLarge(msg) => msg,
+        crate::engine::attachments::ReadAllError::Unreadable => {
+            "Could not read voice recording for local storage.".into()
+        }
+    })?;
+    if bytes.len() as u64 != file.size() {
+        return Err("Voice recording changed while saving locally.".into());
+    }
+    Ok(bytes)
 }

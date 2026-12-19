@@ -308,6 +308,20 @@ fn merge_acked_batch(ranges: &mut Vec<IndexRange>, batch: Vec<IndexRange>) {
     coalesce_acked_ranges(ranges);
 }
 
+/// Outcome of queuing an outbound attachment download receipt into `contact.state.events`
+/// (`Round 8e M6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::engine) enum QueueDownloadReceiptOutcome {
+    /// Receipt was newly added to `events.downloaded`.
+    Queued,
+    /// Receipt was already present in `events.downloaded`.
+    AlreadyQueued,
+    /// Pending batch reached `EVENTS_KEPT`; caller must NOT mark `downloaded_notified = true`
+    /// and must defer retry until the current batch drains rather than silently evicting older
+    /// durable receipts.
+    Full,
+}
+
 impl Contact {
     pub(super) fn replace_session(&mut self, incoming: Session<Connect>) -> session::Result<bool> {
         let took_over = self.session.accept_replacement(incoming)?;
@@ -524,15 +538,19 @@ impl Contact {
     }
 
     /// Tell the peer that its attachment at `clock` was downloaded, deduplicating repeated
-    /// notifications (e.g. concurrent final stream chunks). Returns `true` if queued anew.
-    pub(super) fn tell_downloaded(&mut self, clock: u64) -> bool {
+    /// notifications (e.g. concurrent final stream chunks). Returns [`QueueDownloadReceiptOutcome::Full`]
+    /// when `events.downloaded` has reached [`EVENTS_KEPT`] so callers defer retry instead of
+    /// silently evicting previously durably-notified receipts (`Round 8e M6`).
+    pub(super) fn tell_downloaded(&mut self, clock: u64) -> QueueDownloadReceiptOutcome {
         let events = self.state.events.get_or_insert_default();
         if events.downloaded.contains(&clock) {
-            return false;
+            return QueueDownloadReceiptOutcome::AlreadyQueued;
+        }
+        if events.downloaded.len() >= EVENTS_KEPT {
+            return QueueDownloadReceiptOutcome::Full;
         }
         events.downloaded.push(clock);
-        keep_last(&mut events.downloaded);
-        true
+        QueueDownloadReceiptOutcome::Queued
     }
 
     /// Record that an already-displayed incoming history entry `index` has been acknowledged.

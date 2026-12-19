@@ -393,7 +393,7 @@ impl<V: VaultStore> Engine<V> {
     /// (`Round 8a #3`). On `wasm32`, spawns immediately so range delivery never blocks on cold
     /// full-file verification; on host tests, runs inline by default or defers when
     /// `set_defer_stream_receipt_jobs(true)` is enabled to test non-blocking delivery explicitly.
-    async fn schedule_stream_download_receipt_check(
+    pub(in crate::engine) async fn schedule_stream_download_receipt_check(
         &self,
         vgen: u64,
         fetching: &Rc<Fetching>,

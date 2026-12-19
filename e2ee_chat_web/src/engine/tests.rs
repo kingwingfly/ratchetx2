@@ -254,6 +254,7 @@ fn v3_handshake_pair_with_seq(
 }
 
 type ChunkMap = HashMap<(AccountId, Vec<u8>, u32), Vec<u8>>;
+type UploadSourceMap = HashMap<(AccountId, Vec<u8>, u64), Vec<u8>>;
 
 #[cfg(not(target_arch = "wasm32"))]
 type PauseGate = (
@@ -281,6 +282,7 @@ struct MemoryVault {
     outbox: RefCell<HashMap<(AccountId, u64), OutgoingRecord>>,
     chunks: RefCell<ChunkMap>,
     uploads: RefCell<HashMap<(AccountId, Vec<u8>), PendingUpload>>,
+    upload_sources: RefCell<UploadSourceMap>,
     corrupt_uploads: RefCell<HashMap<(AccountId, Vec<u8>), crate::vault::UploadCheckpoint>>,
     fail_save: Cell<bool>,
     fail_save_calls: RefCell<std::collections::VecDeque<bool>>,
@@ -578,10 +580,34 @@ impl VaultStore for MemoryVault {
                 }
                 uploads.insert((peer, upload.attempt_id.clone()), upload.clone());
             }
+            UploadMutation::UpsertWithSource {
+                peer,
+                upload,
+                source_bytes,
+            } => {
+                let mut uploads = self.uploads.borrow_mut();
+                if let Some(existing) = uploads.get(&(peer, upload.attempt_id.clone()))
+                    && (upload.phase < existing.phase
+                        || upload.encrypted < existing.encrypted
+                        || upload.uploaded < existing.uploaded)
+                {
+                    return Err(crate::vault::Error::Corrupt(
+                        "refused to roll back upload encryption checkpoint".into(),
+                    ));
+                }
+                uploads.insert((peer, upload.attempt_id.clone()), upload.clone());
+                self.upload_sources.borrow_mut().insert(
+                    (peer, upload.attempt_id.clone(), upload.conversation_gen),
+                    source_bytes.to_vec(),
+                );
+            }
             UploadMutation::Delete { peer, attempt_id } => {
                 self.uploads
                     .borrow_mut()
                     .remove(&(peer, attempt_id.to_vec()));
+                self.upload_sources
+                    .borrow_mut()
+                    .retain(|(p, aid, _), _| !(*p == peer && aid.as_slice() == attempt_id));
                 self.corrupt_uploads
                     .borrow_mut()
                     .remove(&(peer, attempt_id.to_vec()));
@@ -599,10 +625,32 @@ impl VaultStore for MemoryVault {
         self.uploads
             .borrow_mut()
             .remove(&(*peer, attempt_id.to_vec()));
+        self.upload_sources
+            .borrow_mut()
+            .retain(|(p, aid, _), _| !(p == peer && aid.as_slice() == attempt_id));
         self.corrupt_uploads
             .borrow_mut()
             .remove(&(*peer, attempt_id.to_vec()));
         Ok(())
+    }
+
+    async fn upload_source(
+        &self,
+        peer: &AccountId,
+        attempt_id: &[u8],
+        conversation_gen: u64,
+    ) -> crate::vault::Result<Option<Zeroizing<Vec<u8>>>> {
+        if self.invalidated.get() {
+            return Err(crate::vault::Error::Storage(
+                "vault handle invalidated".into(),
+            ));
+        }
+        Ok(self
+            .upload_sources
+            .borrow()
+            .get(&(*peer, attempt_id.to_vec(), conversation_gen))
+            .cloned()
+            .map(Zeroizing::new))
     }
 
     async fn upload(
@@ -698,6 +746,9 @@ impl VaultStore for MemoryVault {
         self.outbox.borrow_mut().retain(|(p, _), _| p != peer);
         self.chunks.borrow_mut().retain(|(p, _, _), _| p != peer);
         self.uploads.borrow_mut().retain(|(p, _), _| p != peer);
+        self.upload_sources
+            .borrow_mut()
+            .retain(|(p, _, _), _| p != peer);
         self.state.replace(state.clone());
         self.deferred.replace(deferred.clone());
         self.apply_entries(entries);
@@ -20447,6 +20498,440 @@ mod round5c2_tests {
                 inner.contacts.iter().all(|c| c.peer != alice_peer),
                 "Round 8e M3: deleted conversation must never be resurrected by stale deferred greeting"
             );
+        });
+    }
+
+    #[test]
+    fn round8e2_h2_voice_note_offline_upload_restores_and_cleans_up_without_pick_file() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let vault = Rc::new(MemoryVault::default());
+            let (engine, bob_peer) =
+                make_engine_for_bob(now_ms, Rc::clone(&vault), Vec::new(), 1, Vec::new());
+
+            let voice_bytes = vec![0x4Fu8, 0x67, 0x67, 0x53, 0x11, 0x22, 0x33, 0x44];
+            let source = crate::engine::attachments::ChunkSource::from_bytes(
+                "voice-2026.ogg",
+                "audio/ogg",
+                voice_bytes.clone(),
+            );
+            let meta = crate::engine::attachments::upload::VoiceNoteMeta {
+                duration_ms: 2_400,
+                waveform: vec![12, 48, 96, 128],
+            };
+
+            let attempt_id = futures::executor::block_on(engine.park_waiting_upload(
+                engine.vault_gen(),
+                bob_peer,
+                1,
+                source,
+                true,
+                Some(meta),
+            ))
+            .expect("park waiting voice upload");
+
+            // Encrypted source record must be persisted alongside PendingUpload.
+            assert_eq!(
+                vault
+                    .upload_sources
+                    .borrow()
+                    .get(&(bob_peer, attempt_id.to_vec(), 1))
+                    .map(Vec::as_slice),
+                Some(voice_bytes.as_slice()),
+                "Round 8e H2: waiting voice upload must persist encrypted source bytes in vault"
+            );
+
+            // Simulate page reload / lock+unlock by wiping all runtime file handles.
+            engine.uploads.clear_on_teardown();
+            assert!(
+                !engine.uploads.has_upload_file(&attempt_id),
+                "runtime file handle cleared to simulate reload"
+            );
+
+            // Restoring from vault alone must reattach the voice source without PickFile.
+            futures::executor::block_on(engine.restore_uploads_from_vault());
+            assert!(
+                engine.uploads.has_upload_file(&attempt_id),
+                "Round 8e H2: voice upload must automatically restore source handle from vault"
+            );
+            let restored_file = engine
+                .uploads
+                .get_upload_file(&attempt_id)
+                .expect("restored handle");
+            let restored_bytes =
+                futures::executor::block_on(restored_file.read_all()).expect("read restored voice");
+            assert_eq!(restored_bytes.as_slice(), voice_bytes.as_slice());
+
+            // Completing/forgetting the upload must purge the persisted source record.
+            futures::executor::block_on(vault.forget_upload(&bob_peer, &attempt_id))
+                .expect("forget_upload");
+            assert!(
+                vault.upload_sources.borrow().is_empty(),
+                "Round 8e H2: forgetting upload must purge persisted voice source record"
+            );
+        });
+    }
+
+    #[test]
+    fn round8e2_m1_quarantined_contact_preserves_deferred_envelopes_and_upload_checkpoints() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let vault = Rc::new(MemoryVault::default());
+            let (engine, bob_peer) =
+                make_engine_for_bob(now_ms, Rc::clone(&vault), Vec::new(), 1, Vec::new());
+
+            let quarantined_peer = AccountId::from_bytes([0x55u8; 32]);
+            let unknown_peer = AccountId::from_bytes([0x66u8; 32]);
+            let quarantined_contact = ContactState {
+                peer: quarantined_peer.as_bytes().to_vec(),
+                root_pk: vec![0x77u8; 64],
+                name: "Quarantined".into(),
+                conversation_gen: 3,
+                ..Default::default()
+            };
+
+            let matching_attempt = [0xA1u8; 16];
+            let stale_gen_attempt = [0xA2u8; 16];
+            let mut matching_upload = PendingUpload::default();
+            matching_upload.attempt_id = matching_attempt.to_vec();
+            matching_upload.phase = crate::vault::UPLOAD_PHASE_WAITING;
+            matching_upload.conversation_gen = 3;
+            matching_upload.name = "keep.bin".into();
+            matching_upload.mime = "application/octet-stream".into();
+            matching_upload.size = 16;
+            vault
+                .uploads
+                .borrow_mut()
+                .insert((quarantined_peer, matching_attempt.to_vec()), matching_upload);
+            let mut stale_upload = PendingUpload::default();
+            stale_upload.attempt_id = stale_gen_attempt.to_vec();
+            stale_upload.phase = crate::vault::UPLOAD_PHASE_WAITING;
+            stale_upload.conversation_gen = 1;
+            stale_upload.name = "orphan-old-gen.bin".into();
+            stale_upload.mime = "application/octet-stream".into();
+            stale_upload.size = 16;
+            vault
+                .uploads
+                .borrow_mut()
+                .insert((quarantined_peer, stale_gen_attempt.to_vec()), stale_upload);
+
+            {
+                let mut guard = futures::executor::block_on(engine.lock_inner());
+                let inner = guard.as_mut().unwrap();
+                inner.preserved_invalid_contacts.push(quarantined_contact);
+                inner.deferred_envelopes = vec![
+                    crate::vault::DeferredEnvelope {
+                        peer: quarantined_peer.as_bytes().to_vec(),
+                        sequence: 1,
+                        deferred_at: now_ms,
+                        ..Default::default()
+                    },
+                    crate::vault::DeferredEnvelope {
+                        peer: unknown_peer.as_bytes().to_vec(),
+                        sequence: 2,
+                        deferred_at: now_ms,
+                        ..Default::default()
+                    },
+                ];
+                let mut envs = inner.deferred_envelopes.clone();
+                crate::engine::sync::prune_deferred_envelopes(
+                    &mut envs,
+                    &mut inner.contacts,
+                    &inner.preserved_invalid_contacts,
+                    now_ms,
+                );
+                assert_eq!(envs.len(), 1);
+                assert_eq!(envs[0].peer, quarantined_peer.as_bytes());
+                let _ = bob_peer;
+            }
+
+            futures::executor::block_on(engine.restore_uploads_from_vault());
+            assert!(
+                vault
+                    .uploads
+                    .borrow()
+                    .contains_key(&(quarantined_peer, matching_attempt.to_vec())),
+                "Round 8e M1: upload checkpoint matching quarantined contact generation must survive restore"
+            );
+            assert!(
+                !vault
+                    .uploads
+                    .borrow()
+                    .contains_key(&(quarantined_peer, stale_gen_attempt.to_vec())),
+                "upload checkpoint with mismatched generation must still be retired"
+            );
+        });
+    }
+
+    #[test]
+    fn round8e2_m2_retire_quarantined_peer_forgets_old_storage_and_advances_generation() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let vault = Rc::new(MemoryVault::default());
+            let (engine, _bob_peer) =
+                make_engine_for_bob(now_ms, Rc::clone(&vault), Vec::new(), 1, Vec::new());
+
+            let quarantined_peer = AccountId::from_bytes([0x5Au8; 32]);
+            let attempt = [0xB1u8; 16];
+            vault
+                .entries
+                .borrow_mut()
+                .insert((quarantined_peer, 0), HistoryEntry::default());
+            vault
+                .chunks
+                .borrow_mut()
+                .insert((quarantined_peer, vec![9; 16], 0), vec![1, 2, 3]);
+            let mut quarantined_upload = PendingUpload::default();
+            quarantined_upload.attempt_id = attempt.to_vec();
+            quarantined_upload.conversation_gen = 4;
+            vault
+                .uploads
+                .borrow_mut()
+                .insert((quarantined_peer, attempt.to_vec()), quarantined_upload);
+            vault
+                .upload_sources
+                .borrow_mut()
+                .insert((quarantined_peer, attempt.to_vec(), 4), vec![7, 8, 9]);
+
+            let mut guard = futures::executor::block_on(engine.lock_inner());
+            let inner = guard.as_mut().unwrap();
+            inner.preserved_invalid_contacts.push(ContactState {
+                peer: quarantined_peer.as_bytes().to_vec(),
+                root_pk: vec![0x88u8; 64],
+                name: "OldQuarantined".into(),
+                conversation_gen: 4,
+                ..Default::default()
+            });
+            inner
+                .deferred_envelopes
+                .push(crate::vault::DeferredEnvelope {
+                    peer: quarantined_peer.as_bytes().to_vec(),
+                    sequence: 9,
+                    deferred_at: now_ms,
+                    ..Default::default()
+                });
+
+            let retired =
+                futures::executor::block_on(inner.retire_quarantined_peer(&quarantined_peer))
+                    .expect("retire_quarantined_peer succeeds");
+            assert!(retired, "must report that a quarantined peer was retired");
+            assert!(inner.preserved_invalid_contacts.is_empty());
+            assert!(inner.deferred_envelopes.is_empty());
+            assert!(
+                inner.state.next_conversation_gen >= 5,
+                "replacement contact must advance past quarantined generation 4"
+            );
+            assert!(!vault.entries.borrow().contains_key(&(quarantined_peer, 0)));
+            assert!(vault.chunks.borrow().is_empty());
+            assert!(vault.uploads.borrow().is_empty());
+            assert!(vault.upload_sources.borrow().is_empty());
+        });
+    }
+
+    #[test]
+    fn round8e2_m5_full_download_cancel_after_final_chunk_persist_queues_receipt() {
+        use std::future::Future;
+
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let vault = Rc::new(MemoryVault::default());
+            let rid = [0x91u8; 16];
+            let key = [0x92u8; 32];
+            let plaintext = b"full-download-cancel-after-persist".to_vec();
+            let ct = attachment::encrypt_chunk(&key, &rid, 0, true, &plaintext);
+            let ptr = AttachmentPointer {
+                id: rid.to_vec(),
+                key: key.to_vec(),
+                size: plaintext.len() as u64,
+                name: "clip.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: now_ms + 3_600_000,
+                voice_note: false,
+                duration_ms: 0,
+                waveform: Vec::new(),
+            };
+            let (engine, bob_peer) =
+                make_engine_for_bob(now_ms, Rc::clone(&vault), Vec::new(), 1, Vec::new());
+            vault.entries.borrow_mut().insert(
+                (bob_peer, 0),
+                HistoryEntry {
+                    outgoing: false,
+                    at: now_ms,
+                    content: Some(Content {
+                        clock: 77,
+                        kind: Some(Kind::Attachment(ptr.clone())),
+                        ..Default::default()
+                    }),
+                    delivery: Delivery::Received.into(),
+                    ..Default::default()
+                },
+            );
+
+            let (entered_tx, mut entered_rx) = futures_channel::oneshot::channel();
+            let (release_tx, release_rx) = futures_channel::oneshot::channel();
+            *vault.pause_put_chunk.borrow_mut() = Some((entered_tx, release_rx));
+
+            let ct_resp = ct.clone();
+            let _mock = mock_fetch(move |_server, path, _body| {
+                if path.ends_with("GetChunk") {
+                    Ok((
+                        200,
+                        prost::Message::encode_to_vec(
+                            &session::protocol::attachment::GetChunkResponse {
+                                data: ct_resp.clone().into(),
+                                uploaded: true,
+                            },
+                        ),
+                    ))
+                } else {
+                    panic!("unexpected RPC: {path}");
+                }
+            });
+
+            // Start full download (`fetch_attachment`) and cancel via its CancelSignal mid-commit.
+            let shows = || true;
+            let cancel = CancelSignal::default();
+            let waiter = crate::engine::attachments::Waiter::Chat {
+                shows: &shows,
+                cancel: Some(&cancel),
+                secondary_cancel: None,
+            };
+            let fut = engine.fetch_attachment(bob_peer, Some(1), 0, &rid, ptr, 77, waiter);
+            let mut fut = std::pin::pin!(fut);
+            let waker = futures::task::noop_waker();
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(
+                fut.as_mut().poll(&mut cx).is_pending(),
+                "full fetch should suspend inside put_chunk commit"
+            );
+            assert!(
+                entered_rx.try_recv().ok().flatten().is_some(),
+                "put_chunk must have entered commit phase"
+            );
+
+            cancel.cancel();
+            let _ = release_tx.send(());
+            let res = futures::executor::block_on(fut).expect("clean cancellation after persist");
+            assert!(
+                res.is_none(),
+                "Round 8e M5: cancelled full download must still suppress plaintext delivery"
+            );
+            assert!(
+                vault.chunks.borrow().contains_key(&(bob_peer, rid.to_vec(), 0)),
+                "chunk 0 must remain persisted in vault"
+            );
+            assert!(
+                vault
+                    .entries
+                    .borrow()
+                    .get(&(bob_peer, 0))
+                    .unwrap()
+                    .downloaded_notified,
+                "Round 8e M5: full download cancelled during final chunk commit must still persist download receipt"
+            );
+            let guard = futures::executor::block_on(engine.lock_inner());
+            let inner = guard.as_ref().unwrap();
+            let contact = inner.contacts.iter().find(|c| c.peer == bob_peer).unwrap();
+            assert_eq!(
+                contact.state.events.as_ref().map(|e| e.downloaded.as_slice()),
+                Some(&[77u64][..]),
+                "Round 8e M5: sender must receive exactly one download receipt for clock 77"
+            );
+        });
+    }
+
+    #[test]
+    fn round8e2_m6_download_receipt_queue_full_preserves_existing_and_defers_retry() {
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let vault = Rc::new(MemoryVault::default());
+            let rid = [0x93u8; 16];
+            let key = [0x94u8; 32];
+            let ptr = AttachmentPointer {
+                id: rid.to_vec(),
+                key: key.to_vec(),
+                size: 16,
+                name: "full-queue.bin".into(),
+                mime: "application/octet-stream".into(),
+                expires: now_ms + 3_600_000,
+                voice_note: false,
+                duration_ms: 0,
+                waveform: Vec::new(),
+            };
+            let (engine, bob_peer) =
+                make_engine_for_bob(now_ms, Rc::clone(&vault), Vec::new(), 1, Vec::new());
+            vault.entries.borrow_mut().insert(
+                (bob_peer, 0),
+                HistoryEntry {
+                    outgoing: false,
+                    at: now_ms,
+                    content: Some(Content {
+                        clock: 1001,
+                        kind: Some(Kind::Attachment(ptr)),
+                        ..Default::default()
+                    }),
+                    delivery: Delivery::Received.into(),
+                    ..Default::default()
+                },
+            );
+
+            // Fill `contact.state.events.downloaded` to the exact EVENTS_KEPT cap (1,000).
+            {
+                let mut guard = futures::executor::block_on(engine.lock_inner());
+                let inner = guard.as_mut().unwrap();
+                let contact = inner.contacts.iter_mut().find(|c| c.peer == bob_peer).unwrap();
+                contact.state.events = Some(Events {
+                    read: Vec::new(),
+                    downloaded: (1..=1000u64).collect(),
+                    accepted: false,
+                });
+            }
+
+            let queued = futures::executor::block_on(engine.queue_downloaded_for_gen_with_identity(
+                bob_peer,
+                0,
+                1001,
+                Some(1),
+                true,
+                Some(rid),
+                Some(attachment_key_hash(&key)),
+            ))
+            .expect("full queue returns Ok(false) without failing");
+            assert!(
+                !queued,
+                "Round 8e M6: 1001st download receipt must not claim queued when EVENTS_KEPT is full"
+            );
+            assert!(
+                !vault
+                    .entries
+                    .borrow()
+                    .get(&(bob_peer, 0))
+                    .unwrap()
+                    .downloaded_notified,
+                "Round 8e M6: history entry must remain unnotified so retry can complete later"
+            );
+            assert_eq!(
+                engine.media.pending_download_receipts().len(),
+                1,
+                "Round 8e M6: overflow receipt must be retained in pending_download_receipts for retry"
+            );
+
+            let guard = futures::executor::block_on(engine.lock_inner());
+            let inner = guard.as_ref().unwrap();
+            let contact = inner.contacts.iter().find(|c| c.peer == bob_peer).unwrap();
+            let downloaded = &contact.state.events.as_ref().unwrap().downloaded;
+            assert_eq!(downloaded.len(), 1000);
+            assert_eq!(
+                downloaded.first().copied(),
+                Some(1),
+                "Round 8e M6: earliest durable receipt (clock 1) must NOT be silently evicted"
+            );
+            assert_eq!(downloaded.last().copied(), Some(1000));
         });
     }
 }

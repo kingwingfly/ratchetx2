@@ -116,6 +116,14 @@ impl<V: VaultStore> Engine<V> {
                     LoadedUpload::MissingOrCorrupt => None,
                 };
 
+                // Round 8e M1: Preserve upload checkpoints belonging to a quarantined (skipped)
+                // contact without activating, transmitting, or orphan-deleting them.
+                if live_contact_gen.is_none()
+                    && inner.quarantined_contact_gen(&peer) == Some(cp.conversation_gen)
+                {
+                    continue;
+                }
+
                 // Orphan or stale conversation generation: retire and stage peerless cleanup.
                 if live_contact_gen != Some(cp.conversation_gen) {
                     let saved_pending = inner.state.pending_attachment_deletes.clone();
@@ -748,6 +756,30 @@ impl<V: VaultStore> Engine<V> {
                     }
                     self.uploads.clear_quarantined(&attempt_id);
                     if !self.uploads.is_active(&attempt_id) {
+                        // Round 8e H2: Automatically restore persisted encrypted browser voice
+                        // recordings from Vault v4 so reloading while offline/waiting never asks
+                        // the user to pick a non-existent disk file.
+                        if pending.voice_note && !self.uploads.has_upload_file(&attempt_id) {
+                            match inner
+                                .vault
+                                .upload_source(&peer, &attempt_id, pending.conversation_gen)
+                                .await
+                            {
+                                _ if !self.is_live(vgen) => return,
+                                Ok(Some(bytes)) if bytes.len() as u64 == pending.size => {
+                                    let restored = crate::engine::attachments::ChunkSource::from_zeroizing_bytes(
+                                        pending.name.clone(),
+                                        pending.mime.clone(),
+                                        bytes,
+                                    );
+                                    self.uploads.insert_upload_file(attempt_id, peer, restored);
+                                }
+                                Ok(_) | Err(crate::vault::Error::Corrupt(_)) => {}
+                                Err(_) => {
+                                    had_transient_err = true;
+                                }
+                            }
+                        }
                         self.ui.held.update(|held| {
                             held.insert((peer, pending.history_index));
                         });
@@ -1072,8 +1104,31 @@ impl<V: VaultStore> Engine<V> {
                     continue;
                 }
 
-                // Intact resumable upload: show paused card (unless already actively running).
+                // Intact resumable upload: automatically restore persisted voice source if needed
+                // (`Round 8e H2`), then show paused card (unless already actively running).
                 if !self.uploads.is_active(&attempt_id) {
+                    if pending.voice_note && !self.uploads.has_upload_file(&attempt_id) {
+                        match inner
+                            .vault
+                            .upload_source(&peer, &attempt_id, pending.conversation_gen)
+                            .await
+                        {
+                            _ if !self.is_live(vgen) => return,
+                            Ok(Some(bytes)) if bytes.len() as u64 == pending.size => {
+                                let restored =
+                                    crate::engine::attachments::ChunkSource::from_zeroizing_bytes(
+                                        pending.name.clone(),
+                                        pending.mime.clone(),
+                                        bytes,
+                                    );
+                                self.uploads.insert_upload_file(attempt_id, peer, restored);
+                            }
+                            Ok(_) | Err(crate::vault::Error::Corrupt(_)) => {}
+                            Err(_) => {
+                                had_transient_err = true;
+                            }
+                        }
+                    }
                     let (msg, pause_reason) = if self.uploads.has_upload_file(&attempt_id)
                         && self.uploads.is_paused_for_sign_in(&attempt_id)
                     {
