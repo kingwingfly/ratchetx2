@@ -27,6 +27,8 @@ pub const MAX_PAGES: usize = 2_000;
 pub const MAX_PDF_SIDE: u32 = 8192;
 /// Maximum number of pixels in a rendered PDF page (64 MiB of RGBA).
 pub const MAX_PDF_PIXELS: u32 = 16_777_216;
+/// Error string returned when a PDF worker request references an evicted or closed document ID.
+pub const PDF_NO_SUCH_DOCUMENT_ERROR: &str = "no such document";
 /// Maximum number of search matches returned (and examined) by the search worker.
 pub const MATCHES_MAX: usize = 10_000;
 /// Maximum byte length of a raw search pattern (4 KiB).
@@ -157,6 +159,11 @@ pub trait WorkerService {
 
     /// Handle one decoded preview request.
     fn handle(&mut self, req: Request) -> Result<Response, String>;
+
+    /// Notify the service whether the last successful reply was delivered to the caller (`true`)
+    /// or failed to post/transfer (`false`), allowing stateful services to finalize or roll back
+    /// newly allocated handles.
+    fn on_reply_posted(&mut self, _delivered: bool) {}
 }
 
 /// The worker-local document ID and each page's width and height in points.
@@ -242,7 +249,8 @@ pub struct RenderedPage<P = Vec<u8>> {
 pub struct SearchFound {
     /// Each match's start and end, in UTF-16 code units.
     pub matches: Vec<(u32, u32)>,
-    /// Whether the search reached its limit and found further matches.
+    /// Whether the search stopped early (due to reaching [`MATCHES_MAX`] examined matches or
+    /// exhausting its time budget) so results may be incomplete.
     pub more: bool,
 }
 

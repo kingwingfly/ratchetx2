@@ -651,4 +651,19 @@ mod tests {
         assert!(html.contains(r#"<span class="hl-keyword">let</span>"#));
         assert!(code.handle(Request::Close { doc_id: 1 }).is_err());
     }
+
+    #[cfg(feature = "code-scripts")]
+    #[test]
+    fn scripts_group_highlights_python_and_rejects_other_groups() {
+        let mut code = scripts();
+        let html = code
+            .highlight("python", "def greet():\n    return 1\n")
+            .unwrap();
+        assert!(
+            html.contains(r#"<span class="hl-keyword">def</span>"#),
+            "{html}"
+        );
+        assert!(crate::validate_highlight_html(&html).is_ok());
+        assert!(code.highlight("rust", "fn main() {}").is_err());
+    }
 }

@@ -523,14 +523,21 @@ pub(super) fn sanitize_html(input: &str) -> String {
     postprocess_ammonia_html(&cleaned)
 }
 
-fn find_html5_comment_close(after_open: &str) -> Option<usize> {
+/// Find the byte offset right after the closing delimiter of a newly opened HTML5 comment
+/// (`<!-->`, `<!--->`, `-->`, or `--!>`), where `after_open` starts immediately after `"<!--"`.
+pub(super) fn find_html_comment_end(after_open: &str) -> Option<usize> {
     if after_open.starts_with('>') {
         return Some(1);
     }
     if after_open.starts_with("->") {
         return Some(2);
     }
-    let bytes = after_open.as_bytes();
+    find_continued_comment_end(after_open)
+}
+
+/// Find the byte offset right after `-->` or `--!>` in an already-open HTML5 comment.
+pub(super) fn find_continued_comment_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
     let mut i = 0;
     while i + 2 < bytes.len() {
         if bytes[i] == b'-' && bytes[i + 1] == b'-' {
@@ -661,7 +668,7 @@ fn break_long_entity_text_runs(input: &str) -> Cow<'_, str> {
         // Handle markup starting at `<`.
         let rest = &input[i..];
         if let Some(after_comment) = rest.strip_prefix("<!--") {
-            let next = match find_html5_comment_close(after_comment) {
+            let next = match find_html_comment_end(after_comment) {
                 Some(end) => i + 4 + end,
                 None => input.len(),
             };

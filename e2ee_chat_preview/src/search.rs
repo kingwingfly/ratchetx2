@@ -24,6 +24,7 @@ const DFA_SIZE_MAX: usize = 2 << 20;
 /// Maximum regex AST nesting depth.
 const NEST_LIMIT: u32 = 128;
 /// Maximum wall-clock budget for a single search scan before stopping with `more = true`.
+#[cfg(any(not(target_arch = "wasm32"), feature = "rpc"))]
 const SEARCH_TIME_BUDGET_MS: u64 = 250;
 
 pub use crate::rpc::SearchFound as Found;
@@ -119,6 +120,7 @@ pub fn find(text: &str, pattern: &str, case: bool, regex: bool) -> Result<Found,
     let regex = RegexBuilder::new(&pattern)
         .case_insensitive(!case)
         .multi_line(true)
+        .crlf(true)
         .size_limit(PATTERN_SIZE_MAX)
         .dfa_size_limit(DFA_SIZE_MAX)
         .nest_limit(NEST_LIMIT)
@@ -223,6 +225,18 @@ mod tests {
     fn lines_start_and_end_anywhere() {
         let found = find("one\ntwo", "^t", true, true).unwrap();
         assert_eq!(found.matches, [(4, 5)]);
+
+        // CRLF and mixed line endings match `^...$` with exact UTF-16 code-unit offsets.
+        let crlf = find("foo\r\né😀\r\nbar", "^(foo|bar)$", true, true).unwrap();
+        assert_eq!(crlf.matches, [(0, 3), (10, 13)]);
+        let mixed = find(
+            "one\r\ntwo\nthree\rfour",
+            "^(one|two|three|four)$",
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(mixed.matches, [(0, 3), (5, 8), (9, 14), (15, 19)]);
     }
 
     #[test]

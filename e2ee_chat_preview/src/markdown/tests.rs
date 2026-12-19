@@ -1061,8 +1061,7 @@ fn mathml_preflight_blocks_known_parser_bypasses() {
     );
     let many_fracs = format!("$${}$$", vec![r"\frac{1}{2}"; 40].join(" + "));
     assert!(markdown(&many_fracs).contains("<math"));
-    let many_unbraced_leaves =
-        format!("$${}$$", vec![r"\frac12 + \vec x + \sqrt2"; 20].join(" + "));
+    let many_unbraced_leaves = format!("$${}$$", [r"\frac12 + \vec x + \sqrt2"; 20].join(" + "));
     assert!(markdown(&many_unbraced_leaves).contains("<math"));
 }
 
@@ -1288,4 +1287,229 @@ fn heading_children_dedup_footnotes_percent_fragments_and_preflight_limits() {
     let deck = slides(&huge_deck);
     assert_eq!(deck.len(), 1);
     assert!(deck[0][0].contains("Preview truncated"));
+}
+
+#[test]
+fn mathml_groups_compound_root_indices_and_preserves_scripted_function_arity() {
+    // Compound root index `\sqrt[n+1]{x}` must stay grouped as the second child of `<mroot>`.
+    let compound_root = markdown(r"$$\sqrt[n+1]{x}$$");
+    assert!(
+        compound_root.contains(
+            "<mroot><mrow><mi>x</mi></mrow><mrow><mi>n</mi><mo>+</mo><mn>1</mn></mrow></mroot>"
+        ),
+        "{compound_root}"
+    );
+    assert_eq!(sanitize_html(&compound_root), compound_root);
+
+    // Nested compound root indices also group cleanly.
+    let nested_root = markdown(r"$$\sqrt[\sqrt[a+b]{c}+1]{x}$$");
+    assert!(
+        nested_root.contains("<mroot><mrow><mi>x</mi></mrow><mrow><mroot><mrow><mi>c</mi></mrow><mrow><mi>a</mi><mo>+</mo><mi>b</mi></mrow></mroot><mo>+</mo><mn>1</mn></mrow></mroot>"),
+        "{nested_root}"
+    );
+
+    // Literal `\text{\sqrt[n+1]{x}}` and `\mathop{\sqrt[n+1]{x}}` must not rewrite `\sqrt[...]`.
+    let literal_text = markdown(r"$$\text{\sqrt[n+1]{x}}$$");
+    assert!(
+        literal_text.contains(r"<mtext>\sqrt[n+1]{x}</mtext>"),
+        "{literal_text}"
+    );
+    let literal_mathop = markdown(r"$$\mathop{\sqrt[n+1]{x}}$$");
+    assert!(
+        literal_mathop.contains(r"<mi>\sqrt[n+1]{x}</mi>"),
+        "{literal_mathop}"
+    );
+
+    // Valid TeX `%` comment inside a root index renders as grouped `<mroot>` instead of falling back.
+    let commented_root = markdown("$$\\sqrt[n+1% comment\n]{x}$$");
+    assert!(
+        commented_root.contains(
+            "<mroot><mrow><mi>x</mi></mrow><mrow><mi>n</mi><mo>+</mo><mn>1</mn></mrow></mroot>"
+        ),
+        "{commented_root}"
+    );
+
+    // Unbalanced braces inside `\sqrt[...]` fall back safely to escaped raw TeX.
+    let unbalanced_root = markdown(r"$$\sqrt[a{b]{x}$$");
+    assert!(!unbalanced_root.contains("<mroot"), "{unbalanced_root}");
+
+    // Scripted functions after ordinary/close atoms must emit thin space BEFORE `<msup>`/`<msubsup>`,
+    // never adding a third child inside `<msup>`.
+    let sin_sq = markdown(r"$$2\sin^2 x$$");
+    assert!(
+        sin_sq.contains(
+            "<mn>2</mn><mspace width=\"0.1667em\" /><msup><mi>sin</mi><mn>2</mn></msup><mo>\u{2061}</mo><mspace width=\"0.1667em\" /><mi>x</mi>"
+        ),
+        "{sin_sq}"
+    );
+    assert!(!sin_sq.contains("<msup><mspace"), "{sin_sq}");
+
+    let sin_subsup = markdown(r"$$2\sin_k^2 x$$");
+    assert!(
+        sin_subsup.contains(
+            r#"<mn>2</mn><mspace width="0.1667em" /><msubsup><mi>sin</mi><mi>k</mi><mn>2</mn></msubsup>"#
+        ),
+        "{sin_subsup}"
+    );
+    assert!(!sin_subsup.contains("<msubsup><mspace"), "{sin_subsup}");
+
+    // Nested scripted function (`2\hat\sin^2 x`) propagates `fn_application` to the outer script.
+    let nested_fn = markdown(r"$$2\hat\sin^2 x$$");
+    assert!(
+        nested_fn.contains("<mn>2</mn><mspace width=\"0.1667em\" /><msup><mover><mi>sin</mi>"),
+        "{nested_fn}"
+    );
+    assert!(
+        nested_fn.contains("</msup><mo>\u{2061}</mo><mspace width=\"0.1667em\" /><mi>x</mi>"),
+        "{nested_fn}"
+    );
+
+    // Adjacent scripted functions with braced or unbraced exponents must not emit duplicate spaces.
+    for expr in [r"$$\sin^{2}\cos^2 x$$", r"$$\sin^2\cos^2 x$$"] {
+        let out = markdown(expr);
+        assert!(
+            !out.contains(r#"<mspace width="0.1667em" /><mspace width="0.1667em" />"#),
+            "duplicate thin space for {expr}: {out}"
+        );
+        assert!(
+            out.contains("</msup><mo>\u{2061}</mo><mspace width=\"0.1667em\" /><msup><mi>cos</mi>"),
+            "missing single space for {expr}: {out}"
+        );
+    }
+
+    // Function inside braced exponent still works normally and never leaks space into `<msup>`.
+    let exp_sin = markdown(r"$$x^{\sin y}$$");
+    assert!(
+        exp_sin.contains("<msup><mi>x</mi><mrow><mi>sin</mi>"),
+        "{exp_sin}"
+    );
+    assert!(!exp_sin.contains("<msup><mspace"), "{exp_sin}");
+}
+
+#[test]
+fn markdown_and_slides_handle_crlf_and_bare_cr_equivalently_and_stop_cleanly_on_byte_budget() {
+    // Standalone Markdown normalizes CR-only, CRLF, and LF equivalently (including fenced code).
+    let md_lf = "~~~rust\nlet x = 1;\n~~~\n# After\n";
+    let md_crlf = md_lf.replace('\n', "\r\n");
+    let md_cr = md_lf.replace('\n', "\r");
+    let html_lf = markdown(md_lf);
+    assert!(html_lf.contains("data-lang=\"rust\""), "{html_lf}");
+    assert!(html_lf.contains("<h1>After</h1>"), "{html_lf}");
+    assert_eq!(markdown(&md_crlf), html_lf);
+    assert_eq!(markdown(&md_cr), html_lf);
+
+    let lf = "# One\n\n```\n---\nNote: code\n```\n\nNote: hidden one\n---\n# Two\n\n--\n\n# Sub\n\nNotes: hidden two\n";
+    let crlf = lf.replace('\n', "\r\n");
+    let cr_only = lf.replace('\n', "\r");
+
+    let deck_lf = slides(lf);
+    let deck_crlf = slides(&crlf);
+    let deck_cr = slides(&cr_only);
+
+    assert_eq!(deck_lf.len(), 2);
+    assert_eq!(deck_lf[0].len(), 1);
+    assert_eq!(deck_lf[1].len(), 2);
+    assert!(!deck_lf[0][0].contains("hidden one"));
+    assert!(deck_lf[0][0].contains("Note: code"));
+    assert!(!deck_lf[1][1].contains("hidden two"));
+    assert_eq!(deck_crlf, deck_lf);
+    assert_eq!(deck_cr, deck_lf);
+
+    // Remaining budget inside the 81..=337 byte headroom zone must stop immediately rather than
+    // emitting notice-only subsequent slides.
+    let tight = super::slides_with_limits("A\n---\nB\n---\nC", 50, 500, 474);
+    assert_eq!(tight.len(), 1, "{tight:?}");
+    assert_eq!(tight[0].len(), 1, "{tight:?}");
+    assert!(tight[0][0].contains("<p>A</p>"), "{tight:?}");
+    assert!(
+        tight[0][0].contains("Remaining slides omitted"),
+        "{tight:?}"
+    );
+    assert!(tight[0][0].len() <= 474);
+
+    // Exhausting the cumulative byte budget stops emitting slides (no blank or notice-only
+    // trailing slides or empty columns) and attaches a size-limit notice on the last retained slide.
+    let body = "word ".repeat(60);
+    let big_deck = (0..8)
+        .map(|i| format!("# Slide {i}\n\n{body}\n"))
+        .collect::<Vec<_>>()
+        .join("---\n");
+    let max_deck = 1_100usize;
+    let limited = super::slides_with_limits(&big_deck, 50, 800, max_deck);
+    assert!(
+        (1..8).contains(&limited.len()),
+        "expected early stop, got {}",
+        limited.len()
+    );
+    assert!(limited.iter().all(|col| !col.is_empty()));
+    let all_slides: Vec<&String> = limited.iter().flatten().collect();
+    for (idx, slide) in all_slides.iter().enumerate() {
+        assert!(
+            slide.contains(&format!("<h1>Slide {idx}</h1>")),
+            "slide {idx} missing content (notice-only?): {slide}"
+        );
+    }
+    assert!(
+        all_slides
+            .last()
+            .unwrap()
+            .contains("Remaining slides omitted"),
+        "{limited:?}"
+    );
+    let total_bytes: usize = all_slides.iter().map(|s| s.len()).sum();
+    assert!(
+        total_bytes <= max_deck,
+        "total {total_bytes} exceeded {max_deck}"
+    );
+}
+
+#[test]
+fn reserved_prefix_heading_links_and_footnote_collision_precedence() {
+    // Ordinary headings whose slugs begin with `hd-` or `fn-` resolve cleanly via `#hd-<slug>`,
+    // while genuine footnote definitions take precedence (preserving exact case-sensitive IDs
+    // across uppercase prefixes, mixed-case labels, and percent-encoded fragments).
+    let md = concat!(
+        "[Video](#hd-video) [Notes](#fn-notes) [RealFn](#fn-1) [UpperFn](#FN-1) [EncodedFn](#%66n-1) [MixedFn](#fn-mynote)\n\n",
+        "# HD Video\n\n",
+        "# FN Notes\n\n",
+        "# FN 1\n\n",
+        "# FN MyNote\n\n",
+        "Body[^1][^MyNote].\n\n",
+        "[^1]: Footnote one.\n",
+        "[^MyNote]: Mixed case footnote.\n",
+    );
+    let html = markdown(md);
+    assert!(
+        html.contains(r##"<a href="#hd-hd-video">Video</a>"##),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<h1 id="hd-hd-video">HD Video</h1>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r##"<a href="#hd-fn-notes">Notes</a>"##),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"<h1 id="hd-fn-notes">FN Notes</h1>"#),
+        "{html}"
+    );
+    // `#fn-1`, `#FN-1`, and `#%66n-1` all resolve to exact footnote ID `fn-1`.
+    assert!(html.contains(r##"<a href="#fn-1">RealFn</a>"##), "{html}");
+    assert!(html.contains(r##"<a href="#fn-1">UpperFn</a>"##), "{html}");
+    assert!(
+        html.contains(r##"<a href="#fn-1">EncodedFn</a>"##),
+        "{html}"
+    );
+    assert!(html.contains(r#"id="fn-1""#), "{html}");
+    assert!(!html.contains(r#"id="hd-fn-1""#), "{html}");
+    // `#fn-mynote` resolves to exact case-sensitive footnote ID `fn-MyNote`.
+    assert!(
+        html.contains(r##"<a href="#fn-MyNote">MixedFn</a>"##),
+        "{html}"
+    );
+    assert!(html.contains(r#"id="fn-MyNote""#), "{html}");
+    assert!(!html.contains(r#"id="hd-fn-mynote""#), "{html}");
+    assert_eq!(sanitize_html(&html), html);
 }

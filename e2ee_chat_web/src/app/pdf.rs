@@ -411,9 +411,12 @@ pub(super) fn is_pdf_worker_restart_error(err: &str) -> bool {
 }
 
 /// Offer `"Reopen PDF"` immediately whenever the open worker handle is no longer live (worker
-/// crash, timeout, or restart) or the error message indicates a restart.
+/// crash, timeout, or restart), the error indicates a restart, or the worker evicted the document
+/// handle from its LRU cache.
 pub(super) fn should_offer_pdf_reopen(err: &str, handle_live: bool) -> bool {
-    !handle_live || is_pdf_worker_restart_error(err)
+    !handle_live
+        || is_pdf_worker_restart_error(err)
+        || err.contains(e2ee_chat_preview::rpc::PDF_NO_SUCH_DOCUMENT_ERROR)
 }
 
 /// Every page has a sized slot. Dual observers distinguish real viewport visibility from the
@@ -1263,9 +1266,13 @@ mod tests {
             "the preview restarted: open the file again"
         ));
         assert!(!is_pdf_worker_restart_error("corrupt page stream"));
-        // Worker crashes/timeouts with dead handle offer Reopen PDF immediately.
+        // Worker crashes/timeouts with dead handle and LRU-evicted handles offer Reopen PDF.
         assert!(should_offer_pdf_reopen("the preview failed", false));
         assert!(should_offer_pdf_reopen("the preview took too long", false));
+        assert!(should_offer_pdf_reopen(
+            e2ee_chat_preview::rpc::PDF_NO_SUCH_DOCUMENT_ERROR,
+            true
+        ));
         assert!(!should_offer_pdf_reopen("corrupt page stream", true));
     }
 

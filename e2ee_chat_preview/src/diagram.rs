@@ -90,7 +90,7 @@ impl DiagramService {
         if raw.svg().len() > MAX_SVG_BYTES {
             return Err("the rendered diagram is too large".to_string());
         }
-        let output = neutralize_svg_anchors(&sized(raw.svg())?);
+        let output = neutralize_svg_anchors(sized(raw.svg())?);
         if output.len() > MAX_SVG_BYTES {
             return Err("the rendered diagram is too large".to_string());
         }
@@ -148,9 +148,9 @@ fn is_safe_anchor_group_attr(name: &str) -> bool {
 /// preserving safe positioning/presentation attributes such as `transform="translate(...)"` while
 /// removing `href`/`xlink:href`/`target`/event attributes so Mermaid `click` directives render
 /// cleanly at their exact layout coordinates and pass `validate_safe_svg`.
-fn neutralize_svg_anchors(svg: &str) -> String {
+fn neutralize_svg_anchors(svg: String) -> String {
     let bytes = svg.as_bytes();
-    let mut out = String::with_capacity(svg.len());
+    let mut out: Option<String> = None;
     let mut i = 0usize;
     let mut last = 0usize;
 
@@ -196,8 +196,9 @@ fn neutralize_svg_anchors(svg: &str) -> String {
             .map_or(tag_name, |(_, local)| local);
         if local_name.eq_ignore_ascii_case("a") {
             if is_closing {
-                out.push_str(&svg[last..tag_start]);
-                out.push_str("</g>");
+                let buf = out.get_or_insert_with(|| String::with_capacity(svg.len()));
+                buf.push_str(&svg[last..tag_start]);
+                buf.push_str("</g>");
                 last = tag_end + 1;
             } else {
                 let mut content_end = tag_end;
@@ -212,17 +213,18 @@ fn neutralize_svg_anchors(svg: &str) -> String {
                 };
                 let attrs_slice = &svg[cursor..attrs_end];
                 if let Ok(attrs) = parse_attributes(attrs_slice) {
-                    out.push_str(&svg[last..tag_start]);
-                    out.push_str("<g");
+                    let buf = out.get_or_insert_with(|| String::with_capacity(svg.len()));
+                    buf.push_str(&svg[last..tag_start]);
+                    buf.push_str("<g");
                     for attr in attrs {
                         if is_safe_anchor_group_attr(attr.name) {
-                            out.push_str(&attrs_slice[attr.full_start..attr.full_end]);
+                            buf.push_str(&attrs_slice[attr.full_start..attr.full_end]);
                         }
                     }
                     if self_closing {
-                        out.push_str("/>");
+                        buf.push_str("/>");
                     } else {
-                        out.push('>');
+                        buf.push('>');
                     }
                     last = tag_end + 1;
                 }
@@ -231,11 +233,13 @@ fn neutralize_svg_anchors(svg: &str) -> String {
         i = tag_end + 1;
     }
 
-    if last == 0 {
-        return svg.to_string();
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&svg[last..]);
+            buf
+        }
+        None => svg,
     }
-    out.push_str(&svg[last..]);
-    out
 }
 
 fn find_xml_tag_end(bytes: &[u8], tag_start: usize) -> Option<usize> {
@@ -934,7 +938,13 @@ mod tests {
     #[test]
     fn mermaid_click_directives_render_safely_without_interactive_links() {
         let synthetic = r#"<svg viewBox="0 0 200 100"><a href="https://example.com" xlink:href="javascript:alert(1)" target="_blank" transform="translate(120, 40)" class="node"><rect width="20" height="10"/></a></svg>"#;
-        let neutralized = neutralize_svg_anchors(synthetic);
+        let neutralized = neutralize_svg_anchors(synthetic.to_string());
+        // SVGs without anchors return the owned buffer untouched with zero extra copy.
+        let plain =
+            String::from(r#"<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#);
+        let plain_ptr = plain.as_ptr();
+        let unchanged = neutralize_svg_anchors(plain);
+        assert_eq!(unchanged.as_ptr(), plain_ptr);
         assert!(
             neutralized.contains(r#"<g transform="translate(120, 40)" class="node">"#),
             "{neutralized}"

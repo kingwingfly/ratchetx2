@@ -2,9 +2,11 @@ mod fonts;
 mod preflight;
 mod renderer;
 
+use std::borrow::Cow;
+
 use pulldown_latex::{Storage, config::DisplayMode};
 
-use self::preflight::exceeds_tex_preflight;
+use self::preflight::{exceeds_tex_preflight, group_sqrt_indices};
 use self::renderer::MathmlRenderer as Renderer;
 use super::sanitize::escape;
 
@@ -20,8 +22,14 @@ pub(super) fn mathml(tex: &str, display_mode: DisplayMode) -> String {
     if exceeds_tex_preflight(tex) {
         return escape(tex);
     }
+    let Ok(normalized) = group_sqrt_indices(tex) else {
+        return escape(tex);
+    };
+    if matches!(normalized, Cow::Owned(_)) && exceeds_tex_preflight(&normalized) {
+        return escape(tex);
+    }
     let storage = Storage::new();
-    let parser = pulldown_latex::Parser::new(tex, &storage);
+    let parser = pulldown_latex::Parser::new(&normalized, &storage);
     let mut events = Vec::new();
     for event in parser {
         let Ok(event) = event else {

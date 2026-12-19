@@ -167,7 +167,12 @@ impl RequestFrame {
 
     /// Decode the method and its positional arguments into owned Rust values.
     pub fn request(&self) -> Result<Request, String> {
-        let method = self.method()?;
+        self.request_for(self.method()?)
+    }
+
+    /// Decode positional arguments for an already-decoded [`Method`], avoiding redundant JS
+    /// string extraction in [`crate::worker::dispatch`].
+    pub(crate) fn request_for(&self, method: Method) -> Result<Request, String> {
         Ok(match method {
             Method::Open => {
                 let [data] = fields(&self.frame, 2)?;
