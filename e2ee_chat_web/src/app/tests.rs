@@ -1056,8 +1056,8 @@ fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
 
     // Shared `camera_busy` cross-disables starting camera, flip button, and camera picker whenever
     // any camera transition (`video_busy`, `flip_busy`, or `device_busy`) is in flight, while
-    // turning an already-on camera OFF stays available during `video_busy` (blocked only by
-    // hardware `flip_busy` / `device_busy`).
+    // turning an already-on camera OFF stays available even during `video_busy`, `flip_busy`, or
+    // `device_busy` (Round 8f H1 privacy priority).
     for v in [false, true] {
         for f in [false, true] {
             for d in [false, true] {
@@ -1067,9 +1067,9 @@ fn call_media_controls_gate_pre_connect_and_cross_disable_camera_busy() {
                     is_camera_control_disabled(CallPhase::Connected, false, true, v, f, d),
                     expected
                 );
-                assert_eq!(
-                    is_camera_control_disabled(CallPhase::Connected, true, true, v, f, d),
-                    f || d
+                assert!(
+                    !is_camera_control_disabled(CallPhase::Connected, true, true, v, f, d),
+                    "Camera Off must remain enabled during flip/device/video busy"
                 );
                 assert_eq!(
                     is_flip_camera_disabled(CallPhase::Connected, true, v, f, d),

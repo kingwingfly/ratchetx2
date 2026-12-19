@@ -193,6 +193,49 @@ pub(crate) struct GlareCompetingOffer {
     pub(crate) conversation_gen: u64,
 }
 
+/// Media capture changes newly introduced by a local SDP renegotiation generation (`Round 8f H5`).
+///
+/// Tracks ONLY capture starts that have not yet been negotiated with the peer so an unanswered
+/// renegotiation timeout can tear down orphaned newly acquired capture/audio mixing without
+/// disturbing camera or screen sharing already established by an earlier negotiation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct NegotiationMediaDelta {
+    pub(crate) camera: bool,
+    pub(crate) screen_share: bool,
+}
+
+impl NegotiationMediaDelta {
+    pub(crate) const fn camera_only() -> Self {
+        Self {
+            camera: true,
+            screen_share: false,
+        }
+    }
+
+    pub(crate) const fn screen_share_only() -> Self {
+        Self {
+            camera: false,
+            screen_share: true,
+        }
+    }
+
+    pub(crate) const fn is_empty(self) -> bool {
+        !self.camera && !self.screen_share
+    }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.camera |= other.camera;
+        self.screen_share |= other.screen_share;
+    }
+
+    pub(crate) const fn mask(self, video_enabled: bool, screen_sharing: bool) -> Self {
+        Self {
+            camera: self.camera && video_enabled,
+            screen_share: self.screen_share && screen_sharing,
+        }
+    }
+}
+
 /// Consolidated coordination state owned by [`ActiveCallState`] (cancellation scope, unified remote
 /// SDP gate, bounded FIFO outbound ICE sender, SDP negotiation coordinator, responder rekey
 /// fallback/retry tracking, and device-enumeration request IDs).
@@ -226,13 +269,15 @@ pub(crate) struct CallCoordinatorState {
     /// Single FIFO outbound ICE batch queue and single-flight drain flag (`P2-6`).
     pub(crate) outbound_ice_queue: VecDeque<(Vec<CallIceCandidate>, bool, Option<String>)>,
     pub(crate) outbound_ice_draining: bool,
-    /// Single SDP negotiation coordinator flags (`P2-7` / `P2-8` / `P2 #7–#10`).
+    /// Single SDP negotiation coordinator flags (`P2-7` / `P2-8` / `P2 #7–#10` / `Round 8f H5`).
     pub(crate) negotiation_in_flight: bool,
     pub(crate) negotiation_gen: u64,
     pub(crate) negotiation_owner_gen: Option<u64>,
     pub(crate) negotiation_timeout: Option<Timeout>,
+    pub(crate) negotiation_media: NegotiationMediaDelta,
     pub(crate) ice_restart_neg_gen: Option<u64>,
     pub(crate) pending_renegotiation: bool,
+    pub(crate) pending_renegotiation_media: NegotiationMediaDelta,
     pub(crate) local_offer_ufrag: Option<String>,
     /// Monotonic request ID gating `refresh_call_devices` results (`P3-4`).
     pub(crate) device_enum_req_id: u64,
@@ -246,10 +291,15 @@ pub(crate) struct CallCoordinatorState {
 
 impl CallCoordinatorState {
     pub(crate) fn begin_negotiation(&mut self) -> u64 {
+        self.begin_negotiation_with_media(NegotiationMediaDelta::default())
+    }
+
+    pub(crate) fn begin_negotiation_with_media(&mut self, media: NegotiationMediaDelta) -> u64 {
         self.negotiation_gen = self.negotiation_gen.wrapping_add(1).max(1);
         self.negotiation_in_flight = true;
         self.negotiation_owner_gen = Some(self.negotiation_gen);
         self.negotiation_timeout = None;
+        self.negotiation_media = media;
         self.negotiation_gen
     }
 
@@ -258,6 +308,15 @@ impl CallCoordinatorState {
             self.negotiation_in_flight = false;
             self.negotiation_owner_gen = None;
             self.negotiation_timeout = None;
+            self.negotiation_media = NegotiationMediaDelta::default();
+        }
+    }
+
+    pub(crate) fn take_negotiation_media(&mut self, expected_gen: u64) -> NegotiationMediaDelta {
+        if self.negotiation_owner_gen == Some(expected_gen) {
+            std::mem::take(&mut self.negotiation_media)
+        } else {
+            NegotiationMediaDelta::default()
         }
     }
 
@@ -265,6 +324,7 @@ impl CallCoordinatorState {
         self.negotiation_in_flight = false;
         self.negotiation_owner_gen = None;
         self.negotiation_timeout = None;
+        self.negotiation_media = NegotiationMediaDelta::default();
     }
 
     pub(crate) fn begin_screen_share_start(&mut self) -> u64 {
@@ -673,7 +733,9 @@ pub(crate) struct ActiveCallState {
     /// Whether this call enforces `iceTransportPolicy: "relay"` fail-closed across ICE restarts.
     pub(crate) relay_only: bool,
     pub(crate) video_toggle_in_flight: bool,
-    pub(crate) screen_share_toggle_in_flight: bool,
+    /// Generation owning an in-flight screen-share start (`Round 8f M8`), cleared immediately on
+    /// priority Stop so a pending OS display picker never blocks a subsequent Share attempt.
+    pub(crate) screen_share_toggle_gen: Option<u64>,
     pub(crate) offer_sent: bool,
     pub(crate) offer_delivery: OfferDeliveryState,
     pub(crate) coord: CallCoordinatorState,
@@ -1500,7 +1562,7 @@ impl CallManager {
             ice_expires_at_ms: None,
             relay_only: false,
             video_toggle_in_flight: false,
-            screen_share_toggle_in_flight: false,
+            screen_share_toggle_gen: None,
             offer_sent: false,
             offer_delivery: OfferDeliveryState::NotStarted,
             coord: CallCoordinatorState::default(),
@@ -2511,7 +2573,7 @@ mod tests {
             ice_expires_at_ms: None,
             relay_only: false,
             video_toggle_in_flight: false,
-            screen_share_toggle_in_flight: false,
+            screen_share_toggle_gen: None,
             offer_sent: true,
             offer_delivery: OfferDeliveryState::Acknowledged,
             coord: CallCoordinatorState::default(),

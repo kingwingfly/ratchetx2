@@ -328,7 +328,7 @@ impl<V: VaultStore> Engine<V> {
             format!("media renegotiation offer #{neg_gen} timed out; rolling back local offer"),
         );
         let _ = bridge.rollback_local_offer().await;
-        let next_phase = {
+        let timeout_state = {
             let mut state = self.call.inner.borrow_mut();
             let Some(active) = state
                 .active
@@ -337,18 +337,107 @@ impl<V: VaultStore> Engine<V> {
             else {
                 return;
             };
+            let delta = active
+                .coord
+                .take_negotiation_media(neg_gen)
+                .mask(active.video_enabled, active.screen_sharing);
             active.coord.clear_negotiation(neg_gen);
-            active.phase
+            let will_drain_followup =
+                active.phase != CallPhase::Reconnecting && active.coord.pending_renegotiation;
+            let mut stop_screen = false;
+            let mut stop_camera = false;
+            if will_drain_followup {
+                active.coord.pending_renegotiation_media.merge(delta);
+            } else if active.phase != CallPhase::Reconnecting && !delta.is_empty() {
+                // Round 8f H5: No follow-up renegotiation is queued, so tear down ONLY the newly
+                // introduced capture(s) whose offer timed out and rolled back — preserving any
+                // camera or screen share established by earlier successful negotiations.
+                if delta.screen_share && active.screen_sharing {
+                    active.screen_sharing = false;
+                    active.screen_audio_sharing = false;
+                    stop_screen = true;
+                }
+                if delta.camera && active.video_enabled {
+                    active.video_enabled = false;
+                    stop_camera = true;
+                }
+            }
+            (
+                active.phase,
+                active.peer,
+                active.call_id,
+                active.audio_muted,
+                active.video_enabled,
+                active.screen_sharing,
+                active.offer_delivery.is_acknowledged(),
+                stop_screen,
+                stop_camera,
+                !delta.is_empty(),
+            )
         };
         if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
             return;
         }
+        let (
+            next_phase,
+            peer,
+            call_id,
+            audio_muted,
+            video_enabled,
+            screen_sharing,
+            offer_sent,
+            stop_screen,
+            stop_camera,
+            had_media_delta,
+        ) = timeout_state;
         if next_phase == CallPhase::Reconnecting {
+            if had_media_delta && let Err(err) = bridge.recover_rolled_back_video().await {
+                self.log_if_live(
+                    vgen,
+                    format!("reconnecting negotiation timeout video recovery failed: {err}"),
+                );
+            }
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                return;
+            }
             self.attempt_ice_restart(vgen, seq).await;
-        } else {
-            self.drain_pending_renegotiation_if_stable(vgen, seq, &bridge, false)
-                .await;
+            return;
         }
+        if stop_screen || stop_camera {
+            self.call.sync_active_ui(&self.ui);
+            if stop_screen {
+                let _ = bridge.stop_screen_share().await;
+            }
+            if stop_camera {
+                let _ = bridge.set_video_enabled(false).await;
+                self.sync_active_media_session_state(seq);
+            }
+            if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
+                return;
+            }
+            if offer_sent {
+                self.spawn_media_state_signal(
+                    peer,
+                    call_id,
+                    audio_muted,
+                    video_enabled,
+                    screen_sharing,
+                );
+            }
+            let notice = match (stop_screen, stop_camera) {
+                (true, true) => {
+                    "Media negotiation timed out; camera and screen sharing were stopped."
+                }
+                (true, false) => "Screen share negotiation timed out; screen sharing was stopped.",
+                (false, true) => "Camera negotiation timed out; camera was turned off.",
+                (false, false) => "",
+            };
+            if !notice.is_empty() {
+                self.notify_if_live(vgen, notice);
+            }
+        }
+        self.drain_pending_renegotiation_if_stable(vgen, seq, &bridge, false)
+            .await;
     }
 
     /// Whenever signaling returns to `stable` (after an answer, polite rollback, cancellation,
@@ -438,9 +527,13 @@ impl<V: VaultStore> Engine<V> {
                 return;
             }
             if !active.video_enabled && !active.screen_sharing {
+                active.coord.pending_renegotiation_media =
+                    crate::call::manager::NegotiationMediaDelta::default();
                 return;
             }
-            active.coord.begin_negotiation()
+            let delta = std::mem::take(&mut active.coord.pending_renegotiation_media)
+                .mask(active.video_enabled, active.screen_sharing);
+            active.coord.begin_negotiation_with_media(delta)
         };
         match bridge.create_offer_checked(false, false).await {
             Ok(bridge::OfferOutcome::Created(sdp))
@@ -540,9 +633,14 @@ impl<V: VaultStore> Engine<V> {
                     .as_mut()
                     .filter(|a| a.seq == seq)
                 {
+                    let delta = active.coord.take_negotiation_media(neg_gen);
                     active.coord.clear_negotiation(neg_gen);
                     if active.video_enabled || active.screen_sharing {
                         active.coord.pending_renegotiation = true;
+                        active
+                            .coord
+                            .pending_renegotiation_media
+                            .merge(delta.mask(active.video_enabled, active.screen_sharing));
                     }
                 }
             }

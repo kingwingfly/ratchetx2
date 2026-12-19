@@ -542,6 +542,20 @@ impl<V: VaultStore> Engine<V> {
             })
         };
 
+        let on_audio_output_error = {
+            let weak = self.handle.clone();
+            Rc::new(move |err: String| {
+                let Some(eng) = weak.upgrade() else {
+                    return;
+                };
+                if !eng.is_live(vgen) || !eng.call.is_active_seq(seq) {
+                    return;
+                }
+                eng.log_if_live(vgen, format!("preferred speaker routing failed: {err}"));
+                eng.notify_if_live(vgen, err);
+            })
+        };
+
         let on_error = {
             let weak = self.handle.clone();
             Rc::new(move |err: String| {
@@ -576,6 +590,7 @@ impl<V: VaultStore> Engine<V> {
             on_media_session_action,
             on_pip_state_changed,
             on_audio_output_confirmed,
+            on_audio_output_error,
             on_error,
         }
     }

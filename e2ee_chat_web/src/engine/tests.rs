@@ -3456,7 +3456,7 @@ mod cert_rotation_recovery_tests {
                 ice_expires_at_ms: None,
                 relay_only: false,
                 video_toggle_in_flight: false,
-                screen_share_toggle_in_flight: false,
+                screen_share_toggle_gen: None,
                 offer_sent: true,
                 offer_delivery: crate::call::manager::OfferDeliveryState::Acknowledged,
                 coord: crate::call::manager::CallCoordinatorState {
@@ -3724,7 +3724,7 @@ mod cert_rotation_recovery_tests {
             ice_expires_at_ms: None,
             relay_only: false,
             video_toggle_in_flight: false,
-            screen_share_toggle_in_flight: false,
+            screen_share_toggle_gen: None,
             offer_sent: true,
             offer_delivery: crate::call::manager::OfferDeliveryState::Acknowledged,
             coord: crate::call::manager::CallCoordinatorState {
@@ -4378,7 +4378,7 @@ mod cert_rotation_recovery_tests {
                 ice_expires_at_ms: None,
                 relay_only: false,
                 video_toggle_in_flight: false,
-                screen_share_toggle_in_flight: false,
+                screen_share_toggle_gen: None,
                 offer_sent: true,
                 offer_delivery: crate::call::manager::OfferDeliveryState::Acknowledged,
                 coord: crate::call::manager::CallCoordinatorState::default(),
@@ -4933,7 +4933,7 @@ mod cert_rotation_recovery_tests {
                 ice_expires_at_ms: None,
                 relay_only: false,
                 video_toggle_in_flight: false,
-                screen_share_toggle_in_flight: false,
+                screen_share_toggle_gen: None,
                 offer_sent: true,
                 offer_delivery: crate::call::manager::OfferDeliveryState::Acknowledged,
                 coord: crate::call::manager::CallCoordinatorState {
@@ -5378,7 +5378,7 @@ mod cert_rotation_recovery_tests {
     /// Helper creating a paired Alice & Bob `Engine<MemoryVault>` sharing a real Pure-PQC v3
     /// session plus a live `CallKeySession` + `TestCallBridgeMock` pair.
     #[allow(clippy::type_complexity)]
-    fn make_connected_call_pair(
+    pub(super) fn make_connected_call_pair(
         call_id: [u8; crate::content::CALL_ID_LENGTH],
     ) -> (
         Rc<Engine<MemoryVault>>,
@@ -5588,7 +5588,7 @@ mod cert_rotation_recovery_tests {
                 ice_expires_at_ms: None,
                 relay_only: false,
                 video_toggle_in_flight: false,
-                screen_share_toggle_in_flight: false,
+                screen_share_toggle_gen: None,
                 offer_sent: true,
                 offer_delivery: crate::call::manager::OfferDeliveryState::Acknowledged,
                 coord: crate::call::manager::CallCoordinatorState {
@@ -5987,14 +5987,16 @@ mod cert_rotation_recovery_tests {
             "renegotiation offers must never set create_control_channel = true"
         );
 
-        // 3. Priority STOP (`P2-11`) shuts down active camera/screen capture even when in-flight
-        //    start guards are set, while concurrent START attempts remain deduplicated.
+        // 3. Priority STOP (`P2-11` + `Round 8f M8`) shuts down active camera/screen capture even
+        //    when in-flight start guards are set and clears `screen_share_toggle_gen` so a user
+        //    can immediately start sharing again, while concurrent START attempts remain
+        //    deduplicated when a start guard is active.
         alice_mock.set_video_enabled_calls.borrow_mut().clear();
         {
             let mut st = alice_engine.call.inner.borrow_mut();
             let active = st.active.as_mut().unwrap();
             active.video_toggle_in_flight = true;
-            active.screen_share_toggle_in_flight = true;
+            active.screen_share_toggle_gen = Some(99);
         }
         assert!(
             !futures::executor::block_on(alice_engine.toggle_call_video()).unwrap(),
@@ -6002,11 +6004,31 @@ mod cert_rotation_recovery_tests {
         );
         assert!(
             !futures::executor::block_on(alice_engine.toggle_screen_share()).unwrap(),
-            "priority STOP must stop screen share even while screen_share_toggle_in_flight is set"
+            "priority STOP must stop screen share even while screen_share_toggle_gen is set"
+        );
+        assert!(
+            alice_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .screen_share_toggle_gen
+                .is_none(),
+            "Round 8f M8: priority STOP must clear screen_share_toggle_gen immediately"
         );
         // Now that both captures are OFF, concurrent START taps while in-flight guards are set
         // are deduplicated without touching the bridge.
         alice_mock.set_video_enabled_calls.borrow_mut().clear();
+        alice_engine
+            .call
+            .inner
+            .borrow_mut()
+            .active
+            .as_mut()
+            .unwrap()
+            .screen_share_toggle_gen = Some(100);
         assert!(!futures::executor::block_on(alice_engine.toggle_call_video()).unwrap());
         assert!(!futures::executor::block_on(alice_engine.toggle_screen_share()).unwrap());
         assert!(alice_mock.set_video_enabled_calls.borrow().is_empty());
@@ -6014,7 +6036,7 @@ mod cert_rotation_recovery_tests {
             let mut st = alice_engine.call.inner.borrow_mut();
             let active = st.active.as_mut().unwrap();
             active.video_toggle_in_flight = false;
-            active.screen_share_toggle_in_flight = false;
+            active.screen_share_toggle_gen = None;
         }
 
         // 4. Superseded camera errors are suppressed quietly (returning Ok instead of Err).
@@ -7673,7 +7695,7 @@ mod cert_rotation_recovery_tests {
             active.screen_sharing = true;
             active.screen_audio_sharing = true;
             active.video_toggle_in_flight = true;
-            active.screen_share_toggle_in_flight = true;
+            active.screen_share_toggle_gen = Some(77);
         }
         assert!(!futures::executor::block_on(alice_engine.toggle_screen_share()).unwrap());
         assert!(!futures::executor::block_on(alice_engine.toggle_call_video()).unwrap());
@@ -7946,8 +7968,9 @@ mod cert_rotation_recovery_tests {
         let start_gen = {
             let mut st = alice_engine.call.inner.borrow_mut();
             let active = st.active.as_mut().unwrap();
-            active.screen_share_toggle_in_flight = true;
-            active.coord.begin_screen_share_start()
+            let sgen = active.coord.begin_screen_share_start();
+            active.screen_share_toggle_gen = Some(sgen);
+            sgen
         };
         alice_engine.call.sync_active_ui(&alice_engine.ui);
         assert!(
@@ -7975,14 +7998,18 @@ mod cert_rotation_recovery_tests {
                 .finish_screen_share_start(start_gen),
             "P1 #3: cancelled start_gen must be rejected if start_screen_share later settles"
         );
-        alice_engine
-            .call
-            .inner
-            .borrow_mut()
-            .active
-            .as_mut()
-            .unwrap()
-            .screen_share_toggle_in_flight = false;
+        assert!(
+            alice_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .screen_share_toggle_gen
+                .is_none(),
+            "Round 8f M8: priority Stop during startup must release screen_share_toggle_gen"
+        );
 
         // 4. P2 #9 + P2 #8: Delayed answer with old `offer_gen` is rejected BEFORE touching
         //    bridge or clearing current watchdog; `handle_negotiation_timeout` rolls back and
@@ -21830,5 +21857,151 @@ mod round5c2_tests {
                 "Round 8e DR #7: stale gen-1 verification must NOT remove gen-2 carried greeting"
             );
         });
+    }
+
+    #[test]
+    fn round8f1_h5_negotiation_timeout_cleans_up_orphaned_media_preserving_earlier_negotiation() {
+        use crate::content::CALL_ID_LENGTH;
+        use prost::Message as _;
+        use session::protocol::connect::ProcedureV3;
+        use session::protocol::mailbox_v3::PushV3Response;
+
+        let call_id = [0x8f; CALL_ID_LENGTH];
+        let (alice_engine, _bob_engine, _, _, _alice_id, bob_id, _, _, alice_mock, _) =
+            cert_rotation_recovery_tests::make_connected_call_pair(call_id);
+        let _mock = mock_fetch(move |_server, path, _body| {
+            match ProcedureV3::from_path(path).expect("known v3 path") {
+                ProcedureV3::PushV3 => Ok((200, PushV3Response { sequence: 1 }.encode_to_vec())),
+                other => panic!("unexpected RPC: {other:?}"),
+            }
+        });
+        let vgen = alice_engine.vault_gen();
+        let seq = alice_engine
+            .call
+            .inner
+            .borrow()
+            .active
+            .as_ref()
+            .unwrap()
+            .seq;
+
+        // Part A: Establish camera via a completed earlier negotiation first.
+        *alice_mock.set_video_enabled_result.borrow_mut() = Ok(true);
+        assert!(futures::executor::block_on(alice_engine.toggle_call_video()).unwrap());
+        let cam_neg_gen = alice_engine
+            .call
+            .inner
+            .borrow()
+            .active
+            .as_ref()
+            .unwrap()
+            .coord
+            .negotiation_owner_gen
+            .expect("camera negotiation in flight");
+        let cam_answer = crate::content::CallSignal {
+            call_id: call_id.to_vec(),
+            sent_at_ms: crate::util::now(),
+            payload: Some(crate::content::CallPayload::Renegotiate(
+                crate::content::CallRenegotiate {
+                    sdp: "v=0\r\na=cam-answer\r\n".into(),
+                    is_answer: true,
+                    video: false,
+                    screen_sharing: false,
+                    offer_gen: Some(cam_neg_gen),
+                },
+            )),
+        };
+        futures::executor::block_on(alice_engine.handle_call_signal(vgen, bob_id, cam_answer));
+
+        // Now start screen share (with system audio) in a new negotiation whose answer times out.
+        *alice_mock.start_screen_share_result.borrow_mut() =
+            Ok(crate::call::bridge::ScreenShareStartResult {
+                needs_reneg: true,
+                has_audio: true,
+            });
+        assert!(futures::executor::block_on(alice_engine.toggle_screen_share()).unwrap());
+        let screen_neg_gen = alice_engine
+            .call
+            .inner
+            .borrow()
+            .active
+            .as_ref()
+            .unwrap()
+            .coord
+            .negotiation_owner_gen
+            .expect("screen-share negotiation in flight");
+        assert!(
+            alice_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .screen_audio_sharing
+        );
+        alice_mock.set_video_enabled_calls.borrow_mut().clear();
+
+        // Simulate unanswered screen-share offer timeout.
+        futures::executor::block_on(alice_engine.handle_negotiation_timeout(
+            vgen,
+            seq,
+            screen_neg_gen,
+        ));
+        assert_eq!(
+            alice_mock.stop_screen_share_calls.get(),
+            1,
+            "Round 8f H5: timed-out screen share must stop orphaned display capture + audio mixer"
+        );
+        assert!(
+            alice_mock.set_video_enabled_calls.borrow().is_empty(),
+            "Round 8f H5: earlier negotiated camera must NOT be turned off by screen-share timeout"
+        );
+        {
+            let st = alice_engine.call.inner.borrow();
+            let active = st.active.as_ref().unwrap();
+            assert!(!active.screen_sharing);
+            assert!(!active.screen_audio_sharing);
+            assert!(
+                active.video_enabled,
+                "earlier negotiated camera stays enabled"
+            );
+            assert!(!active.coord.negotiation_in_flight);
+        }
+
+        // Part B: Camera start negotiation timeout turns off newly acquired camera.
+        assert!(!futures::executor::block_on(alice_engine.toggle_call_video()).unwrap());
+        alice_mock.set_video_enabled_calls.borrow_mut().clear();
+        assert!(futures::executor::block_on(alice_engine.toggle_call_video()).unwrap());
+        let cam_neg_gen_2 = alice_engine
+            .call
+            .inner
+            .borrow()
+            .active
+            .as_ref()
+            .unwrap()
+            .coord
+            .negotiation_owner_gen
+            .expect("second camera negotiation in flight");
+        futures::executor::block_on(alice_engine.handle_negotiation_timeout(
+            vgen,
+            seq,
+            cam_neg_gen_2,
+        ));
+        assert_eq!(
+            alice_mock.set_video_enabled_calls.borrow().as_slice(),
+            &[true, false],
+            "Round 8f H5: timed-out camera start must disable orphaned camera"
+        );
+        assert!(
+            !alice_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .video_enabled
+        );
     }
 }

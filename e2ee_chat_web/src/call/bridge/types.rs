@@ -273,6 +273,9 @@ pub struct CallBridgeCallbacks {
     /// Fired when deferred preferred speaker routing (`setSinkId`) succeeds on the audible call
     /// audio element after initial mount (`P1.3`).
     pub on_audio_output_confirmed: Rc<dyn Fn(String)>,
+    /// Fired when preferred speaker routing (`setSinkId`) fails on an audible call element so
+    /// the user is explicitly notified instead of silently leaking audio onto the wrong speaker.
+    pub on_audio_output_error: Rc<dyn Fn(String)>,
     /// Fired on unrecoverable worker or WebRTC bridge errors.
     pub on_error: Rc<dyn Fn(String)>,
 }
@@ -296,6 +299,7 @@ impl Default for CallBridgeCallbacks {
             on_media_session_action: Rc::new(|_| {}),
             on_pip_state_changed: Rc::new(|_| {}),
             on_audio_output_confirmed: Rc::new(|_| {}),
+            on_audio_output_error: Rc::new(|_| {}),
             on_error: Rc::new(|_| {}),
         }
     }

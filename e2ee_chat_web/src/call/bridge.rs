@@ -2542,17 +2542,44 @@ export class JsCallController {
     return next;
   }
 
+  _currentDesiredAudioSink() {
+    if (
+      this.pendingAudioOutputDeviceId !== null &&
+      this.pendingAudioOutputDeviceId !== undefined
+    ) {
+      return this.pendingAudioOutputDeviceId;
+    }
+    if (
+      this.confirmedAudioOutputDeviceId !== null &&
+      this.confirmedAudioOutputDeviceId !== undefined
+    ) {
+      return this.confirmedAudioOutputDeviceId;
+    }
+    return null;
+  }
+
+  _needsAudioSinkRouting(el) {
+    if (!el || !canSetAudioOutput() || typeof el.setSinkId !== 'function') {
+      return false;
+    }
+    const desiredSink = this._currentDesiredAudioSink();
+    if (desiredSink === null) {
+      return false;
+    }
+    return this.appliedSinkByElement.get(el) !== desiredSink;
+  }
+
   _maybeApplyPreferredAudioSink(el, isAudible = false) {
     if (!el || !canSetAudioOutput() || typeof el.setSinkId !== 'function') {
-      return Promise.resolve();
+      return Promise.resolve({ ok: true, desiredSink: null });
     }
-    // P2 #6 + P1.3: Serialize opportunistic sink refreshes with explicit `setAudioOutputDevice()`
-    // calls. Read `pendingAudioOutputDeviceId` (unconfirmed preference awaiting `#call-remote-audio`
-    // mount) or `confirmedAudioOutputDeviceId` inside the queue, confirm pending routing only
-    // after `setSinkId()` succeeds on the audible element, and notify Rust via callback.
+    // P2 #6 + P1.3 + Round 8f M9: Serialize opportunistic sink refreshes with explicit
+    // `setAudioOutputDevice()` calls. Confirm pending routing only after `setSinkId()` succeeds
+    // on the audible element, return `{ ok, desiredSink }` so callers gate unmuting/playback on
+    // successful routing for THIS exact element, and surface audible routing errors explicitly.
     return this._enqueueSinkOp(async () => {
       if (this.disposed || this.mediaStopped) {
-        return;
+        return { ok: false, desiredSink: null };
       }
       const hasPending =
         this.pendingAudioOutputDeviceId !== null && this.pendingAudioOutputDeviceId !== undefined;
@@ -2560,7 +2587,7 @@ export class JsCallController {
         ? this.pendingAudioOutputDeviceId
         : this.confirmedAudioOutputDeviceId;
       if (desiredSink === null || desiredSink === undefined) {
-        return;
+        return { ok: true, desiredSink: null };
       }
       if (this.appliedSinkByElement.get(el) === desiredSink) {
         if (isAudible && hasPending) {
@@ -2569,7 +2596,7 @@ export class JsCallController {
           this.pendingAudioOutputDeviceId = null;
           this._call('onAudioOutputConfirmed', this.selectedAudioOutputDeviceId || '');
         }
-        return;
+        return { ok: true, desiredSink };
       }
       const opGen = this.sinkOpGen;
       try {
@@ -2586,13 +2613,24 @@ export class JsCallController {
               this.pendingAudioOutputDeviceId = null;
               this._call('onAudioOutputConfirmed', this.selectedAudioOutputDeviceId || '');
             }
+            return { ok: true, desiredSink };
           }
         }
-      } catch {
+        return { ok: false, desiredSink };
+      } catch (err) {
         if (this.appliedSinkByElement.get(el) === desiredSink) {
           this.appliedSinkByElement.delete(el);
         }
-        // Best-effort preferred speaker routing; leave pending unconfirmed if unavailable.
+        if (isAudible && !this.disposed && !this.mediaStopped && opGen === this.sinkOpGen) {
+          const detail = err?.message ? String(err.message) : '';
+          this._call(
+            'onAudioOutputError',
+            detail
+              ? `Could not route call audio to the selected speaker: ${detail}`
+              : 'Could not route call audio to the selected speaker. Choose another speaker in Devices.',
+          );
+        }
+        return { ok: false, desiredSink };
       }
     });
   }
@@ -2606,15 +2644,35 @@ export class JsCallController {
       return;
     }
     el.playsInline = true;
-    el.muted = muted;
-    if (applySink) {
-      this._maybeApplyPreferredAudioSink(el, !muted);
-    }
+    const needsSinkRouting = applySink && !muted && this._needsAudioSinkRouting(el);
+    const expectedSinkGen = this.sinkOpGen;
+    el.muted = muted || needsSinkRouting;
+    const sinkReady = applySink ? this._maybeApplyPreferredAudioSink(el, !muted) : null;
     const srcChanged = el.srcObject !== stream;
     if (srcChanged) {
       el.srcObject = stream;
     }
-    if (stream && typeof el.play === 'function' && (forcePlay || srcChanged || el.paused)) {
+    const startPlayback = () => {
+      if (this.disposed || this.mediaStopped || el.srcObject !== stream) {
+        return;
+      }
+      el.muted = muted;
+      if (stream && typeof el.play === 'function') {
+        el.play().catch(() => {});
+      }
+    };
+    if (needsSinkRouting && sinkReady) {
+      void sinkReady.then((res) => {
+        if (!res?.ok || this.disposed || this.mediaStopped || this.sinkOpGen !== expectedSinkGen) {
+          return;
+        }
+        const latestDesired = this._currentDesiredAudioSink();
+        if (latestDesired !== null && this.appliedSinkByElement.get(el) !== latestDesired) {
+          return;
+        }
+        startPlayback();
+      });
+    } else if (stream && typeof el.play === 'function' && (forcePlay || srcChanged || el.paused)) {
       el.play().catch(() => {});
     }
   }
@@ -2727,11 +2785,13 @@ export class JsCallController {
     if (this.remoteAudioElementId) {
       const audioEl = document.getElementById(this.remoteAudioElementId);
       if (audioEl) {
-        const hasPendingSink =
-          this.pendingAudioOutputDeviceId !== null &&
-          this.pendingAudioOutputDeviceId !== undefined &&
-          canSetAudioOutput() &&
-          typeof audioEl.setSinkId === 'function';
+        const needsSinkRouting = this._needsAudioSinkRouting(audioEl);
+        const expectedSinkGen = this.sinkOpGen;
+        if (needsSinkRouting) {
+          // Round 8f M9: Keep `#call-remote-audio` muted until `setSinkId()` succeeds on this
+          // specific element so a remounted element never leaks onto the wrong default speaker.
+          audioEl.muted = true;
+        }
         const sinkReady = this._maybeApplyPreferredAudioSink(audioEl, true);
         const audioSrcChanged = audioEl.srcObject !== this.remoteAudioStream;
         if (audioSrcChanged) {
@@ -2740,12 +2800,17 @@ export class JsCallController {
         const shouldPlay =
           this.remoteAudioStream &&
           typeof audioEl.play === 'function' &&
-          (forcePlay || audioSrcChanged || (!this.autoplayBlocked && audioEl.paused));
+          (forcePlay ||
+            audioSrcChanged ||
+            needsSinkRouting ||
+            audioEl.muted ||
+            (!this.autoplayBlocked && audioEl.paused));
         if (shouldPlay) {
           const startPlayback = () => {
             if (this.disposed || this.mediaStopped || audioEl.srcObject !== this.remoteAudioStream) {
               return;
             }
+            audioEl.muted = false;
             const playRes = audioEl.play();
             if (playRes && typeof playRes.then === 'function') {
               playRes.then(
@@ -2769,13 +2834,32 @@ export class JsCallController {
               );
             }
           };
-          if (hasPendingSink) {
-            // Gate audible playback behind pending initial `setSinkId()` routing so remote audio
-            // never leaks out of the wrong default speaker before confirmation finishes.
-            void sinkReady.finally(startPlayback);
+          if (needsSinkRouting) {
+            // Gate audible playback behind successful `setSinkId()` routing for this element and
+            // sink generation; if routing fails, stay muted rather than leaking on default output.
+            void sinkReady.then((res) => {
+              if (
+                !res?.ok ||
+                this.disposed ||
+                this.mediaStopped ||
+                this.sinkOpGen !== expectedSinkGen
+              ) {
+                return;
+              }
+              const latestDesired = this._currentDesiredAudioSink();
+              if (
+                latestDesired !== null &&
+                this.appliedSinkByElement.get(audioEl) !== latestDesired
+              ) {
+                return;
+              }
+              startPlayback();
+            });
           } else {
             startPlayback();
           }
+        } else if (!needsSinkRouting) {
+          audioEl.muted = false;
         }
       }
     }
@@ -2806,8 +2890,13 @@ export class JsCallController {
         // microphone disconnect so any subsequent `switchAudioDevice()` inherits `audioMuted = true`
         // and never transmits while the UI reports muted.
         this.audioMuted = true;
-        if (this.screenAudioMixer) {
-          this.screenAudioMixer.setMicMuted(true);
+        // Round 8f M6: Apply mute through `_applyAudioMuteState()` (updating `micGain.gain.value`)
+        // instead of calling a nonexistent method on the plain mixer object, and guard mixer-node
+        // errors so track/analyser cleanup and `onLocalAudioEnded` always run.
+        try {
+          this._applyAudioMuteState();
+        } catch {
+          // Best-effort mixer mute; never abort lifecycle cleanup.
         }
         this.localStream.removeTrack(track);
         this.localAudioTrack = null;
@@ -3301,13 +3390,18 @@ export class JsCallController {
   }
 
   _applyAudioMuteState() {
-    if (this.pendingAudioMixer?.micGain) {
-      this.pendingAudioMixer.micGain.gain.value = this.audioMuted ? 0 : 1;
-    }
-    for (const pendingMixer of this.pendingMixers) {
-      if (pendingMixer?.micGain) {
-        pendingMixer.micGain.gain.value = this.audioMuted ? 0 : 1;
+    const setGain = (node, value) => {
+      if (node?.gain) {
+        try {
+          node.gain.value = value;
+        } catch {
+          // Ignore gain errors on closed/detached AudioContext nodes.
+        }
       }
+    };
+    setGain(this.pendingAudioMixer?.micGain, this.audioMuted ? 0 : 1);
+    for (const pendingMixer of this.pendingMixers) {
+      setGain(pendingMixer?.micGain, this.audioMuted ? 0 : 1);
     }
     if (this.pendingAudioTrack) {
       this.pendingAudioTrack.enabled = !this.audioMuted;
@@ -3328,9 +3422,7 @@ export class JsCallController {
       }
     }
     if (this.screenAudioMixer) {
-      if (this.screenAudioMixer.micGain) {
-        this.screenAudioMixer.micGain.gain.value = this.audioMuted ? 0 : 1;
-      }
+      setGain(this.screenAudioMixer.micGain, this.audioMuted ? 0 : 1);
       if (this.localAudioTrack && this.localAudioTrack.readyState === 'live') {
         this.localAudioTrack.enabled = true;
       }
@@ -3501,15 +3593,44 @@ export class JsCallController {
       if (fallback) {
         fallback.enabled = !this.audioMuted;
       }
+      let restored = false;
       try {
         await this._raceDisposed(this.audioSender.replaceTrack(fallback), 'restoreRawAudio');
+        restored = true;
       } catch {
-        // Ignore if peer connection closed concurrently.
+        // Round 8f M7: One bounded retry when restoring a still-live microphone after mixer
+        // teardown before falling back to an explicit muted/device-error state.
+        if (
+          !this.disposed &&
+          !this.mediaStopped &&
+          this.audioSender &&
+          fallback &&
+          fallback.readyState === 'live'
+        ) {
+          try {
+            await this._raceDisposed(
+              this.audioSender.replaceTrack(fallback),
+              'restoreRawAudioRetry',
+            );
+            restored = true;
+          } catch {
+            restored = false;
+          }
+        }
       }
       if (!this.disposed && !this.mediaStopped) {
-        this._applyAudioMuteState();
+        if (!restored && fallback && fallback.readyState === 'live') {
+          this.audioMuted = true;
+          fallback.enabled = false;
+          this._applyAudioMuteState();
+          this._call('onLocalAudioEnded');
+        } else {
+          this._applyAudioMuteState();
+        }
       }
+      return restored;
     }
+    return true;
   }
 
   async _setupScreenAudioMixer(screenAudioTrack, expectedScreenTrack, expectedOpGen) {
@@ -3621,13 +3742,25 @@ export class JsCallController {
     this.screenAudioMixer = null;
     this.screenAudioTrack = null;
 
-    this._disposeMixerNodes(mixer);
+    // Round 8f M7: Silence display audio immediately and stop the captured screen-audio track,
+    // then transition the outbound sender back to the raw microphone BEFORE stopping/disposing
+    // `mixer.mixedTrack` so the sender is never left pointing at an ended track mid-teardown.
+    if (mixer?.screenGain?.gain) {
+      try {
+        mixer.screenGain.gain.value = 0;
+      } catch {
+        // Ignore gain errors on closed AudioContext nodes.
+      }
+    }
     if (screenAudio) {
       stopTracks([screenAudio]);
     }
-    this._applyAudioMuteState();
     if (restoreSender) {
       await this._restoreRawAudioSenderUnlocked();
+    }
+    this._disposeMixerNodes(mixer);
+    if (!this.disposed && !this.mediaStopped) {
+      this._applyAudioMuteState();
     }
   }
 
@@ -3688,6 +3821,13 @@ export class JsCallController {
           });
         } catch (err) {
           if (audio && audioDeviceId && isOverconstrainedError(err)) {
+            if (this.disposed || this.mediaStopped || audioOpGen !== this.audioOpGen) {
+              throw new Error(
+                this.disposed || this.mediaStopped
+                  ? 'call bridge was disposed while acquiring media'
+                  : 'audio operation superseded',
+              );
+            }
             stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
           } else {
             throw err;
@@ -4349,16 +4489,41 @@ export class JsCallController {
     const want = Boolean(enabled);
     const opGen = ++this.cameraOpGen;
 
-    return this._enqueueCameraOp(opGen, 'camera operation superseded', async () => {
-      if (!want) {
-        this.videoEnabled = false;
-        if (this.localVideoTrack) {
-          this.localVideoTrack.enabled = false;
-        }
-        this._syncLocalElements();
-        this._syncMediaSessionStates();
-        return false;
+    // Round 8f H1: Camera Off is a synchronous, high-priority privacy operation. Disable the
+    // committed camera track, active camera sender track (never touching screen share), local
+    // camera preview tracks, and any pending camera tracks immediately BEFORE queued flips or
+    // device switches finish awaiting `enumerateDevices()` / `getUserMedia()`.
+    if (!want) {
+      this.videoEnabled = false;
+      if (this.localVideoTrack) {
+        this.localVideoTrack.enabled = false;
       }
+      if (this.videoSender?.track && this.videoSender.track !== this.screenTrack) {
+        this.videoSender.track.enabled = false;
+      }
+      if (this.localCameraStream && typeof this.localCameraStream.getVideoTracks === 'function') {
+        for (const t of this.localCameraStream.getVideoTracks()) {
+          if (t && t !== this.screenTrack) {
+            t.enabled = false;
+          }
+        }
+      }
+      for (const t of this.pendingTracks) {
+        if (
+          t &&
+          t.kind === 'video' &&
+          t !== this.screenTrack &&
+          !this.pendingScreenTracks.has(t)
+        ) {
+          t.enabled = false;
+        }
+      }
+      this._syncLocalElements();
+      this._syncMediaSessionStates();
+      return Promise.resolve(false);
+    }
+
+    return this._enqueueCameraOp(opGen, 'camera operation superseded', async () => {
 
       if (this.localVideoTrack && this.localVideoTrack.readyState === 'live') {
         const track = this.localVideoTrack;
@@ -4466,6 +4631,9 @@ export class JsCallController {
             this.localCameraStream.removeTrack(track);
             this.localVideoTrack = null;
           }
+          if (this.videoSender?.track === track) {
+            this.videoSender.replaceTrack(null).catch(() => {});
+          }
           stopTracks([track]);
         }
       }
@@ -4515,10 +4683,26 @@ export class JsCallController {
     ];
     let stream;
     for (let i = 0; i < displayMediaAttempts.length; i += 1) {
+      // Round 8f M8: Check disposal and supersession before EVERY `getDisplayMedia()` attempt so
+      // a canceled share request never triggers a fallback browser capture prompt.
+      if (this.disposed || this.mediaStopped || opGen !== this.screenShareOpGen) {
+        throw new Error(
+          this.disposed || this.mediaStopped
+            ? 'call bridge was disposed while starting screen share'
+            : 'screen share superseded',
+        );
+      }
       try {
         stream = await navigator.mediaDevices.getDisplayMedia(displayMediaAttempts[i]);
         break;
       } catch (err) {
+        if (this.disposed || this.mediaStopped || opGen !== this.screenShareOpGen) {
+          throw new Error(
+            this.disposed || this.mediaStopped
+              ? 'call bridge was disposed while starting screen share'
+              : 'screen share superseded',
+          );
+        }
         if (!shouldFallbackDisplayMedia(err) || i + 1 >= displayMediaAttempts.length) {
           throw err;
         }
@@ -5231,6 +5415,9 @@ export class JsCallController {
               this.localCameraStream.removeTrack(track);
               this.localVideoTrack = null;
             }
+            if (this.videoSender?.track === track) {
+              this.videoSender.replaceTrack(null).catch(() => {});
+            }
             stopTracks([track]);
           }
         }
@@ -5401,7 +5588,7 @@ export class JsCallController {
                   }
                   track = candidate;
                   this._registerPendingTrack(track);
-                  track.enabled = wasVideoEnabled;
+                  track.enabled = this.videoEnabled;
                   await this._attachOrReplaceCameraTrack(track);
                   if (
                     this.disposed ||
@@ -5538,6 +5725,9 @@ export class JsCallController {
               this.localStream.removeTrack(track);
               this.localCameraStream.removeTrack(track);
               this.localVideoTrack = null;
+            }
+            if (this.videoSender?.track === track) {
+              this.videoSender.replaceTrack(null).catch(() => {});
             }
             stopTracks([track]);
           }
@@ -5852,6 +6042,12 @@ export class JsCallController {
           return;
         }
         this.appliedSinkByElement.set(el, target);
+        if (el.muted) {
+          el.muted = false;
+          if (el.srcObject && el.paused && typeof el.play === 'function') {
+            el.play().catch(() => {});
+          }
+        }
       }
       // P2 #6: Commit the confirmed output IMMEDIATELY once audible routing succeeds so any
       // concurrent DOM element refresh cannot see the previous speaker ID while auxiliary muted

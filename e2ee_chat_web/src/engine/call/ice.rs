@@ -542,7 +542,7 @@ impl<V: VaultStore> Engine<V> {
                     active.coord.clear_negotiation(neg_gen);
                     !active.ice_restart_offer_sent
                         && !active.video_toggle_in_flight
-                        && !active.screen_share_toggle_in_flight
+                        && active.screen_share_toggle_gen.is_none()
                         && !active.coord.negotiation_in_flight
                 } else {
                     false

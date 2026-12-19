@@ -159,10 +159,13 @@ pub(in crate::app) fn CallMediaSink() -> impl IntoView {
 
     view! {
         <Show when=move || ui.phase.get() == Phase::Unlocked && ui.call.with(Option::is_some)>
+            // Round 8f M9: Start muted without `autoplay` so the JS call bridge can finish
+            // preferred `setSinkId()` routing on this specific element before unmuting and calling
+            // `play()`.
             <audio
                 id=REMOTE_AUDIO_ELEMENT_ID
                 class="call-audio-sink"
-                autoplay
+                muted
             ></audio>
         </Show>
     }

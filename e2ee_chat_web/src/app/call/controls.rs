@@ -78,10 +78,9 @@ pub(in crate::app) fn can_toggle_call_media(phase: CallPhase) -> bool {
 
 /// Whether the camera dock toggle (`call-camera-btn`) must be disabled.
 ///
-/// Turning the camera **OFF** (`video_enabled == true`) takes priority independent of connection
-/// phase and any in-flight start renegotiation (`video_busy`) once initial local media is ready.
-/// Pass ONLY camera-device busy state as `device_busy` so speaker/microphone operations can never
-/// block turning the camera off (`P1.2`).
+/// Turning the camera **OFF** (`video_enabled == true`) is a high-priority privacy action that
+/// stays enabled across connection phases AND while any camera operation (`video_busy`,
+/// `flip_busy`, or `device_busy`) is in flight once initial local media is ready (Round 8f H1).
 pub(in crate::app) fn is_camera_control_disabled(
     phase: CallPhase,
     video_enabled: bool,
@@ -94,9 +93,6 @@ pub(in crate::app) fn is_camera_control_disabled(
         return true;
     }
     if video_enabled {
-        if flip_busy || device_busy {
-            return true;
-        }
         !matches!(
             phase,
             CallPhase::Calling
@@ -408,6 +404,9 @@ pub(super) fn dispatch_toggle_camera(ops: CallOpsState, currently_enabled: bool)
 /// Trigger a screen-share toggle (priority stop when sharing or starting; token-guarded start).
 pub(super) fn dispatch_toggle_screen_share(ops: CallOpsState, active_or_starting: bool) {
     if active_or_starting {
+        // Round 8f M8: Immediately clear the UI start-busy lock so cancelling a pending browser
+        // capture prompt lets the user start a fresh share without waiting for the old promise.
+        ops.share_busy.clear();
         act(async move { engine().toggle_screen_share().await.map(|_| ()) });
     } else {
         ops.run(ops.share_busy, async move {

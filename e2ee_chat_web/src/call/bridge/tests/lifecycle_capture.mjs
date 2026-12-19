@@ -1318,6 +1318,283 @@ installEnv(doc);
   ctrl.dispose();
 }
 
+// ===========================================================================
+// Round 8f H1: Camera Off is synchronous & high-priority — disables active
+// camera track + sender track immediately while a camera flip is awaiting
+// enumerateDevices(), leaves screen-share track untouched, and invalidates
+// the flip continuation so it cannot re-enable capture.
+// ===========================================================================
+{
+  const doc = new FakeDocument();
+  installEnv(doc);
+  const enumGate = deferred();
+  globalThis.navigator.mediaDevices.enumerateDevices = async () => {
+    await enumGate.promise;
+    return [
+      { kind: 'videoinput', deviceId: 'cam-front', label: 'Front Camera' },
+      { kind: 'videoinput', deviceId: 'cam-rear', label: 'Back Camera' },
+    ];
+  };
+
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic = new FakeTrack('audio', 'h1-mic');
+  const cam = new FakeTrack('video', 'h1-cam');
+  const scr = new FakeTrack('video', 'h1-scr');
+  nextUserMedia = async () => new FakeMediaStream([mic, cam]);
+  await ctrl.startLocalMedia(true, true, null, null, null);
+  nextDisplayMedia = async () => new FakeMediaStream([scr]);
+  await ctrl.startScreenShare();
+
+  // Start a flip that blocks on `enumerateDevices()`.
+  const flipPromise = ctrl.flipCamera();
+  await flushMicrotasks(4);
+
+  // Immediately turn Camera Off while the flip is still awaiting `enumerateDevices()`.
+  let disableResolved = false;
+  const disableRes = await ctrl.setVideoEnabled(false).then((v) => {
+    disableResolved = true;
+    return v;
+  });
+  assert.equal(disableResolved, true, 'H1: Camera Off must complete without blocking on flip');
+  assert.equal(disableRes, false);
+  assert.equal(ctrl.videoEnabled, false);
+  assert.equal(cam.enabled, false, 'H1: local camera track disabled synchronously');
+  assert.equal(ctrl.videoSender.track.enabled, false, 'H1: camera sender track disabled immediately');
+  assert.equal(scr.enabled, true, 'H1: screen share track must remain untouched');
+  assert.equal(scr.readyState, 'live');
+
+  // Let `enumerateDevices()` settle; flip must reject as superseded and never re-enable video.
+  enumGate.resolve();
+  await assert.rejects(flipPromise, /camera flip superseded/);
+  assert.equal(ctrl.videoEnabled, false);
+  assert.equal(cam.enabled, false);
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// Round 8f M6: Microphone `onended` during active screen-audio mixing must
+// NOT call nonexistent `setMicMuted()`, must mute mixer micGain, clear
+// localAudioTrack, and fire `onLocalAudioEnded`.
+// ===========================================================================
+{
+  const doc = new FakeDocument();
+  installEnv(doc);
+  let audioEndedCount = 0;
+  const ctrl = new JsCallController('/worker.js', '[]', false, {
+    onLocalAudioEnded: () => {
+      audioEndedCount += 1;
+    },
+  });
+  const mic = new FakeTrack('audio', 'm6-mic');
+  const scrVid = new FakeTrack('video', 'm6-scr-vid');
+  const scrAud = new FakeTrack('audio', 'm6-scr-aud');
+  nextUserMedia = async () => new FakeMediaStream([mic]);
+  await ctrl.startLocalMedia(true, false, null, null, null);
+  nextDisplayMedia = async () => new FakeMediaStream([scrVid, scrAud]);
+  const res = await ctrl.startScreenShare();
+  assert.equal(res.hasAudio, true);
+  assert.ok(ctrl.screenAudioMixer, 'M6: screen audio mixer active');
+
+  mic.fireEnded();
+  await ctrl.audioOpQueue;
+  await flushMicrotasks(10);
+  assert.equal(ctrl.audioMuted, true, 'M6: bridge forced muted on mic disconnect');
+  assert.equal(ctrl.localAudioTrack, null, 'M6: ended mic track cleared');
+  assert.equal(
+    ctrl.screenAudioMixer.micGain.gain.value,
+    0,
+    'M6: active mixer micGain zeroed without TypeError',
+  );
+  assert.equal(audioEndedCount, 1, 'M6: onLocalAudioEnded fired during active screen-audio mix');
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// Round 8f M7: Screen-audio teardown silences display audio immediately,
+// restores raw mic BEFORE stopping mixedTrack (with 1 bounded retry), and
+// surfaces muted + onLocalAudioEnded if sender restoration fails persistently.
+// ===========================================================================
+{
+  // Part A: Transient single failure recovers on bounded retry without false mute.
+  const doc = new FakeDocument();
+  installEnv(doc);
+  let audioEndedCount = 0;
+  const ctrl = new JsCallController('/worker.js', '[]', false, {
+    onLocalAudioEnded: () => {
+      audioEndedCount += 1;
+    },
+  });
+  const mic = new FakeTrack('audio', 'm7a-mic');
+  const scrVid = new FakeTrack('video', 'm7a-scr-vid');
+  const scrAud = new FakeTrack('audio', 'm7a-scr-aud');
+  nextUserMedia = async () => new FakeMediaStream([mic]);
+  await ctrl.startLocalMedia(true, false, null, null, null);
+  nextDisplayMedia = async () => new FakeMediaStream([scrVid, scrAud]);
+  await ctrl.startScreenShare();
+  const mixer = ctrl.screenAudioMixer;
+  const origReplace = ctrl.audioSender.replaceTrack.bind(ctrl.audioSender);
+  let replaceAttempts = 0;
+  let mixedTrackLiveDuringFirstRestore = false;
+  ctrl.audioSender.replaceTrack = async (t) => {
+    replaceAttempts += 1;
+    if (replaceAttempts === 1) {
+      mixedTrackLiveDuringFirstRestore = mixer.mixedTrack.readyState === 'live';
+      assert.equal(mixer.screenGain.gain.value, 0, 'M7: display audio silenced before restore');
+      throw new Error('transient replaceTrack failure');
+    }
+    return await origReplace(t);
+  };
+  await ctrl.stopScreenShare();
+  assert.equal(mixedTrackLiveDuringFirstRestore, true, 'M7: mixedTrack stays live until restore finishes');
+  assert.equal(replaceAttempts, 2, 'M7: bounded retry succeeded on second attempt');
+  assert.equal(ctrl.audioSender.track, mic, 'M7: raw mic restored on sender');
+  assert.equal(ctrl.audioMuted, false);
+  assert.equal(audioEndedCount, 0);
+  assert.equal(mixer.mixedTrack.readyState, 'ended', 'M7: mixer disposed after restore');
+  ctrl.dispose();
+
+  // Part B: Persistent restoration failure must NOT silently report unmuted over ended sender.
+  let audioEndedB = 0;
+  const ctrlB = new JsCallController('/worker.js', '[]', false, {
+    onLocalAudioEnded: () => {
+      audioEndedB += 1;
+    },
+  });
+  const micB = new FakeTrack('audio', 'm7b-mic');
+  const scrVidB = new FakeTrack('video', 'm7b-scr-vid');
+  const scrAudB = new FakeTrack('audio', 'm7b-scr-aud');
+  nextUserMedia = async () => new FakeMediaStream([micB]);
+  await ctrlB.startLocalMedia(true, false, null, null, null);
+  nextDisplayMedia = async () => new FakeMediaStream([scrVidB, scrAudB]);
+  await ctrlB.startScreenShare();
+  ctrlB.audioSender.replaceTrack = async () => {
+    throw new Error('persistent replaceTrack failure');
+  };
+  await ctrlB.stopScreenShare();
+  assert.equal(ctrlB.audioMuted, true, 'M7: persistent restore failure forces muted state');
+  assert.equal(micB.enabled, false, 'M7: raw mic disabled on restore failure');
+  assert.equal(audioEndedB, 1, 'M7: onLocalAudioEnded notified on persistent restore failure');
+  ctrlB.dispose();
+}
+
+// ===========================================================================
+// Round 8f M8: Canceled screen-share request does NOT trigger a fallback
+// getDisplayMedia() attempt when the first attempt rejects with OverconstrainedError.
+// ===========================================================================
+{
+  const doc = new FakeDocument();
+  installEnv(doc);
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic = new FakeTrack('audio', 'm8-mic');
+  nextUserMedia = async () => new FakeMediaStream([mic]);
+  await ctrl.startLocalMedia(true, false, null, null, null);
+
+  let displayCalls = 0;
+  const firstPicker = deferred();
+  nextDisplayMedia = async () => {
+    displayCalls += 1;
+    return await firstPicker.promise;
+  };
+  const startPromise = ctrl.startScreenShare();
+  await flushMicrotasks(4);
+  assert.equal(displayCalls, 1);
+
+  // User cancels screen share while first picker is pending.
+  await ctrl.stopScreenShare();
+
+  // First picker rejects with fallback-eligible OverconstrainedError.
+  const err = new Error('constraints not supported');
+  err.name = 'OverconstrainedError';
+  firstPicker.reject(err);
+  await assert.rejects(startPromise, /screen share superseded/);
+  assert.equal(
+    displayCalls,
+    1,
+    'M8: canceled screen share must NOT invoke a second getDisplayMedia fallback attempt',
+  );
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// Round 8f M9: Remounted remote audio element with an already-confirmed speaker
+// preference stays muted and does NOT play before its own setSinkId() resolves,
+// and stays muted + emits onAudioOutputError if setSinkId() fails.
+// ===========================================================================
+{
+  const doc = new FakeDocument();
+  installEnv(doc);
+  const sinkErrors = [];
+  const ctrl = new JsCallController('/worker.js', '[]', false, {
+    onAudioOutputError: (msg) => sinkErrors.push(msg),
+  });
+  const aud1 = new FakeMediaElement('call-remote-audio');
+  aud1.muted = true;
+  doc.register(aud1);
+  ctrl.remoteAudioStream = new FakeMediaStream([new FakeTrack('audio', 'm9-rem-aud')]);
+  ctrl.attachMediaStreams(null, null, null, null, 'call-remote-audio');
+  await ctrl.setAudioOutputDevice('spk-headset');
+  assert.equal(ctrl.confirmedAudioOutputDeviceId, 'spk-headset');
+
+  // Remount a brand-new `#call-remote-audio` element (starting muted like the Leptos template).
+  const aud2 = new FakeMediaElement('call-remote-audio');
+  aud2.muted = true;
+  const sinkGate2 = deferred();
+  const events2 = [];
+  const origSink2 = aud2.setSinkId.bind(aud2);
+  aud2.setSinkId = async (id) => {
+    events2.push(`setSinkId:start:${id}:muted=${aud2.muted}`);
+    await sinkGate2.promise;
+    await origSink2(id);
+    events2.push(`setSinkId:done:${id}`);
+  };
+  aud2.play = () => {
+    events2.push(`play:${aud2._sinkId}:muted=${aud2.muted}`);
+    return Promise.resolve();
+  };
+  doc.register(aud2);
+  ctrl.attachMediaStreams(null, null, null, null, 'call-remote-audio');
+  await flushMicrotasks(5);
+  assert.deepEqual(
+    events2,
+    ['setSinkId:start:spk-headset:muted=true'],
+    'M9: remounted element must remain muted and wait for setSinkId before play()',
+  );
+  assert.equal(aud2.muted, true);
+
+  sinkGate2.resolve();
+  await ctrl.sinkOpQueue;
+  await flushMicrotasks(10);
+  assert.equal(aud2.muted, false, 'M9: element unmuted once setSinkId succeeded');
+  assert.deepEqual(events2, [
+    'setSinkId:start:spk-headset:muted=true',
+    'setSinkId:done:spk-headset',
+    'play:spk-headset:muted=false',
+  ]);
+  assert.deepEqual(sinkErrors, []);
+
+  // Part B: Failing setSinkId on a remounted element must NOT play/unmute onto default speaker
+  // and must explicitly notify via onAudioOutputError.
+  const aud3 = new FakeMediaElement('call-remote-audio');
+  aud3.muted = true;
+  let aud3Played = false;
+  aud3.setSinkId = async () => {
+    throw new Error('headset unplugged');
+  };
+  aud3.play = () => {
+    aud3Played = true;
+    return Promise.resolve();
+  };
+  doc.register(aud3);
+  ctrl.attachMediaStreams(null, null, null, null, 'call-remote-audio');
+  await ctrl.sinkOpQueue;
+  await flushMicrotasks(10);
+  assert.equal(aud3Played, false, 'M9: failed setSinkId must NOT start audible playback on wrong sink');
+  assert.equal(aud3.muted, true, 'M9: failed setSinkId keeps element muted');
+  assert.equal(sinkErrors.length, 1, 'M9: routing failure surfaced explicitly via onAudioOutputError');
+  assert.match(sinkErrors[0], /headset unplugged/);
+  ctrl.dispose();
+}
+
 await flushMicrotasks(20);
 
 console.log('ALL_LIFECYCLE_CAPTURE_TESTS_PASSED');

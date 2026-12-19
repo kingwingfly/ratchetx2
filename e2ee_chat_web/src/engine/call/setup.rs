@@ -187,7 +187,7 @@ impl<V: VaultStore> Engine<V> {
                 ice_expires_at_ms: None,
                 relay_only,
                 video_toggle_in_flight: false,
-                screen_share_toggle_in_flight: false,
+                screen_share_toggle_gen: None,
                 offer_sent: false,
                 offer_delivery: OfferDeliveryState::NotStarted,
                 coord,

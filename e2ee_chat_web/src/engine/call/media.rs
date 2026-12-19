@@ -314,7 +314,8 @@ impl<V: VaultStore> Engine<V> {
                     "Call is no longer connected; retry camera video once reconnected.".to_string(),
                 );
             }
-            // P2-8: Coordinate with any already in-flight SDP negotiation instead of overlapping.
+            // P2-8 + Round 8f H5: Coordinate with any already in-flight SDP negotiation and
+            // attribute newly introduced camera capture to this negotiation generation.
             let neg_gen = {
                 let mut state = self.call.inner.borrow_mut();
                 if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
@@ -323,9 +324,15 @@ impl<V: VaultStore> Engine<V> {
                     }
                     if active.coord.negotiation_in_flight {
                         active.coord.pending_renegotiation = true;
+                        active
+                            .coord
+                            .pending_renegotiation_media
+                            .merge(crate::call::manager::NegotiationMediaDelta::camera_only());
                         None
                     } else {
-                        Some(active.coord.begin_negotiation())
+                        Some(active.coord.begin_negotiation_with_media(
+                            crate::call::manager::NegotiationMediaDelta::camera_only(),
+                        ))
                     }
                 } else {
                     return Ok(true);
@@ -349,9 +356,14 @@ impl<V: VaultStore> Engine<V> {
                         .as_mut()
                         .filter(|a| a.seq == seq)
                     {
+                        let delta = active.coord.take_negotiation_media(neg_gen);
                         active.coord.clear_negotiation(neg_gen);
                         if active.video_enabled || active.screen_sharing {
                             active.coord.pending_renegotiation = true;
+                            active
+                                .coord
+                                .pending_renegotiation_media
+                                .merge(delta.mask(active.video_enabled, active.screen_sharing));
                         }
                     }
                     // P2 #5: Polite glare preempted our local offer; keep desired camera video
@@ -557,9 +569,10 @@ impl<V: VaultStore> Engine<V> {
             if !phase_allowed {
                 return Err("Wait until the call connects before sharing your screen.".to_string());
             }
-            // P2-11: Only deduplicate concurrent START attempts; STOP always runs immediately even
-            // during startup, `Reconnecting`, or while a slow start renegotiation push is in flight.
-            if !currently_sharing_or_starting && active.screen_share_toggle_in_flight {
+            // P2-11 + Round 8f M8: Only deduplicate concurrent START attempts; STOP always runs
+            // immediately and releases the logical start guard even while the browser capture
+            // picker promise is still settling.
+            if !currently_sharing_or_starting && active.screen_share_toggle_gen.is_some() {
                 return Ok(active.screen_sharing);
             }
             let bridge = active
@@ -568,12 +581,14 @@ impl<V: VaultStore> Engine<V> {
                 .ok_or_else(|| "Call media is still initializing.".to_string())?;
             let start_gen = if currently_sharing_or_starting {
                 active.coord.cancel_screen_share_start();
+                active.screen_share_toggle_gen = None;
                 active.screen_sharing = false;
                 active.screen_audio_sharing = false;
                 0
             } else {
-                active.screen_share_toggle_in_flight = true;
-                active.coord.begin_screen_share_start()
+                let start_gen = active.coord.begin_screen_share_start();
+                active.screen_share_toggle_gen = Some(start_gen);
+                start_gen
             };
             (
                 active.seq,
@@ -635,7 +650,9 @@ impl<V: VaultStore> Engine<V> {
                 .as_mut()
                 .filter(|a| a.seq == seq)
             {
-                active.screen_share_toggle_in_flight = false;
+                if active.screen_share_toggle_gen == Some(start_gen) {
+                    active.screen_share_toggle_gen = None;
+                }
                 active.coord.finish_screen_share_start(start_gen)
             } else {
                 false
@@ -663,17 +680,23 @@ impl<V: VaultStore> Engine<V> {
         // P1 #3: Verify this start generation was NOT cancelled by priority STOP while
         // `start_screen_share()` was awaiting! If invalidated, tear down the newly started share
         // immediately and never restore `screen_sharing = true`.
-        let start_still_valid = {
+        let (start_still_valid, has_newer_share) = {
             let mut state = self.call.inner.borrow_mut();
             state
                 .active
                 .as_mut()
                 .filter(|a| a.seq == seq)
-                .is_some_and(|a| a.coord.finish_screen_share_start(start_gen))
+                .map_or((false, false), |a| {
+                    let valid = a.coord.finish_screen_share_start(start_gen);
+                    let newer = a.screen_sharing || a.coord.screen_share_starting;
+                    (valid, newer)
+                })
         };
         if !start_still_valid {
             self.call.sync_active_ui(&self.ui);
-            let _ = bridge.stop_screen_share().await;
+            if !has_newer_share {
+                let _ = bridge.stop_screen_share().await;
+            }
             return Ok(false);
         }
         let (still_connected, current_audio_muted, current_video_enabled) = {
@@ -713,7 +736,8 @@ impl<V: VaultStore> Engine<V> {
                         .to_string(),
                 );
             }
-            // P2-8: Coordinate with any already in-flight SDP negotiation instead of overlapping.
+            // P2-8 + Round 8f H5: Coordinate with any already in-flight SDP negotiation and
+            // attribute newly introduced screen sharing to this negotiation generation.
             let neg_gen = {
                 let mut state = self.call.inner.borrow_mut();
                 if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
@@ -722,9 +746,14 @@ impl<V: VaultStore> Engine<V> {
                     }
                     if active.coord.negotiation_in_flight {
                         active.coord.pending_renegotiation = true;
+                        active.coord.pending_renegotiation_media.merge(
+                            crate::call::manager::NegotiationMediaDelta::screen_share_only(),
+                        );
                         None
                     } else {
-                        Some(active.coord.begin_negotiation())
+                        Some(active.coord.begin_negotiation_with_media(
+                            crate::call::manager::NegotiationMediaDelta::screen_share_only(),
+                        ))
                     }
                 } else {
                     return Ok(true);
@@ -745,9 +774,14 @@ impl<V: VaultStore> Engine<V> {
                         .as_mut()
                         .filter(|a| a.seq == seq)
                     {
+                        let delta = active.coord.take_negotiation_media(neg_gen);
                         active.coord.clear_negotiation(neg_gen);
                         if active.video_enabled || active.screen_sharing {
                             active.coord.pending_renegotiation = true;
+                            active
+                                .coord
+                                .pending_renegotiation_media
+                                .merge(delta.mask(active.video_enabled, active.screen_sharing));
                         }
                     }
                     // P2 #5: Polite glare preempted our local offer; keep local screen capture

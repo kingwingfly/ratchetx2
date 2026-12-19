@@ -25,6 +25,7 @@ pub(super) struct ClosureBag {
     _on_media_session_action: Closure<dyn FnMut(String)>,
     _on_pip_state_changed: Closure<dyn FnMut(bool)>,
     _on_audio_output_confirmed: Closure<dyn FnMut(String)>,
+    _on_audio_output_error: Closure<dyn FnMut(String)>,
     _on_error: Closure<dyn FnMut(String)>,
 }
 
@@ -126,6 +127,10 @@ pub(super) fn build_callbacks(
         let cb = callbacks.on_audio_output_confirmed;
         Closure::<dyn FnMut(String)>::new(move |device_id: String| cb(device_id))
     };
+    let on_audio_output_error = {
+        let cb = callbacks.on_audio_output_error;
+        Closure::<dyn FnMut(String)>::new(move |err: String| cb(err))
+    };
     let on_error = {
         let cb = callbacks.on_error;
         Closure::<dyn FnMut(String)>::new(move |err: String| cb(err))
@@ -191,6 +196,10 @@ pub(super) fn build_callbacks(
         "onAudioOutputConfirmed",
         on_audio_output_confirmed.as_ref().unchecked_ref(),
     )?;
+    set_cb(
+        "onAudioOutputError",
+        on_audio_output_error.as_ref().unchecked_ref(),
+    )?;
     set_cb("onError", on_error.as_ref().unchecked_ref())?;
 
     let bag = ClosureBag {
@@ -210,6 +219,7 @@ pub(super) fn build_callbacks(
         _on_media_session_action: on_media_session_action,
         _on_pip_state_changed: on_pip_state_changed,
         _on_audio_output_confirmed: on_audio_output_confirmed,
+        _on_audio_output_error: on_audio_output_error,
         _on_error: on_error,
     };
     Ok((cb_obj, bag))
