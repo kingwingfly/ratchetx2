@@ -1282,6 +1282,11 @@ pub struct AppState {
     /// Persisted multi-theme appearance preference (`System Auto` vs `Fixed` and theme slots).
     #[prost(message, optional, tag = "32")]
     pub theme: Option<ThemeState>,
+    /// Opt-in preference allowing direct P2P media (`iceTransportPolicy: "all"`) even when the
+    /// server advertises TURN. Defaults to `false` so calls automatically relay through TURN for
+    /// IP privacy whenever TURN is available.
+    #[prost(bool, tag = "33")]
+    pub allow_direct_p2p: bool,
 }
 
 /// Persisted multi-theme appearance preference stored inside encrypted Vault v4 [`AppState`].

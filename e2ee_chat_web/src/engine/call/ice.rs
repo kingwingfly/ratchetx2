@@ -26,6 +26,30 @@ impl<V: VaultStore> Engine<V> {
         Ok(())
     }
 
+    /// Persist the user's opt-in direct P2P call preference into Vault v4 and update
+    /// `ui.allow_direct_p2p` (`false` by default so calls automatically relay through TURN
+    /// whenever the server advertises one).
+    #[allow(dead_code)] // Consumed by call settings UI.
+    pub async fn set_allow_direct_p2p(&self, allow_direct_p2p: bool) -> Result<(), String> {
+        let vgen = self.vault_gen();
+        let mut guard = self.lock_inner().await;
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        let inner = guard.as_mut().ok_or("locked")?;
+        let prev = inner.state.allow_direct_p2p;
+        inner.state.allow_direct_p2p = allow_direct_p2p;
+        if let Err(e) = inner.save(&[]).await {
+            inner.state.allow_direct_p2p = prev;
+            return Err(describe(&e));
+        }
+        if !self.is_live(vgen) {
+            return Err("locked".into());
+        }
+        self.ui.allow_direct_p2p.set(allow_direct_p2p);
+        Ok(())
+    }
+
     /// Fetch ephemeral STUN/TURN server configuration from stateless `POST <server>/ice`,
     /// strictly enforcing `relay_only` fail-closed so IP addresses are never leaked.
     pub(in crate::engine) async fn fetch_ice_config(
@@ -276,18 +300,26 @@ impl<V: VaultStore> Engine<V> {
             guard.as_ref().map(|inner| {
                 (
                     inner.server.clone(),
-                    call_relay_only || inner.state.relay_only,
+                    CallRelayPolicy::from_flags(
+                        call_relay_only || inner.state.relay_only,
+                        inner.state.allow_direct_p2p,
+                    ),
                 )
             })
         };
-        let Some((server, effective_relay_only)) = refresh_ctx else {
+        let Some((server, policy)) = refresh_ctx else {
             return IceRefreshOutcome::Aborted;
         };
-        match self.fetch_ice_config(&server, effective_relay_only).await {
+        let strict_relay = policy.is_strict();
+        match self.fetch_ice_config(&server, strict_relay).await {
             Ok(ice) => {
                 if !still_valid() {
                     return IceRefreshOutcome::Aborted;
                 }
+                let effective_relay_only = match policy.resolve_ice_relay_only(&ice) {
+                    Ok(v) => v,
+                    Err(_) => return IceRefreshOutcome::RelayFailed,
+                };
                 let trimmed = ice.ice_servers_json.trim();
                 let has_servers = ice.relay_available || (!trimmed.is_empty() && trimmed != "[]");
                 if effective_relay_only || has_servers {
@@ -313,7 +345,7 @@ impl<V: VaultStore> Engine<V> {
                                 vgen,
                                 format!("failed to apply refreshed ICE servers: {err}"),
                             );
-                            if effective_relay_only {
+                            if strict_relay || effective_relay_only {
                                 return IceRefreshOutcome::RelayFailed;
                             }
                         }
@@ -326,7 +358,7 @@ impl<V: VaultStore> Engine<V> {
                     return IceRefreshOutcome::Aborted;
                 }
                 self.log_if_live(vgen, format!("failed to refresh TURN credentials: {err}"));
-                if effective_relay_only {
+                if strict_relay {
                     IceRefreshOutcome::RelayFailed
                 } else {
                     IceRefreshOutcome::FreshOrNotNeeded

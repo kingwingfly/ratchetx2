@@ -30,7 +30,7 @@ impl<V: VaultStore> Engine<V> {
             call_id,
             peer_label,
             server,
-            relay_only,
+            relay_policy,
             pref_audio_in,
             pref_video_in,
             pref_audio_out,
@@ -84,7 +84,7 @@ impl<V: VaultStore> Engine<V> {
                 call_id,
                 view.label(),
                 inner.server.clone(),
-                inner.state.relay_only,
+                CallRelayPolicy::from_flags(inner.state.relay_only, inner.state.allow_direct_p2p),
                 pref_audio_in,
                 pref_video_in,
                 pref_audio_out,
@@ -185,7 +185,7 @@ impl<V: VaultStore> Engine<V> {
                 ice_restart_timeout: None,
                 last_ice_restart_ms: 0,
                 ice_expires_at_ms: None,
-                relay_only,
+                relay_only: relay_policy.is_strict(),
                 video_toggle_in_flight: false,
                 screen_share_toggle_gen: None,
                 offer_sent: false,
@@ -197,7 +197,11 @@ impl<V: VaultStore> Engine<V> {
         self.call.sync_active_ui(&self.ui);
 
         let setup_res: Result<(), String> = async {
-            let Some(ice) = race_cancel(&cancel, self.fetch_ice_config(&server, relay_only)).await
+            let Some(ice) = race_cancel(
+                &cancel,
+                self.fetch_ice_config(&server, relay_policy.is_strict()),
+            )
+            .await
             else {
                 return Ok(());
             };
@@ -205,6 +209,7 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                 return Ok(());
             }
+            let effective_relay_only = relay_policy.resolve_ice_relay_only(&ice)?;
             let ice_expires_at_ms = compute_ice_expires_at_ms(&ice, now());
 
             let (initiator, ek, caller_nonce) =
@@ -213,7 +218,7 @@ impl<V: VaultStore> Engine<V> {
             let callbacks = self.build_bridge_callbacks(vgen, seq);
             let bridge = Rc::new(CallBridge::new(
                 &ice.ice_servers_json,
-                relay_only,
+                effective_relay_only,
                 callbacks,
             )?);
 
@@ -227,7 +232,7 @@ impl<V: VaultStore> Engine<V> {
                 active.bridge = Some(Rc::clone(&bridge));
                 active.initiator = Some(initiator);
                 active.ice_expires_at_ms = ice_expires_at_ms;
-                active.relay_only = relay_only;
+                active.relay_only = effective_relay_only;
                 (
                     active.using_multi_stream_attach,
                     active.remote_camera_element_id.clone(),
@@ -582,7 +587,15 @@ impl<V: VaultStore> Engine<V> {
                 return Ok(());
             }
 
-            let (ctx, peer_label, server, relay_only, pref_audio_in, pref_video_in, pref_audio_out) = {
+            let (
+                ctx,
+                peer_label,
+                server,
+                relay_policy,
+                pref_audio_in,
+                pref_video_in,
+                pref_audio_out,
+            ) = {
                 let guard = self.lock_inner().await;
                 if !self.is_live(vgen) {
                     return Err("locked".into());
@@ -626,7 +639,10 @@ impl<V: VaultStore> Engine<V> {
                     ctx,
                     view.label(),
                     inner.server.clone(),
-                    inner.state.relay_only,
+                    CallRelayPolicy::from_flags(
+                        inner.state.relay_only,
+                        inner.state.allow_direct_p2p,
+                    ),
                     pref_audio_in,
                     pref_video_in,
                     pref_audio_out,
@@ -645,7 +661,7 @@ impl<V: VaultStore> Engine<V> {
                 .filter(|a| a.seq == seq)
             {
                 active.peer_label = peer_label;
-                active.relay_only = relay_only;
+                active.relay_only = relay_policy.is_strict();
                 active.selected_audio_in = pref_audio_in.clone();
                 active.selected_video_in = pref_video_in.clone();
                 if active.can_set_audio_output {
@@ -653,8 +669,11 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
 
-            let Some(ice_res) =
-                race_cancel(&cancel, self.fetch_ice_config(&server, relay_only)).await
+            let Some(ice_res) = race_cancel(
+                &cancel,
+                self.fetch_ice_config(&server, relay_policy.is_strict()),
+            )
+            .await
             else {
                 return Ok(());
             };
@@ -662,6 +681,7 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                 return Ok(());
             }
+            let effective_relay_only = relay_policy.resolve_ice_relay_only(&ice)?;
             let ice_expires_at_ms = compute_ice_expires_at_ms(&ice, now());
 
             let (kem_ct, callee_nonce, key_session) = CallResponder::accept(
@@ -676,7 +696,7 @@ impl<V: VaultStore> Engine<V> {
             let callbacks = self.build_bridge_callbacks(vgen, seq);
             let bridge = Rc::new(CallBridge::new(
                 &ice.ice_servers_json,
-                relay_only,
+                effective_relay_only,
                 callbacks,
             )?);
 
@@ -697,7 +717,7 @@ impl<V: VaultStore> Engine<V> {
                 active.sas_digits = Some(sas_digits);
                 active.epoch = 0;
                 active.ice_expires_at_ms = ice_expires_at_ms;
-                active.relay_only = relay_only;
+                active.relay_only = effective_relay_only;
                 (
                     (
                         active.using_multi_stream_attach,

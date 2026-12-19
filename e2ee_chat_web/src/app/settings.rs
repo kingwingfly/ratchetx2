@@ -484,13 +484,50 @@ pub(super) fn Settings() -> impl IntoView {
             match result {
                 Ok(()) => {
                     engine.ui().notify(if next {
-                        "Relay-only calls enabled: media will route strictly through TURN."
+                        "Strict relay-only calls enabled: calls fail closed if TURN is unavailable."
+                    } else if engine.ui().allow_direct_p2p.get_untracked() {
+                        "Strict relay-only disabled: direct peer-to-peer connections are allowed."
                     } else {
-                        "Relay-only calls disabled: direct peer-to-peer connections are allowed."
+                        "Strict relay-only disabled: calls still relay automatically when TURN is available."
                     });
                 }
                 Err(err) => {
                     input.set_checked(engine.ui().relay_only.get_untracked());
+                    engine.ui().notify(err);
+                }
+            }
+        });
+    };
+
+    let set_allow_direct_p2p = move |next: bool| {
+        if actions_disabled.get_untracked()
+            || ui.relay_only.get_untracked()
+            || ui.allow_direct_p2p.get_untracked() == next
+        {
+            return;
+        }
+        let engine = engine();
+        let vgen = engine.current_vault_gen();
+        ui.settings_ops
+            .update(|ops| ops.allow_direct_p2p_busy = true);
+        spawn_local(async move {
+            let result = engine.set_allow_direct_p2p(next).await;
+            if engine.current_vault_gen() != vgen {
+                return;
+            }
+            let _ = engine
+                .ui()
+                .settings_ops
+                .try_update(|ops| ops.allow_direct_p2p_busy = false);
+            match result {
+                Ok(()) => {
+                    engine.ui().notify(if next {
+                        "Direct peer-to-peer enabled: calls may connect directly (reveals IP to peer)."
+                    } else {
+                        "Relay-by-default enabled: calls route through TURN whenever available."
+                    });
+                }
+                Err(err) => {
                     engine.ui().notify(err);
                 }
             }
@@ -949,11 +986,10 @@ pub(super) fn Settings() -> impl IntoView {
                             class:disabled=move || actions_disabled.get()
                         >
                             <span class="switch-copy">
-                                <strong>"Relay calls through TURN only (hide IP address)"</strong>
+                                <strong>"Always relay calls (fail closed)"</strong>
                                 <small>
-                                    "Prevents peers from seeing your IP address during voice and video \
-                                     calls. Requires a configured TURN server; calls fail closed if no \
-                                     TURN relay is available."
+                                    "Strictly requires a TURN relay and cancels calls if none is \
+                                     available, guaranteeing your IP address is never exposed."
                                 </small>
                             </span>
                             <span class="switch">
@@ -970,6 +1006,41 @@ pub(super) fn Settings() -> impl IntoView {
                                 </span>
                             </span>
                         </label>
+                        <div class="settings-block">
+                            <div
+                                class="theme-mode-toggle"
+                                role="group"
+                                aria-label="Default call transport"
+                            >
+                                <button
+                                    type="button"
+                                    class="theme-mode-btn"
+                                    class:active=move || !ui.allow_direct_p2p.get()
+                                    aria-pressed=move || (!ui.allow_direct_p2p.get()).to_string()
+                                    data-testid="call-transport-prefer-relay"
+                                    disabled=move || actions_disabled.get() || ui.relay_only.get()
+                                    on:click=move |_| set_allow_direct_p2p(false)
+                                >
+                                    "Prefer TURN relay"
+                                </button>
+                                <button
+                                    type="button"
+                                    class="theme-mode-btn"
+                                    class:active=move || ui.allow_direct_p2p.get()
+                                    aria-pressed=move || ui.allow_direct_p2p.get().to_string()
+                                    data-testid="call-transport-allow-direct"
+                                    disabled=move || actions_disabled.get() || ui.relay_only.get()
+                                    on:click=move |_| set_allow_direct_p2p(true)
+                                >
+                                    "Allow direct P2P"
+                                </button>
+                            </div>
+                            <p class="settings-hint">
+                                "By default, calls automatically route through TURN whenever the \
+                                 server provides one, hiding your IP address. Direct P2P is only \
+                                 used if no TURN server is configured or you opt in above."
+                            </p>
+                        </div>
                     </div>
                 </section>
                 <section class="settings-section">

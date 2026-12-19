@@ -756,6 +756,7 @@ impl<V: VaultStore> Engine<V> {
         engine.refresh_me(&inner);
         engine.refresh_contacts(&inner);
         engine.ui.relay_only.set(inner.state.relay_only);
+        engine.ui.allow_direct_p2p.set(inner.state.allow_direct_p2p);
         engine.ui.theme.set(inner.state.theme_preference());
         engine.ui.phase.set(Phase::Unlocked);
         *engine.inner.try_lock().expect("fresh engine mutex") = Some(inner);
@@ -2182,6 +2183,7 @@ impl Engine<Vault> {
         self.refresh_me(&inner);
         self.refresh_contacts(&inner);
         self.ui.relay_only.set(inner.state.relay_only);
+        self.ui.allow_direct_p2p.set(inner.state.allow_direct_p2p);
         let theme = inner.state.theme_preference();
         if !self.is_live(vgen) {
             return false;

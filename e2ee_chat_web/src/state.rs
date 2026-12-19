@@ -1549,6 +1549,8 @@ pub struct SettingsOpsState {
     pub sign_out_busy: bool,
     /// Whether persisting `relay_only` to the vault is currently in flight.
     pub relay_only_busy: bool,
+    /// Whether persisting `allow_direct_p2p` to the vault is currently in flight.
+    pub allow_direct_p2p_busy: bool,
     /// Whether a browser PWA install prompt is currently active.
     pub install_busy: bool,
     /// Cached server sign-in status observed on this origin (`None` until fetched or invalidated).
@@ -1566,6 +1568,7 @@ impl SettingsOpsState {
             || self.rotation_status.is_some()
             || self.sign_out_busy
             || self.relay_only_busy
+            || self.allow_direct_p2p_busy
             || self.install_busy
     }
 }
@@ -1745,8 +1748,12 @@ pub struct Ui {
     pub call: RwSignal<Option<ActiveCallUi>>,
     /// Incoming 1:1 E2EE call awaiting user Accept/Decline, if any.
     pub incoming_call: RwSignal<Option<IncomingCallUi>>,
-    /// Persisted IP-privacy preference forcing `iceTransportPolicy: "relay"` on all calls.
+    /// Persisted IP-privacy preference forcing strict fail-closed `iceTransportPolicy: "relay"`
+    /// on all calls.
     pub relay_only: RwSignal<bool>,
+    /// Persisted opt-in preference allowing direct P2P media even when TURN is configured
+    /// (`false` by default: calls automatically relay through TURN whenever available).
+    pub allow_direct_p2p: RwSignal<bool>,
     /// Active appearance theme preference (`System Auto` vs `Fixed` and selected slots).
     pub theme: RwSignal<ThemePreference>,
     /// Live operating-system `prefers-color-scheme: dark` preference.
@@ -1823,6 +1830,7 @@ impl Ui {
             call: RwSignal::new(None),
             incoming_call: RwSignal::new(None),
             relay_only: RwSignal::new(false),
+            allow_direct_p2p: RwSignal::new(false),
             theme: RwSignal::new(read_stored_preference()),
             os_dark: RwSignal::new(os_prefers_dark()),
             active_voice_id: RwSignal::new(None),

@@ -449,6 +449,52 @@ pub fn parse_ice_response_json(json: &str) -> Result<IceConfig, String> {
     })
 }
 
+/// User-configured call IP-privacy transport policy (`PreferRelay` by default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CallRelayPolicy {
+    /// Default: automatically enforce `iceTransportPolicy: "relay"` whenever the server
+    /// advertises TURN (`relayAvailable: true`), falling back to direct P2P only on servers
+    /// without TURN configured.
+    #[default]
+    PreferRelay,
+    /// Strict fail-closed: always require TURN (`iceTransportPolicy: "relay"`) and cancel calls
+    /// if no TURN relay is available.
+    AlwaysRelay,
+    /// Opt-in direct P2P (`iceTransportPolicy: "all"`) even when TURN is available.
+    AllowDirect,
+}
+
+impl CallRelayPolicy {
+    /// Derive policy from persisted `(relay_only, allow_direct_p2p)` Vault flags.
+    pub const fn from_flags(relay_only: bool, allow_direct_p2p: bool) -> Self {
+        if relay_only {
+            Self::AlwaysRelay
+        } else if allow_direct_p2p {
+            Self::AllowDirect
+        } else {
+            Self::PreferRelay
+        }
+    }
+
+    /// Whether missing/unavailable TURN must fail closed and cancel the call.
+    pub const fn is_strict(self) -> bool {
+        matches!(self, Self::AlwaysRelay)
+    }
+
+    /// Resolve the effective WebRTC `iceTransportPolicy == "relay"` flag for a fetched
+    /// [`IceConfig`].
+    pub fn resolve_ice_relay_only(self, config: &IceConfig) -> Result<bool, String> {
+        match self {
+            Self::AlwaysRelay => {
+                enforce_relay_policy(true, config)?;
+                Ok(true)
+            }
+            Self::PreferRelay => Ok(config.relay_available),
+            Self::AllowDirect => Ok(false),
+        }
+    }
+}
+
 /// Enforce the user's IP-privacy relay-only setting fail-closed before creating a peer connection.
 pub fn enforce_relay_policy(relay_only: bool, config: &IceConfig) -> Result<(), String> {
     if relay_only && !config.relay_available {
@@ -2497,6 +2543,7 @@ impl CallManager {
         let _ = ui.call.try_set(None);
         let _ = ui.incoming_call.try_set(None);
         let _ = ui.relay_only.try_set(false);
+        let _ = ui.allow_direct_p2p.try_set(false);
         ui.clear_active_voice(true);
     }
 }
@@ -3366,5 +3413,41 @@ mod tests {
             saw_overflow,
             "overflowing the active ordered control stream must emit an explicit ControlOverflow marker"
         );
+    }
+
+    #[test]
+    fn call_relay_policy_defaults_to_relay_when_turn_is_available() {
+        let with_turn = IceConfig {
+            ice_servers_json: Zeroizing::new(
+                r#"[{"urls":["turn:turn.example:3478"]}]"#.to_string(),
+            ),
+            relay_available: true,
+            ttl: 3600,
+        };
+        let without_turn = IceConfig::empty();
+
+        // Default flags (false, false) -> PreferRelay: relays when TURN exists, falls back if not.
+        let default_policy = CallRelayPolicy::from_flags(false, false);
+        assert_eq!(default_policy, CallRelayPolicy::PreferRelay);
+        assert!(!default_policy.is_strict());
+        assert_eq!(default_policy.resolve_ice_relay_only(&with_turn), Ok(true));
+        assert_eq!(
+            default_policy.resolve_ice_relay_only(&without_turn),
+            Ok(false)
+        );
+
+        // Strict relay_only = true -> AlwaysRelay: fails closed when TURN is absent, overrides P2P.
+        let strict = CallRelayPolicy::from_flags(true, true);
+        assert_eq!(strict, CallRelayPolicy::AlwaysRelay);
+        assert!(strict.is_strict());
+        assert_eq!(strict.resolve_ice_relay_only(&with_turn), Ok(true));
+        assert!(strict.resolve_ice_relay_only(&without_turn).is_err());
+
+        // Opt-in allow_direct_p2p = true -> AllowDirect: allows P2P even when TURN is configured.
+        let direct = CallRelayPolicy::from_flags(false, true);
+        assert_eq!(direct, CallRelayPolicy::AllowDirect);
+        assert!(!direct.is_strict());
+        assert_eq!(direct.resolve_ice_relay_only(&with_turn), Ok(false));
+        assert_eq!(direct.resolve_ice_relay_only(&without_turn), Ok(false));
     }
 }
