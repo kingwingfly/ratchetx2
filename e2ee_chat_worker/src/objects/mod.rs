@@ -53,10 +53,27 @@ fn stub(namespace: &ObjectNamespace, key: &[u8]) -> Result<Stub> {
     namespace.id_from_name(&crate::hex(key))?.get_stub()
 }
 
-/// Typed Durable Object RPC binding each request type to its exact reply type so postcard
-/// deserialization can never silently decode the wrong reply schema.
+/// Maximum serialized postcard byte size for `AttachmentV2` internal DO RPC requests & replies.
+pub(crate) const MAX_ATTACHMENT_RPC_BYTES: usize = 4 * 1024;
+/// Maximum serialized postcard byte size for `IdentityV3` internal DO RPC requests
+/// (`PublishV3`/`RefillPrekeysV3` max body is 256 KiB plus postcard framing).
+pub(crate) const MAX_IDENTITY_RPC_REQUEST_BYTES: usize = 512 * 1024;
+/// Maximum serialized postcard byte size for `IdentityV3` internal DO RPC replies
+/// (`FetchSignedV3`/`ListInitialMessagesV3` max page is 1 MiB plus framing).
+pub(crate) const MAX_IDENTITY_RPC_REPLY_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum non-200 DO RPC error body bytes read for diagnostics logging.
+const MAX_RPC_ERROR_BODY_BYTES: usize = 1024;
+/// Slab size used when coalescing multi-chunk internal DO RPC replies.
+const RPC_REPLY_SLAB_BYTES: usize = 64 * 1024;
+
+/// Typed Durable Object RPC binding each request type to its exact reply type and maximum
+/// serialized reply size so postcard deserialization can never silently decode the wrong reply
+/// schema or materialize unbounded bodies.
 pub trait RpcCall: Sized {
     type Reply: Serialize + DeserializeOwned;
+
+    /// Maximum accepted serialized reply size in bytes (including postcard framing).
+    const MAX_REPLY_BYTES: usize;
 
     fn encode(self) -> Result<Vec<u8>>;
 }
@@ -69,20 +86,37 @@ pub trait IdentityRpc: RpcCall {}
 pub trait AttachmentRpc: RpcCall {}
 
 /// Serializable subset of [`ProcedureV3`] methods routed to an [`IdentityV3`] Durable Object.
+///
+/// **Wire compatibility contract:** serialized positionally via Postcard (`0..=12`). NEVER reorder
+/// or insert variants before existing entries — strictly append new variants at the end so rolling
+/// Cloudflare Durable Object deployments never misdispatch procedures across versions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectV3Method {
+    /// Tag `0`
     GetManifestV3,
+    /// Tag `1`
     ClaimBundleV3,
+    /// Tag `2`
     GetOwnStateV3,
+    /// Tag `3`
     ListInitialMessagesV3,
+    /// Tag `4`
     AckInitialMessagesV3,
+    /// Tag `5`
     SendInitialV3,
+    /// Tag `6`
     PublishV3,
+    /// Tag `7`
     RefillPrekeysV3,
+    /// Tag `8`
     FetchSignedV3,
+    /// Tag `9`
     AckMessagesV3,
+    /// Tag `10`
     RegisterWriteTokenV3,
+    /// Tag `11`
     RevokeWriteTokenV3,
+    /// Tag `12`
     PushV3,
 }
 
@@ -322,6 +356,7 @@ pub mod rpc {
         ($req:ident => $variant:ident, Reply = $reply:ty) => {
             impl RpcCall for $req {
                 type Reply = $reply;
+                const MAX_REPLY_BYTES: usize = super::MAX_IDENTITY_RPC_REPLY_BYTES;
 
                 fn encode(self) -> Result<Vec<u8>> {
                     encode_wire(&IdentityCall::$variant(self))
@@ -337,6 +372,7 @@ pub mod rpc {
         ($req:ident => $variant:ident, Reply = $reply:ty) => {
             impl RpcCall for $req {
                 type Reply = $reply;
+                const MAX_REPLY_BYTES: usize = super::MAX_ATTACHMENT_RPC_BYTES;
 
                 fn encode(self) -> Result<Vec<u8>> {
                     encode_wire(&AttachmentCall::$variant(self))
@@ -673,7 +709,8 @@ fn decode_exact<T: DeserializeOwned>(bytes: &[u8]) -> std::result::Result<T, Str
 }
 
 /// Make typed `call` of the object `stub`, preserving the distinction between transient
-/// transport/HTTP errors and corrupt/schema-mismatched internal replies.
+/// transport/HTTP errors and corrupt/schema-mismatched internal replies while enforcing per-RPC
+/// reply byte budgets and abort-aware stream reading.
 pub async fn call_rpc<R: RpcCall>(stub: &Stub, call: R) -> std::result::Result<R::Reply, RpcError> {
     let body = protocol::Zeroizing::new(call.encode().map_err(RpcError::Transport)?);
     let request = Request::new_with_init(
@@ -684,33 +721,93 @@ pub async fn call_rpc<R: RpcCall>(stub: &Stub, call: R) -> std::result::Result<R
     )
     .map_err(RpcError::Transport)?;
     drop(body);
-    let mut response = stub
+    let response = stub
         .fetch_with_request(request)
         .await
         .map_err(RpcError::Transport)?;
-    let answer = protocol::Zeroizing::new(response.bytes().await.map_err(RpcError::Transport)?);
     let status = response.status_code();
     if status != 200 {
-        let detail = String::from_utf8_lossy(&answer);
-        let cutoff = detail.floor_char_boundary(detail.len().min(256));
-        let detail_trimmed = &detail[..cutoff];
+        let detail_trimmed = match crate::read_bounded_worker_response(
+            response,
+            MAX_RPC_ERROR_BODY_BYTES,
+            MAX_RPC_ERROR_BODY_BYTES,
+            false,
+        )
+        .await
+        {
+            Ok(bytes) => {
+                let detail = String::from_utf8_lossy(&bytes);
+                let cutoff = detail.floor_char_boundary(detail.len().min(256));
+                detail[..cutoff].to_string()
+            }
+            Err(crate::BodyReadError::TooLarge) => "<error body exceeded 1 KiB cap>".to_string(),
+            Err(_) => "<error body unreadable>".to_string(),
+        };
         console_error!("durable object RPC returned HTTP {status}: {detail_trimmed}");
         return Err(RpcError::Transport(Error::RustError(
             "durable object call failed".into(),
         )));
     }
+    let answer = crate::read_bounded_worker_response(
+        response,
+        R::MAX_REPLY_BYTES,
+        RPC_REPLY_SLAB_BYTES,
+        true,
+    )
+    .await
+    .map_err(|err| match err {
+        crate::BodyReadError::TooLarge => RpcError::Transport(Error::RustError(
+            "durable object reply exceeded size cap".into(),
+        )),
+        crate::BodyReadError::Incomplete => RpcError::Transport(Error::RustError(
+            "durable object reply stream aborted".into(),
+        )),
+        crate::BodyReadError::InvalidContentLength => RpcError::Transport(Error::RustError(
+            "durable object reply had invalid content-length".into(),
+        )),
+        crate::BodyReadError::Transport(e) => RpcError::Transport(e),
+    })?;
     decode_exact(&answer).map_err(|e| {
         console_error!("failed to decode durable object RPC reply: {e}");
         RpcError::MalformedReply("invalid durable object reply".into())
     })
 }
 
-/// The call that `request`, to an object, carries.
-async fn decode<T: DeserializeOwned>(request: &mut Request) -> Result<T> {
-    let body = protocol::Zeroizing::new(request.bytes().await?);
+/// Failure modes when reading and decoding an internal DO RPC request body.
+pub(super) enum DecodeRpcError {
+    TooLarge,
+    Aborted,
+    Malformed,
+}
+
+impl DecodeRpcError {
+    pub(super) fn into_response(self) -> Result<Response> {
+        match self {
+            Self::TooLarge => Response::error("internal request too large", 413),
+            Self::Aborted => Response::error("internal request aborted", 503),
+            Self::Malformed => Response::error("malformed internal request", 400),
+        }
+    }
+}
+
+/// Read and decode an internal DO RPC call from `request` with a strict `max_bytes` cap and
+/// abort-aware stream reading.
+async fn decode<T: DeserializeOwned>(
+    request: &mut Request,
+    max_bytes: usize,
+) -> std::result::Result<T, DecodeRpcError> {
+    let body = crate::read_body(request, max_bytes)
+        .await
+        .map_err(|err| match err {
+            crate::BodyReadError::TooLarge => DecodeRpcError::TooLarge,
+            crate::BodyReadError::Incomplete | crate::BodyReadError::Transport(_) => {
+                DecodeRpcError::Aborted
+            }
+            crate::BodyReadError::InvalidContentLength => DecodeRpcError::Malformed,
+        })?;
     decode_exact(&body).map_err(|e| {
         console_error!("failed to decode durable object RPC request: {e}");
-        Error::RustError("invalid internal request".into())
+        DecodeRpcError::Malformed
     })
 }
 
@@ -785,6 +882,36 @@ mod tests {
             let method = ConnectV3Method::try_from(procedure).expect("DO-routed procedure");
             assert_eq!(ProcedureV3::from(method), procedure);
         }
+
+        // Golden wire-tag freeze for `ConnectV3Method` (strictly append-only across rolling DO
+        // deployments; never reorder or insert before existing variants).
+        let frozen_connect_v3_tags: &[(ConnectV3Method, u8)] = &[
+            (ConnectV3Method::GetManifestV3, 0),
+            (ConnectV3Method::ClaimBundleV3, 1),
+            (ConnectV3Method::GetOwnStateV3, 2),
+            (ConnectV3Method::ListInitialMessagesV3, 3),
+            (ConnectV3Method::AckInitialMessagesV3, 4),
+            (ConnectV3Method::SendInitialV3, 5),
+            (ConnectV3Method::PublishV3, 6),
+            (ConnectV3Method::RefillPrekeysV3, 7),
+            (ConnectV3Method::FetchSignedV3, 8),
+            (ConnectV3Method::AckMessagesV3, 9),
+            (ConnectV3Method::RegisterWriteTokenV3, 10),
+            (ConnectV3Method::RevokeWriteTokenV3, 11),
+            (ConnectV3Method::PushV3, 12),
+        ];
+        assert_eq!(frozen_connect_v3_tags.len(), ProcedureV3::ALL.len() - 1);
+        for &(method, expected_tag) in frozen_connect_v3_tags {
+            let bytes = postcard::to_allocvec(&method).expect("encode ConnectV3Method");
+            assert_eq!(bytes, vec![expected_tag], "shifted wire tag for {method:?}");
+            let decoded: ConnectV3Method =
+                decode_exact(&bytes).expect("decode golden ConnectV3Method");
+            assert_eq!(decoded, method);
+        }
+        // Unit `()` postcard reply encodes to 0 bytes and decodes strictly.
+        let empty_unit = postcard::to_allocvec(&()).expect("encode unit");
+        assert!(empty_unit.is_empty());
+        let (): () = decode_exact(&empty_unit).expect("decode empty unit reply");
 
         // AttachmentCall postcard tags stay compacted from zero.
         assert_eq!(

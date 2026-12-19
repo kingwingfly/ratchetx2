@@ -68,7 +68,7 @@ extern "C" {
     fn limit(
         this: &JsRateLimiter,
         options: js_sys::Object,
-    ) -> std::result::Result<js_sys::Promise, JsValue>;
+    ) -> std::result::Result<JsValue, JsValue>;
 }
 
 /// Checks a Cloudflare `[[ratelimits]]` binding for `key`, returning `true` if allowed and
@@ -111,11 +111,27 @@ pub(crate) async fn check_rate_limit_with_policy(
         return fail_open;
     }
     let limiter: JsRateLimiter = val.unchecked_into();
-    let promise = match limiter.limit(opts) {
-        Ok(promise) => promise,
+    let raw_result = match limiter.limit(opts) {
+        Ok(result) => result,
         Err(error) => {
             console_error!("rate limiter `{binding}` call threw: {error:?}");
             return fail_open;
+        }
+    };
+    let promise = match raw_result.dyn_into::<js_sys::Promise>() {
+        Ok(promise) => promise,
+        Err(non_promise) => {
+            let is_thenable = non_promise.is_object()
+                && !non_promise.is_null()
+                && js_sys::Reflect::get(&non_promise, &JsValue::from_str("then"))
+                    .map(|f| f.is_function())
+                    .unwrap_or(false);
+            if is_thenable {
+                js_sys::Promise::resolve(&non_promise)
+            } else {
+                console_error!("rate limiter `{binding}` returned non-promise result");
+                return fail_open;
+            }
         }
     };
     match JsFuture::from(promise).await {
@@ -683,7 +699,10 @@ async fn password(mut request: Request, env: &Env) -> Result<Response> {
         Err(crate::BodyReadError::InvalidContentLength | crate::BodyReadError::Incomplete) => {
             return Response::error("malformed request body", 400);
         }
-        Err(crate::BodyReadError::Transport(err)) => return Err(err),
+        Err(crate::BodyReadError::Transport(err)) => {
+            console_error!("auth request body read failed: {err}");
+            return Response::error("failed reading request body", 503);
+        }
     };
     let (Some(password), Some(key)) = (secret(env, PASSWORD), secret(env, AUTH_KEY)) else {
         return Response::error(

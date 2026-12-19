@@ -42,7 +42,8 @@ use worker::{
 };
 
 use super::{
-    ConnectReply, IdentityCall, RETRY_ALARM, alarm_at, answer_rpc, decode, rpc,
+    ConnectReply, IdentityCall, MAX_IDENTITY_RPC_REQUEST_BYTES, RETRY_ALARM, alarm_at, answer_rpc,
+    decode, rpc,
     sql::{SqlExec, WorkerSql, params},
 };
 use rows::{DeletedPeerBytesRow, OldestRow};
@@ -264,9 +265,9 @@ impl DurableObject for IdentityV3 {
         match request.method() {
             Method::Get => self.accept_websocket(&request).await,
             Method::Post => {
-                let call = match decode(&mut request).await {
+                let call = match decode(&mut request, MAX_IDENTITY_RPC_REQUEST_BYTES).await {
                     Ok(call) => call,
-                    Err(_) => return Response::error("malformed internal request", 400),
+                    Err(err) => return err.into_response(),
                 };
                 self.serve(call).await
             }

@@ -527,6 +527,8 @@ describe("workerd Pure-PQC v3 runtime", () => {
     const verified1 = await verifyClaimedBundleV3({
       responseBytes: new Uint8Array(await claim1Res.arrayBuffer()),
       nowMs: now + 200,
+      expectedAccountIdHex: bob.accountIdHex,
+      knownCertSeq: 0,
     });
     expect(verified1).toMatchObject({
       ok: true,
@@ -554,6 +556,8 @@ describe("workerd Pure-PQC v3 runtime", () => {
       responseBytes: new Uint8Array(await claim2Res.arrayBuffer()),
       pinnedCertB64: pub1.certB64,
       nowMs: now + 300,
+      expectedAccountIdHex: bob.accountIdHex,
+      knownCertSeq: 1,
     });
     expect(verified2).toMatchObject({
       ok: true,
@@ -659,6 +663,9 @@ describe("workerd Pure-PQC v3 runtime", () => {
       responseBytes: new Uint8Array(await mfRes.arrayBuffer()),
       pinnedCertB64: pub2.certB64,
       nowMs: now + 700,
+      expectedAccountIdHex: bob.accountIdHex,
+      knownCertSeq: 2,
+      requestedCertSeq: 1,
     });
     expect(verifiedMf).toMatchObject({
       ok: true,
@@ -684,6 +691,8 @@ describe("workerd Pure-PQC v3 runtime", () => {
       responseBytes: new Uint8Array(await claim3Res.arrayBuffer()),
       pinnedCertB64: pub2.certB64,
       nowMs: now + 700,
+      expectedAccountIdHex: bob.accountIdHex,
+      knownCertSeq: 2,
     });
     expect(verified3).toMatchObject({
       ok: true,
@@ -705,6 +714,7 @@ describe("workerd Pure-PQC v3 runtime", () => {
       }),
     );
     expect(staleListRes.status).toBe(401);
+    expect(staleListRes.headers.get("www-authenticate")).toBe('ConnectV3 realm="e2ee-chat"');
     const staleJson = (await staleListRes.json()) as {
       code: string;
       details?: { type: string; value: string }[];
@@ -757,6 +767,9 @@ describe("workerd Pure-PQC v3 runtime", () => {
       responseBytes: new Uint8Array(await mfAfterPurge.arrayBuffer()),
       pinnedCertB64: pub2.certB64,
       nowMs: now + 900,
+      expectedAccountIdHex: bob.accountIdHex,
+      knownCertSeq: 2,
+      requestedCertSeq: 1,
     });
     expect(verifiedAfterPurge.requested_cert_seq).toBeNull();
 
@@ -804,6 +817,9 @@ describe("workerd Pure-PQC v3 runtime", () => {
       responseBytes: new Uint8Array(await mfComp.arrayBuffer()),
       pinnedCertB64: pub3.certB64,
       nowMs: now + 1_100,
+      expectedAccountIdHex: bob.accountIdHex,
+      knownCertSeq: 3,
+      requestedCertSeq: 2,
     });
     expect(verifiedComp.revoked_before_seq).toBe(3);
     expect(verifiedComp.requested_cert_seq).toBeNull();
@@ -1329,14 +1345,14 @@ describe("workerd Pure-PQC v3 runtime", () => {
     expect(regTokenRes.status).toBe(200);
     await regTokenRes.arrayBuffer();
 
-    // Non-WS -> 426, unauthed -> 403, cross-origin -> 403, missing subprotocol -> 400.
-    expect(
-      (
-        await exports.default.fetch(wsUrl, {
-          headers: { Cookie: cookie, "CF-Connecting-IP": "198.51.100.30" },
-        })
-      ).status,
-    ).toBe(426);
+    // Non-WS -> 426 (+ Upgrade: websocket + Connection: Upgrade + Date), unauthed -> 403, cross-origin -> 403, missing subprotocol -> 400.
+    const nonWsRes = await exports.default.fetch(wsUrl, {
+      headers: { Cookie: cookie, "CF-Connecting-IP": "198.51.100.30" },
+    });
+    expect(nonWsRes.status).toBe(426);
+    expect(nonWsRes.headers.get("upgrade")).toBe("websocket");
+    expect(nonWsRes.headers.get("connection")).toBe("Upgrade");
+    expect(nonWsRes.headers.get("date")).toBeTruthy();
     expect(
       (
         await exports.default.fetch(wsUrl, {
@@ -1982,6 +1998,21 @@ describe("workerd Pure-PQC v3 runtime", () => {
       {
         limit() {
           return Promise.resolve({ success: "not-a-bool" });
+        },
+      },
+      {
+        limit() {
+          return { success: true };
+        },
+      },
+      {
+        limit() {
+          return null;
+        },
+      },
+      {
+        limit() {
+          return undefined;
         },
       },
     ].entries()) {

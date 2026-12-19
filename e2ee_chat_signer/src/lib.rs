@@ -201,11 +201,10 @@ pub mod wire {
         Ok(view)
     }
 
-    fn take_bytes(value: JsValue, len: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+    fn copy_exact_bytes(value: JsValue, len: usize) -> Result<Zeroizing<Vec<u8>>, String> {
         let view = exact_view(value, len)?;
         let mut bytes = Zeroizing::new(vec![0; len]);
         view.copy_to(&mut bytes);
-        wipe_js_buffer(view.into());
         Ok(bytes)
     }
 
@@ -219,22 +218,49 @@ pub mod wire {
 
     /// Best-effort wipe of any JS buffer or `ArrayBufferView` (`Uint8Array`, `ArrayBuffer`,
     /// `SharedArrayBuffer`, `DataView`, `Int8Array`, etc.) before rejecting malformed frames.
+    ///
+    /// For exclusively owned `ArrayBuffer`s (including views over them), wipes the full backing
+    /// buffer. For views over a `SharedArrayBuffer`, restricts wiping strictly to the supplied
+    /// `[byteOffset, byteOffset + byteLength)` range so unrelated caller-owned memory outside the
+    /// view is never modified.
     pub fn wipe_js_buffer(value: JsValue) {
-        let backing = if js_sys::ArrayBuffer::is_view(&value) {
-            let Ok(buf) = js_sys::Reflect::get(&value, &JsValue::from_str("buffer")) else {
+        if js_sys::ArrayBuffer::is_view(&value) {
+            let Ok(backing) = js_sys::Reflect::get(&value, &JsValue::from_str("buffer")) else {
                 return;
             };
-            buf
-        } else {
-            value
-        };
-        if let Some(buf) = backing.dyn_ref::<js_sys::ArrayBuffer>()
-            && buf.byte_length() == 0
-        {
+            if let Some(buf) = backing.dyn_ref::<js_sys::ArrayBuffer>() {
+                if buf.byte_length() > 0 {
+                    let all = Uint8Array::new(&backing);
+                    all.fill(0, 0, all.length());
+                }
+            } else if is_shared_array_buffer(&backing) {
+                let offset = js_sys::Reflect::get(&value, &JsValue::from_str("byteOffset"))
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .filter(|n| n.is_finite() && *n >= 0.0 && *n <= f64::from(u32::MAX))
+                    .map(|n| n as u32);
+                let len = js_sys::Reflect::get(&value, &JsValue::from_str("byteLength"))
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .filter(|n| n.is_finite() && *n >= 0.0 && *n <= f64::from(u32::MAX))
+                    .map(|n| n as u32);
+                if let (Some(offset), Some(len)) = (offset, len)
+                    && len > 0
+                {
+                    let subview =
+                        Uint8Array::new_with_byte_offset_and_length(&backing, offset, len);
+                    subview.fill(0, 0, subview.length());
+                }
+            }
             return;
         }
-        if backing.is_instance_of::<js_sys::ArrayBuffer>() || is_shared_array_buffer(&backing) {
-            let all = Uint8Array::new(&backing);
+        if let Some(buf) = value.dyn_ref::<js_sys::ArrayBuffer>() {
+            if buf.byte_length() > 0 {
+                let all = Uint8Array::new(&value);
+                all.fill(0, 0, all.length());
+            }
+        } else if is_shared_array_buffer(&value) {
+            let all = Uint8Array::new(&value);
             all.fill(0, 0, all.length());
         }
     }
@@ -358,9 +384,13 @@ pub mod wire {
                 if array.length() != 3 {
                     return error_reply(id, "malformed slh_validate_root request frame");
                 }
-                match take_bytes(array.get(2), ROOT_SECRET_KEY_LENGTH)
-                    .and_then(|bytes| slh_validate_root(&bytes))
-                {
+                let root_bytes = match copy_exact_bytes(array.get(2), ROOT_SECRET_KEY_LENGTH) {
+                    Ok(bytes) => bytes,
+                    Err(err) => return error_reply(id, &err),
+                };
+                // Drop `frame` immediately so JS input buffers are wiped once before computation.
+                drop(frame);
+                match slh_validate_root(&root_bytes) {
                     Ok(pk) => {
                         let out = Uint8Array::from(pk.as_slice());
                         WireReply::new(
@@ -375,14 +405,16 @@ pub mod wire {
                 if array.length() != 4 {
                     return error_reply(id, "malformed slh_sign_cert request frame");
                 }
-                let root_sk = match take_bytes(array.get(2), ROOT_SECRET_KEY_LENGTH) {
+                let root_sk = match copy_exact_bytes(array.get(2), ROOT_SECRET_KEY_LENGTH) {
                     Ok(bytes) => bytes,
                     Err(err) => return error_reply(id, &err),
                 };
-                let cert_body = match take_bytes(array.get(3), CERT_BODY_LENGTH) {
+                let cert_body = match copy_exact_bytes(array.get(3), CERT_BODY_LENGTH) {
                     Ok(bytes) => bytes,
                     Err(err) => return error_reply(id, &err),
                 };
+                // Drop `frame` before signing so JS inputs are wiped once before the ~150 ms sign.
+                drop(frame);
                 let signed = slh_sign_cert(&root_sk, &cert_body);
                 drop(root_sk);
                 drop(cert_body);

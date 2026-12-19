@@ -578,6 +578,8 @@ export async function verifyClaimedBundleV3(params: {
   pinnedCertB64?: string;
   audience?: string;
   nowMs: number;
+  expectedAccountIdHex?: string;
+  knownCertSeq?: number;
 }): Promise<{
   ok: boolean;
   cert_seq: number;
@@ -598,6 +600,8 @@ export async function verifyClaimedBundleV3(params: {
     pinned_cert_b64: params.pinnedCertB64,
     audience: params.audience ?? AUDIENCE,
     now_ms: params.nowMs,
+    expected_account_id_hex: params.expectedAccountIdHex,
+    known_cert_seq: params.knownCertSeq,
   });
 }
 
@@ -606,6 +610,9 @@ export async function verifyManifestV3(params: {
   pinnedCertB64?: string;
   audience?: string;
   nowMs: number;
+  expectedAccountIdHex?: string;
+  knownCertSeq?: number;
+  requestedCertSeq?: number;
 }): Promise<{
   ok: boolean;
   cert_seq: number;
@@ -624,6 +631,9 @@ export async function verifyManifestV3(params: {
     pinned_cert_b64: params.pinnedCertB64,
     audience: params.audience ?? AUDIENCE,
     now_ms: params.nowMs,
+    expected_account_id_hex: params.expectedAccountIdHex,
+    known_cert_seq: params.knownCertSeq,
+    requested_cert_seq: params.requestedCertSeq,
   });
 }
 

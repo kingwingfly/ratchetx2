@@ -630,11 +630,17 @@ pub(crate) fn zeroized_bytes_response(
 /// The HTTP response of a Connect call's `response` (wiping Rust body memory after copying to JS
 /// so sensitive payloads such as `StartUploadResponse::upload_token` do not linger on the heap).
 fn respond(response: connect::Response) -> Result<Response> {
-    zeroized_bytes_response(
-        response.status,
+    let status = response.status;
+    let mut http = zeroized_bytes_response(
+        status,
         response.content_type,
         protocol::Zeroizing::new(response.body),
-    )
+    )?;
+    if status == 401 {
+        http.headers_mut()
+            .set("www-authenticate", "ConnectV3 realm=\"e2ee-chat\"")?;
+    }
+    Ok(http)
 }
 
 /// The configured relay audience, falling back to the request's origin.
@@ -832,7 +838,10 @@ async fn subscribe(request: Request, env: &Env) -> Result<Response> {
     }
     let upgrade = request.headers().get("upgrade")?;
     if !upgrade.is_some_and(|upgrade| upgrade.eq_ignore_ascii_case("websocket")) {
-        return with_security_headers(Response::error("expected a WebSocket", 426)?);
+        let mut resp = Response::error("expected a WebSocket", 426)?;
+        resp.headers_mut().set("upgrade", "websocket")?;
+        resp.headers_mut().set("connection", "Upgrade")?;
+        return with_metadata(resp);
     }
     let url = request.url()?;
     // Validate Origin on WebSocket upgrades whenever a browser sends one (CSWSH defense).
@@ -845,7 +854,7 @@ async fn subscribe(request: Request, env: &Env) -> Result<Response> {
         &url,
         configured_server_id.as_deref(),
     ) {
-        return with_security_headers(Response::error("cross-origin WebSocket refused", 403)?);
+        return with_metadata(Response::error("cross-origin WebSocket refused", 403)?);
     }
 
     // Parse sign-in cookie (for both `WS_RATE_LIMITER` cookie-tag keying and auth enforcement).
@@ -855,10 +864,10 @@ async fn subscribe(request: Request, env: &Env) -> Result<Response> {
     if !auth::check_rate_limits(env, WS_RATE_LIMITER, "ws", &ip_key, tag_hash).await {
         let mut resp = Response::error("too many WebSocket upgrade attempts", 429)?;
         resp.headers_mut().set("retry-after", "60")?;
-        return with_security_headers(resp);
+        return with_metadata(resp);
     }
     if auth_info.is_none() {
-        return with_security_headers(Response::error("sign in to this server to use it", 403)?);
+        return with_metadata(Response::error("sign in to this server to use it", 403)?);
     }
 
     // Parse and cheaply validate `SubscribeRequest` bounds/audience/timestamp at the Worker edge
@@ -869,14 +878,14 @@ async fn subscribe(request: Request, env: &Env) -> Result<Response> {
         .get("sec-websocket-protocol")?
         .map(protocol::Zeroizing::new)
     else {
-        return with_security_headers(Response::error("missing subscription subprotocol", 400)?);
+        return with_metadata(Response::error("missing subscription subprotocol", 400)?);
     };
     let Some(parsed) = parse_ws_subprotocol(&protocol_header) else {
-        return with_security_headers(Response::error("malformed subscription", 400)?);
+        return with_metadata(Response::error("malformed subscription", 400)?);
     };
     let sub = &parsed.subscription;
     let Ok(account_id) = sub.account() else {
-        return with_security_headers(Response::error("malformed subscription", 400)?);
+        return with_metadata(Response::error("malformed subscription", 400)?);
     };
     if sub.notify_key_gen == 0
         || sub.notify_key_gen > MAX_SAFE_INTEGER
@@ -887,15 +896,21 @@ async fn subscribe(request: Request, env: &Env) -> Result<Response> {
         || sub.audience.is_empty()
         || sub.audience.len() > MAX_AUDIENCE_LENGTH
     {
-        return with_security_headers(Response::error("malformed subscription", 400)?);
+        return with_metadata(Response::error("malformed subscription", 400)?);
     }
     let expected_authority = server_id(env, &request)?;
     if sub.audience != expected_authority.as_str() {
-        return with_security_headers(Response::error("invalid subscription", 401)?);
+        let mut resp = Response::error("invalid subscription", 401)?;
+        resp.headers_mut()
+            .set("www-authenticate", "NotifyV3 realm=\"e2ee-chat\"")?;
+        return with_metadata(resp);
     }
     let now_ms = Date::now().as_millis();
     if sub.timestamp.abs_diff(now_ms) > protocol::MAX_CLOCK_SKEW {
-        return with_security_headers(Response::error("invalid subscription", 401)?);
+        let mut resp = Response::error("invalid subscription", 401)?;
+        resp.headers_mut()
+            .set("www-authenticate", "NotifyV3 realm=\"e2ee-chat\"")?;
+        return with_metadata(resp);
     }
 
     // Build outgoing headers directly without intermediate `Vec<(String, String)>` copies,
@@ -932,9 +947,21 @@ async fn subscribe(request: Request, env: &Env) -> Result<Response> {
             .with_method(Method::Get)
             .with_headers(forward_headers),
     )?;
-    objects::identity(env, account_id.as_bytes())?
+    let response = objects::identity(env, account_id.as_bytes())?
         .fetch_with_request(forwarded)
-        .await
+        .await?;
+    // Leave successful 101 WebSocket upgrades completely untouched; for non-upgrade error
+    // responses from the DO, clone the immutable Headers into a fresh mutable Headers before
+    // adding edge metadata and RFC 9110 `WWW-Authenticate` on 401.
+    let status = response.status_code();
+    if status == 101 {
+        return Ok(response);
+    }
+    let headers = response.headers().clone();
+    if status == 401 && headers.get("www-authenticate")?.is_none() {
+        headers.set("www-authenticate", "NotifyV3 realm=\"e2ee-chat\"")?;
+    }
+    with_metadata(response.with_headers(headers))
 }
 
 /// Outcome of reading a bounded HTTP request or upstream response body.
@@ -1058,29 +1085,64 @@ impl SlabAccumulator {
     }
 }
 
-/// Drops the lock on a [`web_sys::ReadableStreamDefaultReader`] even when the enclosing future is
-/// cancelled (for example, when an upstream request deadline fires mid-stream).
-struct StreamReaderGuard(Option<web_sys::ReadableStreamDefaultReader>);
+/// Safely manages a [`web_sys::ReadableStreamDefaultReader`] across normal completion,
+/// explicit cancellation, and asynchronous drop (for example, when an upstream request deadline
+/// fires while `reader.read()` is still pending).
+///
+/// Tracks whether a `read()` or `cancel()` promise is currently in flight because `workerd` throws
+/// `TypeError: Cannot call releaseLock() on a reader with outstanding read promises` if
+/// `releaseLock()` is invoked synchronously while a read is pending; in that case `Drop` initiates
+/// `reader.cancel()` instead of calling `releaseLock()`.
+struct StreamReaderGuard {
+    reader: Option<web_sys::ReadableStreamDefaultReader>,
+    in_flight: bool,
+}
 
 impl StreamReaderGuard {
-    async fn cancel_and_release(mut self) {
-        if let Some(reader) = self.0.take() {
-            let _ = JsFuture::from(reader.cancel()).await;
-            reader.release_lock();
+    fn new(reader: web_sys::ReadableStreamDefaultReader) -> Self {
+        Self {
+            reader: Some(reader),
+            in_flight: false,
         }
     }
 
+    async fn read_next(&mut self) -> std::result::Result<JsValue, JsValue> {
+        let read_promise = self.reader.as_ref().expect("reader active").read();
+        self.in_flight = true;
+        let result = JsFuture::from(read_promise).await;
+        self.in_flight = false;
+        result
+    }
+
+    async fn cancel_and_release(mut self) {
+        if let Some(reader) = self.reader.as_ref() {
+            let cancel_promise = reader.cancel();
+            self.in_flight = true;
+            let _ = JsFuture::from(cancel_promise).await;
+            self.in_flight = false;
+        }
+        self.release();
+    }
+
     fn release(mut self) {
-        if let Some(reader) = self.0.take() {
-            reader.release_lock();
+        if let Some(reader) = self.reader.take() {
+            if self.in_flight {
+                let _ = reader.cancel();
+            } else {
+                reader.release_lock();
+            }
         }
     }
 }
 
 impl Drop for StreamReaderGuard {
     fn drop(&mut self) {
-        if let Some(reader) = self.0.take() {
-            reader.release_lock();
+        if let Some(reader) = self.reader.take() {
+            if self.in_flight {
+                let _ = reader.cancel();
+            } else {
+                reader.release_lock();
+            }
         }
     }
 }
@@ -1109,14 +1171,13 @@ pub(crate) async fn read_bounded_readable_stream(
                 "body stream did not yield a default reader".into(),
             ))
         })?;
-    let guard = StreamReaderGuard(Some(reader));
+    let mut guard = StreamReaderGuard::new(reader);
     let mut acc = SlabAccumulator::new(limit, slab_bytes);
     let done_key = JsValue::from_str("done");
     let value_key = JsValue::from_str("value");
 
     loop {
-        let read_promise = guard.0.as_ref().expect("reader active").read();
-        let step = match JsFuture::from(read_promise).await {
+        let step = match guard.read_next().await {
             Ok(step) => step,
             Err(js_err) => {
                 guard.release();
@@ -1215,6 +1276,52 @@ pub(crate) async fn read_body(
         return Ok(protocol::Zeroizing::new(vec![]));
     };
     read_bounded_readable_stream(stream, limit, BODY_SLAB_BYTES, expected_len).await
+}
+
+/// Reads a Worker [`Response`] body up to `limit` bytes through [`read_bounded_readable_stream`]
+/// so internal Durable Object RPC replies and error bodies are strictly bounded and abort-aware
+/// (preserving valid zero-byte replies such as Postcard unit `()`).
+pub(crate) async fn read_bounded_worker_response(
+    response: Response,
+    limit: usize,
+    slab_bytes: usize,
+    check_content_length: bool,
+) -> std::result::Result<protocol::Zeroizing<Vec<u8>>, BodyReadError> {
+    let expected_len = if check_content_length {
+        let content_length = response
+            .headers()
+            .get("content-length")
+            .map_err(BodyReadError::Transport)?;
+        match parse_strict_content_length(content_length.as_deref()) {
+            Ok(Some(len)) if len > limit as u64 => return Err(BodyReadError::TooLarge),
+            Ok(len) => len,
+            Err(()) => return Err(BodyReadError::InvalidContentLength),
+        }
+    } else {
+        None
+    };
+    let (_init, body) = response.into_parts();
+    match body {
+        worker::ResponseBody::Empty => {
+            if expected_len.is_some_and(|n| n > 0) {
+                return Err(BodyReadError::Incomplete);
+            }
+            Ok(protocol::Zeroizing::new(Vec::new()))
+        }
+        worker::ResponseBody::Body(bytes) => {
+            let bytes = protocol::Zeroizing::new(bytes);
+            if bytes.len() > limit {
+                return Err(BodyReadError::TooLarge);
+            }
+            if expected_len.is_some_and(|n| bytes.len() as u64 != n) {
+                return Err(BodyReadError::Incomplete);
+            }
+            Ok(bytes)
+        }
+        worker::ResponseBody::Stream(stream) => {
+            read_bounded_readable_stream(stream, limit, slab_bytes, expected_len).await
+        }
+    }
 }
 
 fn period_from_str(raw: Option<&str>, default: u64) -> Duration {
@@ -1890,5 +1997,56 @@ pub(crate) mod tests {
             Duration::from_secs(30 * 86_400)
         );
         assert_eq!(period_from_str(Some("1e300"), 30), Duration::MAX);
+    }
+
+    #[test]
+    fn cloudflare_and_wrangler_production_config_invariants() {
+        let cf_cfg = include_str!("../cloudflare.config.ts");
+        for required in [
+            "IdentityV3: exports.durableObject({ storage: \"sqlite\" })",
+            "AttachmentV2: exports.durableObject({ storage: \"sqlite\" })",
+            "IdentityV2: exports.durableObject({ state: \"deleted\" })",
+            "name: isTest ? \"e2ee-chat-test\" : \"e2ee-chat\"",
+            "exportName: \"IdentityV3\"",
+            "exportName: \"AttachmentV2\"",
+            "AUTH_RATE_LIMITER: bindings.rateLimit",
+            "namespace: \"1001\"",
+            "WS_RATE_LIMITER: bindings.rateLimit",
+            "namespace: \"1002\"",
+            "HANDSHAKE_RATE_LIMITER: bindings.rateLimit",
+            "namespace: \"1003\"",
+            "UPLOAD_RATE_LIMITER: bindings.rateLimit",
+            "namespace: \"1004\"",
+            "ICE_RATE_LIMITER: bindings.rateLimit",
+            "namespace: \"1005\"",
+            "RETENTION_DAYS: bindings.text(\"30\")",
+            "FILE_RETENTION_DAYS: bindings.text(\"90\")",
+            "SESSION_DAYS: bindings.text(\"30\")",
+            "PASSWORD: bindings.secret()",
+            "AUTH_KEY: bindings.secret()",
+            "mode === \"turn-cloudflare\"",
+            "mode === \"turn-coturn\"",
+        ] {
+            assert!(
+                cf_cfg.contains(required),
+                "cloudflare.config.ts missing production invariant: {required}"
+            );
+        }
+
+        let wrangler_cfg = include_str!("../wrangler.config.ts");
+        for required in [
+            "assetsDirectory: \"../e2ee_chat_web/dist\"",
+            "\"../e2ee_chat_signer/src\"",
+            "\"../e2ee_chat_kdf/src\"",
+            "\"../e2ee_chat_preview/src\"",
+            "\"../e2ee_chat_web/Trunk.toml\"",
+            "\"../e2ee_chat_web/init.js\"",
+            "\"../e2ee_chat_web/scripts\"",
+        ] {
+            assert!(
+                wrangler_cfg.contains(required),
+                "wrangler.config.ts missing build/watch invariant: {required}"
+            );
+        }
     }
 }

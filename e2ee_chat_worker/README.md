@@ -36,7 +36,7 @@ printf 'PASSWORD="%s"\nAUTH_KEY="%s"\n' "$(openssl rand -base64 24)" "$(openssl 
 npx cf dev
 ```
 
-`.dev.vars` holds the secrets for `cf dev`, which warns if one is missing; git ignores it. The objects create their tables themselves.
+`.dev.vars` holds the secrets for `cf dev`, which warns if one is missing; git ignores it. To test optional TURN secrets locally in `.dev.vars`, run `npx cf dev --mode turn-cloudflare`, `npx cf dev --mode turn-coturn`, or `npx cf dev --mode turn-all` (or uncomment the matching provider block in `cloudflare.config.ts` for production deploys). The objects create their tables themselves.
 
 # Deploy
 

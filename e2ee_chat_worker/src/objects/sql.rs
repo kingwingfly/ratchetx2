@@ -150,6 +150,13 @@ impl ToSql for bool {
 
 impl ToSql for SqlStorageValue {
     fn to_sql(self) -> Result<SqlStorageValue> {
+        if let SqlStorageValue::Integer(value) = self
+            && value.unsigned_abs() > MAX_SAFE_INTEGER
+        {
+            return Err(Error::RustError(
+                "integer exceeds safe JS integer range".into(),
+            ));
+        }
         Ok(self)
     }
 }
@@ -648,9 +655,15 @@ mod native_test {
 
         fn deserialize_bool<V: Visitor<'de>>(
             self,
-            visitor: V,
+            _visitor: V,
         ) -> std::result::Result<V::Value, DeError> {
-            visitor.visit_bool(self.expect_integer()? != 0)
+            // Parity with Cloudflare DO SQLite + `serde-wasm-bindgen`: SQLite INTEGER columns
+            // arrive as JS numbers (`0`/`1`), which `serde-wasm-bindgen` rejects for `bool`.
+            // Row structs MUST use explicit numeric flag columns (`i64`/`u8`) instead.
+            Err(DeError(
+                "SQLite INTEGER columns cannot deserialize into bool in workerd; use an integer flag column"
+                    .into(),
+            ))
         }
 
         fn deserialize_i8<V: Visitor<'de>>(
@@ -684,7 +697,14 @@ mod native_test {
             self,
             visitor: V,
         ) -> std::result::Result<V::Value, DeError> {
-            visitor.visit_i64(self.expect_integer()?)
+            let v = self.expect_integer()?;
+            if v.unsigned_abs() > super::MAX_SAFE_INTEGER {
+                return Err(DeError(format!(
+                    "i64 {v} exceeds JS safe integer range (±{})",
+                    super::MAX_SAFE_INTEGER
+                )));
+            }
+            visitor.visit_i64(v)
         }
 
         fn deserialize_u8<V: Visitor<'de>>(
@@ -720,6 +740,12 @@ mod native_test {
         ) -> std::result::Result<V::Value, DeError> {
             let v = u64::try_from(self.expect_integer()?)
                 .map_err(|e| DeError(format!("u64 out of range: {e}")))?;
+            if v > super::MAX_SAFE_INTEGER {
+                return Err(DeError(format!(
+                    "u64 {v} exceeds JS safe integer range ({})",
+                    super::MAX_SAFE_INTEGER
+                )));
+            }
             visitor.visit_u64(v)
         }
 
@@ -868,6 +894,27 @@ mod tests {
             Some([1u8, 2].as_slice()).to_sql().unwrap(),
             SqlStorageValue::Blob(vec![1, 2])
         );
+        // Raw `SqlStorageValue::Integer` bindings via `ToSql` enforce JS safe-integer bounds.
+        assert!(
+            SqlStorageValue::Integer(MAX_SAFE_INTEGER as i64)
+                .to_sql()
+                .is_ok()
+        );
+        assert!(
+            SqlStorageValue::Integer(-(MAX_SAFE_INTEGER as i64))
+                .to_sql()
+                .is_ok()
+        );
+        assert!(
+            SqlStorageValue::Integer((MAX_SAFE_INTEGER + 1) as i64)
+                .to_sql()
+                .is_err()
+        );
+        assert!(
+            SqlStorageValue::Integer(-((MAX_SAFE_INTEGER + 1) as i64))
+                .to_sql()
+                .is_err()
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -881,7 +928,7 @@ mod tests {
                 id: u64,
                 signed: i64,
                 small: u32,
-                flag: bool,
+                flag: i64,
                 ratio: f64,
                 label: String,
                 opt_text: Option<String>,
@@ -935,7 +982,7 @@ mod tests {
                     id: 42,
                     signed: -7,
                     small: 9,
-                    flag: true,
+                    flag: 1,
                     ratio: 3.5,
                     label: "hello".into(),
                     opt_text: Some("present".into()),
@@ -944,6 +991,45 @@ mod tests {
                     opt_blob: Some(Blob(vec![0xde, 0xad])),
                     missing_blob: None,
                 }
+            );
+
+            // Parity checks matching workerd's `serde-wasm-bindgen`:
+            // 1. `bool` row fields are rejected on SQLite INTEGER columns.
+            #[derive(Debug, Deserialize)]
+            struct BoolRow {
+                #[allow(dead_code)]
+                flag: bool,
+            }
+            assert!(
+                sql.query_one::<BoolRow>("SELECT flag FROM t", vec![])
+                    .is_err()
+            );
+
+            // 2. Full-width 64-bit integers beyond JS `MAX_SAFE_INTEGER` are rejected for i64/u64.
+            sql.exec_batch("CREATE TABLE big (v INTEGER NOT NULL);")
+                .unwrap();
+            sql.exec(
+                "INSERT INTO big VALUES (?)",
+                vec![SqlStorageValue::Integer((MAX_SAFE_INTEGER + 1) as i64)],
+            )
+            .unwrap();
+            #[derive(Debug, Deserialize)]
+            struct BigU64 {
+                #[allow(dead_code)]
+                v: u64,
+            }
+            #[derive(Debug, Deserialize)]
+            struct BigI64 {
+                #[allow(dead_code)]
+                v: i64,
+            }
+            assert!(
+                sql.query_one::<BigU64>("SELECT v FROM big", vec![])
+                    .is_err()
+            );
+            assert!(
+                sql.query_one::<BigI64>("SELECT v FROM big", vec![])
+                    .is_err()
             );
         }
 

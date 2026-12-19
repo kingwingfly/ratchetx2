@@ -505,15 +505,40 @@ impl LocalAttachmentStore for Store {
             ..Conditional::default()
         };
         let bucket = self.bucket()?;
+        let min_existing_size = if data.len() >= protocol::attachment::MIN_CHUNK_SIZE {
+            protocol::attachment::MIN_CHUNK_SIZE as u64
+        } else {
+            1
+        };
         // `Vec::from(data)` reuses the allocation zero-copy when `data` is uniquely owned, and
         // `PutOptionsBuilder::execute` copies into a JS `Uint8Array` and drops the Rust `Vec`
         // BEFORE awaiting the R2 put promise.
-        bucket
+        let put_result = bucket
             .put(&object, Vec::from(data))
             .only_if(absent)
             .execute()
             .await
             .map_err(unavailable)?;
+        if put_result.is_none() {
+            // Conditional first-write-wins PUT did not write because an object already existed:
+            // inspect its metadata before committing `NoteChunk` so an oversized or truncated
+            // pre-existing object is never marked uploaded and cached as unreadable, and a racing
+            // deletion is distinguished from valid recovery.
+            let Some(existing) = bucket.head(&object).await.map_err(unavailable)? else {
+                return Err(Error::new(
+                    ErrorKind::Unavailable,
+                    "storage temporarily unavailable",
+                ));
+            };
+            if existing.size() < min_existing_size
+                || existing.size() > protocol::attachment::MAX_CHUNK_SIZE as u64
+            {
+                return Err(Error::new(
+                    ErrorKind::Corrupt,
+                    "stored attachment chunk size out of bounds",
+                ));
+            }
+        }
         match self.attachment_call(id, rpc::NoteChunk { index }).await? {
             NoteChunkReply::Recorded => Ok(()),
             NoteChunkReply::InvalidIndex => {
@@ -560,12 +585,26 @@ pub(crate) fn chunk_object(id: &[u8], index: u32) -> String {
     format!("v2/attachments/{}/{index}", hex(id))
 }
 
-/// Delete the R2 `objects`, 1000 at once, as R2 takes them.
-pub(crate) async fn delete_objects(bucket: &Bucket, objects: Vec<String>) -> worker::Result<()> {
-    for objects in objects.chunks(1000) {
-        bucket.delete_multiple(objects.to_vec()).await?;
+/// Maximum keys accepted by a single R2 `delete_multiple` batch.
+pub(crate) const R2_DELETE_BATCH_SIZE: u32 = 1000;
+
+/// Delete one bounded batch `[start..end)` of R2 chunk objects for attachment `id` without
+/// materializing the full chunk list up front.
+pub(crate) async fn delete_attachment_chunk_range(
+    bucket: &Bucket,
+    id: &[u8; 16],
+    start: u32,
+    end: u32,
+) -> worker::Result<()> {
+    if start >= end {
+        return Ok(());
     }
-    Ok(())
+    let prefix = format!("v2/attachments/{}/", hex(id));
+    let mut batch = Vec::with_capacity((end - start) as usize);
+    for index in start..end {
+        batch.push(format!("{prefix}{index}"));
+    }
+    bucket.delete_multiple(batch).await
 }
 
 /// Lowercase hex encoder backed by `const-hex`.

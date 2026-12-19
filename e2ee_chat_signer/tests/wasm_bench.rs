@@ -204,6 +204,7 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
         .unwrap()
         .is_function()
     {
+        // Full shared view is rejected and wiped across its range.
         let shared = js_sys::SharedArrayBuffer::new(ROOT_SECRET_KEY_LENGTH as u32);
         let shared_view = Uint8Array::new(&shared);
         shared_view.fill(0x55, 0, shared_view.length());
@@ -217,7 +218,79 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
                 .contains("dedicated")
         );
         assert!(is_all_zero(&shared_view));
+
+        // Shared subview with sentinel bytes before and after MUST wipe only the supplied subview
+        // range and never disturb unrelated caller-owned shared memory outside the subview.
+        let padded = js_sys::SharedArrayBuffer::new(ROOT_SECRET_KEY_LENGTH as u32 + 32);
+        let padded_all = Uint8Array::new(&padded);
+        padded_all.fill(0x7E, 0, 16);
+        padded_all.fill(0x55, 16, 16 + ROOT_SECRET_KEY_LENGTH as u32);
+        padded_all.fill(
+            0xE7,
+            16 + ROOT_SECRET_KEY_LENGTH as u32,
+            padded_all.length(),
+        );
+        let shared_sub =
+            Uint8Array::new_with_byte_offset_and_length(&padded, 16, ROOT_SECRET_KEY_LENGTH as u32);
+        let sub_req = Array::of4(&10.into(), &OP_SLH_SIGN_CERT.into(), &shared_sub, &body_u8);
+        let (sub_reply, _) = wire::process_request(sub_req.into()).into_parts();
+        assert_eq!(sub_reply.get(1).as_bool(), Some(false));
+        assert!(is_all_zero(&shared_sub), "shared subview must be wiped");
+        assert!(
+            padded_all
+                .subarray(0, 16)
+                .to_vec()
+                .iter()
+                .all(|&b| b == 0x7E),
+            "leading shared sentinel bytes outside subview must stay intact"
+        );
+        assert!(
+            padded_all
+                .subarray(16 + ROOT_SECRET_KEY_LENGTH as u32, padded_all.length())
+                .to_vec()
+                .iter()
+                .all(|&b| b == 0xE7),
+            "trailing shared sentinel bytes outside subview must stay intact"
+        );
     }
+
+    // 4. Dropping an unsent `WireReply` (or failing `post_to`) must wipe its secret JS buffers.
+    let drop_req = Array::of2(&JsValue::from(11u32), &JsValue::from_str(OP_SLH_KEYGEN));
+    let unsent = wire::process_request(drop_req.into());
+    assert_eq!(unsent.id().as_f64(), Some(11.0));
+    drop(unsent);
+
+    // Failed `post_to` against a throwing mock scope drops `WireReply` and wipes attached buffers.
+    let fail_req = Array::of2(&JsValue::from(12u32), &JsValue::from_str(OP_SLH_KEYGEN));
+    let failing_reply = wire::process_request(fail_req.into());
+    let captured_sk = std::rc::Rc::new(std::cell::RefCell::new(None::<Uint8Array>));
+    let captured_ref = captured_sk.clone();
+    let throwing_post = wasm_bindgen::closure::Closure::<
+        dyn FnMut(JsValue, JsValue) -> Result<(), JsValue>,
+    >::new(move |frame: JsValue, _transfer: JsValue| {
+        if let Some(arr) = frame.dyn_ref::<Array>()
+            && let Ok(sk_view) = arr.get(2).dyn_into::<Uint8Array>()
+        {
+            *captured_ref.borrow_mut() = Some(sk_view);
+        }
+        Err(JsValue::from_str("simulated transfer failure"))
+    });
+    let fake_scope = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(
+        &fake_scope,
+        &JsValue::from_str("postMessage"),
+        throwing_post.as_ref(),
+    );
+    let fake_worker_scope: web_sys::DedicatedWorkerGlobalScope = fake_scope.unchecked_into();
+    assert!(failing_reply.post_to(&fake_worker_scope).is_err());
+    let leaked_sk = captured_sk
+        .borrow_mut()
+        .take()
+        .expect("throwing mock must have captured sk view");
+    assert!(
+        is_all_zero(&leaked_sk),
+        "failed post_to must wipe secret reply buffers via WireReply::drop"
+    );
 }
 
 #[wasm_bindgen_test]

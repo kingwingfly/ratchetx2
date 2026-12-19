@@ -28,8 +28,8 @@ use futures_util::future::{Either, select};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 use worker::{
-    Date, Delay, Env, Fetch, Headers, Method, Request, RequestInit, Response, ResponseBody, Result,
-    console_error,
+    AbortController, AbortSignal, Date, Delay, Env, Fetch, Headers, Method, Request, RequestInit,
+    Response, Result, console_error,
 };
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -201,7 +201,10 @@ pub async fn handle(mut request: Request, env: &Env) -> Result<Response> {
     }
 
     let Some((_claims, tag_hash)) = auth::signed_in_with_tag(&request, env) else {
-        return with_no_cache(Response::error("sign in to this server to use it", 401)?);
+        let mut resp = Response::error("sign in to this server to use it", 401)?;
+        resp.headers_mut()
+            .set("www-authenticate", "Cookie realm=\"e2ee-chat\"")?;
+        return with_no_cache(resp);
     };
 
     let ip_key = auth::client_ip_key(&request);
@@ -220,7 +223,10 @@ pub async fn handle(mut request: Request, env: &Env) -> Result<Response> {
         Err(BodyReadError::InvalidContentLength | BodyReadError::Incomplete) => {
             return with_no_cache(Response::error("malformed request body", 400)?);
         }
-        Err(BodyReadError::Transport(err)) => return Err(err),
+        Err(BodyReadError::Transport(err)) => {
+            console_error!("ICE request body read failed: {err}");
+            return with_no_cache(Response::error("failed reading request body", 503)?);
+        }
     }
 
     let ttl = parse_ttl_seconds(read_var(env, "TURN_TTL_SECONDS").as_deref());
@@ -391,49 +397,36 @@ async fn read_bounded_response(
     // `workerd` transparently decompresses responses with a non-identity `Content-Encoding` while
     // leaving the original compressed `Content-Length` header intact; skip exact length matching
     // in that case while still enforcing `limit` on every decoded byte read.
-    let expected_len = if is_compressed_content_encoding(content_encoding.as_deref()) {
-        None
-    } else {
-        let content_length = response
-            .headers()
-            .get("content-length")
-            .map_err(|_| "failed reading upstream TURN headers")?;
-        match crate::parse_strict_content_length(content_length.as_deref()) {
-            Ok(Some(len)) if len > limit as u64 => {
-                return Err("upstream TURN response exceeded size cap");
-            }
-            Ok(len) => len,
-            Err(()) => return Err("malformed upstream TURN content-length"),
+    let check_content_length = !is_compressed_content_encoding(content_encoding.as_deref());
+    crate::read_bounded_worker_response(response, limit, UPSTREAM_SLAB_BYTES, check_content_length)
+        .await
+        .map_err(|err| match err {
+            BodyReadError::TooLarge => "upstream TURN response exceeded size cap",
+            BodyReadError::Incomplete => "upstream TURN response truncated",
+            BodyReadError::InvalidContentLength => "malformed upstream TURN content-length",
+            BodyReadError::Transport(_) => "failed reading upstream TURN response",
+        })
+}
+
+/// Aborts an upstream Fetch + response body stream on drop unless explicitly disarmed after the
+/// response has been fully consumed.
+struct AbortOnDrop(Option<AbortController>);
+
+impl AbortOnDrop {
+    fn abort_now(&mut self) {
+        if let Some(controller) = self.0.take() {
+            controller.abort();
         }
-    };
-    let (_init, body) = response.into_parts();
-    match body {
-        ResponseBody::Empty => {
-            if expected_len.is_some_and(|n| n > 0) {
-                return Err("upstream TURN response truncated");
-            }
-            Ok(Zeroizing::new(Vec::new()))
-        }
-        ResponseBody::Body(bytes) => {
-            let bytes = Zeroizing::new(bytes);
-            if bytes.len() > limit {
-                return Err("upstream TURN response exceeded size cap");
-            }
-            if expected_len.is_some_and(|n| bytes.len() as u64 != n) {
-                return Err("upstream TURN response truncated");
-            }
-            Ok(bytes)
-        }
-        ResponseBody::Stream(stream) => {
-            crate::read_bounded_readable_stream(stream, limit, UPSTREAM_SLAB_BYTES, expected_len)
-                .await
-                .map_err(|err| match err {
-                    BodyReadError::TooLarge => "upstream TURN response exceeded size cap",
-                    BodyReadError::Incomplete => "upstream TURN response truncated",
-                    BodyReadError::InvalidContentLength => "malformed upstream TURN content-length",
-                    BodyReadError::Transport(_) => "failed reading upstream TURN response",
-                })
-        }
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.abort_now();
     }
 }
 
@@ -442,13 +435,27 @@ async fn fetch_cloudflare_turn_with_deadline(
     api_token: Zeroizing<String>,
     ttl: u64,
 ) -> std::result::Result<Vec<IceServer>, &'static str> {
-    let fetch_fut = pin!(fetch_cloudflare_turn(key_id, api_token, ttl));
+    let controller = AbortController::default();
+    let signal = controller.signal();
+    let mut abort_guard = AbortOnDrop(Some(controller));
+    let fetch_fut = pin!(fetch_cloudflare_turn(key_id, api_token, ttl, &signal));
     let timeout_fut = pin!(Delay::from(Duration::from_millis(
         CLOUDFLARE_TURN_TIMEOUT_MS
     )));
     match select(fetch_fut, timeout_fut).await {
-        Either::Left((result, _)) => result,
-        Either::Right(((), _)) => Err("upstream TURN request timed out"),
+        Either::Left((Ok(servers), _)) => {
+            abort_guard.disarm();
+            Ok(servers)
+        }
+        Either::Left((Err(reason), _)) => {
+            abort_guard.abort_now();
+            Err(reason)
+        }
+        Either::Right(((), _)) => {
+            // Explicitly abort the upstream fetch & stream BEFORE `fetch_fut` drops.
+            abort_guard.abort_now();
+            Err("upstream TURN request timed out")
+        }
     }
 }
 
@@ -456,6 +463,7 @@ async fn fetch_cloudflare_turn(
     key_id: &str,
     api_token: Zeroizing<String>,
     ttl: u64,
+    signal: &AbortSignal,
 ) -> std::result::Result<Vec<IceServer>, &'static str> {
     if !is_valid_turn_key_id(key_id) {
         return Err("invalid TURN_KEY_ID format");
@@ -484,7 +492,7 @@ async fn fetch_cloudflare_turn(
     .map_err(|_| "failed to build TURN request")?;
 
     let response = Fetch::Request(request)
-        .send()
+        .send_with_signal(signal)
         .await
         .map_err(|_| "upstream TURN request failed")?;
     if !(200..300).contains(&response.status_code()) {
@@ -502,6 +510,11 @@ fn is_turn_url(url: &str) -> bool {
 /// `iceServers`, and single-string or array `urls` per entry), validating every URI scheme and
 /// requiring non-empty `username` AND `credential` for any retained `turn:`/`turns:` URL per
 /// WebRTC `setConfiguration` requirements.
+///
+/// Evaluates credential completeness BEFORE applying [`MAX_CONFIGURED_ICE_URLS`] so:
+/// - unusable TURN URLs lacking credentials never crowd out trailing STUN URLs;
+/// - valid credentialed TURN URLs are preserved even when preceded by >= 16 STUN URLs;
+/// - entries that end up STUN-only omit `username` and `credential`.
 pub(crate) fn normalize_cloudflare_turn_response(
     bytes: &[u8],
 ) -> std::result::Result<Vec<IceServer>, &'static str> {
@@ -521,20 +534,6 @@ pub(crate) fn normalize_cloudflare_turn_response(
                 RawUrlsField::One(u) => vec![u],
                 RawUrlsField::Many(list) => list,
             };
-        let mut valid_urls = Vec::new();
-        for url in candidate_urls {
-            if valid_urls.len() >= MAX_CONFIGURED_ICE_URLS {
-                break;
-            }
-            if let Some(clean) = normalize_ice_url(&url, &["stun", "stuns", "turn", "turns"])
-                && !valid_urls.contains(&clean)
-            {
-                valid_urls.push(clean);
-            }
-        }
-        if valid_urls.is_empty() {
-            continue;
-        }
         // Move opaque credentials into `Zeroizing` guards without silently rewriting them via
         // `trim().to_owned()`; partial or whitespace-only credentials are wiped on drop.
         let mut username = entry.username.take().map(Zeroizing::new);
@@ -545,24 +544,88 @@ pub(crate) fn normalize_cloudflare_turn_response(
         if !has_complete_creds {
             drop(username);
             drop(credential);
-            // TURN URLs without complete credentials fail WebRTC peer-connection configuration;
-            // retain only independent STUN URLs (without partial credentials).
-            valid_urls.retain(|u| !is_turn_url(u));
-            if valid_urls.is_empty() {
+            // TURN URLs without complete credentials fail WebRTC configuration; validate STUN URLs
+            // directly so credential-less TURN entries cannot exhaust the URL cap.
+            let mut stun_urls = Vec::new();
+            for url in candidate_urls {
+                if stun_urls.len() >= MAX_CONFIGURED_ICE_URLS {
+                    break;
+                }
+                if let Some(clean) = normalize_ice_url(&url, &["stun", "stuns"])
+                    && !stun_urls.contains(&clean)
+                {
+                    stun_urls.push(clean);
+                }
+            }
+            if stun_urls.is_empty() {
                 continue;
             }
             normalized.push(IceServer {
-                urls: valid_urls,
+                urls: stun_urls,
                 username: None,
                 credential: None,
             });
-        } else {
-            normalized.push(IceServer {
-                urls: valid_urls,
-                username: username.take().map(|mut z| std::mem::take(&mut *z)),
-                credential: credential.take().map(|mut z| std::mem::take(&mut *z)),
-            });
+            continue;
         }
+
+        // With complete credentials, collect deduplicated valid STUN and TURN URLs in original
+        // order while reserving capacity for usable TURN relays if combined entries exceed
+        // `MAX_CONFIGURED_ICE_URLS`.
+        let mut tagged_urls: Vec<(bool, String)> = Vec::new();
+        let mut turn_count = 0usize;
+        let mut stun_count = 0usize;
+        for url in candidate_urls {
+            let Some(clean) = normalize_ice_url(&url, &["stun", "stuns", "turn", "turns"]) else {
+                continue;
+            };
+            let is_turn = is_turn_url(&clean);
+            if (is_turn && turn_count >= MAX_CONFIGURED_ICE_URLS)
+                || (!is_turn && stun_count >= MAX_CONFIGURED_ICE_URLS)
+            {
+                continue;
+            }
+            if tagged_urls.iter().any(|(_, existing)| existing == &clean) {
+                continue;
+            }
+            if is_turn {
+                turn_count += 1;
+            } else {
+                stun_count += 1;
+            }
+            tagged_urls.push((is_turn, clean));
+        }
+        if tagged_urls.is_empty() {
+            drop(username);
+            drop(credential);
+            continue;
+        }
+        if turn_count == 0 {
+            // STUN-only entry: omit credentials so unnecessary secrets are never forwarded.
+            drop(username);
+            drop(credential);
+            normalized.push(IceServer {
+                urls: tagged_urls.into_iter().map(|(_, u)| u).collect(),
+                username: None,
+                credential: None,
+            });
+            continue;
+        }
+        let stun_budget = MAX_CONFIGURED_ICE_URLS.saturating_sub(turn_count);
+        let mut kept_stuns = 0usize;
+        let mut valid_urls = Vec::with_capacity(tagged_urls.len().min(MAX_CONFIGURED_ICE_URLS));
+        for (is_turn, url) in tagged_urls {
+            if is_turn {
+                valid_urls.push(url);
+            } else if kept_stuns < stun_budget {
+                kept_stuns += 1;
+                valid_urls.push(url);
+            }
+        }
+        normalized.push(IceServer {
+            urls: valid_urls,
+            username: username.take().map(|mut z| std::mem::take(&mut *z)),
+            credential: credential.take().map(|mut z| std::mem::take(&mut *z)),
+        });
     }
     if normalized.is_empty() {
         return Err("upstream TURN response contained no valid ICE servers");
@@ -1291,5 +1354,94 @@ mod tests {
             .await;
             assert!(matches!(err, Err(BodyReadError::Transport("io failure"))));
         });
+    }
+
+    #[test]
+    fn normalize_cloudflare_turn_preserves_relays_and_strips_unused_creds_at_url_cap() {
+        // 1. 16 STUN URLs followed by a valid credentialed TURN URL MUST preserve the TURN relay
+        //    within the 16-URL cap (`relayAvailable == true`).
+        let mut sixteen_stuns_then_turn: Vec<String> = (1..=16)
+            .map(|i| format!("stun:stun{i}.example.com:3478"))
+            .collect();
+        sixteen_stuns_then_turn.push("turns:relay.example.com:5349?transport=tcp".into());
+        let json_a = serde_json::json!({
+            "iceServers": {
+                "urls": sixteen_stuns_then_turn,
+                "username": "u1",
+                "credential": "c1",
+            }
+        });
+        let res_a = normalize_cloudflare_turn_response(&serde_json::to_vec(&json_a).unwrap())
+            .expect("must preserve trailing relay");
+        assert_eq!(res_a.len(), 1);
+        assert_eq!(res_a[0].urls.len(), MAX_CONFIGURED_ICE_URLS);
+        assert!(
+            res_a[0]
+                .urls
+                .contains(&"turns:relay.example.com:5349?transport=tcp".to_string())
+        );
+        assert!(servers_have_relay(&res_a));
+
+        // 2. 15 STUN + 1 TURN (= 16 exact) keeps all 16 in original order.
+        let mut fifteen_stuns_one_turn: Vec<String> = (1..=15)
+            .map(|i| format!("stun:stun{i}.example.com:3478"))
+            .collect();
+        fifteen_stuns_one_turn.push("turn:relay.example.com:3478?transport=udp".into());
+        let json_b = serde_json::json!({
+            "iceServers": {
+                "urls": fifteen_stuns_one_turn,
+                "username": "u2",
+                "credential": "c2",
+            }
+        });
+        let res_b = normalize_cloudflare_turn_response(&serde_json::to_vec(&json_b).unwrap())
+            .expect("exact 16 URLs");
+        assert_eq!(res_b[0].urls.len(), 16);
+        assert_eq!(
+            res_b[0].urls.last().map(String::as_str),
+            Some("turn:relay.example.com:3478?transport=udp")
+        );
+
+        // 3. 16 credential-less TURN URLs followed by a valid STUN URL MUST keep the STUN URL.
+        let mut sixteen_turns_then_stun: Vec<String> = (1..=16)
+            .map(|i| format!("turn:t{i}.example.com:3478?transport=udp"))
+            .collect();
+        sixteen_turns_then_stun.push("stun:fallback.example.com:3478".into());
+        let json_c = serde_json::json!({
+            "iceServers": {
+                "urls": sixteen_turns_then_stun,
+                "username": "only-user-no-cred",
+            }
+        });
+        let res_c = normalize_cloudflare_turn_response(&serde_json::to_vec(&json_c).unwrap())
+            .expect("must retain trailing STUN when TURN lacks credentials");
+        assert_eq!(
+            res_c,
+            vec![IceServer {
+                urls: vec!["stun:fallback.example.com:3478".into()],
+                username: None,
+                credential: None,
+            }]
+        );
+        assert!(!servers_have_relay(&res_c));
+
+        // 4. Complete credentials paired ONLY with STUN URLs omit credentials from the output.
+        let json_d = serde_json::json!({
+            "iceServers": {
+                "urls": ["stun:only.example.com:3478"],
+                "username": "unused-user",
+                "credential": "unused-cred",
+            }
+        });
+        let res_d = normalize_cloudflare_turn_response(&serde_json::to_vec(&json_d).unwrap())
+            .expect("STUN-only entry");
+        assert_eq!(
+            res_d,
+            vec![IceServer {
+                urls: vec!["stun:only.example.com:3478".into()],
+                username: None,
+                credential: None,
+            }]
+        );
     }
 }
