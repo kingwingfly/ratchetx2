@@ -79,10 +79,15 @@ pub(super) fn sql_err(err: Error) -> StorageError {
     }
 }
 
-/// Per-instance schema readiness cache shared between [`IdentityV3`] and [`IdentityStore`].
+/// Per-instance schema and aggregate-verification cache shared between [`IdentityV3`] and
+/// [`IdentityStore`].
 #[derive(Default)]
 pub(crate) struct SchemaCache {
     pub(super) schema_ready: Cell<bool>,
+    /// Set to `true` after a cold-start deletion verifies `recipient_stats` against the full
+    /// `mailbox_v3` aggregate (`Round 8h P2-2`), amortizing O(N) full-table scans across a warm
+    /// Durable Object lifetime while keeping transactional counter & per-peer checks on every ACK.
+    pub(super) recipient_stats_verified: Cell<bool>,
 }
 
 /// SQL-backed core of [`IdentityV3`], parameterized over [`SqlExec`] and timestamps so native
@@ -108,15 +113,21 @@ impl<'a, S: SqlExec> IdentityStore<'a, S> {
     /// `recipient_stats` counters (preserving `last_sequence`).
     pub(super) fn expire_messages_and_initials(&self, now_ms: u64) -> Result<()> {
         let before = now_ms.saturating_sub(self.retention_ms);
-        self.sql.transaction_sync(|sql| {
+        let verify_full = !self.cache.recipient_stats_verified.get();
+        let verified_now = Cell::new(false);
+        let res = self.sql.transaction_sync(|sql| {
             let deleted: Vec<DeletedPeerBytesRow> = sql.query(
                 "DELETE FROM mailbox_v3 WHERE created_at < ? \
                  RETURNING peer_slot_id, bytes, \
                            (length(header) + length(content) + coalesce(length(carried_initial), 0)) AS actual_bytes",
                 params![before]?,
             )?;
-            if let Err(err) = mailbox::apply_deleted_usage(sql, deleted, Some(now_ms))? {
+            let ran_delete = !deleted.is_empty();
+            if let Err(err) = mailbox::apply_deleted_usage(sql, deleted, Some(now_ms), verify_full)? {
                 return Err(Error::RustError(err.to_string()));
+            }
+            if ran_delete && verify_full {
+                verified_now.set(true);
             }
             sql.exec(
                 "DELETE FROM inbox_v3 WHERE enqueued_at <= ?",
@@ -130,7 +141,13 @@ impl<'a, S: SqlExec> IdentityStore<'a, S> {
                 "DELETE FROM evicted_initial_buckets_v3 WHERE expires_at <= ?",
                 params![now_ms]?,
             )
-        })
+        });
+        match &res {
+            Ok(()) if verified_now.get() => self.cache.recipient_stats_verified.set(true),
+            Err(_) => self.cache.recipient_stats_verified.set(false),
+            Ok(()) => {}
+        }
+        res
     }
 
     /// Computes the earliest upcoming expiry across all indexed `SCHEMA_V8` tables and live

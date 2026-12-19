@@ -210,6 +210,9 @@ CREATE TABLE IF NOT EXISTS peer_grants (
 CREATE INDEX IF NOT EXISTS peer_grants_prune
     ON peer_grants (revoked_at, peer_slot_id)
     WHERE revoked_at > 0 AND message_count = 0;
+CREATE INDEX IF NOT EXISTS peer_grants_revoked_nonempty
+    ON peer_grants (revoked_at, peer_slot_id)
+    WHERE revoked_at > 0 AND message_count > 0;
 CREATE TABLE IF NOT EXISTS write_tokens (
     token_hash BLOB PRIMARY KEY,
     peer_slot_id BLOB NOT NULL,
@@ -264,6 +267,9 @@ DROP INDEX IF EXISTS acked_initial_v3_by_expiry;
 CREATE INDEX IF NOT EXISTS peer_grants_prune
     ON peer_grants (revoked_at, peer_slot_id)
     WHERE revoked_at > 0 AND message_count = 0;
+CREATE INDEX IF NOT EXISTS peer_grants_revoked_nonempty
+    ON peer_grants (revoked_at, peer_slot_id)
+    WHERE revoked_at > 0 AND message_count > 0;
 CREATE INDEX IF NOT EXISTS dedup_by_token_sequence ON dedup (token_hash, sequence);
 DROP INDEX IF EXISTS dedup_by_token;
 ";
@@ -439,12 +445,18 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         )? {
             Some(row) if row.schema_version == CURRENT_SCHEMA_VERSION => {
                 // Support older test/staging databases that already had `schema_version == 8`
-                // or downgraded receipt tables during recovery tests.
+                // or downgraded receipt tables during recovery tests, and provision the partial
+                // ACK-alarm preflight index (`Round 8h L1`) once on cold start.
                 if !has_table(self.sql, "active_cert_receipt")?
                     && has_table(self.sql, "mutation_receipts")?
                 {
                     self.sql.transaction_sync(migrate_receipts)?;
                 }
+                self.sql.exec_batch(
+                    "CREATE INDEX IF NOT EXISTS peer_grants_revoked_nonempty \
+                     ON peer_grants (revoked_at, peer_slot_id) \
+                     WHERE revoked_at > 0 AND message_count > 0;",
+                )?;
                 self.cache.schema_ready.set(true);
                 Ok(true)
             }

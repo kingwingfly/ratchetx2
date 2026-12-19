@@ -34,6 +34,7 @@ const HASHED_CORE_ASSET_RE =
 let shellVerifiedComplete = false;
 let shellNeedsFullRehash = false;
 let shellRepairPromise = null;
+let shellVerifyPromise = null;
 // Set when activated via `SKIP_WAITING` or while existing window clients are open so older
 // clients can keep loading their immutable hashed assets from the prior shell cache until a safe
 // lifecycle point (`Round 8a #2`).
@@ -348,42 +349,56 @@ async function verifyCurrentShellComplete(event, expectedPath = null) {
   if (!APP_SHELL_CACHE || typeof self.caches === 'undefined') {
     return;
   }
-  try {
-    if (!(await self.caches.has(APP_SHELL_CACHE))) {
-      shellVerifiedComplete = false;
-      shellNeedsFullRehash = true;
-      scheduleShellRepair(event);
-      return;
-    }
-    const cache = await self.caches.open(APP_SHELL_CACHE);
-    const markerOk = await hasVerifiedShellMarker(cache);
-    if (!markerOk) {
-      shellVerifiedComplete = false;
-      shellNeedsFullRehash = true;
-      scheduleShellRepair(event);
-      return;
-    }
-    const pathsToCheck =
-      expectedPath !== null ? [expectedPath] : ['/', '/manifest.webmanifest', ...APP_SHELL_ASSETS];
-    const hits = await Promise.all(pathsToCheck.map((path) => cache.match(path)));
-    const allHealthy = hits.every(
-      (hit, idx) =>
-        hit && isCacheableResponse(hit) && isValidAssetContentType(pathsToCheck[idx], hit),
-    );
-    if (!allHealthy) {
-      await cache.delete(VERIFIED_SHELL_MARKER_URL).catch(() => {});
-      shellVerifiedComplete = false;
-      shellNeedsFullRehash = true;
-      scheduleShellRepair(event);
-      return;
-    }
-    if (expectedPath === null) {
-      shellVerifiedComplete = true;
-      shellNeedsFullRehash = false;
-    }
-  } catch {
-    // Ignore transient CacheStorage errors during background completeness probes.
+  // Round 8h L2: Share a single in-flight full completeness probe across concurrent cold-start
+  // requests so 8 parallel fetches don't perform 8× full cache scans (168 matches -> 18 matches).
+  if (expectedPath === null && shellVerifyPromise) {
+    return shellVerifyPromise;
   }
+  const run = (async () => {
+    try {
+      if (!(await self.caches.has(APP_SHELL_CACHE))) {
+        shellVerifiedComplete = false;
+        shellNeedsFullRehash = true;
+        scheduleShellRepair(event);
+        return;
+      }
+      const cache = await self.caches.open(APP_SHELL_CACHE);
+      const markerOk = await hasVerifiedShellMarker(cache);
+      if (!markerOk) {
+        shellVerifiedComplete = false;
+        shellNeedsFullRehash = true;
+        scheduleShellRepair(event);
+        return;
+      }
+      const pathsToCheck =
+        expectedPath !== null ? [expectedPath] : ['/', '/manifest.webmanifest', ...APP_SHELL_ASSETS];
+      const hits = await Promise.all(pathsToCheck.map((path) => cache.match(path)));
+      const allHealthy = hits.every(
+        (hit, idx) =>
+          hit && isCacheableResponse(hit) && isValidAssetContentType(pathsToCheck[idx], hit),
+      );
+      if (!allHealthy) {
+        await cache.delete(VERIFIED_SHELL_MARKER_URL).catch(() => {});
+        shellVerifiedComplete = false;
+        shellNeedsFullRehash = true;
+        scheduleShellRepair(event);
+        return;
+      }
+      if (expectedPath === null) {
+        shellVerifiedComplete = true;
+        shellNeedsFullRehash = false;
+      }
+    } catch {
+      // Ignore transient CacheStorage errors during background completeness probes.
+    }
+  })();
+  if (expectedPath === null) {
+    shellVerifyPromise = run.finally(() => {
+      shellVerifyPromise = null;
+    });
+    return shellVerifyPromise;
+  }
+  return run;
 }
 
 function scheduleShellRepair(event, { checkPath = null } = {}) {

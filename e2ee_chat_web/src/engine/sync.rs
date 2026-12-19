@@ -89,7 +89,10 @@ pub(super) fn prune_deferred_envelopes(
         if !is_active && !quarantined_peers.contains(&peer) {
             return false;
         }
-        if env.deferred_at != 0
+        // Round 8h P2-1: Only expire locally buffered deferred envelopes when a trustworthy
+        // server timestamp is available (`now_ms > 0`); preserve them offline or under clock skew.
+        if now_ms > 0
+            && env.deferred_at != 0
             && now_ms.saturating_sub(env.deferred_at) > DEFERRED_REPLAY_WINDOW_MS
         {
             return false;
@@ -3071,7 +3074,7 @@ impl<V: VaultStore> Engine<V> {
                     let mut peers_with_staged_carried: BTreeSet<AccountId> = BTreeSet::new();
                     let mut peer_deleted: BTreeSet<AccountId> = BTreeSet::new();
                     let mut peer_evicted_counts: HashMap<AccountId, usize> = HashMap::new();
-                    let now_ms = now();
+                    let trusted_now_ms = inner.trusted_server_now_for_prune();
 
                     let mut processed_up_to_seq = expected_cursor;
                     let mut stopped_early_for_deferred_cap = false;
@@ -3101,6 +3104,11 @@ impl<V: VaultStore> Engine<V> {
                                 .initial_message
                                 .filter(|wire| wire.validate().is_ok())
                                 .map(|body| body.delivered(0, env.enqueued_at));
+                            let deferred_stamp = if trusted_now_ms > 0 {
+                                trusted_now_ms
+                            } else {
+                                env.enqueued_at
+                            };
                             let buffered = push_deferred_envelope(
                                 &mut inner.deferred_envelopes,
                                 &inner.contacts,
@@ -3108,7 +3116,7 @@ impl<V: VaultStore> Engine<V> {
                                 env.sequence,
                                 env.message,
                                 initial_message,
-                                now_ms,
+                                deferred_stamp,
                             );
                             if !buffered {
                                 // Stop cleanly at `processed_up_to_seq` for ANY deferred-buffer
@@ -3210,6 +3218,11 @@ impl<V: VaultStore> Engine<V> {
                                         .filter(|wire| wire.validate().is_ok())
                                         .map(|body| body.delivered(0, env.enqueued_at))
                                 };
+                                let deferred_stamp = if trusted_now_ms > 0 {
+                                    trusted_now_ms
+                                } else {
+                                    env.enqueued_at
+                                };
                                 let buffered = push_deferred_envelope(
                                     &mut inner.deferred_envelopes,
                                     &inner.contacts,
@@ -3217,7 +3230,7 @@ impl<V: VaultStore> Engine<V> {
                                     env.sequence,
                                     env.message,
                                     deferred_init,
-                                    now_ms,
+                                    deferred_stamp,
                                 );
                                 if !buffered {
                                     // Stop cleanly without evicting or advancing cursor past this
@@ -3286,7 +3299,7 @@ impl<V: VaultStore> Engine<V> {
                                 record_carried_timestamps(
                                     &mut inner.carried_deferred_timestamps,
                                     &carried,
-                                    now_ms,
+                                    trusted_now_ms,
                                 );
                             }
 
@@ -3768,8 +3781,6 @@ impl<V: VaultStore> Engine<V> {
         drop_only_peers: Option<&BTreeSet<AccountId>>,
         unconfirmed_max_seq: Option<u64>,
     ) -> Result<(BTreeSet<AccountId>, BTreeSet<AccountId>), String> {
-        let now_ms = now();
-
         // Phase A (under `self.inner`): stage carried initials from eligible buffered envelopes.
         let (peers_to_join, staging_capped_peers) = {
             let mut guard = self.lock_inner().await;
@@ -3782,9 +3793,9 @@ impl<V: VaultStore> Engine<V> {
             if inner.deferred_envelopes.is_empty() {
                 return Ok((BTreeSet::new(), BTreeSet::new()));
             }
-            // Round 8e DR #3: Prune expired quarantined/orphan deferred envelopes during runtime
-            // independently of active replay eligibility so expired quarantined sidecar entries
-            // clean up cleanly during uninterrupted unlocked sessions.
+            let trusted_now_ms = inner.trusted_server_now_for_prune();
+            // Round 8e DR #3 + Round 8h P2-1: Prune expired quarantined/orphan deferred envelopes
+            // during runtime only when trustworthy server time is available (`trusted_now_ms > 0`).
             let before_quarantine_prune = inner.deferred_envelopes.len();
             let contacts_ref = &inner.contacts;
             let preserved_ref = &inner.preserved_invalid_contacts;
@@ -3801,8 +3812,9 @@ impl<V: VaultStore> Engine<V> {
                 if !is_quarantined {
                     return false;
                 }
-                !(env.deferred_at != 0
-                    && now_ms.saturating_sub(env.deferred_at) > DEFERRED_REPLAY_WINDOW_MS)
+                !(trusted_now_ms > 0
+                    && env.deferred_at != 0
+                    && trusted_now_ms.saturating_sub(env.deferred_at) > DEFERRED_REPLAY_WINDOW_MS)
             });
             if inner.deferred_envelopes.len() != before_quarantine_prune {
                 let _ = inner.save_state().await;
@@ -3831,8 +3843,10 @@ impl<V: VaultStore> Engine<V> {
                 .enumerate()
                 .filter_map(|(idx, env)| {
                     env.initial_message.as_ref()?;
-                    if env.deferred_at != 0
-                        && now_ms.saturating_sub(env.deferred_at) > DEFERRED_REPLAY_WINDOW_MS
+                    if trusted_now_ms > 0
+                        && env.deferred_at != 0
+                        && trusted_now_ms.saturating_sub(env.deferred_at)
+                            > DEFERRED_REPLAY_WINDOW_MS
                     {
                         return None;
                     }
@@ -3914,7 +3928,7 @@ impl<V: VaultStore> Engine<V> {
                         record_carried_timestamps(
                             &mut inner.carried_deferred_timestamps,
                             &carried,
-                            now_ms,
+                            trusted_now_ms,
                         );
                     }
                 }
@@ -4007,9 +4021,11 @@ impl<V: VaultStore> Engine<V> {
             return Ok((BTreeSet::new(), grant_peers));
         }
 
+        let trusted_now_ms = inner.trusted_server_now_for_prune();
         let is_expired = |env: &DeferredEnvelope| -> bool {
-            env.deferred_at != 0
-                && now_ms.saturating_sub(env.deferred_at) > DEFERRED_REPLAY_WINDOW_MS
+            trusted_now_ms > 0
+                && env.deferred_at != 0
+                && trusted_now_ms.saturating_sub(env.deferred_at) > DEFERRED_REPLAY_WINDOW_MS
         };
         let mut blocked_from_seq: HashMap<AccountId, u64> = HashMap::new();
         let mut peers_with_unstaged_carried: BTreeSet<AccountId> = staging_capped_peers;

@@ -2051,10 +2051,20 @@ impl Engine<Vault> {
             &client.root_pk(),
             &address,
         );
-        let now_ms = crate::util::now();
+        // Round 8h P2-1: Use trustworthy server time (0 when offline or unsynchronized) for
+        // destructive expiry pruning of locally buffered deferred envelopes & initials so a fast
+        // device clock jump during offline unlock can never silently discard already-ACKed mail.
+        let trusted_now_ms = if crate::transport::has_recent_server_clock_sample(&address) {
+            client
+                .clock()
+                .trusted_clock_pair()
+                .map_or(0, |(_, server_now)| server_now)
+        } else {
+            0
+        };
         let pruned = handshake::prune_invalid_inbox_acks(&mut state.pending_inbox_acks);
         let (pruned_deferred, modified_deferred) =
-            handshake::sanitize_deferred_initials(&mut deferred.entries, now_ms);
+            handshake::sanitize_deferred_initials(&mut deferred.entries, trusted_now_ms);
         let mut normalized_carried = false;
         for contact in &mut contacts {
             normalized_carried |=
@@ -2071,7 +2081,7 @@ impl Engine<Vault> {
             &mut deferred.envelopes,
             &mut contacts,
             &preserved_invalid,
-            now_ms,
+            trusted_now_ms,
         );
         let mut inner = Inner::new(
             Rc::new(vault),

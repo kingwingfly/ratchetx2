@@ -348,6 +348,13 @@ impl<V: VaultStore> Engine<V> {
                     }
                     Err(e) => {
                         let msg = describe(&e);
+                        if background {
+                            // Round 8h P2-4: Re-arm background scheduler backoff on transient
+                            // IndexedDB voice-source read errors so restored voice notes retry
+                            // automatically rather than staying stuck paused indefinitely.
+                            self.uploads.mark_start_waiting_needed();
+                            self.uploads.record_start_waiting_transient_failure(None);
+                        }
                         self.show_upload_view_with_reason(
                             peer,
                             &pending,

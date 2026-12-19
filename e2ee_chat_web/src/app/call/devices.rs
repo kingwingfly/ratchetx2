@@ -350,21 +350,30 @@ pub(super) fn CallDevicesPanel(
     });
     let speakers = Memo::new(move |_| {
         if slices.can_set_audio_output.get() {
-            slices
+            let mut list = slices
                 .devices
-                .with(|all| devices_of_kind(all, MediaDeviceKind::AudioOutput))
+                .with(|all| devices_of_kind(all, MediaDeviceKind::AudioOutput));
+            // Round 8h P2-3: Always offer an explicit "System default" (`device_id: ""`) option
+            // when output routing is supported and speakers are listed so users can recover from
+            // an unavailable saved speaker preference without staying muted.
+            if !list.is_empty() && !list.iter().any(|d| d.device_id.is_empty()) {
+                list.insert(
+                    0,
+                    MediaDeviceInfo {
+                        device_id: String::new(),
+                        kind: MediaDeviceKind::AudioOutput,
+                        label: "System default".to_string(),
+                    },
+                );
+            }
+            list
         } else {
             Vec::new()
         }
     });
 
     let has_any_devices = Memo::new(move |_| {
-        !mics.with(Vec::is_empty)
-            || !cams.with(Vec::is_empty)
-            || should_show_speaker_picker(
-                slices.can_set_audio_output.get(),
-                speakers.with(Vec::len),
-            )
+        !mics.with(Vec::is_empty) || !cams.with(Vec::is_empty) || slices.can_set_audio_output.get()
     });
 
     let mic_disabled = Signal::derive(move || {
@@ -462,31 +471,63 @@ pub(super) fn CallDevicesPanel(
                             }
                         />
                     </Show>
-                    <Show when=move || {
-                        should_show_speaker_picker(
-                            slices.can_set_audio_output.get(),
-                            speakers.with(Vec::len),
-                        )
-                    }>
-                        <DevicePickerField
-                            kind=MediaDeviceKind::AudioOutput
-                            label="Speaker"
-                            field_icon=Icon::Speaker
-                            testid="call-select-speaker"
-                            menu_testid="call-select-speaker-menu"
-                            listbox_id="call-device-listbox-speaker"
-                            label_id="call-device-label-speaker"
-                            devices=speakers
-                            selected=slices.selected_audio_out
-                            require_confirmed=true
-                            disabled=spk_disabled
-                            open_picker=open_picker
-                            on_select=move |id| {
-                                ops.run(ops.speaker_device_busy, async move {
-                                    engine().switch_call_audio_output(id).await
-                                });
+                    <Show when=move || slices.can_set_audio_output.get()>
+                        <Show
+                            when=move || {
+                                should_show_speaker_picker(
+                                    slices.can_set_audio_output.get(),
+                                    speakers.with(Vec::len),
+                                )
                             }
-                        />
+                            fallback=move || {
+                                // Round 8h P2-3: Even when `enumerateDevices()` reports zero
+                                // audio outputs, keep an explicit "Use system default" recovery
+                                // control so a disconnected saved speaker never leaves calls muted.
+                                view! {
+                                    <div class="call-device-field">
+                                        <span class="call-device-label">
+                                            {icon(Icon::Speaker)}
+                                            <span>"Speaker"</span>
+                                        </span>
+                                        <button
+                                            type="button"
+                                            class="btn small"
+                                            data-testid="call-reset-speaker-default"
+                                            disabled=move || spk_disabled.get()
+                                            on:click=move |_| {
+                                                ops.run(ops.speaker_device_busy, async move {
+                                                    engine()
+                                                        .switch_call_audio_output(String::new())
+                                                        .await
+                                                });
+                                            }
+                                        >
+                                            "Use system default"
+                                        </button>
+                                    </div>
+                                }
+                            }
+                        >
+                            <DevicePickerField
+                                kind=MediaDeviceKind::AudioOutput
+                                label="Speaker"
+                                field_icon=Icon::Speaker
+                                testid="call-select-speaker"
+                                menu_testid="call-select-speaker-menu"
+                                listbox_id="call-device-listbox-speaker"
+                                label_id="call-device-label-speaker"
+                                devices=speakers
+                                selected=slices.selected_audio_out
+                                require_confirmed=true
+                                disabled=spk_disabled
+                                open_picker=open_picker
+                                on_select=move |id| {
+                                    ops.run(ops.speaker_device_busy, async move {
+                                        engine().switch_call_audio_output(id).await
+                                    });
+                                }
+                            />
+                        </Show>
                     </Show>
                 </div>
             </Show>

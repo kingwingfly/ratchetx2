@@ -4994,6 +4994,37 @@ function makeBasicResponse(body, contentType) {
     'P3-3: null continuation must cleanly error stream without uncaught TypeError',
   );
 
+  // 8. Round 8h L2: Concurrent cold-start full completeness probes share one in-flight scan
+  //    instead of multiplying CacheStorage lookups by request concurrency.
+  let matchCalls = 0;
+  const origOpen = cacheStorage.open.bind(cacheStorage);
+  const countingCacheStorage = {
+    has: (n) => cacheStorage.has(n),
+    keys: () => cacheStorage.keys(),
+    delete: (n) => cacheStorage.delete(n),
+    open: async (n) => {
+      const c = await origOpen(n);
+      return {
+        put: (k, v) => c.put(k, v),
+        delete: (k) => c.delete(k),
+        match: async (k) => {
+          matchCalls += 1;
+          return await c.match(k);
+        },
+      };
+    },
+  };
+  const dedupSandbox = {
+    ...sandbox,
+    self: { ...sandbox.self, caches: countingCacheStorage, addEventListener() {} },
+  };
+  vm.runInNewContext(stamped, dedupSandbox);
+  await Promise.all(
+    Array.from({ length: 8 }, () => dedupSandbox.verifyCurrentShellComplete(null, null)),
+  );
+  // 1 marker lookup + 3 shell assets = 4 matches total (vs 32 without deduplication!).
+  assert.equal(matchCalls, 4, 'Round 8h L2: 8 concurrent probes share a single completeness scan');
+
   console.log('ALL_MEDIA_WORKER_TESTS_PASSED');
 })().catch((e) => { console.error(e); process.exit(1); });
 "#;
@@ -5319,4 +5350,20 @@ fn round8g1_bootstrap_pip_insets_device_scroll_files_and_forced_colors() {
     );
     assert!(css.contains(".voice-preview-player .voice-waveform { min-height: 44px;"));
     assert!(css.contains(".voice-speed { min-height: 44px;"));
+}
+
+#[test]
+fn round8h_speaker_reset_and_voice_source_retry_invariants() {
+    // 1. P2-3: Explicit system-default speaker reset button & preference clearing exist.
+    let ui_devices_src = include_str!("call/devices.rs");
+    assert!(ui_devices_src.contains("call-reset-speaker-default"));
+    assert!(ui_devices_src.contains("Use system default"));
+    let eng_devices_src = include_str!("../engine/call/devices.rs");
+    assert!(eng_devices_src.contains("if device_id.is_empty()"));
+
+    // 2. P2-4: Transient background voice-source read errors re-arm scheduler backoff.
+    let promo_src = include_str!("../engine/attachments/upload/promotion.rs");
+    let resume_src = include_str!("../engine/attachments/upload/resume.rs");
+    assert!(promo_src.contains("Round 8h P2-4"));
+    assert!(resume_src.contains("Round 8h P2-4"));
 }

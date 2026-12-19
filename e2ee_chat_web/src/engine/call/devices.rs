@@ -50,7 +50,6 @@ impl<V: VaultStore> Engine<V> {
             changed = true;
         }
         if let Some(id) = audio_out
-            && !id.is_empty()
             && inner.state.preferred_audio_out != id
         {
             inner.state.preferred_audio_out = id.to_string();
@@ -369,7 +368,13 @@ impl<V: VaultStore> Engine<V> {
             active.selected_audio_out = confirmed_out.clone();
         }
         self.call.sync_active_ui(&self.ui);
-        if let Some(confirmed) = confirmed_out.filter(|id| !id.is_empty()) {
+        // Round 8h P2-3: Allow explicitly resetting to system default (`device_id == ""`) to
+        // clear any stale unavailable saved speaker preference in Vault v4 so future calls do not
+        // get stuck muted on a disconnected device.
+        if device_id.is_empty() {
+            self.persist_preferred_device_for_switch(vgen, None, None, Some(String::new()))
+                .await;
+        } else if let Some(confirmed) = confirmed_out.filter(|id| !id.is_empty()) {
             self.persist_preferred_device_for_switch(vgen, None, None, Some(confirmed))
                 .await;
         }

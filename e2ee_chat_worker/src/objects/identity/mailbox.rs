@@ -91,6 +91,7 @@ pub(super) fn apply_deleted_usage<S: SqlExec>(
     sql: &S,
     deleted: Vec<DeletedPeerBytesRow>,
     now_ms: Option<u64>,
+    verify_full_recipient_aggregate: bool,
 ) -> WorkerResult<StorageResult<(u64, Option<u64>)>> {
     #[derive(serde::Deserialize)]
     struct PeerAfterDeleteRow {
@@ -390,7 +391,7 @@ pub(super) fn apply_deleted_usage<S: SqlExec>(
                 "inconsistent recipient_stats mailbox counters after deletion",
             )));
         }
-    } else {
+    } else if verify_full_recipient_aggregate {
         let residual: RecipientResidualRow = sql.query_one(
             "SELECT \
                  count(*) AS message_count, \
@@ -445,6 +446,7 @@ fn ack_messages_sql<S: SqlExec>(
     sql: &S,
     up_to_sequence: u64,
     now_ms: Option<u64>,
+    verify_full_recipient_aggregate: bool,
 ) -> WorkerResult<StorageResult<(u64, Option<u64>)>> {
     if up_to_sequence == 0 || up_to_sequence > MAX_SAFE_INTEGER {
         return Ok(Err(StorageErrorKind::InvalidArgument.into()));
@@ -464,7 +466,7 @@ fn ack_messages_sql<S: SqlExec>(
                    (length(header) + length(content) + coalesce(length(carried_initial), 0)) AS actual_bytes",
         params![up_to_sequence]?,
     )?;
-    apply_deleted_usage(sql, deleted, now_ms)
+    apply_deleted_usage(sql, deleted, now_ms, verify_full_recipient_aggregate)
 }
 
 impl<S: SqlExec> IdentityStore<'_, S> {
@@ -594,7 +596,9 @@ impl<S: SqlExec> IdentityStore<'_, S> {
             return Err(StorageErrorKind::WriteTokenRejected.into());
         }
 
-        self.sql
+        let verified_reclaim = std::cell::Cell::new(false);
+        let result = self
+            .sql
             .transaction_sync_result(|sql| -> WorkerResult<StorageResult<(u64, bool, Option<u64>)>> {
                 // 1. Auth-before-dedup: verify 64-byte `write_tokens` with constant-time comparison
                 //    AND `grant_version > peer_grants.revoked_below_version` BEFORE inspecting `dedup`.
@@ -698,9 +702,15 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     if expired.is_empty() {
                         return Ok(Err(StorageErrorKind::MailboxFull.into()));
                     }
+                    let verify_full = !self.cache.recipient_stats_verified.get();
                     let (_, reclaimed_tombstone_at) =
-                        match apply_deleted_usage(sql, expired, Some(now_ms))? {
-                            Ok(usage) => usage,
+                        match apply_deleted_usage(sql, expired, Some(now_ms), verify_full)? {
+                            Ok(usage) => {
+                                if verify_full {
+                                    verified_reclaim.set(true);
+                                }
+                                usage
+                            }
                             Err(err) => return Ok(Err(err)),
                         };
                     revoked_tombstone_at = reclaimed_tombstone_at;
@@ -803,7 +813,15 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 }
                 Ok(Ok((next_sequence, true, revoked_tombstone_at)))
             })
-            .map_err(sql_err)?
+            .map_err(sql_err)?;
+        match &result {
+            Ok(_) if verified_reclaim.get() => self.cache.recipient_stats_verified.set(true),
+            Err(err) if err.kind() == StorageErrorKind::Corrupt => {
+                self.cache.recipient_stats_verified.set(false);
+            }
+            _ => {}
+        }
+        result
     }
 
     /// Reads unexpired unified mailbox messages strictly after `after_sequence`, optionally
@@ -848,13 +866,20 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         }
 
         let cutoff = now_ms.saturating_sub(self.retention_ms);
-        self.sql
+        let verify_full = !self.cache.recipient_stats_verified.get();
+        let verified_ack = std::cell::Cell::new(false);
+        let result = self.sql
             .transaction_sync_result(
                 |sql| -> WorkerResult<StorageResult<(MailboxPageV3, Option<u64>)>> {
                     let mut revoked_tombstone_at = None;
                     if ack_up_to_sequence > 0 {
-                        match ack_messages_sql(sql, ack_up_to_sequence, Some(now_ms))? {
-                            Ok((_, tombstone_at)) => revoked_tombstone_at = tombstone_at,
+                        match ack_messages_sql(sql, ack_up_to_sequence, Some(now_ms), verify_full)? {
+                            Ok((deleted, tombstone_at)) => {
+                                revoked_tombstone_at = tombstone_at;
+                                if deleted > 0 && verify_full {
+                                    verified_ack.set(true);
+                                }
+                            }
                             Err(err) => return Ok(Err(err)),
                         }
                     }
@@ -967,7 +992,13 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     )))
                 },
             )
-            .map_err(sql_err)?
+            .map_err(sql_err)?;
+        match &result {
+            Ok(_) if verified_ack.get() => self.cache.recipient_stats_verified.set(true),
+            Err(_) => self.cache.recipient_stats_verified.set(false),
+            Ok(_) => {}
+        }
+        result
     }
 
     /// Explicitly deletes all messages with `sequence <= up_to_sequence`, preserving
@@ -990,9 +1021,21 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         if !self.has_tables().map_err(sql_err)? {
             return Err(StorageErrorKind::InvalidArgument.into());
         }
-        self.sql
-            .transaction_sync_result(|sql| ack_messages_sql(sql, up_to_sequence, now_ms))
-            .map_err(sql_err)?
+        let verify_full = !self.cache.recipient_stats_verified.get();
+        let result = self
+            .sql
+            .transaction_sync_result(|sql| {
+                ack_messages_sql(sql, up_to_sequence, now_ms, verify_full)
+            })
+            .map_err(sql_err)?;
+        match &result {
+            Ok((deleted, _)) if *deleted > 0 && verify_full => {
+                self.cache.recipient_stats_verified.set(true);
+            }
+            Err(_) => self.cache.recipient_stats_verified.set(false),
+            Ok(_) => {}
+        }
+        result
     }
 
     /// Registers a 64-byte write-token hash for `record.peer_slot_id` under recipient grant
@@ -3720,6 +3763,68 @@ mod tests {
                 stmts_4096 <= expected_batches * 3 + 10,
                 "expected batched SQL scaling, got {stmts_4096} statements for 4096 peers"
             );
+        }
+
+        #[test]
+        fn round8h_warm_ack_amortizes_full_scan_and_preflight_uses_partial_index() {
+            #[derive(serde::Deserialize)]
+            struct PlanRow {
+                detail: String,
+            }
+
+            let env = TestIdentity::new(100_000);
+            let now = 2_600_000;
+            let bob = publish_bob(&env, now);
+            let store = env.store();
+
+            // 1. L1: ACK alarm preflight query uses the dedicated `peer_grants_revoked_nonempty`
+            //    partial index instead of scanning `peer_grants`.
+            let plan: Vec<PlanRow> = env
+                .sql
+                .query(
+                    "EXPLAIN QUERY PLAN \
+                     SELECT 1 AS count FROM peer_grants \
+                     WHERE revoked_at > 0 AND message_count > 0 LIMIT 1",
+                    vec![],
+                )
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|row| row.detail.contains("peer_grants_revoked_nonempty")),
+                "L1: expected preflight query to use peer_grants_revoked_nonempty index, got: {:?}",
+                plan.iter().map(|r| &r.detail).collect::<Vec<_>>()
+            );
+
+            // 2. P2-2: Cold partial ACK verifies recipient_stats once and caches verification so
+            //    subsequent partial ACKs on the same warm DO instance skip the full mailbox scan.
+            store
+                .register_write_token_v3(
+                    &RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: tok(1),
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .unwrap();
+            for i in 0..3u64 {
+                store
+                    .push_v3(&tok(1), b"hdr", b"payload", None, None, now + i)
+                    .unwrap();
+            }
+            assert!(!env.cache.recipient_stats_verified.get());
+            assert_eq!(store.ack_messages_v3(1).unwrap(), 1);
+            assert!(
+                env.cache.recipient_stats_verified.get(),
+                "P2-2: cold partial ACK must mark recipient_stats verified on warm DO"
+            );
+            assert_eq!(store.ack_messages_v3(2).unwrap(), 1);
+            assert_eq!(stats(&env).message_count, 1);
+            assert_eq!(store.ack_messages_v3(3).unwrap(), 1);
+            assert_eq!(stats(&env).message_count, 0);
         }
     }
 }

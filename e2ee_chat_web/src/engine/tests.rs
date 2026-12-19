@@ -21625,8 +21625,10 @@ mod round5c2_tests {
             assert_eq!(removed, 0);
             assert_eq!(inner.deferred_envelopes.len(), 257);
 
-            // Expired quarantined envelopes must prune during runtime `replay_deferred_envelopes`
-            // even when there are no active deferred envelopes!
+            // Expired quarantined envelopes are preserved when no trustworthy server clock sample
+            // exists (`Round 8h P2-1`), then prune during runtime `replay_deferred_envelopes` once
+            // a trustworthy server clock sample is recorded (`Round 8e DR #3`)!
+            let server_url = inner.server.clone();
             inner
                 .deferred_envelopes
                 .retain(|e| e.peer != bob_peer.as_bytes());
@@ -21634,6 +21636,7 @@ mod round5c2_tests {
                 env.deferred_at = 1; // Long expired
             }
             drop(guard);
+            crate::transport::clear_test_clock_sample(&server_url);
             futures::executor::block_on(engine.replay_deferred_envelopes(
                 engine.vault_gen(),
                 None,
@@ -21641,7 +21644,29 @@ mod round5c2_tests {
                 None,
                 None,
             ))
-            .expect("replay prunes expired quarantined envelopes");
+            .expect("replay preserves deferred envelopes without trusted server clock");
+            {
+                let mut guard = futures::executor::block_on(engine.lock_inner());
+                let inner = guard.as_mut().unwrap();
+                assert_eq!(
+                    inner.deferred_envelopes.len(),
+                    256,
+                    "Round 8h P2-1: without trustworthy server clock, deferred envelopes must be preserved"
+                );
+                inner.client.clock().observe(now_ms);
+            }
+            crate::transport::record_test_clock_sample(&server_url);
+            let _clear_clock = scopeguard::guard((), |()| {
+                crate::transport::clear_test_clock_sample(&server_url);
+            });
+            futures::executor::block_on(engine.replay_deferred_envelopes(
+                engine.vault_gen(),
+                None,
+                None,
+                None,
+                None,
+            ))
+            .expect("replay prunes expired quarantined envelopes with trusted server clock");
             let guard = futures::executor::block_on(engine.lock_inner());
             assert!(
                 guard.as_ref().unwrap().deferred_envelopes.is_empty(),
@@ -22710,5 +22735,38 @@ mod round5c2_tests {
             st.side_effect_queue.clear();
             st.draining_side_effects = false;
         }
+    }
+
+    #[test]
+    fn round8h_p2_1_offline_clock_jump_preserves_deferred_envelopes() {
+        let peer = AccountId::from_bytes([0x44; 32]);
+        let quarantined = vec![crate::vault::ContactState {
+            peer: peer.as_bytes().to_vec(),
+            ..Default::default()
+        }];
+        let mut envelopes = vec![crate::vault::DeferredEnvelope {
+            peer: peer.as_bytes().to_vec(),
+            sequence: 1,
+            deferred_at: 1_000,
+            ..Default::default()
+        }];
+        let removed_offline =
+            crate::engine::sync::prune_deferred_envelopes(&mut envelopes, &mut [], &quarantined, 0);
+        assert_eq!(
+            removed_offline, 0,
+            "P2-1: offline/untrusted clock must preserve deferred envelopes"
+        );
+        assert_eq!(envelopes.len(), 1);
+        let removed_trusted = crate::engine::sync::prune_deferred_envelopes(
+            &mut envelopes,
+            &mut [],
+            &quarantined,
+            1_000 + (31 * 24 * 60 * 60 * 1000),
+        );
+        assert_eq!(
+            removed_trusted, 1,
+            "P2-1: trustworthy server clock > 30d expires deferred envelope"
+        );
+        assert!(envelopes.is_empty());
     }
 }
