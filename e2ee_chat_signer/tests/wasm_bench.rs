@@ -412,3 +412,35 @@ fn wasm_deterministic_kat_matches_native() {
         "c13ab2227db3a275fd89555af95119360277a452e30ff4e93d1e047e4b98b0ded6ff9c342cfae181f6fddb76521903f98d381ae8174939449e04ffae31dfa18b"
     );
 }
+
+#[wasm_bindgen_test]
+fn wire_deliver_reply_wipes_outputs_and_reports_double_delivery_failure() {
+    use std::{cell::RefCell, rc::Rc};
+    use wasm_bindgen::closure::Closure;
+
+    let keygen_req = Array::of2(&JsValue::from(99u32), &JsValue::from_str(OP_SLH_KEYGEN));
+    let reply = wire::process_request(keygen_req.into());
+
+    let captured_sk = Rc::new(RefCell::new(None::<Uint8Array>));
+    let captured_sk_ref = captured_sk.clone();
+    let calls = Rc::new(RefCell::new(0u32));
+    let calls_ref = calls.clone();
+    let throwing = Closure::<dyn FnMut(JsValue, JsValue) -> Result<(), JsValue>>::new(
+        move |f: JsValue, _t: JsValue| {
+            *calls_ref.borrow_mut() += 1;
+            if let Some(arr) = f.dyn_ref::<Array>()
+                && let Ok(sk) = arr.get(2).dyn_into::<Uint8Array>()
+            {
+                *captured_sk_ref.borrow_mut() = Some(sk);
+            }
+            Err(JsValue::from_str("postMessage failed"))
+        },
+    );
+    let scope_obj = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&scope_obj, &"postMessage".into(), throwing.as_ref());
+    let scope: web_sys::DedicatedWorkerGlobalScope = scope_obj.unchecked_into();
+    assert!(wire::deliver_reply(&scope, reply, "failed to transfer signer output").is_err());
+    assert_eq!(*calls.borrow(), 2);
+    let sk_view = captured_sk.borrow_mut().take().expect("captured root_sk");
+    assert!(is_all_zero(&sk_view));
+}

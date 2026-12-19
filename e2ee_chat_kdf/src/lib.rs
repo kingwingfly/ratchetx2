@@ -217,6 +217,24 @@ pub mod wire {
         }
     }
 
+    /// Deliver `reply` to `scope`, falling back to a sanitized error frame if transfer fails, and
+    /// returning `Err` if both primary and fallback `postMessage` calls fail so the worker can
+    /// surface a terminal error immediately instead of forcing caller timeout (`Round 8d L8`).
+    pub fn deliver_reply(
+        scope: &web_sys::DedicatedWorkerGlobalScope,
+        reply: WireReply,
+        fallback_error: &str,
+    ) -> Result<(), &'static str> {
+        let id = reply.id();
+        if reply.post_to(scope).is_ok() {
+            return Ok(());
+        }
+        let err = Array::of3(&id, &JsValue::FALSE, &JsValue::from_str(fallback_error));
+        scope
+            .post_message(&err)
+            .map_err(|_| "failed to deliver KDF worker reply")
+    }
+
     impl Drop for WireReply {
         fn drop(&mut self) {
             if !self.disarmed {
@@ -352,10 +370,15 @@ pub mod wire {
         Ok(view)
     }
 
-    fn copy_view(view: &Uint8Array) -> Zeroizing<Vec<u8>> {
-        let mut out = Zeroizing::new(vec![0u8; view.length() as usize]);
+    fn copy_view(view: &Uint8Array) -> Result<Zeroizing<Vec<u8>>, String> {
+        let len = view.length() as usize;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len)
+            .map_err(|_| "insufficient memory to copy KDF input".to_string())?;
+        buf.resize(len, 0u8);
+        let mut out = Zeroizing::new(buf);
         view.copy_to(&mut out);
-        out
+        Ok(out)
     }
 
     fn error_reply(id: u32, message: &str) -> WireReply {
@@ -435,8 +458,21 @@ pub mod wire {
             return error_reply(id, &err.to_string());
         }
 
-        let passphrase = copy_view(&pass_view);
-        let salt = copy_view(&salt_view);
+        let passphrase = match copy_view(&pass_view) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                drop(frame);
+                return error_reply(id, &err);
+            }
+        };
+        let salt = match copy_view(&salt_view) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                drop(passphrase);
+                drop(frame);
+                return error_reply(id, &err);
+            }
+        };
         // Drop `frame` once right after copying so JS inputs are wiped before Argon2id runs (and
         // without double-wiping).
         drop(frame);
@@ -586,114 +622,5 @@ mod tests {
                 .expect("derive_kek must succeed for boundary vectors");
             assert_eq!(*derived, *expected);
         }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    #[test]
-    fn wire_kdf_frames_shared_subviews_and_failed_transfer_cleanup() {
-        use js_sys::{Array, Uint8Array};
-        use wasm_bindgen::{JsCast, JsValue};
-
-        // Valid request wipes both inputs and matches KAT_SINGLE_LANE byte-for-byte.
-        const KAT_SINGLE_LANE: [u8; KEK_LEN] = [
-            0xC2, 0xFB, 0x45, 0xD7, 0xA5, 0xD4, 0x46, 0x8F, 0x72, 0x6D, 0xE3, 0x2C, 0x24, 0x7D,
-            0x06, 0xC7, 0x54, 0x59, 0x0F, 0xC5, 0x1F, 0xFF, 0x4C, 0x2E, 0x6E, 0x74, 0xB2, 0x0B,
-            0xD1, 0x27, 0xB4, 0x4C,
-        ];
-        let pass = Uint8Array::from(b"correct horse battery".as_slice());
-        let salt = Uint8Array::from([0x11u8; ARGON2_SALT_MIN].as_slice());
-        let req = Array::new();
-        req.push(&JsValue::from(5u32));
-        req.push(&pass);
-        req.push(&salt);
-        req.push(&JsValue::from(ARGON2_MEMORY_MIN));
-        req.push(&JsValue::from(1u32));
-        req.push(&JsValue::from(1u32));
-        let (frame, transfer) = wire::process_request(req.into()).into_parts();
-        assert_eq!(frame.get(0).as_f64(), Some(5.0));
-        assert_eq!(frame.get(1).as_bool(), Some(true));
-        let derived_out = frame
-            .get(2)
-            .dyn_into::<Uint8Array>()
-            .expect("derived KEK Uint8Array");
-        assert_eq!(derived_out.to_vec(), KAT_SINGLE_LANE);
-        assert!(transfer.is_some());
-        assert!(pass.to_vec().iter().all(|&b| b == 0));
-        assert!(salt.to_vec().iter().all(|&b| b == 0));
-
-        // Malformed scalar parameter wipes inputs without running KDF.
-        let bad_pass = Uint8Array::from(b"secret".as_slice());
-        let bad_salt = Uint8Array::from([0x33u8; ARGON2_SALT_MIN].as_slice());
-        let bad_scalar = Array::new();
-        bad_scalar.push(&JsValue::from(8u32));
-        bad_scalar.push(&bad_pass);
-        bad_scalar.push(&bad_salt);
-        bad_scalar.push(&JsValue::from_str("not-a-number"));
-        bad_scalar.push(&JsValue::from(1u32));
-        bad_scalar.push(&JsValue::from(1u32));
-        let (bad_scalar_frame, bad_scalar_transfer) =
-            wire::process_request(bad_scalar.into()).into_parts();
-        assert_eq!(bad_scalar_frame.get(0).as_f64(), Some(8.0));
-        assert_eq!(bad_scalar_frame.get(1).as_bool(), Some(false));
-        assert!(bad_scalar_transfer.is_none());
-        assert!(bad_pass.to_vec().iter().all(|&b| b == 0));
-        assert!(bad_salt.to_vec().iter().all(|&b| b == 0));
-
-        // Shared subview wipes only supplied range and leaves surrounding sentinel bytes intact.
-        if js_sys::Reflect::get(&js_sys::global(), &"SharedArrayBuffer".into())
-            .ok()
-            .is_some_and(|v| v.is_function())
-        {
-            let shared = js_sys::SharedArrayBuffer::new(48);
-            let all = Uint8Array::new(&shared);
-            all.fill(0x7E, 0, 16);
-            all.fill(0x55, 16, 32);
-            all.fill(0xE7, 32, 48);
-            let sub = Uint8Array::new_with_byte_offset_and_length(&shared, 16, 16);
-            let salt_ok = Uint8Array::from([0x22u8; ARGON2_SALT_MIN].as_slice());
-            let bad_req = Array::new();
-            bad_req.push(&JsValue::from(6u32));
-            bad_req.push(&sub);
-            bad_req.push(&salt_ok);
-            bad_req.push(&JsValue::from(ARGON2_MEMORY_MIN));
-            bad_req.push(&JsValue::from(1u32));
-            bad_req.push(&JsValue::from(1u32));
-            let (err_frame, _) = wire::process_request(bad_req.into()).into_parts();
-            assert_eq!(err_frame.get(1).as_bool(), Some(false));
-            assert!(sub.to_vec().iter().all(|&b| b == 0));
-            assert!(all.subarray(0, 16).to_vec().iter().all(|&b| b == 0x7E));
-            assert!(all.subarray(32, 48).to_vec().iter().all(|&b| b == 0xE7));
-            assert!(salt_ok.to_vec().iter().all(|&b| b == 0));
-        }
-
-        // Dropping an unsent WireReply / failed `post_to` wipes the derived KEK view.
-        let pass2 = Uint8Array::from(b"correct horse battery".as_slice());
-        let salt2 = Uint8Array::from([0x11u8; ARGON2_SALT_MIN].as_slice());
-        let req2 = Array::new();
-        req2.push(&JsValue::from(7u32));
-        req2.push(&pass2);
-        req2.push(&salt2);
-        req2.push(&JsValue::from(ARGON2_MEMORY_MIN));
-        req2.push(&JsValue::from(1u32));
-        req2.push(&JsValue::from(1u32));
-        let reply = wire::process_request(req2.into());
-        let captured = std::rc::Rc::new(std::cell::RefCell::new(None::<Uint8Array>));
-        let captured_ref = captured.clone();
-        let throwing = wasm_bindgen::closure::Closure::<
-            dyn FnMut(JsValue, JsValue) -> Result<(), JsValue>,
-        >::new(move |f: JsValue, _t: JsValue| {
-            if let Some(arr) = f.dyn_ref::<Array>()
-                && let Ok(out) = arr.get(2).dyn_into::<Uint8Array>()
-            {
-                *captured_ref.borrow_mut() = Some(out);
-            }
-            Err(JsValue::from_str("transfer failed"))
-        });
-        let scope_obj = js_sys::Object::new();
-        let _ = js_sys::Reflect::set(&scope_obj, &"postMessage".into(), throwing.as_ref());
-        let scope: web_sys::DedicatedWorkerGlobalScope = scope_obj.unchecked_into();
-        assert!(reply.post_to(&scope).is_err());
-        let out_view = captured.borrow_mut().take().expect("captured KEK view");
-        assert!(out_view.to_vec().iter().all(|&b| b == 0));
     }
 }

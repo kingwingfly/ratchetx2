@@ -166,10 +166,13 @@ async function attachStrictGuards(page: Page): Promise<StrictGuard> {
 
   return {
     async assertClean() {
-      const violations = await page.evaluate(
-        () =>
-          (window as unknown as { __cspViolations?: CspViolation[] }).__cspViolations ?? [],
-      );
+      const violations = await page.evaluate(() => {
+        const list = (window as unknown as { __cspViolations?: CspViolation[] }).__cspViolations;
+        if (!Array.isArray(list)) {
+          throw new Error('CSP violation probe __cspViolations is missing');
+        }
+        return list;
+      });
       expect(violations, 'Expected zero CSP securitypolicyviolation events').toEqual([]);
       expect(pageErrors, 'Expected zero uncaught pageerror events').toEqual([]);
       expect(brokenAssets, 'Expected zero failed static asset or unexpected HTTP responses').toEqual(

@@ -36,11 +36,15 @@ if [ "${E2E_SKIP_WASM_TESTS:-0}" != "1" ]; then
     run env CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
         cargo test --locked --target wasm32-unknown-unknown -p e2ee_chat_preview --features worker --test rpc_wire
 
-    # 2. `e2ee_chat_signer` wasm32 SLH-DSA-SHA2-256f / ML-DSA-87 KAT, stack-safety, and buffer-zeroing tests.
+    # 2. `e2ee_chat_kdf` wasm32 Argon2id KAT, buffer-hygiene, and failed-delivery cleanup tests.
+    run env CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+        cargo test --locked --target wasm32-unknown-unknown -p e2ee_chat_kdf --test wasm_wire
+
+    # 3. `e2ee_chat_signer` wasm32 SLH-DSA-SHA2-256f / ML-DSA-87 KAT, stack-safety, and buffer-zeroing tests.
     run env CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
         cargo test --locked --target wasm32-unknown-unknown -p e2ee_chat_signer --test wasm_bench
 
-    # 3. `e2ee_chat_web` in-module browser wasm32 tests (`vault.rs`, `workers.rs`, `kdf_worker.rs`, `signer.rs`).
+    # 4. `e2ee_chat_web` in-module browser wasm32 tests (`vault.rs`, `workers.rs`, `kdf_worker.rs`, `signer.rs`).
     run env CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
         cargo test --locked --target wasm32-unknown-unknown -p e2ee_chat_web --bin e2ee_chat_web
 fi

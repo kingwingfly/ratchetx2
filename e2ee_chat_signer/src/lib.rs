@@ -157,6 +157,24 @@ pub mod wire {
         }
     }
 
+    /// Deliver `reply` to `scope`, falling back to a sanitized error frame if transfer fails, and
+    /// returning `Err` if both primary and fallback `postMessage` calls fail so the worker can
+    /// surface a terminal error immediately instead of forcing caller timeout (`Round 8d L8`).
+    pub fn deliver_reply(
+        scope: &web_sys::DedicatedWorkerGlobalScope,
+        reply: WireReply,
+        fallback_error: &str,
+    ) -> Result<(), &'static str> {
+        let id = reply.id();
+        if reply.post_to(scope).is_ok() {
+            return Ok(());
+        }
+        let err = Array::of3(&id, &JsValue::FALSE, &JsValue::from_str(fallback_error));
+        scope
+            .post_message(&err)
+            .map_err(|_| "failed to deliver signer worker reply")
+    }
+
     impl Drop for WireReply {
         fn drop(&mut self) {
             if !self.disarmed {

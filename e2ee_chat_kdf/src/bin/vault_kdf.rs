@@ -21,20 +21,13 @@ fn main() {
 #[cfg(target_arch = "wasm32")]
 mod worker {
     use e2ee_chat_kdf::{READY, wire};
-    use js_sys::Array;
     use wasm_bindgen::{JsCast, JsValue, closure::Closure};
     use web_sys::{DedicatedWorkerGlobalScope, MessageEvent};
 
     fn handle_message(scope: &DedicatedWorkerGlobalScope, data: JsValue) {
         let reply = wire::process_request(data);
-        let id = reply.id();
-        if reply.post_to(scope).is_err() {
-            let err = Array::of3(
-                &id,
-                &JsValue::FALSE,
-                &JsValue::from_str("failed to transfer derived KEK"),
-            );
-            let _ = scope.post_message(&err);
+        if let Err(err) = wire::deliver_reply(scope, reply, "failed to transfer derived KEK") {
+            wasm_bindgen::throw_str(err);
         }
     }
 
@@ -49,6 +42,8 @@ mod worker {
         });
         scope.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
         on_message.forget();
-        let _ = scope.post_message(&JsValue::from_str(READY));
+        if scope.post_message(&JsValue::from_str(READY)).is_err() {
+            wasm_bindgen::throw_str("failed to post KDF worker ready signal");
+        }
     }
 }

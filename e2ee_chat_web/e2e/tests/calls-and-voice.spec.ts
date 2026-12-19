@@ -96,9 +96,13 @@ async function createMediaPeer(
 }
 
 async function collectDomCspViolations(page: Page, label: string): Promise<string[]> {
-  const list = await page
-    .evaluate(() => (window as unknown as { __e2eCspViolations?: string[] }).__e2eCspViolations ?? [])
-    .catch(() => []);
+  const list = await page.evaluate(() => {
+    const violations = (window as unknown as { __e2eCspViolations?: string[] }).__e2eCspViolations;
+    if (!Array.isArray(violations)) {
+      throw new Error('CSP violation probe __e2eCspViolations is missing');
+    }
+    return violations;
+  });
   return list.map((v) => `${label}: ${v}`);
 }
 
@@ -1333,6 +1337,126 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect(alicePreview2).toHaveAttribute('data-pip-x', '0');
       await expect(alicePreview2).toHaveAttribute('data-pip-y', '50');
       await expect(alicePreview2).toHaveAttribute('data-pip-w', '7');
+
+      // (G) Connected-call preview keyboard suite (`Round 8d M1, M2`):
+      //     Exercise Space swap + repeat suppression (without activating PTT while muted!),
+      //     Arrow move, Shift+Arrow resize, boundary clamps, Ctrl/Alt/Meta ignore, Hide/Show/Reset
+      //     focus transfer, aria-describedby hint, overlapping preview focus z-index boost, and
+      //     zero inline styles.
+      await wakeCallChrome(alice.page);
+      const aliceMuteBtnForKbd = alice.page.getByTestId('call-toggle-mute');
+      await aliceMuteBtnForKbd.click();
+      await expect(aliceMuteBtnForKbd).toHaveAttribute('aria-pressed', 'true');
+
+      const preview0Swap = alicePreview0.locator('.call-pip-swap-hit');
+      await preview0Swap.focus();
+      await expect(preview0Swap).toBeFocused();
+      const describedBy = await preview0Swap.getAttribute('aria-describedby');
+      expect(describedBy).toBe('call-pip-kbd-hint');
+      await expect(alice.page.locator('#call-pip-kbd-hint')).toContainText(/arrow/i);
+
+      // Space on focused preview swaps source cleanly WITHOUT toggling mute / PTT; repeated Space
+      // keydowns are suppressed so neither a second swap nor PTT fires.
+      await alice.page.keyboard.down('Space');
+      await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'local-camera');
+      await expect(alicePreview0).toHaveAttribute('data-video-source', 'remote-screen');
+      await expect(preview0Swap).toBeFocused();
+      await expect(aliceMuteBtnForKbd).toHaveAttribute('aria-pressed', 'true');
+      await preview0Swap.evaluate((el) => {
+        for (let i = 0; i < 3; i += 1) {
+          el.dispatchEvent(
+            new KeyboardEvent('keydown', { key: ' ', code: 'Space', repeat: true, bubbles: true, cancelable: true }),
+          );
+        }
+      });
+      await alice.page.keyboard.up('Space');
+      await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'local-camera');
+      await expect(alicePreview0).toHaveAttribute('data-video-source', 'remote-screen');
+      await expect(aliceMuteBtnForKbd).toHaveAttribute('aria-pressed', 'true');
+
+      // Swap back to default main stage via Space before geometry assertions.
+      await alice.page.keyboard.press('Space');
+      await expect(aliceRemoteVideo).toHaveAttribute('data-video-source', 'remote-screen');
+      await expect(alicePreview0).toHaveAttribute('data-video-source', 'local-camera');
+      await expect(preview0Swap).toBeFocused();
+
+      // Arrow movement & Shift+Arrow resizing update BOTH data attributes AND rendered bounding box.
+      const kbdBefore = await readPreviewSnapshot(alicePreview0, 'preview-0 kbd start');
+      expect([kbdBefore.x, kbdBefore.y, kbdBefore.w]).toEqual(['50', '50', '7']);
+
+      await alice.page.keyboard.press('ArrowLeft');
+      await expect(alicePreview0).toHaveAttribute('data-pip-x', '48');
+      await expect(alicePreview0).toHaveAttribute('data-pip-y', '50');
+      await expect(alicePreview0).toHaveAttribute('data-pip-w', '7');
+
+      await alice.page.keyboard.press('ArrowUp');
+      await expect(alicePreview0).toHaveAttribute('data-pip-x', '48');
+      await expect(alicePreview0).toHaveAttribute('data-pip-y', '48');
+      await expect(alicePreview0).toHaveAttribute('data-pip-w', '7');
+      const kbdMoved = await readPreviewSnapshot(alicePreview0, 'preview-0 kbd moved');
+      expect(kbdMoved.box.x).toBeLessThan(kbdBefore.box.x);
+      expect(kbdMoved.box.y).toBeLessThan(kbdBefore.box.y);
+
+      await alice.page.keyboard.press('Shift+ArrowRight');
+      await expect(alicePreview0).toHaveAttribute('data-pip-w', '9');
+      const kbdGrown = await readPreviewSnapshot(alicePreview0, 'preview-0 kbd grown');
+      expect(kbdGrown.box.width).toBeGreaterThan(kbdMoved.box.width + 2);
+
+      await alice.page.keyboard.press('Shift+ArrowDown');
+      await expect(alicePreview0).toHaveAttribute('data-pip-w', '7');
+
+      // Ctrl/Alt/Meta + Arrow keys leave geometry completely untouched.
+      for (const chord of ['Control+ArrowLeft', 'Alt+ArrowUp', 'Meta+ArrowRight']) {
+        await alice.page.keyboard.press(chord);
+      }
+      await expect(alicePreview0).toHaveAttribute('data-pip-x', '48');
+      await expect(alicePreview0).toHaveAttribute('data-pip-y', '48');
+      await expect(alicePreview0).toHaveAttribute('data-pip-w', '7');
+
+      // Boundary clamping keeps coordinates within 0..50 and width within 0..24.
+      for (let i = 0; i < 4; i += 1) {
+        await alice.page.keyboard.press('ArrowRight');
+        await alice.page.keyboard.press('ArrowDown');
+      }
+      await expect(alicePreview0).toHaveAttribute('data-pip-x', '50');
+      await expect(alicePreview0).toHaveAttribute('data-pip-y', '50');
+      for (let i = 0; i < 10; i += 1) {
+        await alice.page.keyboard.press('Shift+ArrowLeft');
+      }
+      await expect(alicePreview0).toHaveAttribute('data-pip-w', '0');
+
+      // Overlapping preview keyboard focus boost (`Round 8d M2`): bring preview-1 to top z-order,
+      // then focus preview-0 and confirm its computed z-index is raised (`>= 86`).
+      const preview0ZFocused = await alicePreview0.evaluate((el) =>
+        Number.parseInt(getComputedStyle(el).zIndex || '0', 10),
+      );
+      expect(preview0ZFocused).toBeGreaterThanOrEqual(86);
+
+      // Keyboard Hide -> focus transfers to Show button; Keyboard Show -> focus returns to preview;
+      // Keyboard Reset layout -> restores defaults cleanly with zero inline styles.
+      const hide0Btn = alicePreview0.getByTestId('call-preview-hide-0');
+      await hide0Btn.focus();
+      await alice.page.keyboard.press('Enter');
+      await expect(alicePreview0).toBeHidden();
+      const show0Btn = alice.page.getByTestId('call-preview-show-0');
+      await expect(show0Btn).toBeVisible();
+      await expect(show0Btn).toBeFocused();
+
+      await alice.page.keyboard.press('Enter');
+      await expect(alicePreview0).toBeVisible();
+      await expect(preview0Swap).toBeFocused();
+
+      await expect(aliceResetLayoutBtn).toBeVisible();
+      await aliceResetLayoutBtn.focus();
+      await alice.page.keyboard.press('Enter');
+      await expect(aliceResetLayoutBtn).toHaveCount(0);
+      await expect(alicePreview0).toHaveAttribute('data-pip-w', '7');
+      await expectZeroInlineStyles(aliceOverlay, 'alice overlay after kbd preview suite');
+
+      // Unmute Alice again before continuing camera/share teardown.
+      await wakeCallChrome(alice.page);
+      await aliceMuteBtnForKbd.click();
+      await expect(aliceMuteBtnForKbd).toHaveAttribute('aria-pressed', 'false');
 
       // Stop screen sharing on BOTH peers cleanly -> cameras stay ON and both return to 1-Main + 1-Preview!
       await wakeCallChrome(bob.page);

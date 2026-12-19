@@ -141,7 +141,19 @@ test.describe('UI lifecycle regressions (PdfView, InlineMedia, FileBrowser)', ()
       await expect(pixelThumb).toHaveCount(1);
       await expect(pixelThumb.locator('img')).toHaveCount(0);
 
-      // Spy on `URL.revokeObjectURL` and capture the live `<audio>` element & src before scrolling.
+      // Wait for `<audio>` source hydration before spying on `URL.revokeObjectURL` (`Round 8d L10`).
+      await expect
+        .poll(
+          () =>
+            bobPage.evaluate(
+              () =>
+                document
+                  .querySelector<HTMLAudioElement>('.messages .inline-media audio')
+                  ?.getAttribute('src') ?? '',
+            ),
+          { timeout: 10_000 },
+        )
+        .toMatch(/^(blob:|\/media\/)/);
       const trackedAudioSrc = await bobPage.evaluate(() => {
         const revoked: string[] = [];
         const origRevoke = URL.revokeObjectURL.bind(URL);

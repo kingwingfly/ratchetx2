@@ -113,9 +113,11 @@ run cargo clippy --locked --target wasm32-unknown-unknown --no-default-features 
 run cargo clippy --locked --target wasm32-unknown-unknown --no-default-features --features code-scripts,worker --bin preview_code_scripts -p e2ee_chat_preview -- -D warnings
 
 # When a browser WebDriver (CHROMEDRIVER) and wasm-bindgen-test-runner are present (e.g. local
-# verification runs), also run `e2ee_chat_signer`'s headless browser KAT & zeroing suite here.
-# (CI also runs it unconditionally in `.github/scripts/e2e.sh` alongside the other wasm suites.)
+# verification runs), also run `e2ee_chat_kdf` and `e2ee_chat_signer` headless browser suites here.
+# (CI also runs them unconditionally in `.github/scripts/e2e.sh` alongside the other wasm suites.)
 if [ -n "${CHROMEDRIVER:-}" ] && command -v wasm-bindgen-test-runner >/dev/null 2>&1; then
+    run env CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
+        cargo test --locked --target wasm32-unknown-unknown -p e2ee_chat_kdf --test wasm_wire
     run env CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER=wasm-bindgen-test-runner \
         cargo test --locked --target wasm32-unknown-unknown -p e2ee_chat_signer --test wasm_bench
 fi
