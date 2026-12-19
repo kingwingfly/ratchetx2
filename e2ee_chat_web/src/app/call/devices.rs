@@ -272,6 +272,23 @@ fn scroll_option_into_view(dom_id: &str) {
     ) {
         menu.set_scroll_top(next_top);
     }
+    // Round 8g diff P2-8: In short landscape viewports `.call-devices-panel` scrolls
+    // independently of `.call-device-menu`; also scroll the panel minimally if the active option
+    // remains clipped outside the panel's visible viewport.
+    if let Ok(Some(panel)) = el.closest(".call-devices-panel") {
+        let updated_opt = el.get_bounding_client_rect();
+        let panel_rect = panel.get_bounding_client_rect();
+        if let Some(next_panel_top) = compute_nearest_scroll_top(
+            f64::from(panel.scroll_top()),
+            updated_opt.top(),
+            updated_opt.bottom(),
+            panel_rect.top(),
+            panel_rect.bottom(),
+            8.0,
+        ) {
+            panel.set_scroll_top(next_panel_top);
+        }
+    }
 }
 
 #[component]

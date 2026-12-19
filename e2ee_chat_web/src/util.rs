@@ -16,7 +16,7 @@ use url::{Host, Url};
 use wasm_bindgen::JsCast;
 
 /// The most characters in this client's name. It goes in the greeting, the first message of each
-/// chat it starts, which admits up to 8,192 application bytes (`x3dh::MAX_INITIAL_PAYLOAD_BYTES`);
+/// chat it starts, which admits up to 8,192 application bytes (`x3dh::MAX_USER_PAYLOAD_LEN`);
 /// at 4 bytes a character at most, this leaves the greeting far below that.
 pub const NAME_MAX: usize = 64;
 

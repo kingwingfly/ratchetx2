@@ -33,6 +33,9 @@ const MINI_PIP_MIN_FREE_H_PX: f64 = 56.0;
 /// `data-pip-pad-b` step indices (`1..=MINI_PIP_PAD_MAX_STEP`), rounding UP so the minimized
 /// floating PiP never covers `.topbar`, `.call-mini-bar`, `.update-banner`, `.pane-head`, or an
 /// expanded `.composer` while preserving at least [`MINI_PIP_MIN_FREE_H_PX`] on short viewports.
+///
+/// When vertical space is tight, optional margin steps above chrome clearance are trimmed BEFORE
+/// reducing either inset below its measured chrome clearance (`Round 8g diff P2-7`).
 pub(in crate::app) fn compute_mini_pip_inset_steps(
     viewport_h: f64,
     upper_bottom: f64,
@@ -44,41 +47,42 @@ pub(in crate::app) fn compute_mini_pip_inset_steps(
     } else {
         8.0
     };
-    let mut top_px = if upper_bottom.is_finite() && upper_bottom > 0.0 {
-        upper_bottom + safe_margin
+    let min_top_chrome = if upper_bottom.is_finite() && upper_bottom > 0.0 {
+        upper_bottom
     } else {
-        safe_margin
+        0.0
     };
-    let mut bottom_px = match lower_top {
+    let min_bottom_chrome = match lower_top {
         Some(ct) if viewport_h.is_finite() && ct.is_finite() && ct > 0.0 && ct < viewport_h => {
-            (viewport_h - ct).max(0.0) + safe_margin
+            (viewport_h - ct).max(0.0)
         }
-        _ => safe_margin,
+        _ => 0.0,
     };
 
-    if viewport_h.is_finite() && viewport_h > MINI_PIP_MIN_FREE_H_PX {
-        let max_combined = (viewport_h - MINI_PIP_MIN_FREE_H_PX).max(safe_margin * 2.0);
-        if top_px + bottom_px > max_combined {
-            // Prioritize keeping upper call controls (`Expand`, `Mute`, `Stop`, `Hang up`)
-            // completely unobstructed; trim bottom inset first only on ultra-short viewports.
-            bottom_px = (max_combined - top_px).max(safe_margin);
-            if top_px + bottom_px > max_combined {
-                top_px = (max_combined - bottom_px).max(safe_margin);
-            }
-        }
-    }
-
-    let quantize = |px: f64| -> u8 {
-        ((px.max(safe_margin) / MINI_PIP_PAD_STEP_PX)
+    let quantize_floor_one = |px: f64| -> u8 {
+        ((px.max(0.0) / MINI_PIP_PAD_STEP_PX)
             .ceil()
             .clamp(1.0, f64::from(MINI_PIP_PAD_MAX_STEP))) as u8
     };
-    let mut top_step = quantize(top_px);
-    let mut bottom_step = quantize(bottom_px);
+    let min_top_step = quantize_floor_one(min_top_chrome);
+    let min_bottom_step = quantize_floor_one(min_bottom_chrome);
+    let mut top_step = quantize_floor_one(min_top_chrome + safe_margin);
+    let mut bottom_step = quantize_floor_one(min_bottom_chrome + safe_margin);
+
     if viewport_h.is_finite() && viewport_h > MINI_PIP_MIN_FREE_H_PX {
         let max_steps = ((viewport_h - MINI_PIP_MIN_FREE_H_PX) / MINI_PIP_PAD_STEP_PX)
             .floor()
             .max(2.0) as u8;
+        // Phase 1: Shed optional margin steps above measured chrome clearance first so neither
+        // upper controls nor an expanded composer are overlapped unnecessarily (`P2-7`).
+        while top_step.saturating_add(bottom_step) > max_steps && bottom_step > min_bottom_step {
+            bottom_step -= 1;
+        }
+        while top_step.saturating_add(bottom_step) > max_steps && top_step > min_top_step {
+            top_step -= 1;
+        }
+        // Phase 2: Only if chrome itself leaves < 56px free, trim bottom inset first (preserving
+        // upper call controls `Expand`/`Mute`/`Stop`/`Hang up`), then top inset if still needed.
         while top_step.saturating_add(bottom_step) > max_steps && bottom_step > 1 {
             bottom_step -= 1;
         }

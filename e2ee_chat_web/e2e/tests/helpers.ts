@@ -277,18 +277,28 @@ export async function sendFiles(
 }
 
 /**
- * Attach and send files, waiting for a positive `PushV3` completion response for each file
- * BEFORE checking that `.uploads .upload` has drained so the assertion can never pass
- * prematurely before asynchronous upload enqueue begins (`Round 8g L2`).
+ * Attach and send files, waiting for positive attachment `StartUpload` + `PushV3` completion
+ * responses for each file BEFORE checking that `.uploads .upload` has drained so the assertion
+ * can never pass prematurely before asynchronous upload enqueue begins (`Round 8g L2 + diff P1-2`).
  */
 export async function sendFilesAndWaitUploaded(
   page: Page,
   files: string | string[] | { name: string; mimeType: string; buffer: Buffer }[],
 ): Promise<void> {
   const count = Array.isArray(files) ? files.length : 1;
+  let startedUploads = 0;
   let completedPushes = 0;
   const onResponse = (res: import('@playwright/test').Response) => {
-    if (res.ok() && res.url().includes('/mailbox.v3.MailboxV3/PushV3')) {
+    if (!res.ok()) return;
+    let pathname = '';
+    try {
+      pathname = new URL(res.url()).pathname;
+    } catch {
+      return;
+    }
+    if (pathname === '/attachment.v1.AttachmentService/StartUpload') {
+      startedUploads += 1;
+    } else if (pathname === '/mailbox.v3.MailboxService/PushV3') {
       completedPushes += 1;
     }
   };
@@ -296,8 +306,13 @@ export async function sendFilesAndWaitUploaded(
   try {
     await sendFiles(page, files);
     await expect
+      .poll(() => startedUploads, {
+        message: `expected ${count} attachment StartUpload completion(s)`,
+      })
+      .toBeGreaterThanOrEqual(count);
+    await expect
       .poll(() => completedPushes, {
-        message: `expected ${count} attachment PushV3 completion(s) before upload drain`,
+        message: `expected ${count} MailboxService/PushV3 completion(s) before upload drain`,
       })
       .toBeGreaterThanOrEqual(count);
     await expect(page.locator('.uploads .upload')).toHaveCount(0);

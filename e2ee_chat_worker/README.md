@@ -76,10 +76,12 @@ To run the manual `/conformance` endpoint locally against a fresh temporary pers
 cd e2ee_chat_worker
 CONFORMANCE_TOKEN="$(openssl rand -hex 32)"
 PERSIST_DIR="$(mktemp -d)"
+printf 'CONFORMANCE_TOKEN=%s\n' "$CONFORMANCE_TOKEN"
 worker-build --dev --features conformance
 npx cf dev --mode test -- --persist-to "$PERSIST_DIR" --var "CONFORMANCE_TOKEN:$CONFORMANCE_TOKEN" --no-bundle
-# In another shell:
-curl -X POST -H "Authorization: Bearer $CONFORMANCE_TOKEN" http://localhost:8787/conformance
+# In another shell, export the printed token value first:
+# CONFORMANCE_TOKEN="<printed-token>"
+# curl -X POST -H "Authorization: Bearer $CONFORMANCE_TOKEN" http://localhost:8787/conformance
 ```
 
 `POST /conformance` (and the test-only `POST /conformance/pqc` fixture helper) strictly require a matching `CONFORMANCE_TOKEN` secret (`Authorization: Bearer <token>` or `X-Conformance-Token: <token>`) — a regular sign-in cookie is never accepted. `--mode test` disables production asset bundling; never deploy `--features conformance`.

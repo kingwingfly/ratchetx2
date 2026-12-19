@@ -36,6 +36,11 @@ async function inspectVaultIdb(page: Page): Promise<{ version: number; keys: str
       req.onsuccess = () => {
         const db = req.result;
         const version = db.version;
+        if (!db.objectStoreNames.contains('records')) {
+          db.close();
+          resolve({ version, keys: [] });
+          return;
+        }
         const tx = db.transaction('records', 'readonly');
         const keysReq = tx.objectStore('records').getAllKeys();
         keysReq.onerror = () => {
@@ -142,11 +147,14 @@ test.describe('vault lifecycle', () => {
   });
 
   test('vault_kdf worker manifest wiring, cancelable KDF UX during create & unlock, and real derivation', async ({
-    context,
-    page,
+    browser,
   }) => {
+    // Isolate KDF worker route interception from Service Worker ownership (`Round 8g diff P2-10`).
+    const context = await browser.newContext({ serviceWorkers: 'block' });
+    const page = await context.newPage();
+    try {
     // Track dedicated `vault_kdf` Worker construction and termination in test instrumentation so
-    // cancellation assertions prove actual Worker lifecycle termination independent of SW precaching (`Round 8g M9`).
+    // cancellation assertions prove actual Worker lifecycle termination (`Round 8g M9`).
     await context.addInitScript(() => {
       const stats = { kdfCreated: 0, kdfTerminated: 0 };
       (window as unknown as { __e2eKdfWorkerStats?: typeof stats }).__e2eKdfWorkerStats = stats;
@@ -174,12 +182,6 @@ test.describe('vault lifecycle', () => {
     await page.goto('/');
     const dialog = page.locator('dialog.modal');
     await expect(dialog.getByRole('heading', { name: 'Create your vault' })).toBeVisible();
-    // Wait for service worker precaching to settle before installing worker-specific route traps (`M9`).
-    await page.evaluate(async () => {
-      if ('serviceWorker' in navigator) {
-        await navigator.serviceWorker.ready;
-      }
-    });
 
     // 1. Verify `<meta name="e2ee-worker-manifest">` contains all 12 expected hashed worker keys
     //    (including `vault_kdf`, `slh_signer`, and `call-crypto`).
@@ -260,51 +262,15 @@ test.describe('vault lifecycle', () => {
       releaseCreateRoute?.();
     }
 
-    // Confirm zero vault was written to localStorage OR IndexedDB after cancelled Create, and
-    // reloading still lands on "Create your vault" (`M9`).
+    // Confirm zero vault was written to localStorage OR the real `e2ee-chat` IndexedDB database
+    // after cancelled Create, and reloading still lands on "Create your vault" (`M9 + diff P2-11`).
     const anchorAfterCancel = await page.evaluate(
       (key) => localStorage.getItem(key),
       ROLLBACK_ANCHOR_KEY,
     );
     expect(anchorAfterCancel).toBeNull();
-    const idbEmptyAfterCancel = await page.evaluate(async () => {
-      const dbs =
-        typeof indexedDB.databases === 'function' ? await indexedDB.databases() : [];
-      const hasVaultDb = dbs.some((d) => d.name === 'e2ee-chat-vault-v4');
-      if (!hasVaultDb) return true;
-      return await new Promise<boolean>((resolve) => {
-        const req = indexedDB.open('e2ee-chat-vault-v4');
-        req.onerror = () => resolve(false);
-        req.onsuccess = () => {
-          const db = req.result;
-          const names = Array.from(db.objectStoreNames);
-          if (names.length === 0) {
-            db.close();
-            resolve(true);
-            return;
-          }
-          const tx = db.transaction(names, 'readonly');
-          let total = 0;
-          let remaining = names.length;
-          for (const storeName of names) {
-            const countReq = tx.objectStore(storeName).count();
-            countReq.onsuccess = () => {
-              total += countReq.result;
-              remaining -= 1;
-              if (remaining === 0) {
-                db.close();
-                resolve(total === 0);
-              }
-            };
-            countReq.onerror = () => {
-              db.close();
-              resolve(false);
-            };
-          }
-        };
-      });
-    });
-    expect(idbEmptyAfterCancel, 'cancelled vault Create must leave IndexedDB empty').toBe(true);
+    const idbAfterCancel = await inspectVaultIdb(page);
+    expect(idbAfterCancel.keys, 'cancelled vault Create must leave e2ee-chat IDB empty').toEqual([]);
     await page.reload({ waitUntil: 'domcontentloaded' });
     await expect(dialog.getByRole('heading', { name: 'Create your vault' })).toBeVisible();
 
@@ -374,6 +340,9 @@ test.describe('vault lifecycle', () => {
     // 5. Complete real Unlock via the ephemeral `vault_kdf` worker.
     await unlockVault(page, TEST_PASSPHRASE);
     await expect(page.locator('.sidebar-foot .whoami strong')).toHaveText('Alice KDF');
+    } finally {
+      await context.close();
+    }
   });
 
   test('v4 rollback anchor rejection (stale revision & vault_id swap) and 2-step ConfirmGuard reset', async ({

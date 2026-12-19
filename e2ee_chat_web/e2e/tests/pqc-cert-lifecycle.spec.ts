@@ -400,7 +400,9 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
   test('mocked-clock day-50 automatic cert renewal and reactive CertExpired recovery', async ({
     browser,
   }) => {
-    const aliceCtx = await browser.newContext();
+    // Block service workers on Alice's isolated context so `vault_kdf-*_loader.js` route
+    // interception is strictly deterministic and never raced by SW cache claims (`Round 8g diff P2-10`).
+    const aliceCtx = await browser.newContext({ serviceWorkers: 'block' });
     const bobCtx = await browser.newContext();
     const alicePage = await aliceCtx.newPage();
     const bobPage = await bobCtx.newPage();
@@ -419,13 +421,8 @@ test.describe('Pure-PQC v3 identity, invites, and operational cert lifecycle', (
       await alicePage.clock.setFixedTime(renewalAt - 50 * DAY_MS);
       let advancedClockOnKdf = false;
       const advanceClockOnKdf = async (route: import('@playwright/test').Route) => {
-        // Distinguish the dedicated `vault_kdf` Worker script request from any Service Worker
-        // `fetch()` precache request (`Round 8g M9`), advancing the mocked clock strictly once
-        // the real KDF worker launches during vault creation.
-        const isWorkerScript = route.request().resourceType() === 'script';
         if (
           !advancedClockOnKdf &&
-          isWorkerScript &&
           (await alicePage.locator('dialog.modal .error.working').isVisible().catch(() => false))
         ) {
           advancedClockOnKdf = true;

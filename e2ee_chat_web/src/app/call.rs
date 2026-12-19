@@ -108,8 +108,8 @@ use devices::{
 use fullscreen::FullscreenController;
 use geometry::{MiniPipGeometry as MiniGeometry, PIP_KEY_NUDGE_STEPS, PIP_KEY_RESIZE_STEPS};
 use gestures::{
-    PipDragBinding, PipResizeBinding, install_geometry_invalidation,
-    install_mini_pip_layout_observer, measure_mini_pip_inset_steps, render_resize_handles,
+    MiniPipLayoutSnapshot, PipDragBinding, PipResizeBinding, install_geometry_invalidation,
+    install_mini_pip_layout_observer, measure_mini_pip_layout, render_resize_handles,
 };
 use media::attach_streams_coordinated;
 use shortcuts::{
@@ -150,6 +150,7 @@ fn MinimizedCallBarBody() -> impl IntoView {
     let mini_pip_ref = NodeRef::<html::Div>::new();
     let mini_geometry = RwSignal::new(MiniGeometry::default());
     let mini_pad_steps = RwSignal::new((4u8, 5u8));
+    let last_mini_layout = StoredValue::new(None::<MiniPipLayoutSnapshot>);
     let mini_pip = PipDragBinding::new_standalone(mini_pip_ref, mini_geometry, None);
     let mini_pip_resize = PipResizeBinding::new_standalone(mini_pip_ref, mini_geometry, None);
 
@@ -158,10 +159,18 @@ fn MinimizedCallBarBody() -> impl IntoView {
         mini_pip_resize.cancel_active_resize();
     };
     let refresh_mini_bounds = move || {
-        cancel_mini_gestures();
-        let next = measure_mini_pip_inset_steps();
-        if mini_pad_steps.get_untracked() != next {
-            mini_pad_steps.set(next);
+        let next = measure_mini_pip_layout();
+        let prev = last_mini_layout.get_value();
+        if prev == Some(next) {
+            return;
+        }
+        last_mini_layout.set_value(Some(next));
+        if prev.is_some() {
+            cancel_mini_gestures();
+        }
+        let next_steps = (next.pad_t_step, next.pad_b_step);
+        if mini_pad_steps.get_untracked() != next_steps {
+            mini_pad_steps.set(next_steps);
         }
     };
     install_mini_pip_layout_observer(mini_bar_ref, refresh_mini_bounds);
@@ -227,10 +236,7 @@ fn MinimizedCallBarBody() -> impl IntoView {
         if !show_mini_video.get() {
             cancel_mini_gestures();
         } else {
-            let next = measure_mini_pip_inset_steps();
-            if mini_pad_steps.get_untracked() != next {
-                mini_pad_steps.set(next);
-            }
+            refresh_mini_bounds();
         }
     });
 

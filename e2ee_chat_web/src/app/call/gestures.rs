@@ -230,10 +230,20 @@ pub(super) fn install_geometry_invalidation(
     });
 }
 
+/// Snapshot of viewport dimensions and quantized mini-PiP safe insets used to detect genuine
+/// bounds changes without cancelling active drags on unrelated DOM mutations (`Round 8g diff P2-6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct MiniPipLayoutSnapshot {
+    pub viewport_w: i32,
+    pub viewport_h: i32,
+    pub pad_t_step: u8,
+    pub pad_b_step: u8,
+}
+
 /// Measure live upper-chrome (`.topbar`, `.call-mini-bar`, `.update-banner`, `.pane-head`) and
 /// lower-chrome (`.composer`) clearances so `.call-mini-pip` stays strictly inside the usable
 /// content region without covering call controls or an expanded multiline composer (`Round 8g M2`).
-pub(super) fn measure_mini_pip_inset_steps() -> (u8, u8) {
+pub(super) fn measure_mini_pip_layout() -> MiniPipLayoutSnapshot {
     let (vw, vh) = viewport_size();
     let margin = if vw <= 720.0 { 8.0 } else { 12.0 };
     let doc = document();
@@ -256,7 +266,14 @@ pub(super) fn measure_mini_pip_inset_steps() -> (u8, u8) {
         }
     }
 
-    compute_mini_pip_inset_steps(vh, upper_bottom, lower_top, margin)
+    let (pad_t_step, pad_b_step) =
+        compute_mini_pip_inset_steps(vh, upper_bottom, lower_top, margin);
+    MiniPipLayoutSnapshot {
+        viewport_w: vw.round() as i32,
+        viewport_h: vh.round() as i32,
+        pad_t_step,
+        pad_b_step,
+    }
 }
 
 struct MiniPipLayoutObserversGuard {
@@ -279,7 +296,9 @@ impl Drop for MiniPipLayoutObserversGuard {
 
 /// Observe surrounding chrome elements (`.topbar`, `.call-mini-bar`, `.update-banner`,
 /// `.pane-head`, `.composer`) plus subtree mounts and viewport resize/orientation so
-/// `.call-mini-pip` recalculates its safe bounds whenever headers wrap or the composer grows.
+/// `.call-mini-pip` recalculates its safe bounds whenever headers wrap or the composer grows,
+/// reconnecting `ResizeObserver` ONLY when the watched chrome element identities actually change
+/// (`Round 8g diff P2-6`).
 pub(super) fn install_mini_pip_layout_observer(
     mini_bar_ref: NodeRef<html::Div>,
     on_layout: impl Fn() + Copy + 'static,
@@ -292,10 +311,11 @@ pub(super) fn install_mini_pip_layout_observer(
     let orient_listener =
         window_event_listener_untyped("orientationchange", move |_| schedule_layout());
     let guard_slot = StoredValue::new_local(None::<MiniPipLayoutObserversGuard>);
+    let watched_targets = StoredValue::new_local(Vec::<web_sys::Element>::new());
 
-    let attach_resize_targets = |obs: &ResizeObserver| {
-        obs.disconnect();
+    let sync_resize_targets = move |obs: &ResizeObserver| -> bool {
         let doc = document();
+        let mut next = Vec::with_capacity(5);
         for sel in [
             ".topbar",
             ".call-mini-bar",
@@ -304,9 +324,26 @@ pub(super) fn install_mini_pip_layout_observer(
             ".composer",
         ] {
             if let Ok(Some(el)) = doc.query_selector(sel) {
-                obs.observe(&el);
+                next.push(el);
             }
         }
+        let changed = watched_targets
+            .try_with_value(|prev| {
+                prev.len() != next.len()
+                    || prev
+                        .iter()
+                        .zip(next.iter())
+                        .any(|(a, b)| !js_sys::Object::is(a.as_ref(), b.as_ref()))
+            })
+            .unwrap_or(true);
+        if changed {
+            obs.disconnect();
+            for el in &next {
+                obs.observe(el);
+            }
+            let _ = watched_targets.try_set_value(next);
+        }
+        changed
     };
 
     Effect::new(move || {
@@ -323,15 +360,16 @@ pub(super) fn install_mini_pip_layout_observer(
             });
         let resize = ResizeObserver::new(resize_cb.as_ref().unchecked_ref()).ok();
         if let Some(ref obs) = resize {
-            attach_resize_targets(obs);
+            let _ = sync_resize_targets(obs);
         }
         let resize_for_mut = resize.clone();
         let mut_cb = Closure::<dyn FnMut(js_sys::Array, MutationObserver)>::new(
             move |_: js_sys::Array, _| {
-                if let Some(ref obs) = resize_for_mut {
-                    attach_resize_targets(obs);
+                if let Some(ref obs) = resize_for_mut
+                    && sync_resize_targets(obs)
+                {
+                    schedule_layout();
                 }
-                schedule_layout();
             },
         );
         let mutation = MutationObserver::new(mut_cb.as_ref().unchecked_ref()).ok();
@@ -354,6 +392,7 @@ pub(super) fn install_mini_pip_layout_observer(
 
     on_cleanup(move || {
         layout_raf.cancel();
+        let _ = watched_targets.try_set_value(Vec::new());
         let _ = guard_slot.try_set_value(None);
         resize_listener.remove();
         orient_listener.remove();

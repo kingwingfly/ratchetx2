@@ -1180,13 +1180,38 @@ test.describe('multi-theme appearance switcher (#42)', () => {
     }
   });
 
-  test('parser-blocking init.js paints saved dark theme under light OS before WASM loads (M1)', async ({
+  test('parser-blocking init.js paints saved dark theme under light OS before body exists or WASM loads (M1 + diff P2-13)', async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
       viewport: { width: 1280, height: 800 },
       colorScheme: 'light',
     });
+    // Record the exact document timing when `html[data-theme]` is stamped BEFORE `<body>` parses!
+    await ctx.addInitScript((storageKey: string) => {
+      try {
+        window.localStorage.setItem(
+          storageKey,
+          'v1|fixed|pure-oled-black|liquid-glass-light|liquid-glass-dark',
+        );
+      } catch {
+        // Ignore on about:blank before origin is established.
+      }
+      const events: Array<{ readyState: string; hasBody: boolean; theme: string | null }> = [];
+      (window as unknown as { __e2eThemeBootEvents?: typeof events }).__e2eThemeBootEvents =
+        events;
+      const obs = new MutationObserver(() => {
+        events.push({
+          readyState: document.readyState,
+          hasBody: Boolean(document.body),
+          theme: document.documentElement.getAttribute('data-theme'),
+        });
+      });
+      obs.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-theme'],
+      });
+    }, THEME_STORAGE_KEY);
     const page = await ctx.newPage();
     let releaseAppBundle: (() => void) | null = null;
     const appBundleGate = new Promise<void>((resolve) => {
@@ -1200,21 +1225,31 @@ test.describe('multi-theme appearance switcher (#42)', () => {
     };
 
     try {
-      // Seed saved OLED theme in localStorage on the origin first.
-      await page.goto('/');
-      await page.evaluate((k) => {
-        window.localStorage.setItem(
-          k,
-          'v1|fixed|pure-oled-black|liquid-glass-light|liquid-glass-dark',
-        );
-      }, THEME_STORAGE_KEY);
-
       // Hold the main JS bundle so Rust/WASM cannot mount yet; parser-blocking `init-*.js`
-      // MUST already have stamped `data-theme="pure-oled-black"`, `#000000` theme-color, and
-      // black body background on first paint!
+      // MUST stamp `data-theme="pure-oled-black"` while `document.readyState === "loading"` and
+      // BEFORE `document.body` even exists!
       await ctx.route('**/assets/e2ee_chat_web-*.js', holdAppBundle);
       await page.goto('/', { waitUntil: 'domcontentloaded' });
       await expect.poll(() => heldAppBundle).toBe(true);
+
+      const bootEvents = await page.evaluate(
+        () =>
+          (
+            window as unknown as {
+              __e2eThemeBootEvents?: Array<{
+                readyState: string;
+                hasBody: boolean;
+                theme: string | null;
+              }>;
+            }
+          ).__e2eThemeBootEvents ?? [],
+      );
+      expect(
+        bootEvents.some(
+          (e) => e.theme === 'pure-oled-black' && e.readyState === 'loading' && !e.hasBody,
+        ),
+        `M1: data-theme must be stamped while document is loading before <body> parses (got ${JSON.stringify(bootEvents)})`,
+      ).toBe(true);
 
       // Confirm Rust has not mounted any modal yet (boot-fallback is still in DOM).
       await expect(page.locator('#boot-fallback')).toBeAttached();
@@ -1236,13 +1271,14 @@ test.describe('multi-theme appearance switcher (#42)', () => {
     }
   });
 
-  test('forced-colors high-contrast mode preserves system colors on privacy switch across hover and focus (M6)', async ({
+  test('forced-colors high-contrast mode preserves system colors on privacy switch across hover and focus (M6 + diff P2-12)', async ({
     browser,
   }) => {
     const ctx = await browser.newContext({
       viewport: { width: 1280, height: 800 },
       colorScheme: 'dark',
       forcedColors: 'active',
+      reducedMotion: 'reduce',
     });
     const page = await ctx.newPage();
     try {
@@ -1254,24 +1290,29 @@ test.describe('multi-theme appearance switcher (#42)', () => {
       const checkbox = switchRow.locator('input[type="checkbox"]');
       const track = switchRow.locator('.switch-track');
       await expect(switchRow).toBeVisible();
+      await expect(checkbox).toBeEnabled();
 
       const readTrackBg = () => track.evaluate((el) => getComputedStyle(el).backgroundColor);
+
+      await page.mouse.move(0, 0);
       const uncheckedBg = await readTrackBg();
       await switchRow.hover();
-      const uncheckedHoverBg = await readTrackBg();
-      expect(uncheckedHoverBg).toBe(uncheckedBg);
+      expect(await readTrackBg()).toBe(uncheckedBg);
 
       await checkbox.focus();
       await expect(checkbox).toBeFocused();
       await switchRow.click();
       await expect(checkbox).toBeChecked();
-      const checkedBg = await readTrackBg();
-      expect(checkedBg).not.toBe(uncheckedBg);
+      await expect(checkbox).toBeEnabled();
 
-      // Hovering checked switch under forced-colors MUST NOT revert to theme accent fill hover.
+      // Move pointer completely away before sampling unhovered checked state, then hover and verify
+      // hovering keeps the exact same system `Highlight` color (never leaking `--accent-fill-hover`,
+      // without touching inline styles under strict `style-src 'self'` CSP!).
+      await page.mouse.move(0, 0);
+      await expect.poll(readTrackBg).not.toBe(uncheckedBg);
+      const checkedUnhoveredBg = await readTrackBg();
       await switchRow.hover();
-      const checkedHoverBg = await readTrackBg();
-      expect(checkedHoverBg).toBe(checkedBg);
+      expect(await readTrackBg()).toBe(checkedUnhoveredBg);
 
       await dialog.getByTestId('settings-close').click();
       await expect(dialog).not.toHaveAttribute('open', '');
@@ -1338,7 +1379,9 @@ test.describe('multi-theme appearance switcher (#42)', () => {
         expect(overflow, `zero horizontal overflow at ${vp.width}x${vp.height}`).toBeLessThanOrEqual(1);
       }
 
-      // Open Settings in short landscape and verify pinned Close stays visible and tappable.
+      // Navigate back to the chat list so the mobile sidebar Settings button is visible (`diff P1-5`),
+      // then open Settings in short landscape and verify pinned Close stays visible and tappable.
+      await mobilePage.getByRole('button', { name: 'Back to the chats' }).tap();
       const dialog = await openSettings(mobilePage);
       const closeBtn = dialog.getByTestId('settings-close');
       await expect(closeBtn).toBeVisible();

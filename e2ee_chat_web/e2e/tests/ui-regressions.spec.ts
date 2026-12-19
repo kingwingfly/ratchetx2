@@ -301,8 +301,9 @@ test.describe('UI lifecycle regressions (PdfView, InlineMedia, FileBrowser)', ()
       await expect(remoteEntry).toContainText('no longer on the server');
       await expect(remoteEntry.locator('button.delete-remote')).toHaveCount(0);
 
-      // M5: Verify Files dialog constrains height with sticky scroll-padding and zero horizontal
-      // overflow on a 320px narrow viewport.
+      // M5 + diff P2-9: Verify Files dialog constrains height with sticky scroll-padding and zero
+      // horizontal overflow on 320px narrow portrait AND remains scrollable with visible rows and
+      // reachable Close button on short landscape (667x375).
       await bobPage.setViewportSize({ width: 320, height: 568 });
       const filesMetrics = await bobPage.evaluate(() => {
         const dlg = document.querySelector('dialog.modal.wide') as HTMLElement | null;
@@ -318,6 +319,14 @@ test.describe('UI lifecycle regressions (PdfView, InlineMedia, FileBrowser)', ()
       expect(filesMetrics).not.toBeNull();
       expect(filesMetrics!.dlgScrollW).toBeLessThanOrEqual(filesMetrics!.dlgClientW + 1);
       expect(filesMetrics!.scrollPadTop).toBeGreaterThanOrEqual(30);
+
+      await bobPage.setViewportSize({ width: 667, height: 375 });
+      const closeBtn = modal.getByRole('button', { name: 'Close', exact: true });
+      await closeBtn.scrollIntoViewIfNeeded();
+      await expect(closeBtn).toBeVisible();
+      await expect(remoteEntry).toBeVisible();
+      await closeBtn.click();
+      await expect(modal).toHaveCount(0);
     } finally {
       await aliceCtx.close();
       await bobCtx.close();

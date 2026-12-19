@@ -2184,16 +2184,6 @@ html[data-theme="pure-oled-black"] .call-overlay:has(.call-remote-video:not([hid
 .call-reset-focus-btn .glyph { flex: none; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 
 .call-stage-pip { position: absolute; container-type: inline-size; container-name: call-pip; --pip-x: 1; --pip-y: 1; --pip-pad-l: calc(16px + env(safe-area-inset-left, 0px)); --pip-pad-r: calc(16px + env(safe-area-inset-right, 0px)); --pip-pad-t: 16px; --pip-pad-b: 16px; --pip-cap-w: max(0px, min(100cqw, calc(100cqh * 16 / 9))); --pip-w-min: min(120px, var(--pip-cap-w)); --pip-w-max: max(var(--pip-w-min), min(460px, 55vw, var(--pip-cap-w))); --pip-w-t: .291667; left: calc(var(--pip-pad-l) + var(--pip-x) * (100% - var(--pip-pad-l) - var(--pip-pad-r))); top: calc(var(--pip-pad-t) + var(--pip-y) * (100% - var(--pip-pad-t) - var(--pip-pad-b))); transform: translate(calc(var(--pip-x) * -100%), calc(var(--pip-y) * -100%)); z-index: 82; width: calc(var(--pip-w-min) + var(--pip-w-t) * (var(--pip-w-max) - var(--pip-w-min))); aspect-ratio: 16 / 9; border: 2px solid var(--line-strong); border-radius: 12px; overflow: hidden; background: var(--sunken); box-shadow: var(--shadow-md); transition: border-color .18s ease, box-shadow .18s ease; }
-/* Simplify call preview chrome at minimum compact widths so Hide, mute, and drag/swap never collide (`Round 8g M3`). */
-@container call-pip (max-width: 120px) {
-  .call-pip-controls { top: 3px; right: 16px; gap: 2px; }
-  .call-pip-btn { width: 20px; height: 20px; border-radius: 5px; }
-  .call-pip-btn .glyph { width: 11px; height: 11px; }
-  .call-pip-resize { width: 16px; height: min(16px, 42%); }
-  .call-local-pip-tag { left: 4px; bottom: 4px; padding: 2px; }
-  .call-local-pip-tag span { display: none; }
-  .call-local-pip-tag:not(:has(.glyph)) { display: none; }
-}
 .call-stage-pip[data-pip-z="1"] { z-index: 82; }
 .call-stage-pip[data-pip-z="2"] { z-index: 83; }
 .call-stage-pip[data-pip-z="3"] { z-index: 84; }
@@ -2544,7 +2534,7 @@ html[data-theme="pure-oled-black"] .call-dock { box-shadow: none; border-color: 
 @media (max-width: 600px) {
   dialog.modal.settings[open],
   dialog.modal.wide[open] { max-height: calc(100dvh - 24px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); }
-  .modal.wide > .files { padding: 18px 16px 16px; }
+  dialog.modal.wide > .files { padding: 18px 16px 16px; }
   .settings-header { padding: 14px 14px 12px 20px; }
   .settings-body { padding: 16px 20px 20px; }
   .theme-disclosure-toggle { padding: 12px; gap: 10px; }
@@ -2585,6 +2575,21 @@ html[data-theme="pure-oled-black"] .call-dock { box-shadow: none; border-color: 
   .call-dock-wrap { padding: 6px calc(12px + env(safe-area-inset-right)) calc(8px + env(safe-area-inset-bottom)) calc(12px + env(safe-area-inset-left)); }
   .call-dock { padding: 5px 10px; gap: 8px; }
   .btn.icon.call-ctrl { width: 44px; height: 44px; }
+}
+/* Short-height fallback so Files dialog header + shelves never crush `.file-months` or clip Close (`Round 8g diff P2-9`). */
+@media (max-height: 520px) {
+  dialog.modal.wide > .files { overflow-y: auto; overscroll-behavior-y: contain; }
+  dialog.modal.wide .file-months { flex: 0 0 auto; min-height: 120px; max-height: none; overflow-y: visible; }
+}
+/* Simplify call preview chrome at minimum compact widths AFTER mobile breakpoints with matching specificity (`Round 8g M3 + diff P3`). */
+@container call-pip (max-width: 120px) {
+  .call-stage-pip .call-pip-controls { top: 3px; right: 16px; gap: 2px; }
+  .call-stage-pip .call-pip-btn { width: 20px; height: 20px; border-radius: 5px; }
+  .call-stage-pip .call-pip-btn .glyph { width: 11px; height: 11px; }
+  .call-stage-pip .call-pip-resize { width: 16px; height: min(16px, 42%); }
+  .call-stage-pip .call-local-pip-tag { left: 4px; bottom: 4px; padding: 2px; }
+  .call-stage-pip .call-local-pip-tag span { display: none; }
+  .call-stage-pip .call-local-pip-tag:not(:has(.glyph)) { display: none; }
 }
 
 /* Reduced transparency: disable backdrop blur and replace frosted surfaces with opaque high-contrast surfaces. */
@@ -2829,10 +2834,10 @@ html[data-theme="pure-oled-black"] .call-dock { box-shadow: none; border-color: 
   .switch input:checked + .switch-track .switch-thumb { background: HighlightText; }
   .switch-row:not(.disabled):hover .switch-track { border-color: Highlight; }
   .switch-row:not(.disabled):hover .switch input:checked + .switch-track { background: Highlight; border-color: Highlight; }
-  .switch-row.disabled { opacity: 1; }
-  .switch-row.disabled .switch-track { border-color: GrayText; background: Canvas; }
-  .switch-row.disabled .switch-thumb { background: GrayText; }
-  .switch-row.disabled .switch input:checked + .switch-track { background: GrayText; border-color: GrayText; }
+  .modal label.switch-row.disabled { opacity: 1; }
+  .modal label.switch-row.disabled .switch-track { border-color: GrayText; background: Canvas; }
+  .modal label.switch-row.disabled .switch-thumb { background: GrayText; }
+  .modal label.switch-row.disabled .switch input:checked + .switch-track { background: GrayText; border-color: GrayText; }
   .switch input:focus-visible + .switch-track { outline: 2px solid Highlight; outline-offset: 2px; }
   .chat-item.active { border: 2px solid Highlight; }
   .theme-card.selected,

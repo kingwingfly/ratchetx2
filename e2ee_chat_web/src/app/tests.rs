@@ -5270,6 +5270,12 @@ fn round8g1_bootstrap_pip_insets_device_scroll_files_and_forced_colors() {
         f64::from(short_t) * MINI_PIP_PAD_STEP_PX >= 128.0,
         "upper call controls take priority over bottom composer inset on short viewports"
     );
+    // Diff-Review P2-7: Optional margin steps are shed BEFORE cutting into either chrome clearance
+    // so `(320, 174, 240, 8)` returns `(176px, 80px)` with zero overlap on either side!
+    let (tight_t, tight_b) = compute_mini_pip_inset_steps(320.0, 174.0, Some(240.0), 8.0);
+    assert_eq!((tight_t, tight_b), (11, 5));
+    assert!(f64::from(tight_t) * MINI_PIP_PAD_STEP_PX >= 174.0);
+    assert!(f64::from(tight_b) * MINI_PIP_PAD_STEP_PX >= 80.0);
     // No composer mounted -> minimal bottom inset.
     let (_, no_comp_b) = compute_mini_pip_inset_steps(800.0, 110.0, None, 12.0);
     assert_eq!(no_comp_b, 1);
