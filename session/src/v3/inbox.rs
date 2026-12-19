@@ -312,6 +312,7 @@ impl<H: LocalHandshakeV3> Client<H> {
         let mut staged_digests = BTreeSet::<[u8; 64]>::new();
         let mut staged_pins = HashMap::<AccountId, PeerCertPin>::new();
         let mut staged_batch_opks = HashMap::<(u64, u64), BTreeSet<x3dh::PrekeyId>>::new();
+        let mut staged_spk_replays = HashMap::<u64, BTreeSet<[u8; 64]>>::new();
         let mut staged_new_peers = 0usize;
 
         // Phase 1 (async, strictly read-only on `self`): run provisional checks and sender cert
@@ -353,6 +354,28 @@ impl<H: LocalHandshakeV3> Client<H> {
                         continue;
                     }
                 };
+            let spk_replay_usage = self
+                .state
+                .prekeys
+                .spk_only_replay_usage(&provisional.provisional);
+            if let Some((gen_num, replay_digest, current_count)) = spk_replay_usage {
+                let staged_for_gen = staged_spk_replays.get(&gen_num);
+                if staged_for_gen.is_some_and(|set| set.contains(&replay_digest)) {
+                    staged_digests.insert(digest);
+                    staged.push(StagedItem::Replayed(msg.id));
+                    continue;
+                }
+                let used_in_page = staged_for_gen.map_or(0, BTreeSet::len);
+                if current_count.saturating_add(used_in_page) >= x3dh::MAX_CONFIRMED_PER_GENERATION
+                {
+                    staged.push(StagedItem::Rejected(
+                        msg.id,
+                        claimed_sender,
+                        Error::from(x3dh::Error::from(x3dh::ErrorKind::ReplayCacheFull)),
+                    ));
+                    continue;
+                }
+            }
             let sender_id = provisional.sender_account_id();
             let existing_pin = staged_pins
                 .get(&sender_id)
@@ -377,11 +400,7 @@ impl<H: LocalHandshakeV3> Client<H> {
                         } else {
                             let used_in_page = already_staged.map_or(0, BTreeSet::len);
                             if remaining.saturating_sub(used_in_page) <= 1
-                                && self
-                                    .state
-                                    .pending_mutation
-                                    .as_ref()
-                                    .is_some_and(|p| p.references_opk_batch(gen_num, batch_id))
+                                && self.is_opk_batch_protected(gen_num, batch_id)
                             {
                                 staged.push(StagedItem::Transient(
                                     msg.id,
@@ -424,6 +443,12 @@ impl<H: LocalHandshakeV3> Client<H> {
                             .or_default()
                             .insert(opk_id);
                     }
+                    if let Some((gen_num, replay_digest, _)) = spk_replay_usage {
+                        staged_spk_replays
+                            .entry(gen_num)
+                            .or_default()
+                            .insert(replay_digest);
+                    }
                     staged_digests.insert(digest);
                     staged_pins.insert(sender_id, verified.updated_pin().clone());
                     staged.push(StagedItem::Verified {
@@ -446,8 +471,16 @@ impl<H: LocalHandshakeV3> Client<H> {
             }
         }
 
-        // Phase 2 (strictly synchronous, zero `.await` points): commit all staged outcomes onto
-        // `self` and build the final batch atomically before returning.
+        // Pre-clone all caller-provided mailbox handles BEFORE any live mutation to `self` so a
+        // panic in `M::clone()` leaves client state completely untouched (`Round 8c diff #4`).
+        let verified_count = staged
+            .iter()
+            .filter(|item| matches!(item, StagedItem::Verified { .. }))
+            .count();
+        let mut mailboxes: Vec<M> = (0..verified_count).map(|_| mailbox.clone()).collect();
+
+        // Phase 2 (strictly synchronous, zero `.await` points and zero caller callbacks): commit
+        // all staged outcomes onto `self` and build the final batch atomically before returning.
         let mut ack_ids: Vec<u64> = listed
             .malformed_ids
             .iter()
@@ -480,12 +513,15 @@ impl<H: LocalHandshakeV3> Client<H> {
                     digest,
                     verified,
                 } => {
+                    let mb = mailboxes
+                        .pop()
+                        .expect("pre-cloned one mailbox handle per verified item");
                     if committed_or_replayed_digests.contains(&digest) {
                         replayed_ids.push(id);
                         ack_ids.push(id);
                         continue;
                     }
-                    match self.commit_accept_initial_v3(*verified, mailbox.clone()) {
+                    match self.commit_accept_initial_v3(*verified, mb) {
                         Ok(item) => {
                             committed_or_replayed_digests.insert(digest);
                             ack_ids.push(id);

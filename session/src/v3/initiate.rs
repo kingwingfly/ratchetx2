@@ -198,6 +198,12 @@ pub async fn claim_peer_bundle_v3(
 
 impl<H> Client<H> {
     /// Check eligibility before dispatching a consumptive bundle claim.
+    ///
+    /// Note: when using the split `claim_ticket` -> `claim_peer_bundle_v3` ->
+    /// `finish_prepare_initiate_v3` API concurrently for multiple unknown peers near
+    /// [`MAX_PEER_PINS`], ticket issuance checks current pin capacity without reserving slots
+    /// across outstanding tickets; serialize unknown-peer claims near capacity if strict
+    /// single-slot reservation is required.
     pub fn claim_ticket(&self, audience: &str, peer: &RootPublicKey) -> Result<ClaimTicket> {
         let (local, relay) = self.clock.trusted_clock_pair()?;
         if !self.has_initial_runway_at(local) || !self.has_initial_runway_at(relay) {
@@ -291,6 +297,10 @@ impl<H> Client<H> {
             {
                 return Err(ErrorKind::DowngradeDetected.into());
             }
+        } else if self.state.peer_pins.len() >= MAX_PEER_PINS {
+            // Recheck pin capacity BEFORE running ML-KEM/ML-DSA handshake initiation and Party
+            // encryption (e.g., if a concurrent split claim filled the final pin slot).
+            return Err(ErrorKind::LimitExceeded.into());
         }
 
         let init = claimed.bundle.initiate(

@@ -1181,6 +1181,26 @@ impl LocalPrekeys {
             .map(|(generation, batch_id, _, _)| (generation, batch_id))
     }
 
+    /// If `provisional` is SPK-only (no OPK), returns
+    /// `Some((generation, replay_digest, current_replay_count))`.
+    #[must_use]
+    pub fn spk_only_replay_usage(
+        &self,
+        provisional: &ProvisionalAccept,
+    ) -> Option<(u64, [u8; 64], usize)> {
+        let digest = provisional.spk_only_replay_digest?;
+        let generation = self.generations.iter().find(|g| {
+            g.signed_prekey.id == provisional.spk_id
+                && g.generation == provisional.generation
+                && g.account_id == provisional.recipient
+        })?;
+        Some((
+            generation.generation,
+            digest,
+            generation.spk_only_replay.len(),
+        ))
+    }
+
     /// Commit a previously accepted [`ProvisionalAccept`] strictly AFTER `first_message` decrypted
     /// and Alice's `DelegationCert` + Stage-2 `ML-DSA-87` signature verified:
     ///

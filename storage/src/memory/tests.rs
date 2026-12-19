@@ -600,6 +600,205 @@ fn dedup_disabled_sweep_expiry_and_acked_first_eviction() {
                 .map_or(0, |s| s.len()),
             1
         );
+
+        // Multi-recipient partial-bucket expiry reindexing:
+        // verify exact `(earliest_expiry, token_hash)` index entries across monotonic insertion,
+        // non-monotonic earlier-expiry insertion, partial expiry pruning, capacity eviction, and
+        // final removal without disturbing another recipient's buckets.
+        let idx_store = MemoryStore::default();
+        let r1_pk = test_root_pk(0x61);
+        let r2_pk = test_root_pk(0x62);
+        let r1 = r1_pk.account_id();
+        let r2 = r2_pk.account_id();
+        let r1_tok = [0x71; 64];
+        let r2_tok = [0x72; 64];
+        let base_t = 10_000_000u64;
+        let idx_ttl = DEFAULT_DEDUP_TTL_MS;
+        register_account(&idx_store, r1_pk, base_t).await;
+        register_account(&idx_store, r2_pk, base_t).await;
+        for (recipient, token_hash) in [(r1, r1_tok), (r2, r2_tok)] {
+            idx_store
+                .register_write_token_v3(
+                    RegisterWriteTokenV3Record {
+                        recipient,
+                        peer_slot_id: [0x88; 32],
+                        token_hash,
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: base_t,
+                    },
+                    base_t,
+                )
+                .await
+                .unwrap();
+        }
+        // Seed r2 with one entry to confirm recipient isolation throughout r1's mutations.
+        idx_store
+            .push_v3(
+                &r2,
+                &r2_tok,
+                Bytes::from_static(b"h"),
+                Bytes::from_static(b"c"),
+                None,
+                Some([0xAA; 16]),
+                base_t + 50,
+            )
+            .await
+            .unwrap();
+        let expected_r2 = vec![(base_t + 50 + idx_ttl, r2_tok)];
+
+        // 1. Monotonic insert for r1 at `base_t + 200` -> earliest expiry `base_t + 200 + idx_ttl`.
+        idx_store
+            .push_v3(
+                &r1,
+                &r1_tok,
+                Bytes::from_static(b"h"),
+                Bytes::from_static(b"c"),
+                None,
+                Some([1; 16]),
+                base_t + 200,
+            )
+            .await
+            .unwrap();
+        {
+            let guard = idx_store.inner.lock();
+            let r1_idx: Vec<_> = guard
+                .dedup_expiry_by_recipient
+                .get(&r1)
+                .unwrap()
+                .iter()
+                .copied()
+                .collect();
+            let r2_idx: Vec<_> = guard
+                .dedup_expiry_by_recipient
+                .get(&r2)
+                .unwrap()
+                .iter()
+                .copied()
+                .collect();
+            assert_eq!(r1_idx, vec![(base_t + 200 + idx_ttl, r1_tok)]);
+            assert_eq!(r2_idx, expected_r2);
+        }
+
+        // 2. Non-monotonic earlier insert at `base_t + 100` lowers the bucket's indexed expiry.
+        idx_store
+            .push_v3(
+                &r1,
+                &r1_tok,
+                Bytes::from_static(b"h"),
+                Bytes::from_static(b"c"),
+                None,
+                Some([2; 16]),
+                base_t + 100,
+            )
+            .await
+            .unwrap();
+        {
+            let guard = idx_store.inner.lock();
+            let r1_idx: Vec<_> = guard
+                .dedup_expiry_by_recipient
+                .get(&r1)
+                .unwrap()
+                .iter()
+                .copied()
+                .collect();
+            assert_eq!(r1_idx, vec![(base_t + 100 + idx_ttl, r1_tok)]);
+        }
+
+        // 3. Partial pruning at `base_t + 150 + idx_ttl` expires `[2]` (`base_t + 100 + idx_ttl`) while
+        //    keeping `[1]` (`base_t + 200 + idx_ttl`) and adding `[3]` (`base_t + 150 + 2*idx_ttl`).
+        idx_store
+            .push_v3(
+                &r1,
+                &r1_tok,
+                Bytes::from_static(b"h"),
+                Bytes::from_static(b"c"),
+                None,
+                Some([3; 16]),
+                base_t + 150 + idx_ttl,
+            )
+            .await
+            .unwrap();
+        {
+            let guard = idx_store.inner.lock();
+            let r1_idx: Vec<_> = guard
+                .dedup_expiry_by_recipient
+                .get(&r1)
+                .unwrap()
+                .iter()
+                .copied()
+                .collect();
+            assert_eq!(r1_idx, vec![(base_t + 200 + idx_ttl, r1_tok)]);
+        }
+
+        // 4. Capacity eviction inside `r1_tok` bucket: fill to `DEFAULT_MAX_DEDUP_TOMBSTONES` and
+        //    insert one more so the oldest remaining entry (`[1]` at `base_t + 200 + idx_ttl`) is
+        //    evicted and the bucket's earliest expiry advances to `[3]` (`base_t + 150 + 2*idx_ttl`).
+        let mut next_ts = base_t + 300 + idx_ttl;
+        for i in 4u32..=(super::DEFAULT_MAX_DEDUP_TOMBSTONES as u32 + 2) {
+            let mut cid = [0u8; 16];
+            cid[..4].copy_from_slice(&i.to_le_bytes());
+            // Keep `mailbox` message count below recipient cap by acknowledging periodically.
+            let seq = idx_store
+                .push_v3(
+                    &r1,
+                    &r1_tok,
+                    Bytes::from_static(b"h"),
+                    Bytes::from_static(b"c"),
+                    None,
+                    Some(cid),
+                    next_ts,
+                )
+                .await
+                .unwrap();
+            if seq % 128 == 0 {
+                idx_store.ack_messages_v3(&r1, seq).await.unwrap();
+            }
+            next_ts += 1;
+        }
+        {
+            let guard = idx_store.inner.lock();
+            let r1_idx: Vec<_> = guard
+                .dedup_expiry_by_recipient
+                .get(&r1)
+                .unwrap()
+                .iter()
+                .copied()
+                .collect();
+            assert_eq!(r1_idx, vec![(base_t + 150 + 2 * idx_ttl, r1_tok)]);
+        }
+
+        // 5. Final expiry sweep removes `r1`'s bucket completely while `r2`'s index is intact.
+        let far_future = next_ts + idx_ttl + 1_000;
+        let _ = idx_store
+            .push_v3(
+                &r1,
+                &r1_tok,
+                Bytes::from_static(b"h"),
+                Bytes::from_static(b"c"),
+                None,
+                None,
+                far_future,
+            )
+            .await
+            .unwrap();
+        {
+            let guard = idx_store.inner.lock();
+            assert!(
+                guard
+                    .dedup_expiry_by_recipient
+                    .get(&r1)
+                    .is_none_or(|s| s.is_empty())
+            );
+            let r2_idx: Vec<_> = guard
+                .dedup_expiry_by_recipient
+                .get(&r2)
+                .unwrap()
+                .iter()
+                .copied()
+                .collect();
+            assert_eq!(r2_idx, expected_r2);
+        }
     });
 }
 

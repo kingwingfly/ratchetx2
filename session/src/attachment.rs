@@ -164,6 +164,11 @@ impl SealedChunks {
 /// relay-acknowledged progress and preserving SHA-256 digests of unacknowledged sealed chunks so
 /// a crash between sealing and acknowledgment can safely retry the exact same chunk without
 /// risking AES-GCM nonce reuse.
+///
+/// Out-of-order acknowledgements strictly above `acknowledged_chunks` are tracked in memory only
+/// while the [`Upload`] handle stays live; checkpoints conservatively persist the contiguous
+/// acknowledged prefix (`acknowledged_chunks`) together with digests for all remaining chunks so
+/// after restart any higher chunks simply re-upload/re-acknowledge idempotently.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UploadCheckpoint {
     /// Number of leading chunks sealed (`0..=chunks`).
@@ -365,8 +370,13 @@ impl Upload {
             .acknowledged_through
     }
 
-    /// Snapshot the current [`UploadCheckpoint`] (sealed watermark, acknowledged watermark, and
-    /// digests for unacknowledged chunks) for crash-safe persistence.
+    /// Snapshot the current [`UploadCheckpoint`] (sealed watermark, contiguous acknowledged prefix
+    /// watermark, and digests for chunks at or above `acknowledged_chunks`) for crash-safe
+    /// persistence.
+    ///
+    /// Sparse out-of-order acknowledgements strictly above `acknowledged_chunks` are kept in
+    /// memory only and are conservatively omitted from the checkpoint, so resuming after a restart
+    /// expects chunks `>= acknowledged_chunks` to be re-acknowledged once their uploads complete.
     pub fn checkpoint(&self) -> UploadCheckpoint {
         let sealed = self
             .sealed
@@ -1157,7 +1167,8 @@ mod test {
         u3.mark_uploaded(2).unwrap();
         assert_eq!(u3.acknowledged_chunks(), 1);
 
-        // Mid-gap checkpoint preserves `acknowledged_chunks == 1` and digests for unacked chunks.
+        // Mid-gap checkpoint conservatively persists only the contiguous prefix
+        // (`acknowledged_chunks == 1`) plus digests for all remaining chunks (`1` and `2`).
         let mid_cp = u3.checkpoint();
         assert_eq!(mid_cp.sealed_chunks, 3);
         assert_eq!(mid_cp.acknowledged_chunks, 1);
@@ -1168,12 +1179,27 @@ mod test {
                 .unwrap();
         assert_eq!(resumed_mid.acknowledged_chunks(), 1);
         assert_eq!(resumed_mid.sealed_chunks(), 3);
+        // After restart, sparse in-memory ack for chunk 2 is not persisted: acknowledging chunk 1
+        // advances conservatively to 2, and re-acknowledging chunk 2 idempotently completes to 3.
+        resumed_mid.mark_uploaded(1).unwrap();
+        assert_eq!(resumed_mid.acknowledged_chunks(), 2);
+        let b2_retry = Bytes::from(resumed_mid.try_encrypt(2, b"last").unwrap());
+        resumed_mid
+            .put_bytes(&AcceptAllPut, 2, b2_retry)
+            .await
+            .unwrap();
+        assert_eq!(resumed_mid.acknowledged_chunks(), 3);
 
-        // Closing the gap with chunk 1 drains buffered chunk 2 cleanly to 3.
+        // On the original live handle, closing the gap with chunk 1 drains buffered chunk 2 to 3.
         u3.put_bytes(&AcceptAllPut, 1, b1).await.unwrap();
         assert_eq!(u3.acknowledged_chunks(), 3);
         let final_cp = u3.checkpoint();
         assert_eq!(final_cp.acknowledged_chunks, 3);
         assert_eq!(final_cp.sealed_chunks, 3);
+        let resumed_final =
+            Upload::try_resume_checkpoint(*u3.id(), *u3.token(), Key::new(*u3.key()), 3, final_cp)
+                .unwrap();
+        assert_eq!(resumed_final.acknowledged_chunks(), 3);
+        assert_eq!(resumed_final.sealed_chunks(), 3);
     }
 }

@@ -115,32 +115,43 @@ impl PendingMutation {
             _ => None,
         }
     }
-    /// Whether this pending mutation references local OPK batch `(generation, batch_id)` (as a
-    /// `Refill`, `PublishSpk`/`Rotate` `Install`, or `Resign` batch re-signature).
-    pub(crate) fn references_opk_batch(&self, generation: u64, batch_id: u64) -> bool {
+    /// All local OPK batch `(generation, batch_id)` pairs referenced by this pending mutation.
+    pub(crate) fn referenced_opk_batches(&self) -> Vec<(u64, u64)> {
         match &self.operation {
             OwnerMutation::Refill(r) => r
                 .batch
                 .as_ref()
-                .is_some_and(|b| b.generation == generation && b.batch_id == batch_id),
+                .map(|b| vec![(b.generation, b.batch_id)])
+                .unwrap_or_default(),
             OwnerMutation::PublishSpk(r) | OwnerMutation::Rotate { update: r, .. } => {
                 let manifest_gen = r.manifest.as_ref().map(|m| m.generation);
                 match r.spk_update.as_ref() {
                     Some(protocol::handshake_v3::SpkUpdate::Install(install)) => install
                         .initial_opk_batch
                         .as_ref()
-                        .is_some_and(|b| b.generation == generation && b.batch_id == batch_id),
+                        .map(|b| vec![(b.generation, b.batch_id)])
+                        .unwrap_or_default(),
                     Some(protocol::handshake_v3::SpkUpdate::Resign(resign)) => {
-                        manifest_gen == Some(generation)
-                            && resign
-                                .batch_resignatures
-                                .iter()
-                                .any(|b| b.batch_id == batch_id)
+                        let Some(generation) = manifest_gen else {
+                            return Vec::new();
+                        };
+                        resign
+                            .batch_resignatures
+                            .iter()
+                            .map(|b| (generation, b.batch_id))
+                            .collect()
                     }
-                    None => false,
+                    None => Vec::new(),
                 }
             }
         }
+    }
+
+    /// Whether this pending mutation references local OPK batch `(generation, batch_id)` (as a
+    /// `Refill`, `PublishSpk`/`Rotate` `Install`, or `Resign` batch re-signature).
+    pub(crate) fn references_opk_batch(&self, generation: u64, batch_id: u64) -> bool {
+        self.referenced_opk_batches()
+            .contains(&(generation, batch_id))
     }
 
     pub(crate) fn validate_for_state(
@@ -736,6 +747,7 @@ impl<H> Client<H> {
             if r.manifest_seq > view.manifest_seq
                 || r.max_batch_id > view.max_batch_id
                 || r.notify_key_gen > view.notify_key_gen
+                || r.revoked_before_seq != view.revoked_before_seq
                 || (r.cert_seq == view.cert_seq && r.cert_digest != view.cert_digest)
                 || (r.manifest_seq == view.manifest_seq && validated.manifest_digest != digest)
             {

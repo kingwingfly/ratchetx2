@@ -79,28 +79,27 @@ alice
 alice.send_prepared_initiate_v3(&prepared.request).await?;
 
 // Bob lists and accepts pending initial messages via the unified provisional receive path,
-// persists EVERY accepted session (and `bob.state()`) BEFORE acknowledging the inbox, and
-// approves each sender by registering their inbound write token on his relay.
+// persists `bob.state()` together with EVERY accepted session atomically BEFORE acknowledging
+// `batch.ack_ids`, and approves each sender by registering their inbound write token on his relay.
 let listed = bob.list_initial_messages_v3(audience, 0, 0).await?;
 let batch = bob.accept_listed_v3(audience, &listed, server.clone()).await;
-let mut bob_sessions = Vec::with_capacity(batch.accepted.len());
+let mut bob_sessions = std::collections::HashMap::with_capacity(batch.accepted.len());
 for accepted in batch.accepted {
     println!("{}", String::from_utf8_lossy(&accepted.first_message));
-    // Persist `accepted.session.state()` and `bob.state()` durably before acknowledging `batch.ack_ids`.
-    bob_sessions.push(accepted.session);
+    bob_sessions.insert(accepted.sender_account_id, accepted.session);
 }
+// Persist `bob.state()` and EVERY session in `bob_sessions` atomically BEFORE acknowledging!
 bob.ack_initial_messages_v3(audience, batch.ack_ids).await?;
-let mut bob_session = bob_sessions.remove(0);
-let bob_ver = bob.allocate_grant_version()?;
-bob.register_write_token_v3(
-    &server,
-    audience,
-    &alice.account_id(),
-    &bob_session.active_inbound_token_hash().unwrap(),
-    bob_ver,
-    true,
-)
-.await?;
+for (&sender_id, session) in &bob_sessions {
+    if let Some(token_hash) = session.active_inbound_token_hash() {
+        let bob_ver = bob.allocate_grant_version()?;
+        bob.register_write_token_v3(&server, audience, &sender_id, &token_hash, bob_ver, true)
+            .await?;
+    }
+}
+let Some(mut bob_session) = bob_sessions.remove(&alice.account_id()) else {
+    return Ok(());
+};
 
 // Alice pushes a sealed message; Bob fetches his unified mailbox, decrypts, commits, and ACKs.
 let question = alice_session.encrypt(b"How are you?")?;

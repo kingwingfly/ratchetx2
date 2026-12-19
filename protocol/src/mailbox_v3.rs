@@ -467,22 +467,26 @@ mod server {
     }
 
     impl MailboxV3Limits {
-        /// Smallest `max_fetch_bytes` guaranteed to fit the largest envelope permitted by
+        /// Smallest `max_fetch_bytes` guaranteed to fit the largest legal envelope permitted by
         /// `max_header_size`, `max_message_size`, and `max_initial_message_size` (with
-        /// `has_more = true` framing overhead), maximized across protobuf varint length-prefix
-        /// transition boundaries.
+        /// `has_more = true` framing overhead and non-empty `header` / `content`), maximized
+        /// across protobuf varint length-prefix transition boundaries.
+        ///
+        /// Returns `0` when the configured limits permit no legal message (`max_message_size < 2`
+        /// or `max_header_size == 0`).
         #[must_use]
         pub fn min_fetch_bytes_for_limits(&self) -> usize {
             let total = self.max_message_size;
-            let max_h = self.max_header_size.min(total);
-            let mut worst = max_framed_envelope_bytes(
-                max_h,
-                total.saturating_sub(max_h),
-                self.max_initial_message_size,
-            );
+            if total < 2 || self.max_header_size == 0 {
+                return 0;
+            }
+            let min_h = 1usize;
+            let max_h = self.max_header_size.min(total - 1);
+            let mut worst =
+                max_framed_envelope_bytes(max_h, total - max_h, self.max_initial_message_size);
             let mut consider = |h: usize| {
-                if h <= max_h {
-                    let c = total.saturating_sub(h);
+                if (min_h..=max_h).contains(&h) {
+                    let c = total - h;
                     worst = worst.max(max_framed_envelope_bytes(
                         h,
                         c,
@@ -490,11 +494,8 @@ mod server {
                     ));
                 }
             };
-            consider(0);
-            consider(1);
-            if total >= 1 {
-                consider(total - 1);
-            }
+            consider(min_h);
+            consider(max_h);
             // Protobuf varint length prefixes step up at powers of 128 (`1 << (7 * k)`).
             let mut boundary = 128usize;
             while boundary <= total {
@@ -1081,6 +1082,44 @@ mod tests {
     #[cfg(feature = "server")]
     #[test]
     fn min_fetch_bytes_for_limits_maximizes_across_varint_boundaries() {
+        // Impossible limits (no legal message with non-empty header and content) return 0.
+        for (max_message_size, max_header_size) in [(0, 0), (1, 1), (10, 0)] {
+            let empty = MailboxV3Limits {
+                max_message_size,
+                max_header_size,
+                max_initial_message_size: 0,
+                ..MailboxV3Limits::default()
+            };
+            assert_eq!(empty.min_fetch_bytes_for_limits(), 0);
+        }
+
+        let actual_framed_len = |h: usize, c: usize| -> usize {
+            FetchSignedV3Response {
+                messages: vec![EnvelopeV3 {
+                    sequence: crate::MAX_SAFE_INTEGER,
+                    enqueued_at: crate::MAX_SAFE_INTEGER,
+                    token_hash: Bytes::from(vec![0xAA; WRITE_TOKEN_HASH_LENGTH]),
+                    message: Some(party::EncryptedMessage {
+                        header: Bytes::from(vec![0x11; h]),
+                        content: Bytes::from(vec![0x22; c]),
+                    }),
+                    initial_message: None,
+                }],
+                has_more: true,
+            }
+            .encoded_len()
+        };
+
+        // Exact boundary where invalid `(0, 128)` would overestimate by 1 byte vs legal `(1, 127)`.
+        let exact_128 = MailboxV3Limits {
+            max_message_size: 128,
+            max_header_size: 1,
+            max_initial_message_size: 0,
+            ..MailboxV3Limits::default()
+        };
+        assert_eq!(actual_framed_len(1, 127), 224);
+        assert_eq!(exact_128.min_fetch_bytes_for_limits(), 224);
+
         let custom = MailboxV3Limits {
             max_message_size: 256,
             max_header_size: 200,
@@ -1089,37 +1128,65 @@ mod tests {
         };
         assert_eq!(custom.min_fetch_bytes_for_limits(), 354);
 
-        // Compare against exhaustive legal `(header_len, content_len)` splits across varint
-        // transition boundaries (`127/128` and `16_383/16_384`).
-        for (max_message_size, max_header_size, max_initial_message_size) in [
-            (0, 0, 0),
-            (1, 1, 0),
-            (256, 200, 0),
-            (255, 200, 128),
-            (257, 200, 127),
-            (16_512, 16_450, 0),
+        // Compare against exhaustive actual `FetchSignedV3Response::encoded_len()` across legal
+        // `(header_len >= 1, content_len >= 1)` splits around `127/128`.
+        for (max_message_size, max_header_size) in [
+            (2, 1),
+            (128, 1),
+            (128, 128),
+            (129, 128),
+            (256, 200),
+            (255, 200),
+            (257, 200),
+        ] {
+            let limits = MailboxV3Limits {
+                max_message_size,
+                max_header_size,
+                max_initial_message_size: 0,
+                ..MailboxV3Limits::default()
+            };
+            let max_h = max_header_size.min(max_message_size - 1);
+            let mut exhaustive = 0usize;
+            for h in 1..=max_h {
+                exhaustive = exhaustive.max(actual_framed_len(h, max_message_size - h));
+            }
+            assert_eq!(
+                limits.min_fetch_bytes_for_limits(),
+                exhaustive,
+                "limits ({max_message_size}, {max_header_size}, 0)"
+            );
+        }
+
+        // Verify `16_384` varint transition boundaries against actual `encoded_len()`.
+        for (max_message_size, max_header_size, probe_h) in [
+            (16_384, 1, 1),
+            (16_385, 16_384, 16_384),
+            (16_512, 16_450, 128),
             (32_768, 20_000, 16_384),
         ] {
             let limits = MailboxV3Limits {
                 max_message_size,
                 max_header_size,
-                max_initial_message_size,
+                max_initial_message_size: 0,
                 ..MailboxV3Limits::default()
             };
-            let max_h = max_header_size.min(max_message_size);
+            let max_h = max_header_size.min(max_message_size - 1);
             let mut exhaustive = 0usize;
-            for h in 0..=max_h {
-                let c = max_message_size - h;
+            for h in 1..=max_h {
                 exhaustive = exhaustive.max(super::server::max_framed_envelope_bytes(
                     h,
-                    c,
-                    max_initial_message_size,
+                    max_message_size - h,
+                    0,
                 ));
             }
+            assert_eq!(limits.min_fetch_bytes_for_limits(), exhaustive);
+            assert!(
+                limits.min_fetch_bytes_for_limits()
+                    >= actual_framed_len(probe_h, max_message_size - probe_h)
+            );
             assert_eq!(
-                limits.min_fetch_bytes_for_limits(),
-                exhaustive,
-                "limits ({max_message_size}, {max_header_size}, {max_initial_message_size})"
+                super::server::max_framed_envelope_bytes(probe_h, max_message_size - probe_h, 0),
+                actual_framed_len(probe_h, max_message_size - probe_h)
             );
         }
     }

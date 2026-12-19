@@ -774,18 +774,15 @@ impl<H> Client<H> {
         }
 
         // Refuse to exhaust a local OPK batch still referenced by an unrecovered pending owner
-        // mutation (`Refill`, `PublishSpk`/`Rotate` `Install`, or `Resign`): returning transient
+        // mutation (`Refill`, `PublishSpk`/`Rotate` `Install`, or `Resign`) or temporarily
+        // displaced into an uncommitted recovery `PreparedCertPublishV3`: returning transient
         // `StaleVersion` lets owner reconciliation commit/clear the journal first so `ClientState`
-        // never becomes unrestorable (`Round 8c #1`).
+        // never becomes unrestorable (`Round 8c #1` / diff-review #2).
         if let Some((gen_num, batch_id)) = self
             .state
             .prekeys
             .would_exhaust_opk_batch(&verified.accepted)
-            && self
-                .state
-                .pending_mutation
-                .as_ref()
-                .is_some_and(|p| p.references_opk_batch(gen_num, batch_id))
+            && self.is_opk_batch_protected(gen_num, batch_id)
         {
             return Err(ErrorKind::StaleVersion.into());
         }

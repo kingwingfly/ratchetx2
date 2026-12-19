@@ -131,6 +131,7 @@ enum ManifestStatus {
 }
 
 pub(crate) type EvictedManifestDigest = (usize, ManifestBinding);
+pub(crate) type DisplacedProtectedBatches = ([u8; 16], Vec<(u64, u64)>);
 
 /// Lock-free attachment upload initiation (equivalent to [`Client::start_upload`] without
 /// borrowing [`Client`]).
@@ -183,6 +184,11 @@ pub struct Client<H> {
     /// resumes the refill without minting another certificate.
     pub(crate) pending_post_rotation_refill:
         Option<(protocol::handshake_v3::PublishV3Response, bool)>,
+    /// Protects `(generation, batch_id)` references belonging to a previous pending owner mutation
+    /// temporarily displaced into `PreparedCertPublishV3.displaced_mutation` during recovery
+    /// staging (`(recovery_operation_id, batches)`), so cancelling the staged recovery publish
+    /// before send can never restore a journal pointing at an exhausted/pruned OPK batch.
+    pub(crate) displaced_protected_batches: Option<DisplacedProtectedBatches>,
     pub(crate) handshake: H,
     pub(crate) state: ClientState,
     pub(crate) root_pk: RootPublicKey,
@@ -963,11 +969,46 @@ impl<H> Client<H> {
             handshake,
             live_batch_ids: None,
             pending_post_rotation_refill: None,
+            displaced_protected_batches: None,
             state,
             root_pk,
             account_id,
             clock: ServerClock::default(),
         }
+    }
+
+    pub(crate) fn record_displaced_batches(&mut self, displaced: &Option<PendingMutation>) {
+        self.displaced_protected_batches = displaced.as_ref().and_then(|prev| {
+            let batches = prev.referenced_opk_batches();
+            if batches.is_empty() {
+                None
+            } else {
+                self.state
+                    .pending_mutation
+                    .as_ref()
+                    .map(|curr| (curr.operation_id, batches))
+            }
+        });
+    }
+
+    pub(crate) fn is_opk_batch_protected(&self, generation: u64, batch_id: u64) -> bool {
+        if self
+            .state
+            .pending_mutation
+            .as_ref()
+            .is_some_and(|p| p.references_opk_batch(generation, batch_id))
+        {
+            return true;
+        }
+        self.displaced_protected_batches
+            .as_ref()
+            .is_some_and(|(recovery_op_id, batches)| {
+                self.state
+                    .pending_mutation
+                    .as_ref()
+                    .is_some_and(|p| p.operation_id == *recovery_op_id)
+                    && batches.contains(&(generation, batch_id))
+            })
     }
 
     /// This client's 64-byte `SLH-DSA-SHA2-256f` root public key (carried in invite links & QR

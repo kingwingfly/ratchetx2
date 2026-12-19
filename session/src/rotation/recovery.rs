@@ -251,43 +251,47 @@ impl<H: LocalHandshakeV3> Client<H> {
             if !still_same_cert {
                 self.pending_post_rotation_refill = None;
             } else {
-                // Propagate temporary clock errors while retaining the retry marker; clear it only
-                // once a valid clock confirms the active certificate has expired (`Round 8c #4`).
+                // Propagate temporary clock errors (invalid clock or backward jump making the
+                // freshly-committed certificate appear premature) while retaining the retry
+                // marker; clear it only once a valid clock confirms expiration (`Round 8c #4`).
                 let now = self.trusted_timestamp()?;
-                if self
-                    .active_cert()
-                    .check_freshness_live(now, MAX_CLOCK_SKEW)
-                    .is_err()
-                {
-                    self.pending_post_rotation_refill = None;
-                } else if !compromise_revoke || saved_revoke {
-                    let refill = self.refill_prekeys_v3(audience, MAX_OPK_BATCH_SIZE).await;
-                    match &refill {
-                        Ok(_) => {
-                            self.pending_post_rotation_refill = None;
-                            return Ok(CompletedCertRotation {
-                                receipt: saved_receipt,
-                                refill: Some(refill),
-                            });
-                        }
-                        Err(err)
-                            if matches!(
-                                err.kind(),
-                                ErrorKind::CertExpired
-                                    | ErrorKind::CertRenewalRequired
-                                    | ErrorKind::StaleCertSeq
-                                    | ErrorKind::CertRevoked
-                            ) =>
-                        {
-                            self.pending_post_rotation_refill = None;
-                        }
-                        Err(_) => {
-                            return Ok(CompletedCertRotation {
-                                receipt: saved_receipt,
-                                refill: Some(refill),
-                            });
+                match self.active_cert().check_freshness_live(now, MAX_CLOCK_SKEW) {
+                    Err(pq_identity::Error::CertNotYetValid) => {
+                        return Err(ErrorKind::ClockSkew.into());
+                    }
+                    Err(_) => {
+                        self.pending_post_rotation_refill = None;
+                    }
+                    Ok(()) if !compromise_revoke || saved_revoke => {
+                        let refill = self.refill_prekeys_v3(audience, MAX_OPK_BATCH_SIZE).await;
+                        match &refill {
+                            Ok(_) => {
+                                self.pending_post_rotation_refill = None;
+                                return Ok(CompletedCertRotation {
+                                    receipt: saved_receipt,
+                                    refill: Some(refill),
+                                });
+                            }
+                            Err(err)
+                                if matches!(
+                                    err.kind(),
+                                    ErrorKind::CertExpired
+                                        | ErrorKind::CertRenewalRequired
+                                        | ErrorKind::StaleCertSeq
+                                        | ErrorKind::CertRevoked
+                                ) =>
+                            {
+                                self.pending_post_rotation_refill = None;
+                            }
+                            Err(_) => {
+                                return Ok(CompletedCertRotation {
+                                    receipt: saved_receipt,
+                                    refill: Some(refill),
+                                });
+                            }
                         }
                     }
+                    Ok(()) => {}
                 }
             }
         }

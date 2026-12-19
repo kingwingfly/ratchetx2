@@ -271,6 +271,7 @@ impl<H> Client<H> {
             candidate: Box::new(signed),
             update: Box::new(built.request.clone()),
         })?;
+        self.record_displaced_batches(&displaced_mutation);
         let evicted_manifest_digest =
             self.state
                 .stage_manifest_digest(built.manifest_digest, built.spk_id, &[]);
@@ -396,6 +397,7 @@ impl<H> Client<H> {
                 return Err(err);
             }
         };
+        self.record_displaced_batches(&displaced_mutation);
         let evicted_manifest_digest =
             self.state
                 .stage_manifest_digest(built.manifest_digest, built.spk_id, &[]);
@@ -428,6 +430,7 @@ impl<H> Client<H> {
             return Err(ErrorKind::InvalidResponse.into());
         }
         if self.apply_mutation_receipt(response)? {
+            self.displaced_protected_batches = None;
             self.state.prekeys.prune_to_kept(&[]);
             self.state.prune_manifest_digests_preserving(&[]);
         }
@@ -440,6 +443,7 @@ impl<H> Client<H> {
         if !self.cancel_local_preparation(&prepared.request.operation_id) {
             return;
         }
+        self.displaced_protected_batches = None;
         self.state.pending_mutation = prepared.displaced_mutation;
         if prepared.installed_new_generation {
             self.state
