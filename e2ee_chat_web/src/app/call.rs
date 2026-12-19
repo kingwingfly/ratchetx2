@@ -58,9 +58,9 @@ pub(super) use controls::{
 #[cfg(test)]
 pub(super) use devices::{
     DevicePickerKeyAction, active_selected_device_id, classify_device_picker_key,
-    device_display_label, device_trigger_display_label, next_device_option_index,
-    reconcile_highlighted_device_id, resolved_device_display_label, resolved_device_selection,
-    should_dispatch_device_switch, should_show_speaker_picker,
+    compute_nearest_scroll_top, device_display_label, device_trigger_display_label,
+    next_device_option_index, reconcile_highlighted_device_id, resolved_device_display_label,
+    resolved_device_selection, should_dispatch_device_switch, should_show_speaker_picker,
 };
 #[cfg(test)]
 pub(super) use fullscreen::{
@@ -68,10 +68,10 @@ pub(super) use fullscreen::{
 };
 #[cfg(test)]
 pub(super) use geometry::{
-    ClientPoint, DEFAULT_PIP_W_STEP, MiniPipGeometry, PIP_DRAG_THRESHOLD_PX, PIP_GRID_STEPS,
-    PIP_W_STEPS, PipBounds, PipDragAction, PipDragState, PipResizeAction, PipResizeCorner,
-    PipResizeState, RESIZE_STEP_TOLERANCE_PX, StageRect, compute_corner_resize,
-    effective_pip_width_bounds, parse_css_px, quantize_pip_step,
+    ClientPoint, DEFAULT_PIP_W_STEP, MINI_PIP_PAD_STEP_PX, MiniPipGeometry, PIP_DRAG_THRESHOLD_PX,
+    PIP_GRID_STEPS, PIP_W_STEPS, PipBounds, PipDragAction, PipDragState, PipResizeAction,
+    PipResizeCorner, PipResizeState, RESIZE_STEP_TOLERANCE_PX, StageRect, compute_corner_resize,
+    compute_mini_pip_inset_steps, effective_pip_width_bounds, parse_css_px, quantize_pip_step,
 };
 #[cfg(test)]
 pub(super) use incoming::active_incoming_call_layer;
@@ -108,7 +108,8 @@ use devices::{
 use fullscreen::FullscreenController;
 use geometry::{MiniPipGeometry as MiniGeometry, PIP_KEY_NUDGE_STEPS, PIP_KEY_RESIZE_STEPS};
 use gestures::{
-    PipDragBinding, PipResizeBinding, install_geometry_invalidation, render_resize_handles,
+    PipDragBinding, PipResizeBinding, install_geometry_invalidation,
+    install_mini_pip_layout_observer, measure_mini_pip_inset_steps, render_resize_handles,
 };
 use media::attach_streams_coordinated;
 use shortcuts::{
@@ -145,8 +146,10 @@ fn MinimizedCallBarBody() -> impl IntoView {
     let ui = ui();
     let ops = use_context::<CallOpsState>().unwrap_or_else(CallOpsState::new);
     let hangup_busy = RwSignal::new(false);
+    let mini_bar_ref = NodeRef::<html::Div>::new();
     let mini_pip_ref = NodeRef::<html::Div>::new();
     let mini_geometry = RwSignal::new(MiniGeometry::default());
+    let mini_pad_steps = RwSignal::new((4u8, 5u8));
     let mini_pip = PipDragBinding::new_standalone(mini_pip_ref, mini_geometry, None);
     let mini_pip_resize = PipResizeBinding::new_standalone(mini_pip_ref, mini_geometry, None);
 
@@ -154,7 +157,14 @@ fn MinimizedCallBarBody() -> impl IntoView {
         mini_pip.cancel_active_drag();
         mini_pip_resize.cancel_active_resize();
     };
-    install_geometry_invalidation(None, cancel_mini_gestures);
+    let refresh_mini_bounds = move || {
+        cancel_mini_gestures();
+        let next = measure_mini_pip_inset_steps();
+        if mini_pad_steps.get_untracked() != next {
+            mini_pad_steps.set(next);
+        }
+    };
+    install_mini_pip_layout_observer(mini_bar_ref, refresh_mini_bounds);
     let blur_listener = window_event_listener(ev::blur, move |_| cancel_mini_gestures());
     let vis_listener = window_event_listener(ev::visibilitychange, move |_| {
         if document().hidden() {
@@ -212,14 +222,22 @@ fn MinimizedCallBarBody() -> impl IntoView {
     let show_mini_video = Memo::new(move |_| mini_video_source.get().is_some());
 
     Effect::new(move || {
+        let _open = ui.open.get();
+        let _sharing = share_state.get();
         if !show_mini_video.get() {
             cancel_mini_gestures();
+        } else {
+            let next = measure_mini_pip_inset_steps();
+            if mini_pad_steps.get_untracked() != next {
+                mini_pad_steps.set(next);
+            }
         }
     });
 
     view! {
         <div
             class="call-mini-bar"
+            node_ref=mini_bar_ref
             role="region"
             aria-label="Minimized call"
             data-testid="call-minimized-bar"
@@ -336,6 +354,8 @@ fn MinimizedCallBarBody() -> impl IntoView {
             data-pip-x=move || mini_geometry.with(|g| g.x.to_string())
             data-pip-y=move || mini_geometry.with(|g| g.y.to_string())
             data-pip-w=move || mini_geometry.with(|g| g.w_step.to_string())
+            data-pip-pad-t=move || mini_pad_steps.get().0.to_string()
+            data-pip-pad-b=move || mini_pad_steps.get().1.to_string()
             hidden=move || !show_mini_video.get()
             data-testid="call-mini-pip"
             title="Click to expand · Drag to move · Drag corners to resize"

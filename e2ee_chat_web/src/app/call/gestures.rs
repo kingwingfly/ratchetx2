@@ -3,7 +3,7 @@
 
 use leptos::{ev, html, prelude::*};
 use wasm_bindgen::{JsCast, closure::Closure};
-use web_sys::ResizeObserver;
+use web_sys::{MutationObserver, MutationObserverInit, ResizeObserver};
 
 use crate::app::common::RafSlot;
 
@@ -11,8 +11,8 @@ use super::{
     compositor::{CallCompositorState, PREVIEW_WINDOW_COUNT},
     geometry::{
         MiniPipGeometry, PIP_GRID_STEPS, PIP_W_STEPS, PipBounds, PipDragAction, PipDragState,
-        PipResizeAction, PipResizeCorner, PipResizeState, StageRect, effective_pip_width_bounds,
-        parse_css_px,
+        PipResizeAction, PipResizeCorner, PipResizeState, StageRect, compute_mini_pip_inset_steps,
+        effective_pip_width_bounds, parse_css_px,
     },
 };
 
@@ -225,6 +225,136 @@ pub(super) fn install_geometry_invalidation(
     on_cleanup(move || {
         invalidate_raf.cancel();
         let _ = observer_slot.try_set_value(None);
+        resize_listener.remove();
+        orient_listener.remove();
+    });
+}
+
+/// Measure live upper-chrome (`.topbar`, `.call-mini-bar`, `.update-banner`, `.pane-head`) and
+/// lower-chrome (`.composer`) clearances so `.call-mini-pip` stays strictly inside the usable
+/// content region without covering call controls or an expanded multiline composer (`Round 8g M2`).
+pub(super) fn measure_mini_pip_inset_steps() -> (u8, u8) {
+    let (vw, vh) = viewport_size();
+    let margin = if vw <= 720.0 { 8.0 } else { 12.0 };
+    let doc = document();
+
+    let mut upper_bottom = 0.0_f64;
+    for sel in [".topbar", ".call-mini-bar", ".update-banner", ".pane-head"] {
+        if let Ok(Some(el)) = doc.query_selector(sel) {
+            let rect = el.get_bounding_client_rect();
+            if rect.height() > 0.5 && rect.bottom().is_finite() {
+                upper_bottom = upper_bottom.max(rect.bottom());
+            }
+        }
+    }
+
+    let mut lower_top: Option<f64> = None;
+    if let Ok(Some(el)) = doc.query_selector(".composer") {
+        let rect = el.get_bounding_client_rect();
+        if rect.height() > 0.5 && rect.top().is_finite() {
+            lower_top = Some(rect.top());
+        }
+    }
+
+    compute_mini_pip_inset_steps(vh, upper_bottom, lower_top, margin)
+}
+
+struct MiniPipLayoutObserversGuard {
+    resize: Option<ResizeObserver>,
+    _on_resize: Option<Closure<dyn FnMut(js_sys::Array, ResizeObserver)>>,
+    mutation: Option<MutationObserver>,
+    _on_mutate: Option<Closure<dyn FnMut(js_sys::Array, MutationObserver)>>,
+}
+
+impl Drop for MiniPipLayoutObserversGuard {
+    fn drop(&mut self) {
+        if let Some(obs) = &self.resize {
+            obs.disconnect();
+        }
+        if let Some(obs) = &self.mutation {
+            obs.disconnect();
+        }
+    }
+}
+
+/// Observe surrounding chrome elements (`.topbar`, `.call-mini-bar`, `.update-banner`,
+/// `.pane-head`, `.composer`) plus subtree mounts and viewport resize/orientation so
+/// `.call-mini-pip` recalculates its safe bounds whenever headers wrap or the composer grows.
+pub(super) fn install_mini_pip_layout_observer(
+    mini_bar_ref: NodeRef<html::Div>,
+    on_layout: impl Fn() + Copy + 'static,
+) {
+    let layout_raf = RafSlot::new();
+    let schedule_layout = move || {
+        layout_raf.schedule(on_layout);
+    };
+    let resize_listener = window_event_listener(ev::resize, move |_| schedule_layout());
+    let orient_listener =
+        window_event_listener_untyped("orientationchange", move |_| schedule_layout());
+    let guard_slot = StoredValue::new_local(None::<MiniPipLayoutObserversGuard>);
+
+    let attach_resize_targets = |obs: &ResizeObserver| {
+        obs.disconnect();
+        let doc = document();
+        for sel in [
+            ".topbar",
+            ".call-mini-bar",
+            ".update-banner",
+            ".pane-head",
+            ".composer",
+        ] {
+            if let Ok(Some(el)) = doc.query_selector(sel) {
+                obs.observe(&el);
+            }
+        }
+    };
+
+    Effect::new(move || {
+        if mini_bar_ref.get().is_none() {
+            return;
+        }
+        if guard_slot.try_with_value(Option::is_some) == Some(true) {
+            schedule_layout();
+            return;
+        }
+        let resize_cb =
+            Closure::<dyn FnMut(js_sys::Array, ResizeObserver)>::new(move |_: js_sys::Array, _| {
+                schedule_layout();
+            });
+        let resize = ResizeObserver::new(resize_cb.as_ref().unchecked_ref()).ok();
+        if let Some(ref obs) = resize {
+            attach_resize_targets(obs);
+        }
+        let resize_for_mut = resize.clone();
+        let mut_cb = Closure::<dyn FnMut(js_sys::Array, MutationObserver)>::new(
+            move |_: js_sys::Array, _| {
+                if let Some(ref obs) = resize_for_mut {
+                    attach_resize_targets(obs);
+                }
+                schedule_layout();
+            },
+        );
+        let mutation = MutationObserver::new(mut_cb.as_ref().unchecked_ref()).ok();
+        if let Some(ref obs) = mutation
+            && let Ok(Some(app_el)) = document().query_selector(".app")
+        {
+            let init = MutationObserverInit::new();
+            init.set_child_list(true);
+            init.set_subtree(true);
+            let _ = obs.observe_with_options(&app_el, &init);
+        }
+        guard_slot.set_value(Some(MiniPipLayoutObserversGuard {
+            resize,
+            _on_resize: Some(resize_cb),
+            mutation,
+            _on_mutate: Some(mut_cb),
+        }));
+        schedule_layout();
+    });
+
+    on_cleanup(move || {
+        layout_raf.cancel();
+        let _ = guard_slot.try_set_value(None);
         resize_listener.remove();
         orient_listener.remove();
     });

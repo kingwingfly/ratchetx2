@@ -5243,3 +5243,74 @@ fn round8d2_voice_finalizing_recovery_pool_and_buffering_invariants() {
         assert!(!ui.sign_in_busy.get_untracked());
     });
 }
+
+#[test]
+fn round8g1_bootstrap_pip_insets_device_scroll_files_and_forced_colors() {
+    use super::call::{
+        MINI_PIP_PAD_STEP_PX, compute_mini_pip_inset_steps, compute_nearest_scroll_top,
+    };
+
+    // 1. M2: Quantized mini-PiP insets clear wrapped upper call bar + expanded 168px composer.
+    let (top_s, bot_s) = compute_mini_pip_inset_steps(844.0, 148.0, Some(640.0), 8.0);
+    assert!(
+        f64::from(top_s) * MINI_PIP_PAD_STEP_PX >= 156.0,
+        "top inset must clear upper chrome + margin"
+    );
+    assert!(
+        f64::from(bot_s) * MINI_PIP_PAD_STEP_PX >= 212.0,
+        "bottom inset must clear expanded composer + margin"
+    );
+    // Ultra-short landscape preserves upper call controls first and guarantees >= 56px free height.
+    let (short_t, short_b) = compute_mini_pip_inset_steps(320.0, 120.0, Some(150.0), 8.0);
+    assert!(
+        f64::from(short_t + short_b) * MINI_PIP_PAD_STEP_PX <= 320.0 - 56.0 + 0.1,
+        "short viewport must preserve free PiP space"
+    );
+    assert!(
+        f64::from(short_t) * MINI_PIP_PAD_STEP_PX >= 128.0,
+        "upper call controls take priority over bottom composer inset on short viewports"
+    );
+    // No composer mounted -> minimal bottom inset.
+    let (_, no_comp_b) = compute_mini_pip_inset_steps(800.0, 110.0, None, 12.0);
+    assert_eq!(no_comp_b, 1);
+
+    // 2. M4: Nearest-edge scroll adjustment keeps highlighted option visible without moving outer panel.
+    assert_eq!(
+        compute_nearest_scroll_top(40.0, 120.0, 156.0, 100.0, 292.0, 4.0),
+        None,
+        "already visible option must not scroll"
+    );
+    assert_eq!(
+        compute_nearest_scroll_top(60.0, 84.0, 120.0, 100.0, 292.0, 4.0),
+        Some(40),
+        "option clipped above top edge scrolls up to top + pad"
+    );
+    assert_eq!(
+        compute_nearest_scroll_top(0.0, 270.0, 314.0, 100.0, 292.0, 4.0),
+        Some(26),
+        "option clipped below bottom edge scrolls down to bottom - pad"
+    );
+
+    // 3. M1, M3, M4, M5, M6, L1 static asset invariants.
+    let index_html = include_str!("../../index.html");
+    assert!(
+        index_html.contains("<script src=\"/init.js\"></script>"),
+        "M1: init.js must load parser-blocking without type=module"
+    );
+    let init_js = include_str!("../../init.js");
+    assert!(init_js.contains("function domReady()"));
+    assert!(init_js.contains("applyBootTheme();"));
+
+    let css = include_str!("../../style.css");
+    assert!(css.contains("@container call-pip (max-width: 120px)"));
+    assert!(css.contains(".call-mini-pip[data-pip-pad-t=\"24\"]"));
+    assert!(css.contains(".call-device-option { flex: none;"));
+    assert!(css.contains("dialog.modal.wide[open]"));
+    assert!(css.contains("scroll-padding-block-start: 34px;"));
+    assert!(css.contains("@media (hover: hover) and (forced-colors: none)"));
+    assert!(
+        css.contains(".switch-row:not(.disabled):hover .switch-track { border-color: Highlight; }")
+    );
+    assert!(css.contains(".voice-preview-player .voice-waveform { min-height: 44px;"));
+    assert!(css.contains(".voice-speed { min-height: 44px;"));
+}

@@ -23,6 +23,72 @@ pub(in crate::app) const PIP_KEY_RESIZE_STEPS: i16 = 2;
 /// the maximum permitted width step without overshooting hard stage boundaries (`P2.4`).
 pub(in crate::app) const RESIZE_STEP_TOLERANCE_PX: f64 = 0.05;
 
+/// Strict-CSP 16 px quantized inset step grid for `.call-mini-pip` (`data-pip-pad-t` /
+/// `data-pip-pad-b`, `1..=24` -> `16px..=384px`, `Round 8g M2`).
+pub(in crate::app) const MINI_PIP_PAD_STEP_PX: f64 = 16.0;
+pub(in crate::app) const MINI_PIP_PAD_MAX_STEP: u8 = 24;
+const MINI_PIP_MIN_FREE_H_PX: f64 = 56.0;
+
+/// Quantize measured upper/lower chrome clearances into strict-CSP `data-pip-pad-t` /
+/// `data-pip-pad-b` step indices (`1..=MINI_PIP_PAD_MAX_STEP`), rounding UP so the minimized
+/// floating PiP never covers `.topbar`, `.call-mini-bar`, `.update-banner`, `.pane-head`, or an
+/// expanded `.composer` while preserving at least [`MINI_PIP_MIN_FREE_H_PX`] on short viewports.
+pub(in crate::app) fn compute_mini_pip_inset_steps(
+    viewport_h: f64,
+    upper_bottom: f64,
+    lower_top: Option<f64>,
+    margin: f64,
+) -> (u8, u8) {
+    let safe_margin = if margin.is_finite() && margin > 0.0 {
+        margin
+    } else {
+        8.0
+    };
+    let mut top_px = if upper_bottom.is_finite() && upper_bottom > 0.0 {
+        upper_bottom + safe_margin
+    } else {
+        safe_margin
+    };
+    let mut bottom_px = match lower_top {
+        Some(ct) if viewport_h.is_finite() && ct.is_finite() && ct > 0.0 && ct < viewport_h => {
+            (viewport_h - ct).max(0.0) + safe_margin
+        }
+        _ => safe_margin,
+    };
+
+    if viewport_h.is_finite() && viewport_h > MINI_PIP_MIN_FREE_H_PX {
+        let max_combined = (viewport_h - MINI_PIP_MIN_FREE_H_PX).max(safe_margin * 2.0);
+        if top_px + bottom_px > max_combined {
+            // Prioritize keeping upper call controls (`Expand`, `Mute`, `Stop`, `Hang up`)
+            // completely unobstructed; trim bottom inset first only on ultra-short viewports.
+            bottom_px = (max_combined - top_px).max(safe_margin);
+            if top_px + bottom_px > max_combined {
+                top_px = (max_combined - bottom_px).max(safe_margin);
+            }
+        }
+    }
+
+    let quantize = |px: f64| -> u8 {
+        ((px.max(safe_margin) / MINI_PIP_PAD_STEP_PX)
+            .ceil()
+            .clamp(1.0, f64::from(MINI_PIP_PAD_MAX_STEP))) as u8
+    };
+    let mut top_step = quantize(top_px);
+    let mut bottom_step = quantize(bottom_px);
+    if viewport_h.is_finite() && viewport_h > MINI_PIP_MIN_FREE_H_PX {
+        let max_steps = ((viewport_h - MINI_PIP_MIN_FREE_H_PX) / MINI_PIP_PAD_STEP_PX)
+            .floor()
+            .max(2.0) as u8;
+        while top_step.saturating_add(bottom_step) > max_steps && bottom_step > 1 {
+            bottom_step -= 1;
+        }
+        while top_step.saturating_add(bottom_step) > max_steps && top_step > 1 {
+            top_step -= 1;
+        }
+    }
+    (top_step, bottom_step)
+}
+
 /// Atomic quantized geometry for the standalone minimized PiP window (`P3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) struct MiniPipGeometry {

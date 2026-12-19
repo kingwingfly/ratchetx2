@@ -217,9 +217,60 @@ fn option_dom_id(listbox_id: &str, idx: usize) -> String {
     format!("{listbox_id}-opt-{idx}")
 }
 
+/// Pure nearest-edge scroll calculation for keeping a highlighted option visible inside its
+/// scrollable listbox menu without displacing the outer devices panel (`Round 8g M4`).
+pub(in crate::app) fn compute_nearest_scroll_top(
+    cur_scroll: f64,
+    opt_top: f64,
+    opt_bottom: f64,
+    menu_top: f64,
+    menu_bottom: f64,
+    pad: f64,
+) -> Option<i32> {
+    if !cur_scroll.is_finite()
+        || !opt_top.is_finite()
+        || !opt_bottom.is_finite()
+        || !menu_top.is_finite()
+        || !menu_bottom.is_finite()
+        || menu_bottom <= menu_top
+    {
+        return None;
+    }
+    let safe_pad = if pad.is_finite() && pad >= 0.0 {
+        pad
+    } else {
+        0.0
+    };
+    if opt_top < menu_top + safe_pad {
+        let delta = opt_top - (menu_top + safe_pad);
+        Some((cur_scroll + delta).max(0.0).floor() as i32)
+    } else if opt_bottom > menu_bottom - safe_pad {
+        let delta = opt_bottom - (menu_bottom - safe_pad);
+        Some((cur_scroll + delta).max(0.0).ceil() as i32)
+    } else {
+        None
+    }
+}
+
 fn scroll_option_into_view(dom_id: &str) {
-    if let Some(el) = document().get_element_by_id(dom_id) {
+    let Some(el) = document().get_element_by_id(dom_id) else {
+        return;
+    };
+    let Some(menu) = el.parent_element() else {
         el.scroll_into_view();
+        return;
+    };
+    let opt_rect = el.get_bounding_client_rect();
+    let menu_rect = menu.get_bounding_client_rect();
+    if let Some(next_top) = compute_nearest_scroll_top(
+        f64::from(menu.scroll_top()),
+        opt_rect.top(),
+        opt_rect.bottom(),
+        menu_rect.top(),
+        menu_rect.bottom(),
+        4.0,
+    ) {
+        menu.set_scroll_top(next_top);
     }
 }
 
@@ -472,20 +523,6 @@ where
     });
 
     // Reconcile highlighted option by stable device ID when devices are plugged/unplugged (`P2.8`).
-    Effect::new(move || {
-        let open = is_open.get();
-        let list = devices.get();
-        let sel = selected_id.get().unwrap_or_default();
-        if !open {
-            return;
-        }
-        let next =
-            reconcile_highlighted_device_id(&list, highlighted_id.get_untracked().as_deref(), &sel);
-        if highlighted_id.get_untracked() != next {
-            highlighted_id.set(next);
-        }
-    });
-
     let active_option_id = Memo::new(move |_| {
         if !is_open.get() {
             return None;
@@ -505,6 +542,23 @@ where
             }
         });
     };
+
+    // Reconcile highlighted option whenever the device inventory changes while open AND
+    // reschedule nearest-edge scroll adjustment after DOM reconciliation (`Round 8g M4`).
+    Effect::new(move || {
+        let open = is_open.get();
+        let list = devices.get();
+        let sel = selected_id.get().unwrap_or_default();
+        if !open {
+            return;
+        }
+        let next =
+            reconcile_highlighted_device_id(&list, highlighted_id.get_untracked().as_deref(), &sel);
+        if highlighted_id.get_untracked() != next {
+            highlighted_id.set(next);
+        }
+        schedule_scroll_active();
+    });
 
     let open_with_highlight = move |prefer_last: bool| {
         let list = devices.get_untracked();

@@ -735,7 +735,7 @@ function cmdRewriteIndex(
     const srcs = extractTagAttrValues(openTag, 'src');
     if (srcs.includes('/init.js')) {
       scriptMatches.push(tag);
-      return `<script type="module" src="${initUrl}" integrity="${initSri}" crossorigin="anonymous"></script>`;
+      return `<script src="${initUrl}" integrity="${initSri}" crossorigin="anonymous"></script>`;
     }
     return tag;
   });
@@ -1161,6 +1161,12 @@ function cmdVerify(
   const initIntegrities = extractTagAttrValues(scriptOpenTags[0], 'integrity');
   if (initIntegrities.length !== 1 || initIntegrities[0] !== expectedInitSri) {
     fail(`index.html init script SRI mismatch for ${initFile} (found ${JSON.stringify(initIntegrities)})`);
+  }
+  if (
+    extractTagAttrValues(scriptOpenTags[0], 'type').includes('module') ||
+    /\b(?:defer|async)\b/i.test(scriptOpenTags[0])
+  ) {
+    fail(`index.html init script must remain parser-blocking for zero-flash theme boot: ${scriptOpenTags[0]}`);
   }
 
   const initSrc = fs.readFileSync(initPath, 'utf8');

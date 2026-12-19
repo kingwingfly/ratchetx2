@@ -881,9 +881,13 @@ if (!preloadMatch || preloadMatch[1] !== mainJsUrl) {
   );
   process.exit(1);
 }
-const initScriptMatch = html.match(/<script\s+type="module"\s+src="(\/assets\/init-[0-9a-f]{8,}\.js)"/);
+const initScriptMatch = html.match(/<script\s+src="(\/assets\/init-[0-9a-f]{8,}\.js)"[^>]*>/);
 if (!initScriptMatch) {
-  console.error('e2e.sh: missing hashed init-*.js <script> tag in dist/index.html');
+  console.error('e2e.sh: missing parser-blocking hashed init-*.js <script> tag in dist/index.html');
+  process.exit(1);
+}
+if (/\b(?:type\s*=\s*["']?module|defer|async)\b/i.test(initScriptMatch[0])) {
+  console.error(`e2e.sh: init-*.js must be parser-blocking for zero-flash theme boot: ${initScriptMatch[0]}`);
   process.exit(1);
 }
 const initJsSrc = fs.readFileSync(path.join(distDir, initScriptMatch[1].slice(1)), 'utf8');
