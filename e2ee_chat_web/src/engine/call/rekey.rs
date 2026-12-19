@@ -123,13 +123,22 @@ impl<V: VaultStore> Engine<V> {
             let Some(ks) = active.key_session.as_mut() else {
                 return;
             };
-            // P1-4: A peer initiating epoch `> needed` proves it has already processed our earlier
-            // mailbox-delivered `CallRekeyAnswer(needed)`.
+            // P1-4 + Round 8f M4: A peer initiating epoch `> needed` proves it has already
+            // processed our earlier mailbox-delivered `CallRekeyAnswer(needed)`. Retire any
+            // earlier responder retry state atomically as well.
             if let Some(needed) = active.coord.prefer_mailbox_until_peer_epoch
                 && rekey.epoch > needed
                 && rekey.epoch == ks.epoch().saturating_add(1)
             {
                 active.coord.prefer_mailbox_until_peer_epoch = None;
+            }
+            if active
+                .coord
+                .responder_rekey_retry_epoch
+                .is_some_and(|retry_ep| rekey.epoch > retry_ep)
+                && rekey.epoch == ks.epoch().saturating_add(1)
+            {
+                active.coord.clear_responder_rekey_retry_state();
             }
             // Deterministic tie-break for simultaneous rekey glare: call Initiator wins.
             if ks.pending_rekey_epoch() == Some(rekey.epoch) && active.role == CallRole::Initiator {
@@ -208,8 +217,10 @@ impl<V: VaultStore> Engine<V> {
                             active.rekey_attempts = 0;
                             active.rekey_timeout = None;
                             active.rekey_send_activate_timeout = None;
-                            // P1 #2: Record explicit responder-delivery ownership for this exact
-                            // epoch, completely independent of initiator `rekey_in_flight`.
+                            // P1 #2 + Round 8f M4: Record explicit responder-delivery ownership
+                            // for this exact epoch and atomically retire any older epoch's retry
+                            // timers/payloads so a delayed earlier retry can never interfere.
+                            active.clear_responder_rekey_retry_state();
                             active.coord.responder_rekey_pending_delivery_epoch = Some(rekey.epoch);
                             // Gate outbound epoch-N DC control frames until `dc_frame` (encrypted
                             // under epoch N-1) is sent on the ordered DataChannel.
@@ -241,6 +252,7 @@ impl<V: VaultStore> Engine<V> {
                             active.rekey_attempts = 0;
                             active.rekey_timeout = None;
                             active.rekey_send_activate_timeout = None;
+                            active.clear_responder_rekey_retry_state();
                             active.coord.responder_rekey_pending_delivery_epoch = Some(rekey.epoch);
                             // Gate outbound DC sends until `CallRekeyAnswer(N)` is transmitted so a
                             // newly opened DataChannel cannot emit epoch-N frames ahead of it.
@@ -289,29 +301,24 @@ impl<V: VaultStore> Engine<V> {
                     epoch,
                     sig,
                 } => {
-                    match self
-                        .push_call_signal_bound(vgen, peer, Some(active_cgen), sig, false, None)
-                        .await
-                    {
-                        Ok(()) => {
-                            // P1-4: If this duplicate offer arrived while we were retrying a
-                            // previously failed `CallRekeyAnswer(epoch)` delivery, this successful
-                            // replay completes answer delivery cleanly without double-installing.
-                            self.finish_responder_mailbox_rekey_delivery(
-                                vgen,
-                                active_cgen,
-                                seq,
-                                peer,
-                                epoch,
-                            )
-                            .await;
-                        }
-                        Err(err) => {
-                            self.log_if_live(
-                                vgen,
-                                format!("failed to replay mid-call rekey answer: {err}"),
-                            );
-                        }
+                    // Round 8f M5: Keep the authenticated rekey decision serialized above, and
+                    // offload the cached-answer mailbox replay to a prioritized, coalesced,
+                    // cancellable side effect so inbound Hangup/ICE/control frames are never
+                    // blocked behind mailbox I/O.
+                    if !self.enqueue_call_side_effect(CallSideEffect::ReplayResponderRekeyAnswer {
+                        vgen,
+                        conversation_gen: active_cgen,
+                        seq,
+                        peer,
+                        epoch,
+                        signal: sig,
+                    }) {
+                        self.log_if_live(
+                            vgen,
+                            format!(
+                                "call side-effect queue full; skipped duplicate rekey answer replay for epoch {epoch}"
+                            ),
+                        );
                     }
                     return;
                 }
@@ -402,7 +409,7 @@ impl<V: VaultStore> Engine<V> {
             // `dc_frame` (epoch N-1) is now queued on the ordered DataChannel. Release the gate,
             // finalize responder delivery, consume any pending manual-rekey toast, and
             // synchronously flush any epoch-N control signals buffered during `install_keys`.
-            let (notify_manual, queued_frames) = {
+            let (notify_manual, queued_frames, offer_gens_to_rearm) = {
                 let mut state = self.call.inner.borrow_mut();
                 if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
                     active.dc_send_gated = false;
@@ -417,15 +424,22 @@ impl<V: VaultStore> Engine<V> {
                         active.rekey_in_flight = false;
                     }
                     active.coord.prefer_mailbox_until_peer_epoch = None;
-                    active.coord.responder_rekey_retry_epoch = None;
-                    active.coord.responder_rekey_retry_attempts = 0;
-                    active.coord.responder_rekey_retry_answer = None;
-                    active.coord.responder_rekey_retry_timeout = None;
+                    active.clear_responder_rekey_retry_state();
                     let notify = std::mem::take(&mut active.manual_rekey_notify);
                     let pending = std::mem::take(&mut active.pending_outbound_control);
+                    let mut offer_gens_to_rearm = Vec::new();
                     let frames: Vec<(Option<Vec<u8>>, CallSignal)> = pending
                         .into_iter()
+                        // Round 8f M1: Drop any queued renegotiation offer whose generation was
+                        // already rolled back, timed out, or superseded while gated behind rekey.
+                        .filter(|sig| active.coord.is_queued_signal_still_valid(sig))
                         .map(|sig| {
+                            if let Some(CallPayload::Renegotiate(ref r)) = sig.payload
+                                && !r.is_answer
+                                && let Some(og) = r.offer_gen
+                            {
+                                offer_gens_to_rearm.push(og);
+                            }
                             let frame = if active.control_open {
                                 let encoded = Zeroizing::new(sig.to_bytes());
                                 active
@@ -438,11 +452,24 @@ impl<V: VaultStore> Engine<V> {
                             (frame, sig)
                         })
                         .collect();
-                    (notify, frames)
+                    (notify, frames, offer_gens_to_rearm)
                 } else {
-                    (false, Vec::new())
+                    (false, Vec::new(), Vec::new())
                 }
             };
+            for og in offer_gens_to_rearm {
+                let timeout = self.make_negotiation_timeout(vgen, seq, og);
+                if let Some(active) = self
+                    .call
+                    .inner
+                    .borrow_mut()
+                    .active
+                    .as_mut()
+                    .filter(|a| a.seq == seq && a.coord.negotiation_owner_gen == Some(og))
+                {
+                    active.coord.negotiation_timeout = Some(timeout);
+                }
+            }
             self.call.sync_active_ui(&self.ui);
             if notify_manual {
                 self.notify_if_live(
@@ -471,20 +498,43 @@ impl<V: VaultStore> Engine<V> {
                 });
             }
         } else if let Some(sig) = fallback_signal {
-            // P2 #14: Keep `dc_send_gated = true`, `rekey_in_flight = true`, and
-            // `responder_rekey_pending_delivery_epoch = Some(next_epoch)` armed while offloading
-            // the mailbox fallback push to the decoupled side-effect queue so a stalled mailbox
-            // push NEVER blocks a queued `Hangup` in the inbound FIFO!
+            // P2 #14 + Round 8f M3: Keep `dc_send_gated = true`, `rekey_in_flight = true`, and
+            // `responder_rekey_pending_delivery_epoch = Some(next_epoch)` armed, arm an epoch-bound
+            // delivery watchdog BEFORE enqueueing the side effect, and fall back immediately to
+            // bounded retry if the critical side-effect queue is ever saturated.
+            let watchdog = self.make_responder_rekey_retry_timeout(vgen, seq, next_epoch);
+            {
+                let mut state = self.call.inner.borrow_mut();
+                if let Some(active) = state.active.as_mut().filter(|a| {
+                    a.seq == seq
+                        && a.coord.responder_rekey_pending_delivery_epoch == Some(next_epoch)
+                }) {
+                    active.coord.responder_rekey_retry_epoch = Some(next_epoch);
+                    active.coord.responder_rekey_retry_attempts = 0;
+                    active.coord.responder_rekey_retry_answer = Some(answer_payload.clone());
+                    active.coord.responder_rekey_retry_timeout = Some(watchdog);
+                }
+            }
             self.call.sync_active_ui(&self.ui);
-            self.enqueue_call_side_effect(CallSideEffect::SendResponderRekeyAnswer {
-                vgen,
-                conversation_gen: active_cgen,
-                seq,
-                peer,
-                epoch: next_epoch,
-                answer_payload,
-                signal: sig,
-            });
+            let enqueued =
+                self.enqueue_call_side_effect(CallSideEffect::SendResponderRekeyAnswer {
+                    vgen,
+                    conversation_gen: active_cgen,
+                    seq,
+                    peer,
+                    epoch: next_epoch,
+                    answer_payload: answer_payload.clone(),
+                    signal: sig,
+                });
+            if !enqueued {
+                self.log_if_live(
+                    vgen,
+                    format!(
+                        "side-effect queue full for responder rekey epoch {next_epoch}; arming direct retry fallback"
+                    ),
+                );
+                self.arm_responder_rekey_retry_state(vgen, seq, next_epoch, answer_payload);
+            }
         } else {
             self.arm_responder_rekey_retry_state(vgen, seq, next_epoch, answer_payload);
         }
@@ -606,15 +656,15 @@ impl<V: VaultStore> Engine<V> {
                 }
                 active.coord.prefer_mailbox_until_peer_epoch = Some(epoch);
                 active.coord.responder_rekey_pending_delivery_epoch = None;
-                active.coord.responder_rekey_retry_epoch = None;
-                active.coord.responder_rekey_retry_attempts = 0;
-                active.coord.responder_rekey_retry_answer = None;
-                active.coord.responder_rekey_retry_timeout = None;
+                active.clear_responder_rekey_retry_state();
                 let had_manual = std::mem::take(&mut active.manual_rekey_notify);
-                (
-                    had_manual,
-                    std::mem::take(&mut active.pending_outbound_control),
-                )
+                let pending: VecDeque<CallSignal> =
+                    std::mem::take(&mut active.pending_outbound_control)
+                        .into_iter()
+                        // Round 8f M1: Filter out obsolete queued renegotiation offers before flush.
+                        .filter(|sig| active.is_queued_signal_still_valid(sig))
+                        .collect();
+                (had_manual, pending)
             } else {
                 (false, VecDeque::new())
             }
@@ -632,6 +682,32 @@ impl<V: VaultStore> Engine<V> {
             if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                 break;
             }
+            let still_valid = self
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .is_some_and(|a| a.seq == seq && a.is_queued_signal_still_valid(&sig));
+            if !still_valid {
+                continue;
+            }
+            if let Some(CallPayload::Renegotiate(ref r)) = sig.payload
+                && !r.is_answer
+                && let Some(og) = r.offer_gen
+            {
+                let timeout = self.make_negotiation_timeout(vgen, seq, og);
+                if let Some(active) = self
+                    .call
+                    .inner
+                    .borrow_mut()
+                    .active
+                    .as_mut()
+                    .filter(|a| a.seq == seq && a.coord.negotiation_owner_gen == Some(og))
+                {
+                    active.coord.negotiation_timeout = Some(timeout);
+                }
+            }
             if let Err(err) = self
                 .push_call_signal_bound(vgen, peer, Some(active_cgen), sig, false, None)
                 .await
@@ -647,7 +723,7 @@ impl<V: VaultStore> Engine<V> {
     /// Complete a pending or retrying responder rekey delivery immediately when an authenticated
     /// DataChannel control frame proves the peer has already advanced to `confirmed_epoch >= E`
     /// (`P2 #4`). Cancels retry timers, releases the DC gate, and flushes queued control signals.
-    pub(super) async fn complete_responder_rekey_from_peer_epoch_confirmation(
+    pub(in crate::engine) async fn complete_responder_rekey_from_peer_epoch_confirmation(
         &self,
         vgen: u64,
         seq: u64,
@@ -670,12 +746,30 @@ impl<V: VaultStore> Engine<V> {
             let Some(completed_epoch) = matched_pending.or(matched_retry) else {
                 return;
             };
-            active.coord.prefer_mailbox_until_peer_epoch = None;
-            active.coord.responder_rekey_pending_delivery_epoch = None;
-            active.coord.responder_rekey_retry_epoch = None;
-            active.coord.responder_rekey_retry_attempts = 0;
-            active.coord.responder_rekey_retry_answer = None;
-            active.coord.responder_rekey_retry_timeout = None;
+            // Round 8f M4: Only clear pending/retry state whose epoch is `<= confirmed_epoch`!
+            // If a newer epoch's responder delivery is already pending (`> confirmed_epoch`),
+            // keep gating and pending-delivery ownership intact.
+            if active
+                .coord
+                .prefer_mailbox_until_peer_epoch
+                .is_some_and(|e| confirmed_epoch >= e)
+            {
+                active.coord.prefer_mailbox_until_peer_epoch = None;
+            }
+            if matched_pending.is_some() {
+                active.coord.responder_rekey_pending_delivery_epoch = None;
+            }
+            if matched_retry.is_some() {
+                active.clear_responder_rekey_retry_state();
+            }
+            let newer_delivery_still_pending = active
+                .coord
+                .responder_rekey_pending_delivery_epoch
+                .is_some()
+                || active.coord.responder_rekey_retry_epoch.is_some();
+            if newer_delivery_still_pending {
+                return;
+            }
             active.dc_send_gated = false;
             if active
                 .key_session
@@ -688,9 +782,18 @@ impl<V: VaultStore> Engine<V> {
             let pending = std::mem::take(&mut active.pending_outbound_control);
             let bridge = active.bridge.clone();
             let active_cgen = active.conversation_gen;
+            let mut offer_gens_to_rearm = Vec::new();
             let frames: Vec<(Option<Vec<u8>>, CallSignal)> = pending
                 .into_iter()
+                // Round 8f M1: Filter out rolled-back/timed-out renegotiation offers.
+                .filter(|sig| active.coord.is_queued_signal_still_valid(sig))
                 .map(|sig| {
+                    if let Some(CallPayload::Renegotiate(ref r)) = sig.payload
+                        && !r.is_answer
+                        && let Some(og) = r.offer_gen
+                    {
+                        offer_gens_to_rearm.push(og);
+                    }
                     let frame = if active.control_open {
                         let encoded = Zeroizing::new(sig.to_bytes());
                         active
@@ -703,9 +806,36 @@ impl<V: VaultStore> Engine<V> {
                     (frame, sig)
                 })
                 .collect();
-            (completed_epoch, active_cgen, notify, bridge, frames)
+            (
+                completed_epoch,
+                active_cgen,
+                notify,
+                bridge,
+                frames,
+                offer_gens_to_rearm,
+            )
         };
-        let (completed_epoch, active_cgen, notify_manual, bridge, queued_frames) = info;
+        let (
+            completed_epoch,
+            active_cgen,
+            notify_manual,
+            bridge,
+            queued_frames,
+            offer_gens_to_rearm,
+        ) = info;
+        for og in offer_gens_to_rearm {
+            let timeout = self.make_negotiation_timeout(vgen, seq, og);
+            if let Some(active) = self
+                .call
+                .inner
+                .borrow_mut()
+                .active
+                .as_mut()
+                .filter(|a| a.seq == seq && a.coord.negotiation_owner_gen == Some(og))
+            {
+                active.coord.negotiation_timeout = Some(timeout);
+            }
+        }
         self.arm_rekey_send_activate_timeout(vgen, seq, completed_epoch);
         self.call.sync_active_ui(&self.ui);
         if notify_manual {
@@ -787,6 +917,16 @@ impl<V: VaultStore> Engine<V> {
             };
             if active.coord.responder_rekey_retry_epoch != Some(target_epoch) {
                 Action::Ignore
+            } else if active.epoch != target_epoch
+                || active
+                    .key_session
+                    .as_ref()
+                    .is_some_and(|ks| ks.epoch() != target_epoch)
+            {
+                // Round 8f M4: Session has already advanced past `target_epoch`; retire the stale
+                // retry state quietly without touching newer delivery or terminating the call!
+                active.clear_responder_rekey_retry_state();
+                Action::Ignore
             } else if active.coord.responder_rekey_retry_attempts
                 >= crate::call::manager::CALL_REKEY_MAX_ATTEMPTS
             {
@@ -844,12 +984,15 @@ impl<V: VaultStore> Engine<V> {
                                 "mid-call rekey answer retry {attempt} for epoch {target_epoch} failed: {err}"
                             ),
                         );
-                        // P2 #4: Revalidate retry ownership after the awaited push before
-                        // terminating or re-arming, so a concurrent peer epoch confirmation or
-                        // duplicate-offer recovery is never torn down by an obsolete retry error!
+                        // P2 #4 + Round 8f M4: Revalidate BOTH retry ownership AND current
+                        // session epoch after the awaited push before terminating or re-arming!
                         let still_owns_retry = self.is_live(vgen)
                             && self.call.inner.borrow().active.as_ref().is_some_and(|a| {
                                 a.seq == seq
+                                    && a.epoch == target_epoch
+                                    && a.key_session
+                                        .as_ref()
+                                        .is_none_or(|ks| ks.epoch() == target_epoch)
                                     && a.coord.responder_rekey_retry_epoch == Some(target_epoch)
                                     && a.coord.responder_rekey_retry_attempts == attempt
                             });

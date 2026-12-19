@@ -23,7 +23,7 @@ impl<V: VaultStore> Engine<V> {
                         return;
                     };
                     match cand {
-                        Some(info) => {
+                        Some(info) if !info.candidate.is_empty() => {
                             let wire = CallIceCandidate {
                                 candidate: info.candidate,
                                 sdp_mid: info.sdp_mid.unwrap_or_default(),
@@ -45,15 +45,18 @@ impl<V: VaultStore> Engine<V> {
                                 (active.peer, active.call_id, Vec::new(), need_timer)
                             }
                         }
-                        None => {
+                        other => {
+                            // Round 8f H4: Preserve explicit generation `usernameFragment` from
+                            // browser end-of-candidates notifications instead of collapsing to `None`.
+                            let eoc_ufrag = other.and_then(|info| info.username_fragment);
                             active.ice_flush_timer = None;
                             if !active.offer_delivery.is_acknowledged() {
                                 // Mark gathering complete without draining so `drain_ready()`
                                 // after `OfferDeliveryState::Acknowledged` flushes cleanly.
-                                active.ice_batcher.mark_finished();
+                                active.ice_batcher.mark_finished_with_ufrag(eoc_ufrag);
                                 return;
                             }
-                            let batches = active.ice_batcher.finish();
+                            let batches = active.ice_batcher.finish_with_ufrag(eoc_ufrag);
                             (active.peer, active.call_id, batches, false)
                         }
                     }
@@ -104,7 +107,7 @@ impl<V: VaultStore> Engine<V> {
                 }
                 match conn {
                     ConnectionState::Connected => {
-                        let start_loops = {
+                        let (start_loops, pending_restart_offer_gen) = {
                             let mut state = engine.call.inner.borrow_mut();
                             let Some(active) = state.active.as_mut().filter(|a| a.seq == seq)
                             else {
@@ -113,15 +116,32 @@ impl<V: VaultStore> Engine<V> {
                             active.ring_timeout = None;
                             active.connect_timeout = None;
                             active.disconnect_timeout = None;
-                            active.clear_ice_restart_state();
+                            // Round 8f H2: Preserve SDP negotiation ownership and arm the answer
+                            // watchdog if a local ICE-restart offer is still awaiting its answer.
+                            let pending_offer = active.clear_ice_restart_connectivity_state();
                             active.phase = CallPhase::Connected;
                             let first_connect = active.started_at_ms.is_none();
                             if first_connect {
                                 active.started_at_ms = Some(now());
                                 active.connected_monotonic_ms = Some(monotonic_now_ms());
                             }
-                            first_connect.then_some(active.role == CallRole::Initiator)
+                            (
+                                first_connect.then_some(active.role == CallRole::Initiator),
+                                pending_offer,
+                            )
                         };
+                        if let Some(neg_gen) = pending_restart_offer_gen {
+                            let timer = engine.make_negotiation_timeout(vgen, seq, neg_gen);
+                            if let Some(active) =
+                                engine.call.inner.borrow_mut().active.as_mut().filter(|a| {
+                                    a.seq == seq
+                                        && a.coord.negotiation_owner_gen == Some(neg_gen)
+                                        && a.coord.negotiation_timeout.is_none()
+                                })
+                            {
+                                active.coord.negotiation_timeout = Some(timer);
+                            }
+                        }
                         bridge::stop_all_ringtones();
                         engine.call.sync_active_ui(&engine.ui);
                         if let Some(is_initiator) = start_loops {
@@ -222,21 +242,36 @@ impl<V: VaultStore> Engine<V> {
                 }
                 match ice_state {
                     IceConnectionState::Connected | IceConnectionState::Completed => {
-                        let restored = {
+                        let (restored, pending_restart_offer_gen) = {
                             let mut state = engine.call.inner.borrow_mut();
                             if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
-                                active.clear_ice_restart_state();
-                                if active.phase == CallPhase::Reconnecting {
+                                // Round 8f H2: Keep SDP negotiation ownership intact while a sent
+                                // ICE-restart offer still awaits its answer.
+                                let pending_offer = active.clear_ice_restart_connectivity_state();
+                                let restored = if active.phase == CallPhase::Reconnecting {
                                     active.disconnect_timeout = None;
                                     active.phase = CallPhase::Connected;
                                     true
                                 } else {
                                     false
-                                }
+                                };
+                                (restored, pending_offer)
                             } else {
-                                false
+                                (false, None)
                             }
                         };
+                        if let Some(neg_gen) = pending_restart_offer_gen {
+                            let timer = engine.make_negotiation_timeout(vgen, seq, neg_gen);
+                            if let Some(active) =
+                                engine.call.inner.borrow_mut().active.as_mut().filter(|a| {
+                                    a.seq == seq
+                                        && a.coord.negotiation_owner_gen == Some(neg_gen)
+                                        && a.coord.negotiation_timeout.is_none()
+                                })
+                            {
+                                active.coord.negotiation_timeout = Some(timer);
+                            }
+                        }
                         if restored {
                             engine.call.sync_active_ui(&engine.ui);
                         }

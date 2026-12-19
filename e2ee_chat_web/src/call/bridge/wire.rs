@@ -86,8 +86,20 @@ pub(super) fn parse_ice_candidate_json(json: &str) -> Result<Option<IceCandidate
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| "ICE candidate payload missing string 'candidate' field".to_string())?
         .to_string();
+    let username_fragment = val
+        .get("usernameFragment")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     if candidate.is_empty() {
-        return Ok(None);
+        // Round 8f H4: Preserve generation-specific end-of-candidates usernameFragment when
+        // supplied; untagged empty candidate payloads retain the legacy `Ok(None)` shape.
+        return Ok(username_fragment.map(|ufrag| IceCandidateInfo {
+            candidate: String::new(),
+            sdp_mid: None,
+            sdp_mline_index: None,
+            username_fragment: Some(ufrag),
+        }));
     }
     let sdp_mid = val
         .get("sdpMid")
@@ -97,11 +109,6 @@ pub(super) fn parse_ice_candidate_json(json: &str) -> Result<Option<IceCandidate
         .get("sdpMLineIndex")
         .and_then(serde_json::Value::as_u64)
         .and_then(|v| u32::try_from(v).ok());
-    let username_fragment = val
-        .get("usernameFragment")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
     Ok(Some(IceCandidateInfo {
         candidate,
         sdp_mid,

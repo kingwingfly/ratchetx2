@@ -374,10 +374,17 @@ class FakeRTCPeerConnection {
       if (this._setRemoteHook) {
         await this._setRemoteHook(desc);
       }
+      if (desc.type === 'rollback') {
+        this._rollbackCalls += 1;
+        this.remoteDescription = this._currentRemoteDescription || null;
+        this.signalingState = 'stable';
+        return;
+      }
       this.remoteDescription = desc;
       if (desc.type === 'offer') {
         this.signalingState = 'have-remote-offer';
       } else if (desc.type === 'answer') {
+        this._currentRemoteDescription = desc;
         this.signalingState = 'stable';
       }
     });
@@ -1592,6 +1599,133 @@ installEnv(doc);
   assert.equal(aud3.muted, true, 'M9: failed setSinkId keeps element muted');
   assert.equal(sinkErrors.length, 1, 'M9: routing failure surfaced explicitly via onAudioOutputError');
   assert.match(sinkErrors[0], /headset unplugged/);
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// Round 8f H3: Post-setRemoteDescription(offer) failure rolls back remote
+// offer to `stable`, restores previous acceptedRemoteUfrag, and allows
+// subsequent remote and local negotiations to succeed (or surfaces an
+// unrecoverable error if rollback itself fails).
+// ===========================================================================
+{
+  const doc = new FakeDocument();
+  installEnv(doc);
+  const ctrl = new JsCallController('/worker.js', '[]', false, {});
+  const mic = new FakeTrack('audio', 'h3-mic');
+  nextUserMedia = async () => new FakeMediaStream([mic]);
+  await ctrl.startLocalMedia(true, false, null, null, null);
+
+  // Establish initial accepted remote ufrag.
+  await ctrl.handleOfferAndCreateAnswer('v=0\r\na=ice-ufrag:ufrag-init\r\n', false);
+  assert.equal(ctrl.acceptedRemoteUfrag, 'ufrag-init');
+  assert.equal(ctrl.pc.signalingState, 'stable');
+
+  // Inject a single createAnswer() rejection on impolite peer.
+  const origCreateAnswer = ctrl.pc.createAnswer.bind(ctrl.pc);
+  let failOnce = true;
+  ctrl.pc.createAnswer = async () => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error('transient createAnswer failure');
+    }
+    return await origCreateAnswer();
+  };
+  await assert.rejects(
+    ctrl.handleOfferAndCreateAnswer('v=0\r\na=ice-ufrag:ufrag-bad\r\n', false),
+    /transient createAnswer failure/,
+  );
+  assert.equal(ctrl.pc.signalingState, 'stable', 'H3: failed remote offer rolled back to stable');
+  assert.equal(
+    ctrl.acceptedRemoteUfrag,
+    'ufrag-init',
+    'H3: acceptedRemoteUfrag restored after remote rollback',
+  );
+
+  // Subsequent valid remote offer AND local offer must both succeed cleanly.
+  const ans = await ctrl.handleOfferAndCreateAnswer('v=0\r\na=ice-ufrag:ufrag-next\r\n', false);
+  assert.ok(ans.length > 0, 'H3: next valid remote offer succeeds after rollback recovery');
+  assert.equal(ctrl.pc.signalingState, 'stable');
+  const locOffer = await ctrl.createOffer(false, false);
+  assert.ok(locOffer.length > 0, 'H3: local offer succeeds after rollback recovery');
+  await ctrl.rollbackLocalOffer();
+
+  // If remote rollback itself fails, throw an unrecoverable error so Rust terminates cleanly.
+  const origSetRemote = ctrl.pc.setRemoteDescription.bind(ctrl.pc);
+  ctrl.pc.setRemoteDescription = async (desc) => {
+    if (desc?.type === 'rollback') {
+      throw new Error('rollback unsupported');
+    }
+    return await origSetRemote(desc);
+  };
+  ctrl.pc.createAnswer = async () => {
+    throw new Error('answer broke');
+  };
+  await assert.rejects(
+    ctrl.handleOfferAndCreateAnswer('v=0\r\na=ice-ufrag:ufrag-unrec\r\n', false),
+    /unrecoverable/,
+  );
+  ctrl.dispose();
+}
+
+// ===========================================================================
+// Round 8f H4: Per-ufrag remote ICE buffering preserves future-generation
+// candidates/EOCs across restarts, drops retired-generation EOCs instead of
+// calling addIceCandidate(null), and preserves outbound EOC usernameFragment.
+// ===========================================================================
+{
+  const doc = new FakeDocument();
+  installEnv(doc);
+  const emittedIce = [];
+  const ctrl = new JsCallController('/worker.js', '[]', false, {
+    onIceCandidate: (json) => emittedIce.push(json),
+  });
+  const mic = new FakeTrack('audio', 'h4-mic');
+  nextUserMedia = async () => new FakeMediaStream([mic]);
+  await ctrl.startLocalMedia(true, false, null, null, null);
+
+  // Accept initial remote ufrag 'ufrag-1'.
+  await ctrl.handleOfferAndCreateAnswer('v=0\r\na=ice-ufrag:ufrag-1\r\n', true);
+  assert.equal(ctrl.acceptedRemoteUfrag, 'ufrag-1');
+  const afterGen1 = ctrl.pc._addedIce.length;
+
+  // Future-generation ('ufrag-2') candidate + EOC arrive BEFORE the restart SDP!
+  await ctrl.addIceCandidate('candidate:future-2', '0', 0, 'ufrag-2');
+  await ctrl.addIceCandidate('', null, null, 'ufrag-2');
+  assert.equal(
+    ctrl.pc._addedIce.length,
+    afterGen1,
+    'H4: future-generation candidate and EOC must be buffered rather than failing prematurely',
+  );
+
+  // Now the restart offer carrying 'ufrag-2' arrives -> drains ONLY 'ufrag-2' candidate + scoped EOC!
+  await ctrl.handleOfferAndCreateAnswer('v=0\r\na=ice-ufrag:ufrag-2\r\n', true);
+  assert.equal(ctrl.pc._addedIce.length, afterGen1 + 2, 'H4: future-gen candidate + EOC flushed');
+  assert.equal(ctrl.pc._addedIce[afterGen1].candidate, 'candidate:future-2');
+  assert.deepEqual(
+    ctrl.pc._addedIce[afterGen1 + 1],
+    { candidate: '', usernameFragment: 'ufrag-2' },
+    'H4: EOC delivered with generation-specific usernameFragment',
+  );
+
+  // Stale EOC for retired 'ufrag-1' must be dropped and NEVER passed as addIceCandidate(null)!
+  const afterGen2 = ctrl.pc._addedIce.length;
+  await ctrl.addIceCandidate('', null, null, 'ufrag-1');
+  assert.equal(
+    ctrl.pc._addedIce.length,
+    afterGen2,
+    'H4: retired-generation EOC must NOT affect current generation via addIceCandidate(null)',
+  );
+
+  // Outbound EOC callback preserves event.candidate.usernameFragment.
+  emittedIce.length = 0;
+  ctrl.pc.onicecandidate({ candidate: { candidate: '', usernameFragment: 'local-u2' } });
+  assert.equal(emittedIce.length, 1);
+  assert.deepEqual(
+    JSON.parse(emittedIce[0]),
+    { candidate: '', usernameFragment: 'local-u2' },
+    'H4: outbound EOC retains explicit usernameFragment',
+  );
   ctrl.dispose();
 }
 

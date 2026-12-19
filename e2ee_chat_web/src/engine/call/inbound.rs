@@ -97,14 +97,20 @@ impl<V: VaultStore> Engine<V> {
         }
     }
 
-    pub(super) fn enqueue_call_side_effect(&self, effect: CallSideEffect) {
+    pub(super) fn enqueue_call_side_effect(&self, effect: CallSideEffect) -> bool {
         if self.shutting_down.get() || crate::glue::lock_released() {
-            return;
+            return false;
         }
-        if !self.call.enqueue_side_effect(effect) {
-            return;
+        match self.call.enqueue_side_effect(effect) {
+            crate::call::manager::SideEffectEnqueueResult::Enqueued { start_drain }
+            | crate::call::manager::SideEffectEnqueueResult::Coalesced { start_drain } => {
+                if start_drain {
+                    self.schedule_side_effect_drain();
+                }
+                true
+            }
+            crate::call::manager::SideEffectEnqueueResult::QueueFull => false,
         }
-        self.schedule_side_effect_drain();
     }
 
     pub(super) fn schedule_side_effect_drain(&self) {
@@ -343,6 +349,63 @@ impl<V: VaultStore> Engine<V> {
                     )
                     .await;
                 }
+                CallSideEffect::ReplayResponderRekeyAnswer {
+                    vgen,
+                    conversation_gen,
+                    seq,
+                    peer,
+                    epoch,
+                    signal,
+                } => {
+                    // Round 8f M5: Execute duplicate-offer mailbox replay asynchronously outside
+                    // the inbound signal drain loop, cancellable immediately on call teardown.
+                    let cancel = {
+                        let state = self.call.inner.borrow();
+                        state
+                            .active
+                            .as_ref()
+                            .filter(|a| a.seq == seq && a.epoch == epoch)
+                            .map(|a| a.coord.cancel.clone())
+                    };
+                    let Some(cancel) = cancel else {
+                        continue;
+                    };
+                    match self
+                        .push_call_signal_bound_with_options(
+                            vgen,
+                            peer,
+                            Some(conversation_gen),
+                            signal,
+                            false,
+                            None,
+                            Some((seq, false)),
+                            Some(&cancel),
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            self.finish_responder_mailbox_rekey_delivery(
+                                vgen,
+                                conversation_gen,
+                                seq,
+                                peer,
+                                epoch,
+                            )
+                            .await;
+                        }
+                        Err(err) => {
+                            if !cancel.is_cancelled()
+                                && self.is_live(vgen)
+                                && self.call.is_active_seq(seq)
+                            {
+                                self.log_if_live(
+                                    vgen,
+                                    format!("failed to replay mid-call rekey answer: {err}"),
+                                );
+                            }
+                        }
+                    }
+                }
                 CallSideEffect::FlushQueuedControlMailbox {
                     vgen,
                     conversation_gen,
@@ -353,6 +416,28 @@ impl<V: VaultStore> Engine<V> {
                     for sig in signals {
                         if !self.is_live(vgen) || !self.call.is_active_seq(seq) {
                             break;
+                        }
+                        // Round 8f M1: Revalidate negotiation ownership right before mailbox
+                        // dispatch so a rolled-back or timed-out offer can never be transmitted.
+                        let still_valid =
+                            self.call.inner.borrow().active.as_ref().is_some_and(|a| {
+                                a.seq == seq && a.is_queued_signal_still_valid(&sig)
+                            });
+                        if !still_valid {
+                            continue;
+                        }
+                        if let Some(CallPayload::Renegotiate(ref r)) = sig.payload
+                            && !r.is_answer
+                            && let Some(og) = r.offer_gen
+                        {
+                            let timeout = self.make_negotiation_timeout(vgen, seq, og);
+                            if let Some(active) =
+                                self.call.inner.borrow_mut().active.as_mut().filter(|a| {
+                                    a.seq == seq && a.coord.negotiation_owner_gen == Some(og)
+                                })
+                            {
+                                active.coord.negotiation_timeout = Some(timeout);
+                            }
                         }
                         if let Err(err) = self
                             .push_call_signal_bound(

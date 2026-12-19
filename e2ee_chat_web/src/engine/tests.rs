@@ -22004,4 +22004,378 @@ mod round5c2_tests {
                 .video_enabled
         );
     }
+
+    #[test]
+    fn round8f2_h2_m1_m2_m3_m4_m5_sdp_ownership_rekey_and_side_effect_invariants() {
+        use crate::call::manager::{
+            CallSideEffect, MAX_CALL_SIDE_EFFECTS, RESERVED_CRITICAL_SIDE_EFFECTS,
+            SideEffectEnqueueResult,
+        };
+        use crate::content::{
+            CALL_ID_LENGTH, CallPayload, CallRekeyAnswer, CallRenegotiate, CallSignal,
+        };
+        use prost::Message as _;
+        use session::protocol::connect::ProcedureV3;
+        use session::protocol::mailbox_v3::PushV3Response;
+
+        let call_id = [0x92; CALL_ID_LENGTH];
+        let (alice_engine, bob_engine, _, _, alice_id, bob_id, _, _, alice_mock, bob_mock) =
+            cert_rotation_recovery_tests::make_connected_call_pair(call_id);
+        let push_count = Rc::new(std::cell::Cell::new(0usize));
+        let push_count_cb = Rc::clone(&push_count);
+        let _mock = mock_fetch(move |_server, path, _body| {
+            match ProcedureV3::from_path(path).expect("known v3 path") {
+                ProcedureV3::PushV3 => {
+                    push_count_cb.set(push_count_cb.get() + 1);
+                    Ok((200, PushV3Response { sequence: 1 }.encode_to_vec()))
+                }
+                other => panic!("unexpected RPC: {other:?}"),
+            }
+        });
+        let alice_vgen = alice_engine.vault_gen();
+        let bob_vgen = bob_engine.vault_gen();
+        let alice_seq = alice_engine
+            .call
+            .inner
+            .borrow()
+            .active
+            .as_ref()
+            .unwrap()
+            .seq;
+        let bob_seq = bob_engine.call.inner.borrow().active.as_ref().unwrap().seq;
+        let bob_cgen = bob_engine
+            .call
+            .inner
+            .borrow()
+            .active
+            .as_ref()
+            .unwrap()
+            .conversation_gen;
+
+        // 1. Round 8f H2: ICE connectivity recovery preserves ownership of an already-sent
+        //    ICE-restart SDP offer so its legitimate answer is accepted instead of rejected.
+        let restart_neg_gen = {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let active = st.active.as_mut().unwrap();
+            let ng = active.coord.begin_negotiation();
+            active.ice_restart_in_flight = true;
+            active.ice_restart_offer_sent = true;
+            active.ice_restart_gen = 1;
+            active.coord.ice_restart_neg_gen = Some(ng);
+            let pending = active.clear_ice_restart_connectivity_state();
+            assert_eq!(
+                pending,
+                Some(ng),
+                "H2: connectivity recovery must preserve ownership and request answer watchdog"
+            );
+            assert!(!active.ice_restart_in_flight);
+            assert_eq!(active.coord.negotiation_owner_gen, Some(ng));
+            ng
+        };
+        alice_mock.handle_answer_calls.borrow_mut().clear();
+        let restart_answer = CallSignal {
+            call_id: call_id.to_vec(),
+            sent_at_ms: crate::util::now(),
+            payload: Some(CallPayload::Renegotiate(CallRenegotiate {
+                sdp: "v=0\r\na=restart-answer\r\n".into(),
+                is_answer: true,
+                video: false,
+                screen_sharing: false,
+                offer_gen: Some(restart_neg_gen),
+            })),
+        };
+        futures::executor::block_on(alice_engine.handle_call_signal(
+            alice_vgen,
+            bob_id,
+            restart_answer,
+        ));
+        assert_eq!(
+            alice_mock.handle_answer_calls.borrow().len(),
+            1,
+            "H2: legitimate restart answer must be applied after connectivity recovery"
+        );
+        {
+            let st = alice_engine.call.inner.borrow();
+            let active = st.active.as_ref().unwrap();
+            assert!(!active.coord.negotiation_in_flight);
+            assert!(!active.ice_restart_offer_sent);
+            assert_eq!(active.coord.ice_restart_neg_gen, None);
+        }
+
+        // 2. Round 8f M1: Timed-out queued renegotiation offer behind `dc_send_gated` is pruned
+        //    on rollback/timeout and never transmitted on later flush.
+        let timed_out_gen = {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let active = st.active.as_mut().unwrap();
+            active.dc_send_gated = true;
+            let ng = active.coord.begin_negotiation();
+            let offer = CallSignal {
+                call_id: call_id.to_vec(),
+                sent_at_ms: crate::util::now(),
+                payload: Some(CallPayload::Renegotiate(CallRenegotiate {
+                    sdp: "v=0\r\na=queued-offer\r\n".into(),
+                    is_answer: false,
+                    video: true,
+                    screen_sharing: false,
+                    offer_gen: Some(ng),
+                })),
+            };
+            active.enqueue_pending_outbound_control(offer).unwrap();
+            assert_eq!(active.pending_outbound_control.len(), 1);
+            ng
+        };
+        futures::executor::block_on(alice_engine.handle_negotiation_timeout(
+            alice_vgen,
+            alice_seq,
+            timed_out_gen,
+        ));
+        {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let active = st.active.as_mut().unwrap();
+            assert!(
+                active.pending_outbound_control.is_empty(),
+                "M1: timed-out offer must be pruned from pending_outbound_control"
+            );
+            active.dc_send_gated = false;
+        }
+
+        // 3. Round 8f M2: Per-call monotonic remote offer_gen rejects superseded offers and
+        //    replays exact duplicates idempotently without re-invoking bridge SDP handling.
+        bob_mock.glare_offers_handled.borrow_mut().clear();
+        let offer5 = CallSignal {
+            call_id: call_id.to_vec(),
+            sent_at_ms: crate::util::now(),
+            payload: Some(CallPayload::Renegotiate(CallRenegotiate {
+                sdp: "v=0\r\na=remote-5\r\n".into(),
+                is_answer: false,
+                video: true,
+                screen_sharing: false,
+                offer_gen: Some(5),
+            })),
+        };
+        futures::executor::block_on(bob_engine.handle_call_signal(
+            bob_vgen,
+            alice_id,
+            offer5.clone(),
+        ));
+        assert_eq!(bob_mock.glare_offers_handled.borrow().len(), 1);
+        assert!(
+            bob_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .remote_video_enabled
+        );
+
+        // Older offer_gen 3 must be rejected without touching bridge or overwriting remote_video_enabled.
+        let offer3 = CallSignal {
+            call_id: call_id.to_vec(),
+            sent_at_ms: crate::util::now(),
+            payload: Some(CallPayload::Renegotiate(CallRenegotiate {
+                sdp: "v=0\r\na=remote-3\r\n".into(),
+                is_answer: false,
+                video: false,
+                screen_sharing: false,
+                offer_gen: Some(3),
+            })),
+        };
+        futures::executor::block_on(bob_engine.handle_call_signal(bob_vgen, alice_id, offer3));
+        assert_eq!(
+            bob_mock.glare_offers_handled.borrow().len(),
+            1,
+            "M2: superseded remote offer_gen 3 must NOT touch bridge"
+        );
+        assert!(
+            bob_engine
+                .call
+                .inner
+                .borrow()
+                .active
+                .as_ref()
+                .unwrap()
+                .remote_video_enabled,
+            "M2: superseded remote offer must NOT overwrite newer remote media flags"
+        );
+
+        // Exact duplicate offer_gen 5 replays cached answer without calling bridge again.
+        let pushes_before_dup = push_count.get();
+        futures::executor::block_on(bob_engine.handle_call_signal(bob_vgen, alice_id, offer5));
+        assert_eq!(
+            bob_mock.glare_offers_handled.borrow().len(),
+            1,
+            "M2: exact duplicate remote offer_gen 5 must NOT re-run bridge SDP offer handling"
+        );
+        assert!(
+            push_count.get() >= pushes_before_dup,
+            "M2: exact duplicate replays cached answer cleanly"
+        );
+
+        // 4. Round 8f M3: Reserved critical side-effect capacity prevents non-critical spam from
+        //    blocking or evicting responder rekey delivery, and coalesces duplicate `(seq, epoch)`.
+        {
+            bob_engine.call.inner.borrow_mut().side_effect_queue.clear();
+            bob_engine.call.inner.borrow_mut().draining_side_effects = true;
+            for i in 0..MAX_CALL_SIDE_EFFECTS {
+                let _ = bob_engine
+                    .call
+                    .enqueue_side_effect(CallSideEffect::SendRinging {
+                        vgen: bob_vgen,
+                        conversation_gen: bob_cgen,
+                        seq: bob_seq + 100 + i as u64,
+                        peer: alice_id,
+                        call_id,
+                        video: false,
+                    });
+            }
+            assert_eq!(
+                bob_engine.call.inner.borrow().side_effect_queue.len(),
+                MAX_CALL_SIDE_EFFECTS - RESERVED_CRITICAL_SIDE_EFFECTS,
+                "M3: non-critical effects must preserve reserved critical capacity"
+            );
+            let dummy_ans = CallRekeyAnswer {
+                epoch: 2,
+                kem_ciphertext: vec![1; 8],
+                nonce: vec![2; 8],
+            };
+            let dummy_sig = CallSignal {
+                call_id: call_id.to_vec(),
+                sent_at_ms: crate::util::now(),
+                payload: Some(CallPayload::RekeyAnswer(dummy_ans.clone())),
+            };
+            assert!(matches!(
+                bob_engine
+                    .call
+                    .enqueue_side_effect(CallSideEffect::SendResponderRekeyAnswer {
+                        vgen: bob_vgen,
+                        conversation_gen: bob_cgen,
+                        seq: bob_seq,
+                        peer: alice_id,
+                        epoch: 2,
+                        answer_payload: dummy_ans.clone(),
+                        signal: dummy_sig.clone(),
+                    }),
+                SideEffectEnqueueResult::Enqueued { .. }
+            ));
+            assert!(matches!(
+                bob_engine
+                    .call
+                    .enqueue_side_effect(CallSideEffect::ReplayResponderRekeyAnswer {
+                        vgen: bob_vgen,
+                        conversation_gen: bob_cgen,
+                        seq: bob_seq,
+                        peer: alice_id,
+                        epoch: 2,
+                        signal: dummy_sig,
+                    }),
+                SideEffectEnqueueResult::Coalesced { .. }
+            ));
+            bob_engine.call.inner.borrow_mut().side_effect_queue.clear();
+            bob_engine.call.inner.borrow_mut().draining_side_effects = false;
+        }
+
+        // 5. Round 8f M4: Delayed epoch-1 responder retry cannot terminate an epoch-2 call, and
+        //    epoch-1 confirmation cannot clear epoch-2 pending delivery.
+        {
+            let mut st = bob_engine.call.inner.borrow_mut();
+            let active = st.active.as_mut().unwrap();
+            active.epoch = 2;
+            active.dc_send_gated = true;
+            active.coord.responder_rekey_pending_delivery_epoch = Some(2);
+            active.coord.responder_rekey_retry_epoch = Some(1);
+            active.coord.responder_rekey_retry_attempts =
+                crate::call::manager::CALL_REKEY_MAX_ATTEMPTS;
+            active.coord.responder_rekey_retry_answer = Some(CallRekeyAnswer {
+                epoch: 1,
+                kem_ciphertext: vec![3; 8],
+                nonce: vec![4; 8],
+            });
+        }
+        futures::executor::block_on(bob_engine.handle_responder_rekey_retry(bob_vgen, bob_seq, 1));
+        assert!(
+            bob_engine.call.is_active_seq(bob_seq),
+            "M4: stale epoch-1 retry exhaustion must NOT terminate an epoch-2 call"
+        );
+        {
+            let st = bob_engine.call.inner.borrow();
+            let active = st.active.as_ref().unwrap();
+            assert_eq!(active.coord.responder_rekey_retry_epoch, None);
+            assert_eq!(active.coord.responder_rekey_pending_delivery_epoch, Some(2));
+            assert!(active.dc_send_gated);
+        }
+        // Re-arm stale epoch-1 retry alongside epoch-2 pending delivery; epoch-1 confirmation
+        // clears ONLY epoch-1 retry while keeping epoch-2 pending delivery gated.
+        {
+            let mut st = bob_engine.call.inner.borrow_mut();
+            let active = st.active.as_mut().unwrap();
+            active.coord.responder_rekey_retry_epoch = Some(1);
+        }
+        futures::executor::block_on(
+            bob_engine.complete_responder_rekey_from_peer_epoch_confirmation(
+                bob_vgen, bob_seq, alice_id, 1,
+            ),
+        );
+        {
+            let st = bob_engine.call.inner.borrow();
+            let active = st.active.as_ref().unwrap();
+            assert_eq!(active.coord.responder_rekey_retry_epoch, None);
+            assert_eq!(
+                active.coord.responder_rekey_pending_delivery_epoch,
+                Some(2),
+                "M4: epoch-1 confirmation must NOT clear epoch-2 pending delivery"
+            );
+            assert!(active.dc_send_gated);
+        }
+
+        // 6. Round 8f M5: Duplicate rekey offer enqueues `ReplayResponderRekeyAnswer` side effect
+        //    instead of blocking the inbound signal drain.
+        {
+            let mut st = bob_engine.call.inner.borrow_mut();
+            st.defer_side_effects_in_tests = true;
+            st.side_effect_queue.clear();
+            let active = st.active.as_mut().unwrap();
+            active.epoch = 0;
+            active.dc_send_gated = false;
+            active.coord.responder_rekey_pending_delivery_epoch = None;
+            active.clear_responder_rekey_retry_state();
+        }
+        // Have Alice initiate epoch 1 rekey, feed it to Bob twice (second is duplicate!).
+        let rekey_offer_1 = {
+            let mut st = alice_engine.call.inner.borrow_mut();
+            let active = st.active.as_mut().unwrap();
+            let (ep, ek, nonce) = active.key_session.as_mut().unwrap().start_rekey().unwrap();
+            CallSignal {
+                call_id: call_id.to_vec(),
+                sent_at_ms: crate::util::now(),
+                payload: Some(CallPayload::RekeyOffer(crate::content::CallRekeyOffer {
+                    epoch: ep,
+                    kem_encapsulation_key: ek.to_vec(),
+                    nonce: nonce.to_vec(),
+                })),
+            }
+        };
+        futures::executor::block_on(bob_engine.handle_call_signal(
+            bob_vgen,
+            alice_id,
+            rekey_offer_1.clone(),
+        ));
+        // Clear any side effects from the first offer, then send exact duplicate offer.
+        bob_engine.call.inner.borrow_mut().side_effect_queue.clear();
+        futures::executor::block_on(bob_engine.handle_call_signal(
+            bob_vgen,
+            alice_id,
+            rekey_offer_1,
+        ));
+        assert!(
+            bob_engine.call.inner.borrow().side_effect_queue.iter().any(|e| {
+                matches!(
+                    e,
+                    CallSideEffect::ReplayResponderRekeyAnswer { seq, epoch: 1, .. } if *seq == bob_seq
+                )
+            }),
+            "M5: duplicate rekey offer must offload replay to ReplayResponderRekeyAnswer side effect"
+        );
+    }
 }

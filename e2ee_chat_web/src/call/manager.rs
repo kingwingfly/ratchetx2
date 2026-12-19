@@ -76,6 +76,9 @@ pub const MAX_BUFFERED_LOCAL_ICE: usize = 128;
 pub const MAX_OUTBOUND_ICE_BATCHES: usize = 16;
 /// Maximum queued asynchronous non-blocking call side effects (ringing/reject/log) (`P2-1`).
 pub const MAX_CALL_SIDE_EFFECTS: usize = 64;
+/// Reserved slots within [`MAX_CALL_SIDE_EFFECTS`] protected exclusively for indispensable
+/// responder rekey and SDP renegotiation answer delivery (`Round 8f M3`).
+pub const RESERVED_CRITICAL_SIDE_EFFECTS: usize = 16;
 /// Maximum recently terminated call identities cached in memory for duplicate-offer suppression (`P2-3`).
 pub const MAX_TERMINAL_CALL_CACHE: usize = 64;
 /// Retention TTL (ms) for recently terminated call identities (2 minutes, `P2-3`).
@@ -278,6 +281,10 @@ pub(crate) struct CallCoordinatorState {
     pub(crate) ice_restart_neg_gen: Option<u64>,
     pub(crate) pending_renegotiation: bool,
     pub(crate) pending_renegotiation_media: NegotiationMediaDelta,
+    /// Highest successfully accepted remote renegotiation `offer_gen` (tracked independently of
+    /// local `negotiation_gen`, `Round 8f M2`), plus its cached SDP answer for idempotent replay.
+    pub(crate) last_accepted_remote_offer_gen: Option<u64>,
+    pub(crate) last_accepted_remote_answer: Option<(u64, String)>,
     pub(crate) local_offer_ufrag: Option<String>,
     /// Monotonic request ID gating `refresh_call_devices` results (`P3-4`).
     pub(crate) device_enum_req_id: u64,
@@ -325,6 +332,26 @@ impl CallCoordinatorState {
         self.negotiation_owner_gen = None;
         self.negotiation_timeout = None;
         self.negotiation_media = NegotiationMediaDelta::default();
+    }
+
+    /// Atomically retire responder rekey retry timers and cached retry payload (`Round 8f M4`).
+    pub(crate) fn clear_responder_rekey_retry_state(&mut self) {
+        self.responder_rekey_retry_epoch = None;
+        self.responder_rekey_retry_attempts = 0;
+        self.responder_rekey_retry_answer = None;
+        self.responder_rekey_retry_timeout = None;
+    }
+
+    /// Whether a signal previously buffered in `pending_outbound_control` while `dc_send_gated`
+    /// is still owned and valid to transmit (`Round 8f M1`).
+    pub(crate) fn is_queued_signal_still_valid(&self, sig: &CallSignal) -> bool {
+        match &sig.payload {
+            Some(CallPayload::Renegotiate(r)) if !r.is_answer => match r.offer_gen {
+                Some(og) => self.negotiation_owner_gen == Some(og),
+                None => self.negotiation_in_flight,
+            },
+            _ => true,
+        }
     }
 
     pub(crate) fn begin_screen_share_start(&mut self) -> u64 {
@@ -473,6 +500,7 @@ pub struct IceBatcher {
     pending: Vec<CallIceCandidate>,
     end_of_candidates: bool,
     last_ufrag: Option<String>,
+    eoc_ufrag: Option<String>,
 }
 
 impl IceBatcher {
@@ -505,8 +533,24 @@ impl IceBatcher {
     /// Record that ICE gathering completed without draining (used when gathering finishes while
     /// `!offer_sent`; a subsequent [`drain_ready`](Self::drain_ready) emits all buffered chunks
     /// with `end_of_candidates = true` on the final chunk).
+    #[cfg(test)]
     pub fn mark_finished(&mut self) {
+        self.mark_finished_with_ufrag(None);
+    }
+
+    /// Record ICE gathering completion with an optional explicit `usernameFragment` from the
+    /// browser's end-of-candidates callback (`Round 8f H4`), preserving its identity separately
+    /// from earlier candidates' `last_ufrag`.
+    pub fn mark_finished_with_ufrag(&mut self, ufrag: Option<String>) {
         self.end_of_candidates = true;
+        if let Some(u) = ufrag.filter(|u| !u.is_empty() && u.len() <= MAX_CALL_ICE_UFRAG_BYTES) {
+            self.eoc_ufrag = Some(u);
+        }
+    }
+
+    /// Take the explicit end-of-candidates `usernameFragment`, if recorded (`Round 8f H4`).
+    pub fn take_eoc_ufrag(&mut self) -> Option<String> {
+        self.eoc_ufrag.take()
     }
 
     /// Latest non-empty ICE `usernameFragment` seen in this generation, used to scope outgoing
@@ -542,8 +586,18 @@ impl IceBatcher {
 
     /// Mark ICE gathering complete and drain all remaining batches (the final batch carries
     /// `end_of_candidates = true`).
+    #[cfg(test)]
     pub fn finish(&mut self) -> Vec<(Vec<CallIceCandidate>, bool)> {
-        self.mark_finished();
+        self.finish_with_ufrag(None)
+    }
+
+    /// Mark ICE gathering complete with an optional explicit `usernameFragment` and drain all
+    /// remaining batches (`Round 8f H4`).
+    pub fn finish_with_ufrag(
+        &mut self,
+        ufrag: Option<String>,
+    ) -> Vec<(Vec<CallIceCandidate>, bool)> {
+        self.mark_finished_with_ufrag(ufrag);
         self.drain_ready()
     }
 
@@ -837,27 +891,91 @@ impl ActiveCallState {
     }
 
     /// Unified generation-aware cleanup for ICE restart flags, watchdog, and the matching
-    /// negotiation ownership token (`P2 #7`).
+    /// negotiation ownership token (`P2 #7`). Call ONLY when the ICE-restart SDP transaction has
+    /// completed, been rolled back, or been preempted by polite glare.
     pub(crate) fn clear_ice_restart_state(&mut self) {
         self.ice_restart_in_flight = false;
         self.ice_restart_offer_sent = false;
         self.ice_restart_timeout = None;
         if let Some(neg_gen) = self.coord.ice_restart_neg_gen.take() {
             self.coord.clear_negotiation(neg_gen);
+            self.prune_obsolete_queued_offers(Some(neg_gen));
         }
     }
 
+    /// Clear ICE connectivity-recovery flags when transport returns to `Connected`/`Completed`
+    /// WITHOUT abandoning an already-sent local restart SDP offer (`Round 8f H2`).
+    ///
+    /// Returns `Some(neg_gen)` when an outstanding local restart offer still awaits its remote
+    /// answer (and has no `negotiation_timeout` armed yet) so the caller can arm the answer
+    /// watchdog cleanly.
+    pub(crate) fn clear_ice_restart_connectivity_state(&mut self) -> Option<u64> {
+        self.ice_restart_in_flight = false;
+        self.ice_restart_timeout = None;
+        if !self.ice_restart_offer_sent {
+            if let Some(neg_gen) = self.coord.ice_restart_neg_gen.take() {
+                self.coord.clear_negotiation(neg_gen);
+                self.prune_obsolete_queued_offers(Some(neg_gen));
+            }
+            return None;
+        }
+        let pending_gen = self
+            .coord
+            .ice_restart_neg_gen
+            .filter(|&g| self.coord.negotiation_owner_gen == Some(g));
+        if pending_gen.is_some() && self.coord.negotiation_timeout.is_none() {
+            pending_gen
+        } else {
+            None
+        }
+    }
+
+    /// Atomically retire responder rekey retry timers and cached retry payload (`Round 8f M4`).
+    pub(crate) fn clear_responder_rekey_retry_state(&mut self) {
+        self.coord.clear_responder_rekey_retry_state();
+    }
+
+    /// Prune obsolete queued outbound renegotiation offers from `pending_outbound_control`
+    /// (`Round 8f M1`) on rollback, timeout, or supersession.
+    pub(crate) fn prune_obsolete_queued_offers(&mut self, offer_gen: Option<u64>) {
+        self.pending_outbound_control
+            .retain(|sig| match &sig.payload {
+                Some(CallPayload::Renegotiate(r)) if !r.is_answer => match offer_gen {
+                    Some(target) => r.offer_gen != Some(target),
+                    None => false,
+                },
+                _ => true,
+            });
+    }
+
+    /// Whether a signal previously buffered in `pending_outbound_control` while `dc_send_gated`
+    /// is still owned and valid to transmit (`Round 8f M1`).
+    pub(crate) fn is_queued_signal_still_valid(&self, sig: &CallSignal) -> bool {
+        self.coord.is_queued_signal_still_valid(sig)
+    }
+
     /// Queue an outbound control signal while `dc_send_gated == true`, coalescing obsolete
-    /// `MediaState` snapshots and returning an explicit overflow error for indispensable controls
-    /// (`P2-10`).
+    /// `MediaState` snapshots and superseded local renegotiation offers, and returning an explicit
+    /// overflow error for indispensable controls (`P2-10` / `Round 8f M1`).
     pub(crate) fn enqueue_pending_outbound_control(
         &mut self,
         signal: CallSignal,
     ) -> Result<(), String> {
         let is_media_state = matches!(signal.payload, Some(CallPayload::MediaState(_)));
+        let is_reneg_offer = matches!(
+            signal.payload,
+            Some(CallPayload::Renegotiate(ref r)) if !r.is_answer
+        );
         if is_media_state {
             self.pending_outbound_control
                 .retain(|existing| !matches!(existing.payload, Some(CallPayload::MediaState(_))));
+        } else if is_reneg_offer {
+            self.pending_outbound_control.retain(|existing| {
+                !matches!(
+                    existing.payload,
+                    Some(CallPayload::Renegotiate(ref r)) if !r.is_answer
+                )
+            });
         }
         if self.pending_outbound_control.len() >= MAX_PENDING_OUTBOUND_CONTROL {
             if let Some(pos) = self
@@ -1050,6 +1168,16 @@ pub(crate) enum CallSideEffect {
         answer_payload: CallRekeyAnswer,
         signal: CallSignal,
     },
+    /// Decoupled, cancellable mailbox replay of a cached responder rekey answer on duplicate peer
+    /// rekey offers (`Round 8f M5`), so mailbox I/O never stalls the inbound signal drain loop.
+    ReplayResponderRekeyAnswer {
+        vgen: u64,
+        conversation_gen: u64,
+        seq: u64,
+        peer: AccountId,
+        epoch: u32,
+        signal: CallSignal,
+    },
     /// Decoupled mailbox flush of control frames queued during responder rekey gate (`P2 #14`).
     FlushQueuedControlMailbox {
         vgen: u64,
@@ -1060,6 +1188,14 @@ pub(crate) enum CallSideEffect {
     },
 }
 
+/// Observable result of enqueueing a [`CallSideEffect`] (`Round 8f M3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SideEffectEnqueueResult {
+    Enqueued { start_drain: bool },
+    Coalesced { start_drain: bool },
+    QueueFull,
+}
+
 impl CallSideEffect {
     pub(crate) fn peer(&self) -> &AccountId {
         match self {
@@ -1068,8 +1204,19 @@ impl CallSideEffect {
             | Self::RecordLog { peer, .. }
             | Self::SendRenegotiateAnswer { peer, .. }
             | Self::SendResponderRekeyAnswer { peer, .. }
+            | Self::ReplayResponderRekeyAnswer { peer, .. }
             | Self::FlushQueuedControlMailbox { peer, .. } => peer,
         }
+    }
+
+    pub(crate) fn is_critical(&self) -> bool {
+        matches!(
+            self,
+            Self::SendRenegotiateAnswer { .. }
+                | Self::SendResponderRekeyAnswer { .. }
+                | Self::ReplayResponderRekeyAnswer { .. }
+                | Self::FlushQueuedControlMailbox { .. }
+        )
     }
 }
 
@@ -1425,28 +1572,117 @@ impl CallManager {
         self.inner.borrow_mut().draining_signals = false;
     }
 
-    /// Enqueue a non-blocking outbound call side effect, returning `true` when the caller should
-    /// start the single-flight side-effect drain pump (`P2-1`).
-    pub(crate) fn enqueue_side_effect(&self, effect: CallSideEffect) -> bool {
+    /// Enqueue a non-blocking outbound call side effect with reserved capacity for critical
+    /// rekey/negotiation delivery, duplicate coalescing, and observable saturation (`P2-1` /
+    /// `Round 8f M3` / `Round 8f M5`).
+    pub(crate) fn enqueue_side_effect(&self, effect: CallSideEffect) -> SideEffectEnqueueResult {
         let mut state = self.inner.borrow_mut();
-        if state.side_effect_queue.len() >= MAX_CALL_SIDE_EFFECTS {
+
+        // Coalesce duplicate responder rekey delivery/replay entries for the same `(seq, epoch)`.
+        let coalesced_idx = match &effect {
+            CallSideEffect::SendResponderRekeyAnswer { seq, epoch, .. } => {
+                state.side_effect_queue.iter().position(|existing| {
+                    matches!(
+                        existing,
+                        CallSideEffect::SendResponderRekeyAnswer {
+                            seq: eseq,
+                            epoch: eepoch,
+                            ..
+                        } if *eseq == *seq && *eepoch == *epoch
+                    )
+                })
+            }
+            CallSideEffect::ReplayResponderRekeyAnswer { seq, epoch, .. } => {
+                state.side_effect_queue.iter().position(|existing| {
+                    matches!(
+                        existing,
+                        CallSideEffect::ReplayResponderRekeyAnswer {
+                            seq: eseq,
+                            epoch: eepoch,
+                            ..
+                        } | CallSideEffect::SendResponderRekeyAnswer {
+                            seq: eseq,
+                            epoch: eepoch,
+                            ..
+                        } if *eseq == *seq && *eepoch == *epoch
+                    )
+                })
+            }
+            _ => None,
+        };
+        if let Some(idx) = coalesced_idx {
+            // Keep `SendResponderRekeyAnswer` (which carries retry payload) if already queued
+            // when a duplicate `ReplayResponderRekeyAnswer` arrives.
+            if !(matches!(effect, CallSideEffect::ReplayResponderRekeyAnswer { .. })
+                && matches!(
+                    state.side_effect_queue.get(idx),
+                    Some(CallSideEffect::SendResponderRekeyAnswer { .. })
+                ))
+            {
+                state.side_effect_queue[idx] = effect;
+            }
+            let start_drain = if state.draining_side_effects {
+                false
+            } else {
+                state.draining_side_effects = true;
+                true
+            };
+            return SideEffectEnqueueResult::Coalesced { start_drain };
+        }
+
+        let is_critical = effect.is_critical();
+        let non_critical_cap = MAX_CALL_SIDE_EFFECTS.saturating_sub(RESERVED_CRITICAL_SIDE_EFFECTS);
+        if !is_critical {
+            let non_critical_count = state
+                .side_effect_queue
+                .iter()
+                .filter(|e| !e.is_critical())
+                .count();
+            if non_critical_count >= non_critical_cap
+                || state.side_effect_queue.len() >= MAX_CALL_SIDE_EFFECTS
+            {
+                if let Some(pos) = state
+                    .side_effect_queue
+                    .iter()
+                    .position(|e| matches!(e, CallSideEffect::SendRinging { .. }))
+                {
+                    let _ = state.side_effect_queue.remove(pos);
+                } else if let Some(pos) = state
+                    .side_effect_queue
+                    .iter()
+                    .position(|e| !e.is_critical())
+                {
+                    let _ = state.side_effect_queue.remove(pos);
+                } else {
+                    return SideEffectEnqueueResult::QueueFull;
+                }
+            }
+        } else if state.side_effect_queue.len() >= MAX_CALL_SIDE_EFFECTS {
             if let Some(pos) = state
                 .side_effect_queue
                 .iter()
                 .position(|e| matches!(e, CallSideEffect::SendRinging { .. }))
             {
                 let _ = state.side_effect_queue.remove(pos);
+            } else if let Some(pos) = state
+                .side_effect_queue
+                .iter()
+                .position(|e| !e.is_critical())
+            {
+                let _ = state.side_effect_queue.remove(pos);
             } else {
-                let _ = state.side_effect_queue.pop_front();
+                return SideEffectEnqueueResult::QueueFull;
             }
         }
+
         state.side_effect_queue.push_back(effect);
-        if state.draining_side_effects {
+        let start_drain = if state.draining_side_effects {
             false
         } else {
             state.draining_side_effects = true;
             true
-        }
+        };
+        SideEffectEnqueueResult::Enqueued { start_drain }
     }
 
     pub(crate) fn pop_side_effect(&self) -> Option<CallSideEffect> {

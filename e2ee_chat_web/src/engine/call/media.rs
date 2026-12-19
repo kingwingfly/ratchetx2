@@ -432,6 +432,7 @@ impl<V: VaultStore> Engine<V> {
                         .filter(|a| a.seq == seq)
                     {
                         active.coord.clear_negotiation(neg_gen);
+                        active.prune_obsolete_queued_offers(Some(neg_gen));
                     }
                     self.drain_pending_renegotiation_if_stable(vgen, seq, &bridge, false)
                         .await;
@@ -474,6 +475,7 @@ impl<V: VaultStore> Engine<V> {
                         let mut state = self.call.inner.borrow_mut();
                         if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
                             active.coord.clear_negotiation(neg_gen);
+                            active.prune_obsolete_queued_offers(Some(neg_gen));
                             let off = !active.video_enabled;
                             active.video_enabled = false;
                             off
@@ -797,6 +799,7 @@ impl<V: VaultStore> Engine<V> {
                         let mut state = self.call.inner.borrow_mut();
                         if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
                             active.coord.clear_negotiation(neg_gen);
+                            active.prune_obsolete_queued_offers(Some(neg_gen));
                             let off = !active.screen_sharing;
                             active.screen_sharing = false;
                             active.screen_audio_sharing = false;
@@ -850,6 +853,7 @@ impl<V: VaultStore> Engine<V> {
                         .filter(|a| a.seq == seq)
                     {
                         active.coord.clear_negotiation(neg_gen);
+                        active.prune_obsolete_queued_offers(Some(neg_gen));
                     }
                     self.drain_pending_renegotiation_if_stable(vgen, seq, &bridge, false)
                         .await;
@@ -892,6 +896,7 @@ impl<V: VaultStore> Engine<V> {
                         let mut state = self.call.inner.borrow_mut();
                         if let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) {
                             active.coord.clear_negotiation(neg_gen);
+                            active.prune_obsolete_queued_offers(Some(neg_gen));
                             let off = !active.screen_sharing;
                             active.screen_sharing = false;
                             active.screen_audio_sharing = false;

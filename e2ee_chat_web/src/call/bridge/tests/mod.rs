@@ -107,6 +107,16 @@ fn ice_candidate_devices_and_stats_json_parsers_handle_valid_and_empty_inputs() 
 
     assert_eq!(parse_ice_candidate_json(""), Ok(None));
     assert_eq!(parse_ice_candidate_json(r#"{"candidate":""}"#), Ok(None));
+    assert_eq!(
+        parse_ice_candidate_json(r#"{"candidate":"","usernameFragment":"ufrag-eoc"}"#),
+        Ok(Some(IceCandidateInfo {
+            candidate: String::new(),
+            sdp_mid: None,
+            sdp_mline_index: None,
+            username_fragment: Some("ufrag-eoc".to_string()),
+        })),
+        "Round 8f H4: generation-scoped EOC usernameFragment must be preserved"
+    );
     assert!(
         parse_ice_candidate_json("invalid").is_err(),
         "P3.7: malformed ICE JSON must return Err instead of false EOC None"

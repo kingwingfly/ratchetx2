@@ -647,22 +647,68 @@ impl<V: VaultStore> Engine<V> {
         if !self.is_live(vgen) {
             return;
         }
-        let should_retry = {
-            let mut state = self.call.inner.borrow_mut();
-            let Some(active) = state.active.as_mut().filter(|a| a.seq == seq) else {
+        let info = {
+            let state = self.call.inner.borrow();
+            let Some(active) = state.active.as_ref().filter(|a| a.seq == seq) else {
                 return;
             };
             if !active.ice_restart_in_flight || active.ice_restart_gen != restart_gen {
                 return;
             }
-            active.clear_ice_restart_state();
-            active.last_ice_restart_ms = 0;
-            matches!(
-                active.phase,
-                CallPhase::Reconnecting | CallPhase::Connecting
+            (
+                active.bridge.clone(),
+                active.ice_restart_offer_sent,
+                matches!(
+                    active.phase,
+                    CallPhase::Reconnecting | CallPhase::Connecting
+                ),
             )
         };
-        if should_retry {
+        let (bridge, had_offer_sent, phase_allows_retry) = info;
+        // Round 8f H2: Establish whether a superseding ICE restart can actually run BEFORE
+        // clearing SDP negotiation ownership; if not, roll back any installed `have-local-offer`
+        // first so browser signaling state returns cleanly to `stable`.
+        let can_supersede = phase_allows_retry
+            && bridge
+                .as_ref()
+                .is_some_and(|b| b.needs_ice_restart_with_options(true));
+        if !can_supersede {
+            if had_offer_sent && let Some(ref b) = bridge {
+                let _ = b.rollback_local_offer().await;
+            }
+            if !self.is_live(vgen) {
+                return;
+            }
+            let cleared = {
+                let mut state = self.call.inner.borrow_mut();
+                if let Some(active) = state.active.as_mut().filter(|a| {
+                    a.seq == seq && a.ice_restart_in_flight && a.ice_restart_gen == restart_gen
+                }) {
+                    active.clear_ice_restart_state();
+                    active.last_ice_restart_ms = 0;
+                    true
+                } else {
+                    false
+                }
+            };
+            if cleared && let Some(b) = bridge {
+                self.drain_pending_renegotiation_if_stable(vgen, seq, &b, false)
+                    .await;
+            }
+            return;
+        }
+        let still_owned = {
+            let mut state = self.call.inner.borrow_mut();
+            let Some(active) = state.active.as_mut().filter(|a| {
+                a.seq == seq && a.ice_restart_in_flight && a.ice_restart_gen == restart_gen
+            }) else {
+                return;
+            };
+            active.clear_ice_restart_state();
+            active.last_ice_restart_ms = 0;
+            true
+        };
+        if still_owned {
             self.log_if_live(
                 vgen,
                 "call ICE restart offer timed out; attempting follow-up ICE restart",
@@ -749,19 +795,28 @@ impl<V: VaultStore> Engine<V> {
                 return;
             }
             let mid = (!cand.sdp_mid.is_empty()).then_some(cand.sdp_mid.as_str());
-            let _ = bridge
+            if let Err(err) = bridge
                 .add_ice_candidate_with_ufrag(
                     &cand.candidate,
                     mid,
                     cand.sdp_mline_index,
                     cand.username_fragment.as_deref(),
                 )
-                .await;
+                .await
+            {
+                self.log_if_live(vgen, format!("remote ICE candidate rejected: {err}"));
+            }
         }
-        if end_of_candidates && self.is_live(vgen) {
-            let _ = bridge
+        if end_of_candidates
+            && self.is_live(vgen)
+            && let Err(err) = bridge
                 .add_ice_candidate_with_ufrag("", None, None, eoc_ufrag.as_deref())
-                .await;
+                .await
+        {
+            self.log_if_live(
+                vgen,
+                format!("remote ICE end-of-candidates rejected: {err}"),
+            );
         }
     }
 
@@ -775,17 +830,25 @@ impl<V: VaultStore> Engine<V> {
         if batches.is_empty() {
             return false;
         }
+        // Round 8f H4: Prefer explicit browser EOC usernameFragment (captured directly on the
+        // end-of-candidates notification) before falling back to batch candidates, `local_offer_ufrag`,
+        // or previous gathering cycle's `last_ufrag`.
+        let explicit_eoc_ufrag = active.ice_batcher.take_eoc_ufrag();
         let fallback_ufrag = active
-            .ice_batcher
-            .last_ufrag()
-            .map(str::to_string)
-            .or_else(|| active.coord.local_offer_ufrag.clone());
+            .coord
+            .local_offer_ufrag
+            .clone()
+            .or_else(|| active.ice_batcher.last_ufrag().map(str::to_string));
         for (candidates, end_of_candidates) in batches {
             let batch_ufrag = if end_of_candidates {
-                candidates
-                    .iter()
-                    .rev()
-                    .find_map(|c| c.username_fragment.clone())
+                explicit_eoc_ufrag
+                    .clone()
+                    .or_else(|| {
+                        candidates
+                            .iter()
+                            .rev()
+                            .find_map(|c| c.username_fragment.clone())
+                    })
                     .or_else(|| fallback_ufrag.clone())
             } else {
                 None

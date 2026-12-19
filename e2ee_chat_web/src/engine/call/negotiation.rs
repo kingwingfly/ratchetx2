@@ -40,6 +40,63 @@ impl<V: VaultStore> Engine<V> {
                 );
                 return;
             }
+            // Round 8f M2: Enforce per-call monotonic remote offer generation ordering
+            // independently of local `negotiation_gen`. Reject superseded offers before touching
+            // `RTCPeerConnection`, and handle exact duplicates idempotently via cached answer.
+            if !reneg.is_answer
+                && let Some(remote_gen) = reneg.offer_gen
+                && let Some(last_remote_gen) = active.coord.last_accepted_remote_offer_gen
+            {
+                if remote_gen < last_remote_gen {
+                    self.log_if_live(
+                        vgen,
+                        format!(
+                            "ignored superseded remote renegotiation offer_gen {remote_gen} (< {last_remote_gen})"
+                        ),
+                    );
+                    return;
+                }
+                if remote_gen == last_remote_gen {
+                    if let Some((cached_gen, cached_sdp)) =
+                        active.coord.last_accepted_remote_answer.as_ref()
+                        && *cached_gen == remote_gen
+                    {
+                        let reply = CallSignal {
+                            call_id: call_id.to_vec(),
+                            sent_at_ms: now(),
+                            payload: Some(CallPayload::Renegotiate(CallRenegotiate {
+                                sdp: cached_sdp.clone(),
+                                is_answer: true,
+                                video: active.video_enabled,
+                                screen_sharing: active.screen_sharing,
+                                offer_gen: Some(remote_gen),
+                            })),
+                        };
+                        let dup_seq = active.seq;
+                        let dup_cgen = active.conversation_gen;
+                        let dup_phase = active.phase;
+                        drop(state);
+                        let _ =
+                            self.enqueue_call_side_effect(CallSideEffect::SendRenegotiateAnswer {
+                                vgen,
+                                conversation_gen: dup_cgen,
+                                seq: dup_seq,
+                                peer,
+                                signal: reply,
+                                force_mailbox: via_mailbox || dup_phase == CallPhase::Reconnecting,
+                                run_followup_after: false,
+                            });
+                        return;
+                    }
+                    self.log_if_live(
+                        vgen,
+                        format!(
+                            "ignored duplicate remote renegotiation offer_gen {remote_gen} with no cached answer"
+                        ),
+                    );
+                    return;
+                }
+            }
             active.bridge.clone().map(|b| {
                 (
                     active.seq,
@@ -101,8 +158,14 @@ impl<V: VaultStore> Engine<V> {
                             }
                             if let Some(exp) = expected_neg_gen {
                                 active.coord.clear_negotiation(exp);
+                                active.prune_obsolete_queued_offers(Some(exp));
+                                if active.coord.ice_restart_neg_gen == Some(exp) {
+                                    active.coord.ice_restart_neg_gen = None;
+                                    active.ice_restart_offer_sent = false;
+                                }
                             } else {
                                 active.coord.clear_any_negotiation();
+                                active.prune_obsolete_queued_offers(None);
                             }
                             if let Some(expected_gen) = expected_answer_restart_gen
                                 && active.ice_restart_in_flight
@@ -183,12 +246,24 @@ impl<V: VaultStore> Engine<V> {
                             if reneg.video || reneg.screen_sharing {
                                 active.video = true;
                             }
+                            if let Some(remote_gen) = reneg.offer_gen
+                                && active
+                                    .coord
+                                    .last_accepted_remote_offer_gen
+                                    .is_none_or(|prev| remote_gen >= prev)
+                            {
+                                active.coord.last_accepted_remote_offer_gen = Some(remote_gen);
+                                active.coord.last_accepted_remote_answer =
+                                    Some((remote_gen, answer_sdp.clone()));
+                            }
                             if polite {
                                 // Accepting the peer's offer (including polite rollback of a
                                 // simultaneous responder ICE restart) clears our own in-flight
-                                // ICE restart / negotiation flags so future retries stay unlocked.
+                                // ICE restart / negotiation flags and prunes any queued local
+                                // offers that were rolled back (`Round 8f M1`).
                                 active.clear_ice_restart_state();
                                 active.coord.clear_any_negotiation();
+                                active.prune_obsolete_queued_offers(None);
                             }
                             let pending = active.coord.pending_renegotiation;
                             (
@@ -250,7 +325,7 @@ impl<V: VaultStore> Engine<V> {
                     // P2 #14: Offload the renegotiation SDP answer push (+ 1 retry, and any
                     // follow-up offer strictly after it) to the decoupled side-effect queue so a
                     // stalled push NEVER blocks a queued `Hangup` in the inbound FIFO!
-                    self.enqueue_call_side_effect(CallSideEffect::SendRenegotiateAnswer {
+                    let _ = self.enqueue_call_side_effect(CallSideEffect::SendRenegotiateAnswer {
                         vgen,
                         conversation_gen: active_cgen,
                         seq,
@@ -275,6 +350,23 @@ impl<V: VaultStore> Engine<V> {
                         active.clear_ice_restart_state();
                     }
                     self.log_if_live(vgen, format!("call renegotiation offer failed: {err}"));
+                    // Round 8f H3: If the browser could not roll back a failed remote offer to
+                    // `stable`, fail the call with an actionable error instead of wedging forever.
+                    if err.contains("unrecoverable")
+                        && self.is_live(vgen)
+                        && self.call.is_active_seq(seq)
+                    {
+                        self.fail_active_call(
+                            vgen,
+                            seq,
+                            CallEndReason::Failed,
+                            Some(
+                                "Call negotiation failed and could not recover. Please call again."
+                                    .to_string(),
+                            ),
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -342,6 +434,11 @@ impl<V: VaultStore> Engine<V> {
                 .take_negotiation_media(neg_gen)
                 .mask(active.video_enabled, active.screen_sharing);
             active.coord.clear_negotiation(neg_gen);
+            active.prune_obsolete_queued_offers(Some(neg_gen));
+            if active.coord.ice_restart_neg_gen == Some(neg_gen) {
+                active.coord.ice_restart_neg_gen = None;
+                active.ice_restart_offer_sent = false;
+            }
             let will_drain_followup =
                 active.phase != CallPhase::Reconnecting && active.coord.pending_renegotiation;
             let mut stop_screen = false;
@@ -564,6 +661,7 @@ impl<V: VaultStore> Engine<V> {
                         .filter(|a| a.seq == seq)
                     {
                         active.coord.clear_negotiation(neg_gen);
+                        active.prune_obsolete_queued_offers(Some(neg_gen));
                     }
                     return;
                 }
@@ -619,6 +717,7 @@ impl<V: VaultStore> Engine<V> {
                             .filter(|a| a.seq == seq)
                         {
                             active.coord.clear_negotiation(neg_gen);
+                            active.prune_obsolete_queued_offers(Some(neg_gen));
                         }
                     }
                     self.log_if_live(vgen, format!("follow-up video renegotiation failed: {err}"));

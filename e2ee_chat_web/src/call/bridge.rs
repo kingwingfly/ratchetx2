@@ -49,6 +49,7 @@ pub const CALL_CRYPTO_WORKER_KEY: &str = "call-crypto";
 const SPEAKING_THRESHOLD = 0.03;
 const SPEAKING_POLL_MS = 150;
 const MAX_PENDING_CANDIDATES = 128;
+const MAX_PENDING_CANDIDATE_UFRAGS = 8;
 const WORKER_RPC_TIMEOUT_MS = 5000;
 const VIDEO_IDEAL_CAPS = {
   width: { ideal: 1280, max: 1920 },
@@ -817,11 +818,10 @@ export class JsCallController {
     this.pendingMixers = new Set();
     this.liveMicTracks = new Set();
     this._disposeRejectors = new Set();
-    this.pendingRemoteCandidates = [];
-    this.pendingRemoteEoc = false;
-    this.pendingRemoteEocUfrag = null;
+    this.pendingRemoteCandidatesByUfrag = new Map();
     this.acceptedRemoteUfrag = null;
     this.ignoredRemoteUfrags = new Set();
+    this.retiredRemoteUfrags = new Set();
     this.pendingRemoteSdp = null;
     this.makingOffer = false;
     this.ignoreOffer = false;
@@ -937,7 +937,18 @@ export class JsCallController {
         return;
       }
       if (!event.candidate || !event.candidate.candidate) {
-        this._call('onIceCandidate', '');
+        // Round 8f H4: Preserve generation-specific usernameFragment on outbound end-of-candidates
+        // so Rust never misattributes EOC to a previous gathering cycle's remembered ufrag.
+        const eocUfrag =
+          (typeof event.candidate?.usernameFragment === 'string' &&
+            event.candidate.usernameFragment.length > 0 &&
+            event.candidate.usernameFragment) ||
+          extractIceUfragFromSdp(this.pc?.localDescription?.sdp) ||
+          null;
+        this._call(
+          'onIceCandidate',
+          eocUfrag ? JSON.stringify({ candidate: '', usernameFragment: eocUfrag }) : '',
+        );
         return;
       }
       const payload = {
@@ -4167,50 +4178,193 @@ export class JsCallController {
     return next;
   }
 
+  get pendingRemoteCandidates() {
+    const out = [];
+    for (const bucket of this.pendingRemoteCandidatesByUfrag.values()) {
+      for (const c of bucket.candidates) {
+        out.push(c);
+      }
+    }
+    return out;
+  }
+
+  get pendingRemoteEoc() {
+    for (const bucket of this.pendingRemoteCandidatesByUfrag.values()) {
+      if (bucket.eoc) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _totalPendingRemoteCandidates() {
+    let total = 0;
+    for (const bucket of this.pendingRemoteCandidatesByUfrag.values()) {
+      total += bucket.candidates.length;
+    }
+    return total;
+  }
+
+  _rememberIgnoredRemoteUfrag(ufrag) {
+    if (!ufrag || ufrag === this.acceptedRemoteUfrag) {
+      return;
+    }
+    this.pendingRemoteCandidatesByUfrag.delete(ufrag);
+    this.ignoredRemoteUfrags.add(ufrag);
+    while (this.ignoredRemoteUfrags.size > 16) {
+      const oldest = this.ignoredRemoteUfrags.values().next().value;
+      this.ignoredRemoteUfrags.delete(oldest);
+    }
+  }
+
+  _acceptRemoteUfrag(nextUfrag) {
+    if (!nextUfrag) {
+      return;
+    }
+    const prevUfrag = this.acceptedRemoteUfrag;
+    if (prevUfrag && prevUfrag !== nextUfrag) {
+      this.pendingRemoteCandidatesByUfrag.delete(prevUfrag);
+      this.pendingRemoteCandidatesByUfrag.delete('');
+      this.retiredRemoteUfrags.add(prevUfrag);
+      while (this.retiredRemoteUfrags.size > 16) {
+        const oldest = this.retiredRemoteUfrags.values().next().value;
+        this.retiredRemoteUfrags.delete(oldest);
+      }
+    }
+    this.acceptedRemoteUfrag = nextUfrag;
+    this.ignoredRemoteUfrags.delete(nextUfrag);
+    this.retiredRemoteUfrags.delete(nextUfrag);
+  }
+
+  _bufferRemoteIce(normUfrag, init) {
+    const key = normUfrag || '';
+    let bucket = this.pendingRemoteCandidatesByUfrag.get(key);
+    if (!bucket) {
+      while (this.pendingRemoteCandidatesByUfrag.size >= MAX_PENDING_CANDIDATE_UFRAGS) {
+        let evictKey = null;
+        for (const k of this.pendingRemoteCandidatesByUfrag.keys()) {
+          if (k !== this.acceptedRemoteUfrag) {
+            evictKey = k;
+            break;
+          }
+        }
+        if (evictKey === null) {
+          break;
+        }
+        this.pendingRemoteCandidatesByUfrag.delete(evictKey);
+      }
+      bucket = { candidates: [], eoc: false };
+      this.pendingRemoteCandidatesByUfrag.set(key, bucket);
+    }
+    if (init === null) {
+      // Preserve EOC separately from candidate buffer capacity so 128 buffered candidates
+      // can never evict EOC (`P2-5` / `P2.7` / `Round 8f H4`).
+      bucket.eoc = true;
+      return;
+    }
+    if (this._totalPendingRemoteCandidates() < MAX_PENDING_CANDIDATES) {
+      bucket.candidates.push(init);
+    }
+  }
+
+  async _deliverEndOfCandidatesUnlocked(ufrag, label) {
+    if (ufrag) {
+      try {
+        await this._raceDisposed(
+          this.pc.addIceCandidate({ candidate: '', usernameFragment: ufrag }),
+          label,
+        );
+        return;
+      } catch (err) {
+        if (err?.name === 'TypeError' && ufrag === this.acceptedRemoteUfrag) {
+          try {
+            await this._raceDisposed(this.pc.addIceCandidate(null), `${label}Fallback`);
+          } catch (fallbackErr) {
+            if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+              console.warn(`[call] ${label} fallback rejected:`, fallbackErr?.message || fallbackErr);
+            }
+          }
+        } else if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn(`[call] ${label} rejected for ufrag ${ufrag}:`, err?.message || err);
+        }
+        return;
+      }
+    }
+    try {
+      await this._raceDisposed(this.pc.addIceCandidate(null), label);
+    } catch (err) {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn(`[call] ${label} rejected:`, err?.message || err);
+      }
+    }
+  }
+
   async _flushPendingRemoteCandidatesUnlocked() {
     if (this.disposed || this.mediaStopped || !this.pc || !this.pc.remoteDescription) {
       return;
     }
-    while (this.pendingRemoteCandidates.length > 0) {
-      if (this.disposed || this.mediaStopped || !this.pc || !this.pc.remoteDescription) {
-        return;
-      }
-      const init = this.pendingRemoteCandidates.shift();
-      const ufrag = init?.usernameFragment || extractIceUfragFromCandidate(init?.candidate);
-      if (
-        ufrag &&
-        ufrag !== this.acceptedRemoteUfrag &&
-        this.ignoredRemoteUfrags.has(ufrag)
-      ) {
-        continue;
-      }
-      try {
-        await this._raceDisposed(this.pc.addIceCandidate(init), 'flushIceCandidate');
-      } catch {
-        // Ignore stale ICE candidates from earlier generation/restart.
+    // Round 8f H4: Flush ONLY buckets belonging to the accepted remote description (plus any
+    // untagged pre-SDP bucket before the first remote ufrag transition), keeping future-generation
+    // ICE restart candidates queued until their matching SDP arrives!
+    const flushKeys = [];
+    if (this.acceptedRemoteUfrag && this.pendingRemoteCandidatesByUfrag.has(this.acceptedRemoteUfrag)) {
+      flushKeys.push(this.acceptedRemoteUfrag);
+    }
+    if (this.retiredRemoteUfrags.size === 0 && this.pendingRemoteCandidatesByUfrag.has('')) {
+      flushKeys.push('');
+    }
+    if (!this.acceptedRemoteUfrag) {
+      for (const k of this.pendingRemoteCandidatesByUfrag.keys()) {
+        if (!flushKeys.includes(k) && !this.ignoredRemoteUfrags.has(k) && !this.retiredRemoteUfrags.has(k)) {
+          flushKeys.push(k);
+        }
       }
     }
-    if (
-      this.pendingRemoteEoc &&
-      !this.disposed &&
-      !this.mediaStopped &&
-      this.pc &&
-      this.pc.remoteDescription
-    ) {
-      const eocUfrag = this.pendingRemoteEocUfrag;
-      this.pendingRemoteEoc = false;
-      this.pendingRemoteEocUfrag = null;
-      if (
-        eocUfrag &&
-        eocUfrag !== this.acceptedRemoteUfrag &&
-        this.ignoredRemoteUfrags.has(eocUfrag)
-      ) {
-        return;
+    for (const key of flushKeys) {
+      const bucket = this.pendingRemoteCandidatesByUfrag.get(key);
+      if (!bucket) {
+        continue;
       }
-      try {
-        await this._raceDisposed(this.pc.addIceCandidate(null), 'flushIceEoc');
-      } catch {
-        // Ignore stale EOC on closed/restarted generation.
+      while (bucket.candidates.length > 0) {
+        if (this.disposed || this.mediaStopped || !this.pc || !this.pc.remoteDescription) {
+          return;
+        }
+        const init = bucket.candidates.shift();
+        const ufrag = init?.usernameFragment || extractIceUfragFromCandidate(init?.candidate);
+        if (
+          ufrag &&
+          ufrag !== this.acceptedRemoteUfrag &&
+          (this.ignoredRemoteUfrags.has(ufrag) || this.retiredRemoteUfrags.has(ufrag))
+        ) {
+          continue;
+        }
+        try {
+          await this._raceDisposed(this.pc.addIceCandidate(init), 'flushIceCandidate');
+        } catch (err) {
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn('[call] flushIceCandidate rejected:', err?.message || err);
+          }
+        }
+      }
+      if (
+        bucket.eoc &&
+        !this.disposed &&
+        !this.mediaStopped &&
+        this.pc &&
+        this.pc.remoteDescription
+      ) {
+        bucket.eoc = false;
+        const eocUfrag = key || null;
+        if (
+          !eocUfrag ||
+          eocUfrag === this.acceptedRemoteUfrag ||
+          (!this.ignoredRemoteUfrags.has(eocUfrag) && !this.retiredRemoteUfrags.has(eocUfrag))
+        ) {
+          await this._deliverEndOfCandidatesUnlocked(eocUfrag, 'flushIceEoc');
+        }
+      }
+      if (bucket.candidates.length === 0 && !bucket.eoc) {
+        this.pendingRemoteCandidatesByUfrag.delete(key);
       }
     }
   }
@@ -4282,13 +4436,7 @@ export class JsCallController {
     this.ignoreOffer = !polite && offerCollision;
     if (this.ignoreOffer) {
       const ignoredUfrag = extractIceUfragFromSdp(sdp);
-      if (ignoredUfrag && ignoredUfrag !== this.acceptedRemoteUfrag) {
-        this.ignoredRemoteUfrags.add(ignoredUfrag);
-        while (this.ignoredRemoteUfrags.size > 16) {
-          const oldest = this.ignoredRemoteUfrags.values().next().value;
-          this.ignoredRemoteUfrags.delete(oldest);
-        }
-      }
+      this._rememberIgnoredRemoteUfrag(ignoredUfrag);
       return '';
     }
     // P2.4 & P1 #1: Immediately bump `negotiationGen` and clear `makingOffer` so any suspended
@@ -4299,6 +4447,7 @@ export class JsCallController {
     const acceptedUfrag = extractIceUfragFromSdp(sdp);
     if (acceptedUfrag) {
       this.ignoredRemoteUfrags.delete(acceptedUfrag);
+      this.retiredRemoteUfrags.delete(acceptedUfrag);
     }
     return await this._enqueueSdpOp(async () => {
       if (this.disposed || this.mediaStopped || !this.pc) {
@@ -4315,41 +4464,84 @@ export class JsCallController {
           throw new Error('call bridge is disposed');
         }
       }
+      const prevAcceptedUfrag = this.acceptedRemoteUfrag;
+      const preOfferVideoTransceivers = new Set(this._getVideoTransceivers());
+      let remoteOfferApplied = false;
       this.pendingRemoteSdp = sdp;
       try {
         await this._raceDisposed(
           this.pc.setRemoteDescription({ type: 'offer', sdp }),
           'setRemoteOffer',
         );
+        remoteOfferApplied = true;
       } finally {
         this.pendingRemoteSdp = null;
       }
-      if (this.disposed || this.mediaStopped || !this.pc) {
-        throw new Error('call bridge is disposed');
+      try {
+        if (this.disposed || this.mediaStopped || !this.pc) {
+          throw new Error('call bridge is disposed');
+        }
+        if (this.mediaEncryptionFailed) {
+          throw new Error('call encryption receiver transform setup failed');
+        }
+        this._acceptRemoteUfrag(acceptedUfrag);
+        this._attachAllCurrentReceiverTransforms();
+        this._syncCodecHints();
+        await this._flushPendingRemoteCandidates();
+        if (this.disposed || this.mediaStopped || !this.pc) {
+          throw new Error('call bridge is disposed');
+        }
+        const answer = await this._raceDisposed(this.pc.createAnswer(), 'createAnswer');
+        if (this.disposed || this.mediaStopped || !this.pc) {
+          throw new Error('call bridge is disposed');
+        }
+        await this._raceDisposed(this.pc.setLocalDescription(answer), 'setLocalAnswer');
+        if (preRollbackVideoTransceivers) {
+          await this._cleanupOrphanedVideoTransceivers(preRollbackVideoTransceivers);
+        }
+        this._syncCodecHints();
+        return this.pc.localDescription?.sdp || answer.sdp || '';
+      } catch (err) {
+        // Round 8f H3: Recover from any post-`setRemoteDescription(offer)` failure (transform
+        // setup, `createAnswer()`, or `setLocalDescription(answer)`) via a serialized,
+        // generation-checked remote rollback so the peer connection never wedges in
+        // `have-remote-offer` for the rest of the call.
+        if (
+          remoteOfferApplied &&
+          !this.disposed &&
+          !this.mediaStopped &&
+          this.pc &&
+          myGen === this.negotiationGen
+        ) {
+          this.acceptedRemoteUfrag = prevAcceptedUfrag;
+          if (acceptedUfrag && acceptedUfrag !== prevAcceptedUfrag) {
+            this._rememberIgnoredRemoteUfrag(acceptedUfrag);
+          }
+          if (this.pc.signalingState === 'have-remote-offer') {
+            let rollbackFailed = false;
+            try {
+              await this._raceDisposed(
+                this.pc.setRemoteDescription({ type: 'rollback' }),
+                'rollbackRemoteOffer',
+              );
+            } catch {
+              rollbackFailed = true;
+            }
+            if (rollbackFailed || (this.pc && this.pc.signalingState !== 'stable')) {
+              const reason = err?.message || String(err);
+              throw new Error(
+                `call negotiation state unrecoverable after remote offer failure: ${reason}`,
+              );
+            }
+            await this._cleanupOrphanedVideoTransceivers();
+            if (preOfferVideoTransceivers.size > 0) {
+              await this._cleanupOrphanedVideoTransceivers(preOfferVideoTransceivers);
+            }
+            this._syncCodecHints();
+          }
+        }
+        throw err;
       }
-      if (this.mediaEncryptionFailed) {
-        throw new Error('call encryption receiver transform setup failed');
-      }
-      if (acceptedUfrag) {
-        this.acceptedRemoteUfrag = acceptedUfrag;
-        this.ignoredRemoteUfrags.delete(acceptedUfrag);
-      }
-      this._attachAllCurrentReceiverTransforms();
-      this._syncCodecHints();
-      await this._flushPendingRemoteCandidates();
-      if (this.disposed || this.mediaStopped || !this.pc) {
-        throw new Error('call bridge is disposed');
-      }
-      const answer = await this._raceDisposed(this.pc.createAnswer(), 'createAnswer');
-      if (this.disposed || this.mediaStopped || !this.pc) {
-        throw new Error('call bridge is disposed');
-      }
-      await this._raceDisposed(this.pc.setLocalDescription(answer), 'setLocalAnswer');
-      if (preRollbackVideoTransceivers) {
-        await this._cleanupOrphanedVideoTransceivers(preRollbackVideoTransceivers);
-      }
-      this._syncCodecHints();
-      return this.pc.localDescription?.sdp || answer.sdp || '';
     });
   }
 
@@ -4364,6 +4556,7 @@ export class JsCallController {
     const answerUfrag = extractIceUfragFromSdp(sdp);
     if (answerUfrag) {
       this.ignoredRemoteUfrags.delete(answerUfrag);
+      this.retiredRemoteUfrags.delete(answerUfrag);
     }
     await this._enqueueSdpOp(async () => {
       if (this.disposed || this.mediaStopped || !this.pc) {
@@ -4387,10 +4580,7 @@ export class JsCallController {
       if (this.mediaEncryptionFailed) {
         throw new Error('call encryption receiver transform setup failed');
       }
-      if (answerUfrag) {
-        this.acceptedRemoteUfrag = answerUfrag;
-        this.ignoredRemoteUfrags.delete(answerUfrag);
-      }
+      this._acceptRemoteUfrag(answerUfrag);
       this._attachAllCurrentReceiverTransforms();
       this._syncCodecHints();
       await this._flushPendingRemoteCandidates();
@@ -4421,7 +4611,11 @@ export class JsCallController {
       const matchesAccepted = Boolean(
         normUfrag && this.acceptedRemoteUfrag && normUfrag === this.acceptedRemoteUfrag,
       );
-      if (normUfrag && !matchesAccepted && this.ignoredRemoteUfrags.has(normUfrag)) {
+      if (
+        normUfrag &&
+        !matchesAccepted &&
+        (this.ignoredRemoteUfrags.has(normUfrag) || this.retiredRemoteUfrags.has(normUfrag))
+      ) {
         return;
       }
       if (this.ignoreOffer && !matchesAccepted) {
@@ -4429,30 +4623,37 @@ export class JsCallController {
         // candidates/EOC while STILL allowing valid candidates belonging to `acceptedRemoteUfrag`!
         return;
       }
-      if (!this.pc.remoteDescription) {
+      // Round 8f H4: Buffer BOTH pre-SDP candidates AND future-generation candidates/EOCs whose
+      // `usernameFragment` does not yet match `acceptedRemoteUfrag` (e.g. arriving during an ICE
+      // restart before the new remote SDP arrives) so they are flushed once the matching SDP lands
+      // rather than being passed to `addIceCandidate()`, rejected, and lost!
+      const isFutureGeneration = Boolean(
+        normUfrag && this.acceptedRemoteUfrag && normUfrag !== this.acceptedRemoteUfrag,
+      );
+      if (!this.pc.remoteDescription || isFutureGeneration) {
         if (this.ignoreOffer) {
           return;
         }
-        if (init === null) {
-          // Preserve EOC separately from candidate buffer capacity so 128 buffered candidates
-          // can never evict EOC (`P2-5` / `P2.7`).
-          this.pendingRemoteEoc = true;
-          this.pendingRemoteEocUfrag = normUfrag;
-        } else if (this.pendingRemoteCandidates.length < MAX_PENDING_CANDIDATES) {
-          this.pendingRemoteCandidates.push(init);
-        }
+        this._bufferRemoteIce(normUfrag, init);
         return;
       }
-      if (this.pendingRemoteCandidates.length > 0 || this.pendingRemoteEoc) {
+      if (this.pendingRemoteCandidatesByUfrag.size > 0) {
         await this._flushPendingRemoteCandidatesUnlocked();
         if (this.disposed || this.mediaStopped || !this.pc) {
           return;
         }
       }
+      if (init === null) {
+        await this._deliverEndOfCandidatesUnlocked(normUfrag, 'addIceEoc');
+        return;
+      }
       try {
         await this._raceDisposed(this.pc.addIceCandidate(init), 'addIceCandidate');
       } catch (err) {
-        if (init !== null && !this.ignoreOffer) {
+        if (!this.ignoreOffer) {
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn('[call] addIceCandidate rejected:', err?.message || err);
+          }
           throw err;
         }
       }
@@ -6191,7 +6392,8 @@ export class JsCallController {
     this.makingOffer = false;
     this.ignoreOffer = false;
     this.acceptedRemoteUfrag = null;
-    this.pendingRemoteEocUfrag = null;
+    this.pendingRemoteCandidatesByUfrag.clear();
+    this.retiredRemoteUfrags.clear();
 
     // P1.5: Synchronously abort any pending WebRTC / replaceTrack / setSinkId promises so an
     // unsettled browser operation cannot stall the Rust signaling drain or teardown!
@@ -6293,6 +6495,8 @@ export class JsCallController {
     this.transformOwners.clear();
     this.intentionallyStoppedTransforms.clear();
     this.ignoredRemoteUfrags.clear();
+    this.retiredRemoteUfrags.clear();
+    this.pendingRemoteCandidatesByUfrag.clear();
 
     if (typeof document !== 'undefined') {
       for (const id of [
@@ -6353,8 +6557,7 @@ export class JsCallController {
       this.pc.ontrack = null;
       this.pc.ondatachannel = null;
     }
-    this.pendingRemoteCandidates = [];
-    this.pendingRemoteEoc = false;
+    this.pendingRemoteCandidatesByUfrag.clear();
   }
 
   waitControlFlush(timeoutMs) {

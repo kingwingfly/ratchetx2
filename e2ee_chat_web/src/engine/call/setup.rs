@@ -960,19 +960,32 @@ impl<V: VaultStore> Engine<V> {
                     return;
                 }
                 let mid = (!cand.sdp_mid.is_empty()).then_some(cand.sdp_mid.as_str());
-                let _ = bridge
+                if let Err(err) = bridge
                     .add_ice_candidate_with_ufrag(
                         &cand.candidate,
                         mid,
                         cand.sdp_mline_index,
                         cand.username_fragment.as_deref(),
                     )
-                    .await;
+                    .await
+                {
+                    self.log_if_live(
+                        vgen,
+                        format!("buffered remote ICE candidate rejected: {err}"),
+                    );
+                }
             }
-            if eoc && self.is_live(vgen) && self.call.is_active_seq(seq) {
-                let _ = bridge
+            if eoc
+                && self.is_live(vgen)
+                && self.call.is_active_seq(seq)
+                && let Err(err) = bridge
                     .add_ice_candidate_with_ufrag("", None, None, eoc_ufrag.as_deref())
-                    .await;
+                    .await
+            {
+                self.log_if_live(
+                    vgen,
+                    format!("buffered remote ICE end-of-candidates rejected: {err}"),
+                );
             }
         }
     }
