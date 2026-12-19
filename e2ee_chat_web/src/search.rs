@@ -7,7 +7,7 @@
 //!
 //! Virtualized views (such as large unified diffs) do not mount off-screen rows in the DOM, so
 //! they provide a [`VirtualLines`] handle instead: lines are joined with `'\n'` and searched via
-//! [`workers::find`], matches are mapped via binary search over per-line UTF-16 start offsets,
+//! `workers::find_latest`, matches are mapped via binary search over per-line UTF-16 start offsets,
 //! and navigating to a hit scrolls the virtual viewport before highlighting mounted rows.
 
 use std::{
@@ -102,7 +102,7 @@ impl VirtualTextIndex {
         Self { text, lines }
     }
 
-    /// The `\n`-joined text passed to [`workers::find`].
+    /// The `\n`-joined text passed to `workers::find_latest`.
     pub(crate) fn text(&self) -> &str {
         &self.text
     }
@@ -130,7 +130,7 @@ impl VirtualTextIndex {
         Some((line_idx, col))
     }
 
-    /// Map a UTF-16 match `[start, end)` from [`workers::find`] onto a [`VirtualMatch`].
+    /// Map a UTF-16 match `[start, end)` from `workers::find_latest` onto a [`VirtualMatch`].
     pub(crate) fn locate_match(&self, start: u32, end: u32) -> Option<VirtualMatch> {
         let (start_line, start_col, end_line, end_col) = locate_range(&self.lines, start, end)?;
         Some(VirtualMatch {
@@ -173,7 +173,7 @@ impl VirtualTextIndex {
         matched.start_line
     }
 
-    /// Map all raw `(start, end)` UTF-16 matches returned by [`workers::find`], returning the
+    /// Map all raw `(start, end)` UTF-16 matches returned by `workers::find_latest`, returning the
     /// mapped [`VirtualMatch`] list and the maximum line span (`end_line - start_line`) seen.
     pub(crate) fn map_matches(&self, raw: &[(u32, u32)]) -> (Vec<VirtualMatch>, usize) {
         let mut mapped = Vec::with_capacity(raw.len());

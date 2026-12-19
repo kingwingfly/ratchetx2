@@ -181,7 +181,7 @@ pub(super) fn accept_contact_request_state(
     Ok(())
 }
 
-/// How [`Engine::delete`](super::Engine::delete) should notify a peer when deleting a chat.
+/// How `Engine::delete` should notify a peer when deleting a chat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum FarewellMode {
     /// Suppress farewell completely (unaccepted request or unsent/refused greeting).

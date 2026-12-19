@@ -1761,7 +1761,7 @@ pub struct Ui {
 }
 
 /// A video or audio attachment playing as it is fetched, from the URL of its stream, see
-/// [`Engine::stream`](crate::engine::Engine::stream).
+/// `Engine::stream_for_gen`.
 #[derive(Clone, PartialEq)]
 pub struct Streamed {
     pub url: String,

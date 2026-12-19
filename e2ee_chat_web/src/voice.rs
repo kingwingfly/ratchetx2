@@ -64,7 +64,7 @@ fn voice_mime_probe_array() -> Array {
 
 /// Canonical `(clean_mime, file_extension)` mapping for supported voice audio MIME types,
 /// shared by recording capture ([`normalize_voice_mime`]) and playback
-/// ([`crate::app::voice::normalize_declared_voice_mime`]).
+/// (`crate::app::voice::normalize_declared_voice_mime`).
 #[allow(dead_code)]
 pub fn canonical_voice_mime_and_ext(raw: &str) -> Option<(&'static str, &'static str)> {
     let essence = raw.split(';').next().unwrap_or("").trim();

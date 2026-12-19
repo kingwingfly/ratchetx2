@@ -244,7 +244,7 @@ pub(super) fn cap_pdf_pages<T>(mut pages: Vec<T>) -> (Vec<T>, usize) {
     (pages, total)
 }
 
-/// Clamped `(width, height)` pair used for layout stability (both [`pdf_aspect_ratio`] and the
+/// Clamped `(width, height)` pair used for layout stability (both `pdf_aspect_ratio` and the
 /// zero-inline-style `<svg class="pdf-page-sizer" viewBox=...>` element) (`P2-07`, `P2-10`).
 pub(super) fn pdf_slot_viewbox_dims(width: f64, height: f64) -> (f64, f64) {
     if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {

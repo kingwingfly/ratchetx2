@@ -823,7 +823,7 @@ pub async fn markdown(source: &str) -> Result<String, String> {
     Ok(html)
 }
 
-/// Cancellable variant of [`markdown`] (`P2-05`).
+/// Cancellable Markdown worker render (`P2-05`).
 pub async fn markdown_cancellable(
     source: &str,
     cancel: &CancelSignal,
@@ -840,7 +840,7 @@ pub async fn slides(source: &str) -> Result<Vec<Vec<String>>, String> {
     Ok(deck)
 }
 
-/// Cancellable variant of [`slides`] (`P2-05`).
+/// Cancellable reveal.js slides worker render (`P2-05`).
 pub async fn slides_cancellable(
     source: &str,
     cancel: &CancelSignal,
@@ -914,7 +914,7 @@ pub async fn find(
     Ok((found.matches, found.more))
 }
 
-/// Like [`find`], but only the newest search request is dispatched when multiple calls queue
+/// Like `find`, but only the newest search request is dispatched when multiple calls queue
 /// behind an in-flight worker search; superseded or cancelled requests immediately drop out of
 /// the queue without retaining snapshots or posting to the worker (`Round 8a #4`, `#17`).
 pub async fn find_latest(
@@ -1035,7 +1035,7 @@ pub async fn open_pdf(data: &[u8]) -> Result<(Pdf, Vec<(f64, f64)>), String> {
     ))
 }
 
-/// Cancellable variant of [`open_pdf`] (`P2-05`).
+/// Cancellable PDF open worker call (`P2-05`).
 pub async fn open_pdf_cancellable(
     data: &[u8],
     cancel: &CancelSignal,
@@ -1093,7 +1093,7 @@ pub async fn render_pdf(pdf: Pdf, index: usize, width: u32) -> Result<ImageData,
     .map_err(js_error)
 }
 
-/// Cancellable variant of [`render_pdf`] (`P2-05`).
+/// Cancellable PDF page render worker call (`P2-05`).
 pub async fn render_pdf_cancellable(
     pdf: Pdf,
     index: usize,

@@ -250,7 +250,7 @@ impl<V: VaultStore> Engine<V> {
             .await
     }
 
-    /// Conversation-generation-bound variant of [`Self::delete_attachment`] used by the Files UI
+    /// Conversation-generation-bound variant of `Self::delete_attachment` used by the Files UI
     /// so a delayed Delete click never binds to a recreated conversation with the same peer.
     pub async fn delete_attachment_for_gen(
         &self,

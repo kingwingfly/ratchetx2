@@ -1894,7 +1894,7 @@ pub struct ContactState {
 }
 
 /// Durable overflow download receipt intent persisted on [`ContactState`] when `events.downloaded`
-/// is at [`EVENTS_KEPT`] (`Round 8e DR #9`).
+/// is at `EVENTS_KEPT` (`Round 8e DR #9`).
 #[derive(Clone, PartialEq, Eq, Hash, prost::Message)]
 pub struct PendingDownloadReceipt {
     #[prost(uint64, tag = "1")]

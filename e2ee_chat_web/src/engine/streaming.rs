@@ -15,7 +15,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use zeroize::Zeroizing;
 
-/// An attachment playing as it is fetched, through the service worker, see [`Engine::stream`].
+/// An attachment playing as it is fetched, through the service worker, see `Engine::stream_for_gen`.
 pub(super) struct Stream {
     pub(super) fetching: Rc<Fetching>,
     /// Its MIME type, as its first chunk tells once it is here, or as its sender gave it.
@@ -68,7 +68,7 @@ impl<V: VaultStore> Engine<V> {
         self.stream_for_gen(peer, 0, index, pointer, clock).await
     }
 
-    /// Conversation-generation-pinned variant of [`Self::stream`] (`P2-15`).
+    /// Conversation-generation-pinned streaming entry point (`P2-15`).
     pub async fn stream_for_gen(
         &self,
         peer: AccountId,
@@ -554,7 +554,7 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Chunk `index` of the stream `token`, which fetches `fetching`, as
-    /// [`stream_chunk`](Self::stream_chunk) has it, kept among those decrypted, and whether it
+    /// `stream_chunk_cancellable` has it, kept among those decrypted, and whether it
     /// came from the server.
     #[allow(clippy::too_many_arguments)]
     async fn load_stream_chunk(

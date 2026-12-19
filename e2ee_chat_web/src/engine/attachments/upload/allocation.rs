@@ -13,7 +13,7 @@ impl<V: VaultStore> Engine<V> {
     /// slot (active non-expired deletes, tracked `UPLOAD_PHASE_UPLOADING` checkpoints, undispatched
     /// fresh attachment outbox rows, plus in-flight and staged allocations), warm the cold
     /// `history_attachment_ids` index BEFORE calling `StartUpload` (`R7-9`), and atomically
-    /// reserve one [`AllocationSlotGuard`] (`R7-10`).
+    /// reserve one `AllocationSlotGuard` (`R7-10`).
     pub(super) async fn prepare_upload_allocation(
         &self,
         inner: &mut Inner<V>,

@@ -66,7 +66,7 @@ pub(in crate::engine) async fn run_cancellable2<T>(
     }
 }
 
-/// Verify that a readable persisted [`HistoryEntry`] matches the requested download identity
+/// Verify that a readable persisted `HistoryEntry` matches the requested download identity
 /// `(id, key, direction, clock)` (`P2-15`).
 fn entry_matches_download_pointer(
     entry: &crate::vault::HistoryEntry,

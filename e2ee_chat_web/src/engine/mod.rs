@@ -2492,7 +2492,7 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Whether the currently open chat pane is visible to the user (browser tab visible, unlocked,
-    /// and not obscured by a modal dialog, media viewer, or expanded [`ActiveCallOverlay`]).
+    /// and not obscured by a modal dialog, media viewer, or expanded `ActiveCallOverlay`).
     pub(super) fn is_open_chat_visible(&self) -> bool {
         let unlocked = self
             .ui

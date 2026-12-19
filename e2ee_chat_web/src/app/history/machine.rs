@@ -1277,7 +1277,7 @@ impl ChatHistory {
         Transition::ui_only(UiAction::Close)
     }
 
-    /// Reconcile after `Engine::open(Some(failed_peer))` returned [`OpenOutcome::Ignored`].
+    /// Reconcile after `Engine::open(Some(failed_peer))` returned `OpenOutcome::Ignored`.
     pub(super) fn on_open_failed(
         &mut self,
         failed_peer: AccountId,

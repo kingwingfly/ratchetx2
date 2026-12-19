@@ -116,7 +116,7 @@ pub(in crate::app) enum DevicePickerKeyAction {
     ConsumeOnly,
 }
 
-/// Pure keydown policy for [`CallDevicePicker`], ensuring holding `Enter` or `Space` on a closed
+/// Pure keydown policy for `CallDevicePicker`, ensuring holding `Enter` or `Space` on a closed
 /// picker opens it without auto-committing the first device on key repeat (`Round 8a #10`).
 pub(in crate::app) fn classify_device_picker_key(
     open: bool,

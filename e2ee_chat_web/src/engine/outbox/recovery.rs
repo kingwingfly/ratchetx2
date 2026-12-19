@@ -152,7 +152,7 @@ impl<V: VaultStore> Inner<V> {
     /// Build a `Delivery::Failed` outgoing tombstone [`HistoryEntry`] when a permanently failed
     /// or dropped outbox item's history row is missing, corrupt, or carries a mismatched
     /// attachment pointer (`R38-P2-4`, `R39-P2-2`, `R39-P2-3`, `R40-P2-5`, `R41-P2-5`). Recovers
-    /// the full [`AttachmentPointer`] from an unsealed `OutgoingRecord` when available (requiring
+    /// the full `AttachmentPointer` from an unsealed `OutgoingRecord` when available (requiring
     /// a matching `expected_digest` when `raw_att_id` is empty and propagating transient storage
     /// errors before settlement deletes `OutgoingRecord`), keeps `ptr.id` empty for unstarted
     /// `awaits_upload` rows so client-local `waiting.id` never leaks into history, and otherwise

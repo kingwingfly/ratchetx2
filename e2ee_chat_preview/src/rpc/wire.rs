@@ -432,7 +432,7 @@ fn nullable<T>(
 }
 
 /// Decode nullable tags and their optional cover MIME type and bytes, enforcing pre-copy string
-/// caps matching [`crate::audio::TAG_TEXT_MAX`] and [`MAX_COVER_MIME_BYTES`] (`Round 8b #9`).
+/// caps matching [`crate::audio::TAG_TEXT_MAX`] and `MAX_COVER_MIME_BYTES` (`Round 8b #9`).
 pub fn decode_audio_tags(value: JsValue) -> Result<Option<Tags>, String> {
     nullable(value, |value| {
         let [title, artist, album, year, mime, cover] = tuple(value)?;
