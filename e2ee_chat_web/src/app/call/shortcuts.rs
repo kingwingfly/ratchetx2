@@ -32,6 +32,60 @@ pub(in crate::app) fn next_escape_panel_state(
     }
 }
 
+/// Actions handled locally by a focused floating preview swap target (`call-preview-swap-hit-*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum PreviewSwapKeyAction {
+    /// Activate the preview swap with the main stage (`Enter` or `Space`, non-repeat).
+    Swap,
+    /// Consume repeated `Enter`/`Space` without double-swapping, scrolling, or leaking to PTT (`Round 8a #1`).
+    ConsumeOnly,
+    /// Step preview width (`Shift + Arrow`).
+    ResizeWidth(i16),
+    /// Nudge preview position (`Arrow`).
+    Nudge(i16, i16),
+}
+
+/// Classify a `keydown` event on `.call-pip-swap-hit` (`role="button"`).
+pub(in crate::app) fn classify_preview_swap_key(
+    key: &str,
+    shift: bool,
+    repeat: bool,
+    nudge_steps: i16,
+    resize_steps: i16,
+) -> Option<PreviewSwapKeyAction> {
+    match key {
+        "Enter" | " " => Some(if repeat {
+            PreviewSwapKeyAction::ConsumeOnly
+        } else {
+            PreviewSwapKeyAction::Swap
+        }),
+        "ArrowRight" | "ArrowUp" if shift => Some(PreviewSwapKeyAction::ResizeWidth(resize_steps)),
+        "ArrowLeft" | "ArrowDown" if shift => {
+            Some(PreviewSwapKeyAction::ResizeWidth(-resize_steps))
+        }
+        "ArrowLeft" if !shift => Some(PreviewSwapKeyAction::Nudge(-nudge_steps, 0)),
+        "ArrowRight" if !shift => Some(PreviewSwapKeyAction::Nudge(nudge_steps, 0)),
+        "ArrowUp" if !shift => Some(PreviewSwapKeyAction::Nudge(0, -nudge_steps)),
+        "ArrowDown" if !shift => Some(PreviewSwapKeyAction::Nudge(0, nudge_steps)),
+        _ => None,
+    }
+}
+
+/// Pure focus-transfer guard for call preview hide/restore/promote/reset transitions (`Round 8a #9`):
+/// only moves focus to a replacement control when keyboard focus was lost, stranded on `<body>`,
+/// disconnected, or remained trapped on the retiring/hidden trigger element.
+pub(in crate::app) fn should_transfer_call_focus(
+    active_is_none_or_body: bool,
+    active_is_disconnected: bool,
+    active_is_previous_trigger: bool,
+    active_inside_hidden: bool,
+) -> bool {
+    active_is_none_or_body
+        || active_is_disconnected
+        || active_is_previous_trigger
+        || active_inside_hidden
+}
+
 /// Whether a button's `data-testid` identifies the in-call Mute button eligible for focused-button
 /// Space push-to-talk while muted.
 pub(in crate::app) fn is_call_mute_button_testid(testid: Option<&str>) -> bool {
@@ -143,7 +197,7 @@ pub(super) fn event_target_shortcut_info(
             .ok()
             .flatten()
             .is_some();
-    let closest_btn = el.closest("button").ok().flatten();
+    let closest_btn = el.closest("button, [role=\"button\"]").ok().flatten();
     let effective_tag = if closest_btn.is_some()
         && !tag.eq_ignore_ascii_case("INPUT")
         && !tag.eq_ignore_ascii_case("TEXTAREA")

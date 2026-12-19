@@ -2458,7 +2458,7 @@ fn pip_corner_resize_anchors_opposite_corner_preserves_aspect_and_clamps_stage()
     );
     // Secondary pointer ignored while pointer 7 owns resize.
     assert_eq!(rs.on_pointermove(8, 1, 500.0, 300.0), PipResizeAction::None);
-    assert_eq!(rs.on_pointerup(8), PipResizeAction::None);
+    assert_eq!(rs.on_pointerup(8, 500.0, 300.0), PipResizeAction::None);
     // Drag up-left by 120 px along diagonal -> grows cleanly while keeping bottom-right pinned.
     assert_eq!(
         rs.on_pointermove(7, 1, 785.0 - 120.0, 480.0 - 120.0 / aspect),
@@ -2581,7 +2581,10 @@ fn pip_drag_state_quantization_and_threshold() {
         drag.on_pointermove(3, 1, 1500.0, -50.0),
         PipDragAction::Move { x: 50, y: 0 }
     );
-    assert_eq!(drag.on_pointerup(3, 1500.0, -50.0), PipDragAction::EndDrag);
+    assert_eq!(
+        drag.on_pointerup(3, 1500.0, -50.0),
+        PipDragAction::EndDragAt { x: 50, y: 0 }
+    );
     assert!(!drag.is_dragging());
 
     // Pointercancel during active drag ends cleanly.
@@ -3311,10 +3314,10 @@ fn browser_pip_button_labels_and_preview_disable_pip_invariants() {
 
     // PreviewWindowTile keeps outer `role="group"` non-focusable and renders a sibling full-tile
     // accessible `<div class="call-pip-swap-hit" role="button" tabindex="0">` strictly between
-    // `<video>` and the resize handles / `.call-pip-controls` so Space still routes to Push-to-Talk
-    // while screen readers and keyboard Tab + Enter announce and activate preview swapping cleanly.
+    // `<video>` and the resize handles / `.call-pip-controls` so Enter and Space activate preview
+    // swapping cleanly without accidentally routing Space to Push-to-Talk (`Round 8a #1`).
     let tile_start = call_src
-        .find("fn PreviewWindowTile<F>")
+        .find("fn PreviewWindowTile<")
         .expect("PreviewWindowTile definition");
     let tile_end = call_src[tile_start..]
         .find("fn ActiveCallOverlay()")
@@ -3356,13 +3359,13 @@ fn browser_pip_button_labels_and_preview_disable_pip_invariants() {
     assert!(swap_hit_src.contains("data-testid=format!(\"call-preview-swap-hit-{slot}\")"));
     assert!(swap_hit_src.contains("role=\"button\""));
     assert!(swap_hit_src.contains("tabindex=\"0\""));
-    assert!(swap_hit_src.contains("aria-keyshortcuts=\"Enter\""));
+    assert!(swap_hit_src.contains("aria-keyshortcuts=\"Enter Space\""));
     assert!(
         swap_hit_src.contains(
             "title=\"Click to swap to main stage · Drag to move · Drag corners to resize\""
         )
     );
-    assert!(swap_hit_src.contains("ev.key() == \"Enter\""));
+    assert!(swap_hit_src.contains("classify_swap_key("));
 }
 
 #[test]
@@ -4261,4 +4264,238 @@ fn round7d4_chunked_structured_media_retention_and_observer_fallback_invariants(
         (f64::NAN, 200.0, 10.0, 300.0),
         viewport
     ));
+}
+
+#[test]
+fn round8a1_call_safety_focus_pip_devices_fullscreen_and_reduced_motion_invariants() {
+    use super::call::{
+        DevicePickerKeyAction, FullscreenInFlight, PreviewSwapKeyAction,
+        classify_device_picker_key, classify_preview_swap_key,
+        should_settle_fullscreen_error_event, should_transfer_call_focus,
+    };
+
+    // 1. Round 8a #1 (P1): Preview swap hit-target supports both Enter & Space (consuming repeats)
+    //    and shortcut target classification treats `[role="button"]` like native `<button>` so
+    //    Space on previews never activates push-to-talk while preserving mute-button PTT.
+    assert_eq!(
+        classify_preview_swap_key("Enter", false, false, 2, 2),
+        Some(PreviewSwapKeyAction::Swap)
+    );
+    assert_eq!(
+        classify_preview_swap_key(" ", false, false, 2, 2),
+        Some(PreviewSwapKeyAction::Swap)
+    );
+    assert_eq!(
+        classify_preview_swap_key(" ", false, true, 2, 2),
+        Some(PreviewSwapKeyAction::ConsumeOnly)
+    );
+    assert_eq!(
+        classify_preview_swap_key("Enter", false, true, 2, 2),
+        Some(PreviewSwapKeyAction::ConsumeOnly)
+    );
+    assert_eq!(
+        classify_preview_swap_key("ArrowRight", true, true, 2, 2),
+        Some(PreviewSwapKeyAction::ResizeWidth(2))
+    );
+    assert_eq!(
+        classify_preview_swap_key("ArrowLeft", false, true, 2, 2),
+        Some(PreviewSwapKeyAction::Nudge(-2, 0))
+    );
+    let shortcuts_src = include_str!("call/shortcuts.rs");
+    assert!(
+        shortcuts_src.contains("closest(\"button, [role=\\\"button\\\"]\")"),
+        "global call shortcut guard must classify [role=\"button\"] as BUTTON to block preview Space PTT"
+    );
+    assert!(should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("BUTTON"),
+        false,
+        false,
+        true
+    ));
+    assert!(!should_ignore_call_shortcut(
+        " ",
+        false,
+        false,
+        false,
+        false,
+        Some("BUTTON"),
+        false,
+        true,
+        true
+    ));
+
+    // 2. Round 8a #8 (P2): Minimized & stage PiP CSS width bounds respect usable viewport/stage height.
+    let short_landscape = StageRect {
+        left: 16.0,
+        right: 784.0,
+        top: 64.0,
+        bottom: 162.0,
+    };
+    let (eff_min, eff_max) = effective_pip_width_bounds(short_landscape, 16.0 / 9.0, 112.0, 360.0);
+    assert!((eff_min - 112.0).abs() < 1e-6);
+    assert!((eff_max - (98.0 * 16.0 / 9.0)).abs() < 1e-6);
+    let css = include_str!("../../style.css");
+    assert!(
+        css.contains("--pip-cap-w: max(0px, min(calc(100vw - var(--pip-pad-l) - var(--pip-pad-r)), calc((100dvh - var(--pip-pad-t) - var(--pip-pad-b)) * 16 / 9)))"),
+        ".call-mini-pip must cap CSS width bounds against usable viewport width and 16:9 usable height"
+    );
+    assert!(
+        css.contains("container-type: size;")
+            && css.contains("--pip-cap-w: max(0px, min(calc(100cqw - var(--pip-pad-l) - var(--pip-pad-r)), calc((100cqh - var(--pip-pad-t) - var(--pip-pad-b)) * 16 / 9)))"),
+        ".call-stage-pip must cap CSS width bounds against usable stage container dimensions"
+    );
+
+    // 3. Round 8a #9 (P2): Keyboard focus transfers only when focus was stranded/hidden/retiring.
+    assert!(should_transfer_call_focus(true, false, false, false));
+    assert!(should_transfer_call_focus(false, true, false, false));
+    assert!(should_transfer_call_focus(false, false, true, false));
+    assert!(should_transfer_call_focus(false, false, false, true));
+    assert!(!should_transfer_call_focus(false, false, false, false));
+
+    // 4. Round 8a #10 (P2): Holding Enter/Space on a closed or open device picker never auto-commits.
+    assert_eq!(
+        classify_device_picker_key(false, "Enter", false),
+        Some(DevicePickerKeyAction::Open { prefer_last: false })
+    );
+    assert_eq!(
+        classify_device_picker_key(false, " ", false),
+        Some(DevicePickerKeyAction::Open { prefer_last: false })
+    );
+    assert_eq!(
+        classify_device_picker_key(true, "Enter", true),
+        Some(DevicePickerKeyAction::ConsumeOnly)
+    );
+    assert_eq!(
+        classify_device_picker_key(true, " ", true),
+        Some(DevicePickerKeyAction::ConsumeOnly)
+    );
+    assert_eq!(
+        classify_device_picker_key(false, "Enter", true),
+        Some(DevicePickerKeyAction::ConsumeOnly)
+    );
+    assert_eq!(
+        classify_device_picker_key(true, "ArrowDown", true),
+        Some(DevicePickerKeyAction::MoveHighlight(1))
+    );
+    assert_eq!(
+        classify_device_picker_key(true, "Enter", false),
+        Some(DevicePickerKeyAction::CommitHighlighted)
+    );
+
+    // 5. Round 8a #11 (P2 call) & #21 (P3): Inset forced-colors preview focus + reduced-motion gating.
+    assert!(css.contains(
+        ".call-pip-swap-hit:focus-visible { outline: 3px solid Highlight; outline-offset: -3px; }"
+    ));
+    assert!(css.contains(
+        "@media (hover: hover) and (prefers-reduced-motion: no-preference) {\n  .theme-card:hover { transform: translateY(-1px); }\n}"
+    ));
+    assert!(css.contains(
+        "@media (prefers-reduced-motion: no-preference) {\n  .btn.icon.call-ctrl:not(:disabled):active { transform: scale(.95); }\n}"
+    ));
+
+    // 6. Round 8a #13 (P3): Fullscreen error events never release Promise-backed or unrelated operations.
+    assert_eq!(
+        should_settle_fullscreen_error_event(
+            FullscreenInFlight::Promise {
+                gen_id: 1,
+                entering: true,
+            },
+            true,
+            false
+        ),
+        None
+    );
+    assert_eq!(
+        should_settle_fullscreen_error_event(
+            FullscreenInFlight::EventOnly {
+                gen_id: 2,
+                entering: true,
+            },
+            false,
+            true
+        ),
+        None
+    );
+    assert_eq!(
+        should_settle_fullscreen_error_event(
+            FullscreenInFlight::EventOnly {
+                gen_id: 2,
+                entering: true,
+            },
+            true,
+            false
+        ),
+        Some(true)
+    );
+    assert_eq!(
+        should_settle_fullscreen_error_event(
+            FullscreenInFlight::EventOnly {
+                gen_id: 3,
+                entering: false,
+            },
+            false,
+            true
+        ),
+        Some(false)
+    );
+
+    // 7. Round 8a #14 (P3): Drag and corner resize consume final pointer-up coordinates.
+    let drag_bounds = PipBounds {
+        min_x: 0.0,
+        max_x: 1000.0,
+        min_y: 0.0,
+        max_y: 500.0,
+    };
+    let mut drag = PipDragState::Idle;
+    drag.on_pointerdown(1, true, 0, 100.0, 100.0, 100.0, 100.0, drag_bounds);
+    assert_eq!(
+        drag.on_pointermove(1, 1, 120.0, 100.0),
+        PipDragAction::StartDrag { x: 6, y: 10 }
+    );
+    // Final pointerup jumps to x=200 without an extra pointermove -> release position wins.
+    assert_eq!(
+        drag.on_pointerup(1, 200.0, 100.0),
+        PipDragAction::EndDragAt { x: 10, y: 10 }
+    );
+
+    let stage = StageRect {
+        left: 0.0,
+        right: 1000.0,
+        top: 0.0,
+        bottom: 600.0,
+    };
+    let mut rs = PipResizeState::Idle;
+    assert!(rs.on_pointerdown(
+        PipResizeCorner::Se,
+        2,
+        true,
+        0,
+        320.0,
+        223.75,
+        100.0,
+        100.0,
+        220.0,
+        123.75,
+        stage,
+        120.0,
+        460.0
+    ));
+    let moved = rs.on_pointermove(2, 1, 340.0, 235.0);
+    let released = rs.on_pointerup(2, 460.0, 302.5);
+    match (moved, released) {
+        (
+            PipResizeAction::Resize { w_step: w1, .. },
+            PipResizeAction::EndResizeAt { w_step: w2, .. },
+        ) => assert!(
+            w2 > w1,
+            "pointerup resize width {w2} must advance past move {w1}"
+        ),
+        other => panic!("unexpected resize transition: {other:?}"),
+    }
+    assert!(!rs.is_resizing());
 }

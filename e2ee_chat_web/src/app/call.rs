@@ -55,12 +55,15 @@ pub(super) use controls::{
 };
 #[cfg(test)]
 pub(super) use devices::{
-    active_selected_device_id, device_display_label, device_trigger_display_label,
-    next_device_option_index, reconcile_highlighted_device_id, resolved_device_display_label,
-    resolved_device_selection, should_dispatch_device_switch, should_show_speaker_picker,
+    DevicePickerKeyAction, active_selected_device_id, classify_device_picker_key,
+    device_display_label, device_trigger_display_label, next_device_option_index,
+    reconcile_highlighted_device_id, resolved_device_display_label, resolved_device_selection,
+    should_dispatch_device_switch, should_show_speaker_picker,
 };
 #[cfg(test)]
-pub(super) use fullscreen::is_fullscreen_supported;
+pub(super) use fullscreen::{
+    FullscreenInFlight, is_fullscreen_supported, should_settle_fullscreen_error_event,
+};
 #[cfg(test)]
 pub(super) use geometry::{
     ClientPoint, DEFAULT_PIP_W_STEP, MiniPipGeometry, PIP_DRAG_THRESHOLD_PX, PIP_GRID_STEPS,
@@ -72,8 +75,9 @@ pub(super) use geometry::{
 pub(super) use incoming::active_incoming_call_layer;
 #[cfg(test)]
 pub(super) use shortcuts::{
-    CallShortcutAction, is_call_mute_button_testid, map_call_shortcut_key, next_escape_panel_state,
-    should_ignore_call_shortcut, should_ignore_call_shortcut_event,
+    CallShortcutAction, PreviewSwapKeyAction, classify_preview_swap_key,
+    is_call_mute_button_testid, map_call_shortcut_key, next_escape_panel_state,
+    should_ignore_call_shortcut, should_ignore_call_shortcut_event, should_transfer_call_focus,
 };
 #[cfg(test)]
 pub(super) use stats::{candidate_pair_label, connection_quality_label};
@@ -106,9 +110,12 @@ use gestures::{
 };
 use media::attach_streams_coordinated;
 use shortcuts::{
-    CallShortcutAction as ShortcutAction, blur_clicked_button, event_target_shortcut_info,
-    map_call_shortcut_key as map_shortcut_key, next_escape_panel_state as next_escape_state,
+    CallShortcutAction as ShortcutAction, PreviewSwapKeyAction as SwapKeyAction,
+    blur_clicked_button, classify_preview_swap_key as classify_swap_key,
+    event_target_shortcut_info, map_call_shortcut_key as map_shortcut_key,
+    next_escape_panel_state as next_escape_state,
     should_ignore_call_shortcut_event as ignore_shortcut_event,
+    should_transfer_call_focus as check_transfer_call_focus,
 };
 use stats::CallStatsDrawer;
 
@@ -424,11 +431,34 @@ fn MinimizedCallBarBody() -> impl IntoView {
     }
 }
 
+/// Ordered fallback focus targets when hiding or restoring a preview slot via keyboard (`Round 8a #9`).
+const HIDE_FOCUS_TARGETS: [&[&str]; PREVIEW_SLOTS] = [
+    &["call-preview-show-btn-0", "call-reset-layout-btn"],
+    &["call-preview-show-btn-1", "call-reset-layout-btn"],
+    &["call-preview-show-btn-2", "call-reset-layout-btn"],
+];
+const RESTORE_FOCUS_TARGETS: [&[&str]; PREVIEW_SLOTS] = [
+    &["call-preview-swap-hit-0", "call-reset-layout-btn"],
+    &["call-preview-swap-hit-1", "call-reset-layout-btn"],
+    &["call-preview-swap-hit-2", "call-reset-layout-btn"],
+];
+const VACATED_PREVIEW_FOCUS_TARGETS: &[&str] = &[
+    "call-reset-layout-btn",
+    "call-preview-swap-hit-0",
+    "call-preview-swap-hit-1",
+    "call-preview-swap-hit-2",
+];
+const RESET_LAYOUT_FOCUS_TARGETS: &[&str] = &[
+    "call-preview-swap-hit-0",
+    "call-preview-swap-hit-1",
+    "call-preview-swap-hit-2",
+];
+
 /// Unified persistent floating preview window tile used identically for all 3 preview slots.
 /// Position (`x`, `y`), width (`w_step`), `hidden`, and `z_rank` belong to the window slot itself
 /// while media content swaps cleanly with the main stage.
 #[component]
-fn PreviewWindowTile<F>(
+fn PreviewWindowTile<F, G>(
     window_slot: usize,
     slices: CallUiSlices,
     compositor: RwSignal<CompositorState>,
@@ -437,9 +467,11 @@ fn PreviewWindowTile<F>(
     resize: PipResizeBinding,
     stage_ref: NodeRef<html::Div>,
     on_activity: F,
+    on_transfer_focus: G,
 ) -> impl IntoView
 where
     F: Fn() + Copy + 'static,
+    G: Fn(Option<web_sys::Element>, &'static [&'static str]) + Copy + 'static,
 {
     let slot = window_slot;
     let slot_source = Memo::new(move |_| compositor.with(|c| c.previews[slot].source));
@@ -454,12 +486,16 @@ where
     });
 
     let swap_hit_ref = NodeRef::<html::Div>::new();
-    let do_swap = move || {
+    let do_swap = move |keyboard: bool| {
+        let prev_focus = keyboard.then(|| document().active_element()).flatten();
         let cur_avail = avail.get_untracked();
         compositor.update(|state| {
             state.swap_with_main(slot);
             state.reconcile(cur_avail);
         });
+        if keyboard && compositor.with_untracked(|c| !c.previews[slot].is_visible()) {
+            on_transfer_focus(prev_focus, VACATED_PREVIEW_FOCUS_TARGETS);
+        }
         on_activity();
     };
 
@@ -523,7 +559,7 @@ where
                 let drag_suppressed = drag.consume_suppressed_click();
                 let resize_suppressed = resize.consume_suppressed_click();
                 if !drag_suppressed && !resize_suppressed {
-                    do_swap();
+                    do_swap(ev.detail() == 0);
                 }
             }
         >
@@ -556,63 +592,38 @@ where
                     }
                 }
                 aria-describedby="call-pip-kbd-hint"
-                aria-keyshortcuts="Enter"
+                aria-keyshortcuts="Enter Space"
                 title="Click to swap to main stage · Drag to move · Drag corners to resize"
                 on:keydown=move |ev: ev::KeyboardEvent| {
-                    if ev.ctrl_key() || ev.meta_key() || ev.alt_key() {
+                    if ev.is_composing()
+                        || ev.default_prevented()
+                        || ev.ctrl_key()
+                        || ev.meta_key()
+                        || ev.alt_key()
+                    {
                         return;
                     }
-                    if ev.key() == "Enter" && !ev.repeat() {
-                        ev.prevent_default();
-                        ev.stop_propagation();
-                        do_swap();
+                    let Some(action) = classify_swap_key(
+                        ev.key().as_str(),
+                        ev.shift_key(),
+                        ev.repeat(),
+                        PIP_KEY_NUDGE_STEPS,
+                        PIP_KEY_RESIZE_STEPS,
+                    ) else {
                         return;
-                    }
-                    if ev.shift_key() {
-                        match ev.key().as_str() {
-                            "ArrowRight" | "ArrowUp" => {
-                                ev.prevent_default();
-                                ev.stop_propagation();
-                                compositor
-                                    .update(|c| c.step_preview_width(slot, PIP_KEY_RESIZE_STEPS));
-                                on_activity();
-                            }
-                            "ArrowLeft" | "ArrowDown" => {
-                                ev.prevent_default();
-                                ev.stop_propagation();
-                                compositor
-                                    .update(|c| c.step_preview_width(slot, -PIP_KEY_RESIZE_STEPS));
-                                on_activity();
-                            }
-                            _ => {}
+                    };
+                    ev.prevent_default();
+                    ev.stop_propagation();
+                    match action {
+                        SwapKeyAction::Swap => do_swap(true),
+                        SwapKeyAction::ConsumeOnly => {}
+                        SwapKeyAction::ResizeWidth(delta) => {
+                            compositor.update(|c| c.step_preview_width(slot, delta));
+                            on_activity();
                         }
-                    } else {
-                        match ev.key().as_str() {
-                            "ArrowLeft" => {
-                                ev.prevent_default();
-                                ev.stop_propagation();
-                                compositor.update(|c| c.nudge_preview(slot, -PIP_KEY_NUDGE_STEPS, 0));
-                                on_activity();
-                            }
-                            "ArrowRight" => {
-                                ev.prevent_default();
-                                ev.stop_propagation();
-                                compositor.update(|c| c.nudge_preview(slot, PIP_KEY_NUDGE_STEPS, 0));
-                                on_activity();
-                            }
-                            "ArrowUp" => {
-                                ev.prevent_default();
-                                ev.stop_propagation();
-                                compositor.update(|c| c.nudge_preview(slot, 0, -PIP_KEY_NUDGE_STEPS));
-                                on_activity();
-                            }
-                            "ArrowDown" => {
-                                ev.prevent_default();
-                                ev.stop_propagation();
-                                compositor.update(|c| c.nudge_preview(slot, 0, PIP_KEY_NUDGE_STEPS));
-                                on_activity();
-                            }
-                            _ => {}
+                        SwapKeyAction::Nudge(dx, dy) => {
+                            compositor.update(|c| c.nudge_preview(slot, dx, dy));
+                            on_activity();
                         }
                     }
                 }
@@ -628,8 +639,13 @@ where
                     on:pointerdown=move |ev: ev::PointerEvent| ev.stop_propagation()
                     on:click=move |ev: ev::MouseEvent| {
                         ev.stop_propagation();
+                        let keyboard = ev.detail() == 0;
+                        let prev_focus = keyboard.then(|| document().active_element()).flatten();
                         blur_clicked_button(&ev);
                         compositor.update(|c| c.set_preview_hidden(slot, true));
+                        if keyboard {
+                            on_transfer_focus(prev_focus, HIDE_FOCUS_TARGETS[slot]);
+                        }
                         on_activity();
                     }
                 >
@@ -827,10 +843,56 @@ fn ActiveCallOverlayBody(
     let alive = StoredValue::new(true);
     let attach_gen = StoredValue::new(0u64);
     let attach_raf = RafSlot::new();
+    let layout_focus_raf = RafSlot::new();
     let chrome_timer = StoredValue::new_local(None::<Timeout>);
     let last_chrome_reset_ms = StoredValue::new(0u64);
     let chrome_revealed_on_pointerdown = StoredValue::new(false);
     let touch_device = StoredValue::new(is_touch_device());
+
+    let schedule_layout_focus =
+        move |prev_el: Option<web_sys::Element>, targets: &'static [&'static str]| {
+            layout_focus_raf.schedule(move || {
+                let doc = document();
+                let active = doc.active_element();
+                let body = doc.body();
+                let active_is_none_or_body = match (&active, &body) {
+                    (None, _) => true,
+                    (Some(act), Some(b)) => {
+                        <web_sys::HtmlElement as AsRef<web_sys::Element>>::as_ref(b) == act
+                    }
+                    (Some(_), None) => false,
+                };
+                let active_is_disconnected = active.as_ref().is_some_and(|act| !act.is_connected());
+                let active_is_previous_trigger = prev_el
+                    .as_ref()
+                    .is_some_and(|prev| active.as_ref().is_some_and(|act| act == prev));
+                let active_inside_hidden = active
+                    .as_ref()
+                    .is_some_and(|act| act.closest("[hidden]").ok().flatten().is_some());
+                if !check_transfer_call_focus(
+                    active_is_none_or_body,
+                    active_is_disconnected,
+                    active_is_previous_trigger,
+                    active_inside_hidden,
+                ) {
+                    return;
+                }
+                let Some(overlay) = overlay_ref.try_get_untracked().flatten() else {
+                    return;
+                };
+                for testid in targets {
+                    let selector = format!("[data-testid=\"{testid}\"]");
+                    if let Ok(Some(el)) = overlay.query_selector(&selector)
+                        && el.closest("[hidden]").ok().flatten().is_none()
+                        && let Ok(html_el) = el.dyn_into::<web_sys::HtmlElement>()
+                    {
+                        let _ = html_el.focus();
+                        return;
+                    }
+                }
+                let _ = overlay.focus();
+            });
+        };
 
     let avail_memo = Memo::new(move |_| {
         call_media_key.with(|k| {
@@ -851,6 +913,7 @@ fn ActiveCallOverlayBody(
             open_picker.set(None);
             video_fit_override.set(None);
             chrome_hidden.set(false);
+            layout_focus_raf.cancel();
             cancel_all_gestures();
         }
         cur_id
@@ -1130,6 +1193,7 @@ fn ActiveCallOverlayBody(
         let _ = chrome_timer.try_set_value(None);
         mount_focus_raf.cancel();
         attach_raf.cancel();
+        layout_focus_raf.cancel();
         cancel_all_gestures();
         engine().release_push_to_talk();
         keydown_listener.remove();
@@ -1246,7 +1310,7 @@ fn ActiveCallOverlayBody(
             on:focusin=move |_| reset_chrome_timer(true)
         >
             <span id="call-pip-kbd-hint" class="sr-only">
-                "Press Enter to swap with main stage. Use Arrow keys to move preview and Shift plus Arrow keys to resize."
+                "Press Enter or Space to swap with main stage. Use Arrow keys to move preview and Shift plus Arrow keys to resize."
             </span>
 
             <CallTopBar
@@ -1372,10 +1436,16 @@ fn ActiveCallOverlayBody(
                         title="Reset positions, sizes, visibility, and focus"
                         on:click=move |ev: ev::MouseEvent| {
                             ev.stop_propagation();
+                            let keyboard = ev.detail() == 0;
+                            let prev_focus =
+                                keyboard.then(|| document().active_element()).flatten();
                             blur_clicked_button(&ev);
                             cancel_all_gestures();
                             let avail = avail_memo.get_untracked();
                             compositor.update(|c| c.reset_all(avail));
+                            if keyboard {
+                                schedule_layout_focus(prev_focus, RESET_LAYOUT_FOCUS_TARGETS);
+                            }
                             reset_chrome_timer(true);
                         }
                     >
@@ -1396,6 +1466,7 @@ fn ActiveCallOverlayBody(
                                 resize=preview_resizes[window_slot]
                                 stage_ref=stage_ref
                                 on_activity=move || reset_chrome_timer(true)
+                                on_transfer_focus=schedule_layout_focus
                             />
                         }
                     })
@@ -1433,10 +1504,20 @@ fn ActiveCallOverlayBody(
                                             title=restore_label
                                             on:click=move |ev: ev::MouseEvent| {
                                                 ev.stop_propagation();
+                                                let keyboard = ev.detail() == 0;
+                                                let prev_focus = keyboard
+                                                    .then(|| document().active_element())
+                                                    .flatten();
                                                 blur_clicked_button(&ev);
                                                 compositor.update(|c| {
                                                     c.set_preview_hidden(slot, false);
                                                 });
+                                                if keyboard {
+                                                    schedule_layout_focus(
+                                                        prev_focus,
+                                                        RESTORE_FOCUS_TARGETS[slot],
+                                                    );
+                                                }
                                                 reset_chrome_timer(true);
                                             }
                                         >

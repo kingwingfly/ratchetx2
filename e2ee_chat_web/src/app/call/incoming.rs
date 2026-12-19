@@ -218,10 +218,15 @@ fn IncomingCallPopoverHost(layer: IncomingCallLayer) -> impl IntoView {
             data-testid="incoming-call-card"
             on:keydown=move |ev: ev::KeyboardEvent| {
                 // Explicit Escape dismissal declines without accidentally accepting a call.
-                if ev.key() == "Escape" && !ev.repeat() && !action_busy.get_untracked() {
+                // Always consume Escape inside the incoming-call popover (even on key repeat or
+                // while an action is already in flight) so it never leaks into a parent `<dialog>`
+                // (`Round 8a #15`).
+                if ev.key() == "Escape" && !ev.is_composing() {
                     ev.prevent_default();
                     ev.stop_propagation();
-                    act_while(action_busy, async move { engine().decline_call().await });
+                    if !ev.repeat() && !action_busy.get_untracked() {
+                        act_while(action_busy, async move { engine().decline_call().await });
+                    }
                 }
             }
         >

@@ -525,16 +525,30 @@ impl PipDragBinding {
                 (action, was_active)
             })
             .unwrap_or((PipDragAction::None, false));
-        // Flush any queued rAF drag coordinates synchronously before ending the drag (`P3`),
-        // and suppress the browser's synthetic `click` whenever a tracked pointer gesture did NOT
-        // conclude as a clean `Click` (including >8px jump without intermediate move, `P2.2`).
+        // Commit final release coordinates synchronously when an active drag settles (`Round 8a #14`),
+        // or flush any queued rAF coordinates otherwise, and suppress synthetic `click` whenever
+        // a tracked pointer gesture did NOT conclude as a clean `Click` (`P2.2`).
         if was_active {
-            self.flush_pending_position();
-            if action != PipDragAction::Click {
-                let _ = self.suppress_click.try_set_value(true);
-            }
-            if action == PipDragAction::EndDrag {
-                self.set_dragging(false);
+            match action {
+                PipDragAction::EndDragAt { x, y } => {
+                    self.move_raf.cancel();
+                    let _ = self.pending_pos.try_set_value(None);
+                    self.apply_position_now(x, y);
+                    let _ = self.suppress_click.try_set_value(true);
+                    self.set_dragging(false);
+                }
+                PipDragAction::EndDrag => {
+                    self.flush_pending_position();
+                    let _ = self.suppress_click.try_set_value(true);
+                    self.set_dragging(false);
+                }
+                PipDragAction::Click => {
+                    self.flush_pending_position();
+                }
+                _ => {
+                    self.flush_pending_position();
+                    let _ = self.suppress_click.try_set_value(true);
+                }
             }
             self.release_capture(pointer_id);
         }
@@ -875,7 +889,7 @@ impl PipResizeBinding {
                     self.release_handle_capture(corner, pointer_id);
                 }
             }
-            PipResizeAction::None => {}
+            PipResizeAction::EndResizeAt { .. } | PipResizeAction::None => {}
         }
     }
 
@@ -888,17 +902,34 @@ impl PipResizeBinding {
                 let active_corner = state
                     .active_corner_and_pointer()
                     .and_then(|(c, pid)| (pid == pointer_id).then_some(c));
-                let action = state.on_pointerup(pointer_id);
+                let action = state.on_pointerup(
+                    pointer_id,
+                    f64::from(event.client_x()),
+                    f64::from(event.client_y()),
+                );
                 (action, active_corner)
             })
             .unwrap_or((PipResizeAction::None, None));
-        if action == PipResizeAction::EndResize {
-            self.flush_pending_resize();
-            let _ = self.suppress_click.try_set_value(true);
-            self.set_resizing(false);
-            if let Some(corner) = active_corner {
-                self.release_handle_capture(corner, pointer_id);
+        match action {
+            PipResizeAction::EndResizeAt { w_step, x, y } => {
+                self.resize_raf.cancel();
+                let _ = self.pending_resize.try_set_value(None);
+                self.apply_resize_now(w_step, x, y);
+                let _ = self.suppress_click.try_set_value(true);
+                self.set_resizing(false);
+                if let Some(corner) = active_corner {
+                    self.release_handle_capture(corner, pointer_id);
+                }
             }
+            PipResizeAction::EndResize => {
+                self.flush_pending_resize();
+                let _ = self.suppress_click.try_set_value(true);
+                self.set_resizing(false);
+                if let Some(corner) = active_corner {
+                    self.release_handle_capture(corner, pointer_id);
+                }
+            }
+            _ => {}
         }
     }
 

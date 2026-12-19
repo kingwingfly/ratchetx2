@@ -95,6 +95,56 @@ pub(super) fn devices_of_kind(
     devices.iter().filter(|d| d.kind == kind).cloned().collect()
 }
 
+/// Keyboard actions for the select-only call device combobox (`Round 8a #10`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum DevicePickerKeyAction {
+    /// Open the listbox highlighting the current (or first/last) option.
+    Open { prefer_last: bool },
+    /// Move highlight by `delta` (`+1` or `-1`).
+    MoveHighlight(isize),
+    /// Move highlight to the first option.
+    HighlightFirst,
+    /// Move highlight to the last option.
+    HighlightLast,
+    /// Commit the highlighted option and close the listbox.
+    CommitHighlighted,
+    /// Close the listbox and keep focus on the trigger.
+    Close,
+    /// Close the listbox without preventing default Tab navigation.
+    CloseAllowTab,
+    /// Consume repeated `Enter`/`Space` without opening, re-opening, or switching devices.
+    ConsumeOnly,
+}
+
+/// Pure keydown policy for [`CallDevicePicker`], ensuring holding `Enter` or `Space` on a closed
+/// picker opens it without auto-committing the first device on key repeat (`Round 8a #10`).
+pub(in crate::app) fn classify_device_picker_key(
+    open: bool,
+    key: &str,
+    repeat: bool,
+) -> Option<DevicePickerKeyAction> {
+    if matches!(key, "Enter" | " ") && repeat {
+        return Some(DevicePickerKeyAction::ConsumeOnly);
+    }
+    if !open {
+        return match key {
+            "ArrowDown" | "Enter" | " " => Some(DevicePickerKeyAction::Open { prefer_last: false }),
+            "ArrowUp" => Some(DevicePickerKeyAction::Open { prefer_last: true }),
+            _ => None,
+        };
+    }
+    match key {
+        "ArrowDown" => Some(DevicePickerKeyAction::MoveHighlight(1)),
+        "ArrowUp" => Some(DevicePickerKeyAction::MoveHighlight(-1)),
+        "Home" => Some(DevicePickerKeyAction::HighlightFirst),
+        "End" => Some(DevicePickerKeyAction::HighlightLast),
+        "Enter" | " " => Some(DevicePickerKeyAction::CommitHighlighted),
+        "Escape" => Some(DevicePickerKeyAction::Close),
+        "Tab" => Some(DevicePickerKeyAction::CloseAllowTab),
+        _ => None,
+    }
+}
+
 /// Keep keyboard highlight anchored to a valid option across device plug/unplug (`P2.8`).
 pub(in crate::app) fn reconcile_highlighted_device_id(
     devices: &[MediaDeviceInfo],
@@ -533,7 +583,13 @@ where
                         }
                     }
                     on:keydown=move |ev: ev::KeyboardEvent| {
-                        if disabled.get_untracked() {
+                        if disabled.get_untracked()
+                            || ev.is_composing()
+                            || ev.default_prevented()
+                            || ev.ctrl_key()
+                            || ev.meta_key()
+                            || ev.alt_key()
+                        {
                             return;
                         }
                         let key = ev.key();
@@ -544,82 +600,76 @@ where
                             return;
                         }
 
-                        if !open {
-                            match key.as_str() {
-                                "ArrowDown" | "Enter" | " " => {
-                                    ev.prevent_default();
-                                    ev.stop_propagation();
-                                    open_with_highlight(false);
-                                }
-                                "ArrowUp" => {
-                                    ev.prevent_default();
-                                    ev.stop_propagation();
-                                    open_with_highlight(true);
-                                }
-                                _ => {}
-                            }
+                        let Some(action) = classify_device_picker_key(open, &key, ev.repeat())
+                        else {
                             return;
-                        }
-
-                        let cur_idx = highlighted_id
-                            .get_untracked()
-                            .and_then(|cur| list.iter().position(|d| d.device_id == cur))
-                            .or_else(|| {
-                                let sel = selected_id.get_untracked().unwrap_or_default();
-                                list.iter().position(|d| d.device_id == sel)
-                            })
-                            .unwrap_or(0);
-
-                        match key.as_str() {
-                            "ArrowDown" => {
+                        };
+                        match action {
+                            DevicePickerKeyAction::ConsumeOnly => {
                                 ev.prevent_default();
                                 ev.stop_propagation();
-                                if let Some(next_idx) = next_device_option_index(cur_idx, count, 1) {
-                                    highlighted_id.set(Some(list[next_idx].device_id.clone()));
-                                    schedule_scroll_active();
-                                }
                             }
-                            "ArrowUp" => {
+                            DevicePickerKeyAction::Open { prefer_last } => {
                                 ev.prevent_default();
                                 ev.stop_propagation();
+                                open_with_highlight(prefer_last);
+                            }
+                            DevicePickerKeyAction::Close => {
+                                ev.prevent_default();
+                                ev.stop_propagation();
+                                open_picker.set(None);
+                            }
+                            DevicePickerKeyAction::CloseAllowTab => {
+                                open_picker.set(None);
+                            }
+                            DevicePickerKeyAction::MoveHighlight(delta) => {
+                                ev.prevent_default();
+                                ev.stop_propagation();
+                                let cur_idx = highlighted_id
+                                    .get_untracked()
+                                    .and_then(|cur| list.iter().position(|d| d.device_id == cur))
+                                    .or_else(|| {
+                                        let sel = selected_id.get_untracked().unwrap_or_default();
+                                        list.iter().position(|d| d.device_id == sel)
+                                    })
+                                    .unwrap_or(0);
                                 if let Some(next_idx) =
-                                    next_device_option_index(cur_idx, count, -1)
+                                    next_device_option_index(cur_idx, count, delta)
                                 {
                                     highlighted_id.set(Some(list[next_idx].device_id.clone()));
                                     schedule_scroll_active();
                                 }
                             }
-                            "Home" => {
+                            DevicePickerKeyAction::HighlightFirst => {
                                 ev.prevent_default();
                                 ev.stop_propagation();
                                 highlighted_id.set(Some(list[0].device_id.clone()));
                                 schedule_scroll_active();
                             }
-                            "End" => {
+                            DevicePickerKeyAction::HighlightLast => {
                                 ev.prevent_default();
                                 ev.stop_propagation();
                                 highlighted_id
                                     .set(Some(list[count.saturating_sub(1)].device_id.clone()));
                                 schedule_scroll_active();
                             }
-                            "Enter" | " " => {
+                            DevicePickerKeyAction::CommitHighlighted => {
                                 ev.prevent_default();
                                 ev.stop_propagation();
+                                let cur_idx = highlighted_id
+                                    .get_untracked()
+                                    .and_then(|cur| list.iter().position(|d| d.device_id == cur))
+                                    .or_else(|| {
+                                        let sel = selected_id.get_untracked().unwrap_or_default();
+                                        list.iter().position(|d| d.device_id == sel)
+                                    })
+                                    .unwrap_or(0);
                                 let next_id = highlighted_id
                                     .get_untracked()
                                     .filter(|id| list.iter().any(|d| d.device_id == *id))
                                     .unwrap_or_else(|| list[cur_idx].device_id.clone());
                                 commit_device_id(next_id);
                             }
-                            "Escape" => {
-                                ev.prevent_default();
-                                ev.stop_propagation();
-                                open_picker.set(None);
-                            }
-                            "Tab" => {
-                                open_picker.set(None);
-                            }
-                            _ => {}
                         }
                     }
                 >

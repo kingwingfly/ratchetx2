@@ -971,7 +971,7 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
           }
 
           // Uniform controls on ALL 3 previews (camera AND screen): strictly Hide + sibling
-          // interactive swap hit-target (`role="button"`, `tabindex="0"`, `aria-keyshortcuts="Enter"`),
+          // interactive swap hit-target (`role="button"`, `tabindex="0"`, `aria-keyshortcuts="Enter Space"`),
           // ZERO redundant Swap overlay buttons and ZERO S/M/L size presets!
           const controls = tile.locator('.call-pip-controls');
           await expect(controls.locator('button')).toHaveCount(1);
@@ -986,7 +986,7 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
           await expect(swapHit).toBeVisible();
           await expect(swapHit).toHaveAttribute('role', 'button');
           await expect(swapHit).toHaveAttribute('tabindex', '0');
-          await expect(swapHit).toHaveAttribute('aria-keyshortcuts', 'Enter');
+          await expect(swapHit).toHaveAttribute('aria-keyshortcuts', 'Enter Space');
           await expect(swapHit).toHaveAttribute(
             'aria-label',
             `Swap ${cfg.label} with main view`,

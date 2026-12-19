@@ -291,7 +291,18 @@ pub(in crate::app) enum PipResizeState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) enum PipResizeAction {
     None,
-    Resize { w_step: u8, x: u8, y: u8 },
+    Resize {
+        w_step: u8,
+        x: u8,
+        y: u8,
+    },
+    /// Normal pointer release settling the active resize at the release coordinates (`Round 8a #14`).
+    EndResizeAt {
+        w_step: u8,
+        x: u8,
+        y: u8,
+    },
+    /// Interrupted or cancelled resize ending without applying final coordinates.
     EndResize,
 }
 
@@ -445,8 +456,45 @@ impl PipResizeState {
         PipResizeAction::Resize { w_step, x, y }
     }
 
-    pub(in crate::app) fn on_pointerup(&mut self, pointer_id: i32) -> PipResizeAction {
-        self.on_pointercancel(pointer_id)
+    pub(in crate::app) fn on_pointerup(
+        &mut self,
+        pointer_id: i32,
+        client_x: f64,
+        client_y: f64,
+    ) -> PipResizeAction {
+        let Self::Active {
+            corner,
+            pointer_id: active,
+            anchor,
+            grab_dx,
+            grab_dy,
+            aspect,
+            stage_box,
+            min_w,
+            max_w,
+        } = *self
+        else {
+            return PipResizeAction::None;
+        };
+        if active != pointer_id {
+            return PipResizeAction::None;
+        }
+        *self = Self::Idle;
+        if client_x.is_finite() && client_y.is_finite() {
+            let (w_step, x, y) = compute_corner_resize(
+                corner,
+                client_x + grab_dx,
+                client_y + grab_dy,
+                anchor,
+                aspect,
+                stage_box,
+                min_w,
+                max_w,
+            );
+            PipResizeAction::EndResizeAt { w_step, x, y }
+        } else {
+            PipResizeAction::EndResize
+        }
     }
 
     pub(in crate::app) fn on_pointercancel(&mut self, pointer_id: i32) -> PipResizeAction {
@@ -503,8 +551,20 @@ pub(in crate::app) enum PipDragState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) enum PipDragAction {
     None,
-    StartDrag { x: u8, y: u8 },
-    Move { x: u8, y: u8 },
+    StartDrag {
+        x: u8,
+        y: u8,
+    },
+    Move {
+        x: u8,
+        y: u8,
+    },
+    /// Normal pointer release settling an already-active drag at the release coordinates (`Round 8a #14`).
+    EndDragAt {
+        x: u8,
+        y: u8,
+    },
+    /// Interrupted or cancelled drag ending without applying release coordinates.
     EndDrag,
     Click,
 }
@@ -647,13 +707,26 @@ impl PipDragState {
                 }
             }
             Self::Dragging {
-                pointer_id: active, ..
+                pointer_id: active,
+                start_client_x,
+                start_client_y,
+                start_el_left,
+                start_el_top,
+                bounds,
             } => {
                 if active != pointer_id {
                     return PipDragAction::None;
                 }
                 *self = Self::Idle;
-                PipDragAction::EndDrag
+                if client_x.is_finite() && client_y.is_finite() {
+                    let dx = client_x - start_client_x;
+                    let dy = client_y - start_client_y;
+                    let x = quantize_pip_step(start_el_left + dx, bounds.min_x, bounds.max_x);
+                    let y = quantize_pip_step(start_el_top + dy, bounds.min_y, bounds.max_y);
+                    PipDragAction::EndDragAt { x, y }
+                } else {
+                    PipDragAction::EndDrag
+                }
             }
         }
     }
