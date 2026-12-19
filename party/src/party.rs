@@ -13,6 +13,7 @@ use aes_gcm::{
 use bytes::Bytes;
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac, digest::OutputSizeUser};
+#[cfg(any(test, feature = "prost"))]
 use prost::Message as _;
 use ratchetx2::{
     ChainKey, EK_ID_LENGTH, EPOCH_ID_LENGTH, EkId, EpochId, HeaderKey, KEM_CT_LENGTH,
@@ -26,7 +27,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use self::skipped::{EvictedSet, SkippedChain, SkippedKeys};
 use crate::{
     error::{Error, ErrorKind, Result},
-    proto::{EncryptedMessage, Header},
+    proto::EncryptedMessage,
 };
 
 pub use ratchetx2::MAX_SKIP;
@@ -187,8 +188,7 @@ impl Party {
     /// RNG, counter-overflow, or AEAD failure leaves `self` completely untouched.
     pub fn encrypt(&mut self, content: &[u8]) -> Result<EncryptedMessage> {
         let pending = self.ratchet.prepare_send()?;
-        let proto_header = header_to_proto(pending.header());
-        let header_bytes = Zeroizing::new(proto_header.encode_to_vec());
+        let header_bytes = encode_header_bytes(pending.header());
         let enc_header = encrypt(
             pending.header_key().as_bytes(),
             HEADER_INFO,
@@ -398,11 +398,7 @@ impl Party {
             )
             .ok()?,
         );
-        let decoded = match Header::decode(header_bytes.as_slice()) {
-            Ok(h) => h,
-            Err(e) => return Some(Err(Error::new(ErrorKind::InvalidHeader, e))),
-        };
-        Some(header_from_proto(&decoded))
+        Some(decode_header_bytes(header_bytes.as_slice()))
     }
 
     /// Validate all party invariants on deserialization (`serde` and `prost`).
@@ -439,54 +435,147 @@ impl Party {
     }
 }
 
-fn header_to_proto(header: &RatchetHeader) -> Header {
-    Header {
-        target_ek_id: header
-            .target_ek_id
-            .map_or_else(Bytes::new, |id| Bytes::copy_from_slice(&id)),
-        kem_ct: header
-            .kem_ct
-            .as_deref()
-            .map_or_else(Bytes::new, Bytes::copy_from_slice),
-        kem_ek: Bytes::copy_from_slice(&header.kem_ek),
-        epoch_id: Bytes::copy_from_slice(&header.epoch_id),
-        previous_chain_length: header.previous_chain_length,
-        message_number: header.message_number,
+/// Encode `header` directly in `party.v3.Header` protobuf wire format from borrowed slices,
+/// avoiding intermediate `Header`/`Bytes` heap copies of the 1,568-byte `kem_ct` and `kem_ek`.
+fn encode_header_bytes(header: &RatchetHeader) -> Zeroizing<Vec<u8>> {
+    use prost::encoding::{
+        WireType, encode_key, encode_varint, encoded_len_varint, key_len, uint32,
+    };
+
+    fn bytes_field_len(tag: u32, slice: &[u8]) -> usize {
+        if slice.is_empty() {
+            0
+        } else {
+            key_len(tag) + encoded_len_varint(slice.len() as u64) + slice.len()
+        }
     }
+
+    fn encode_bytes_field(tag: u32, slice: &[u8], out: &mut Vec<u8>) {
+        if !slice.is_empty() {
+            encode_key(tag, WireType::LengthDelimited, out);
+            encode_varint(slice.len() as u64, out);
+            out.extend_from_slice(slice);
+        }
+    }
+
+    let target_ek_id: &[u8] = header.target_ek_id.as_ref().map_or(&[], |id| id.as_slice());
+    let kem_ct: &[u8] = header.kem_ct.as_deref().unwrap_or(&[]);
+    let kem_ek: &[u8] = header.kem_ek.as_slice();
+    let epoch_id: &[u8] = header.epoch_id.as_slice();
+
+    let mut len = bytes_field_len(1, target_ek_id)
+        + bytes_field_len(2, kem_ct)
+        + bytes_field_len(3, kem_ek)
+        + bytes_field_len(4, epoch_id);
+    if header.previous_chain_length != 0 {
+        len += uint32::encoded_len(5, &header.previous_chain_length);
+    }
+    if header.message_number != 0 {
+        len += uint32::encoded_len(6, &header.message_number);
+    }
+
+    let mut out = Zeroizing::new(Vec::with_capacity(len));
+    encode_bytes_field(1, target_ek_id, &mut out);
+    encode_bytes_field(2, kem_ct, &mut out);
+    encode_bytes_field(3, kem_ek, &mut out);
+    encode_bytes_field(4, epoch_id, &mut out);
+    if header.previous_chain_length != 0 {
+        uint32::encode(5, &header.previous_chain_length, &mut *out);
+    }
+    if header.message_number != 0 {
+        uint32::encode(6, &header.message_number, &mut *out);
+    }
+    out
 }
 
-fn header_from_proto(proto: &Header) -> Result<RatchetHeader> {
-    if proto.kem_ct.len() > KEM_CT_LENGTH || proto.kem_ek.len() > KEM_EK_LENGTH {
+/// Read a length-delimited `bytes` field as a zero-copy borrowed slice from `buf`.
+fn read_bytes_slice<'a>(
+    wire_type: prost::encoding::WireType,
+    buf: &mut &'a [u8],
+) -> Result<&'a [u8]> {
+    prost::encoding::check_wire_type(prost::encoding::WireType::LengthDelimited, wire_type)
+        .map_err(|e| Error::new(ErrorKind::InvalidHeader, e))?;
+    let len =
+        prost::encoding::decode_varint(buf).map_err(|e| Error::new(ErrorKind::InvalidHeader, e))?;
+    let len = usize::try_from(len).map_err(|_| ErrorKind::InvalidHeader)?;
+    if len > buf.len() {
         return Err(ErrorKind::InvalidHeader.into());
     }
-    let target_ek_id = if proto.target_ek_id.is_empty() {
+    let (slice, rest) = buf.split_at(len);
+    *buf = rest;
+    Ok(slice)
+}
+
+/// Decode `party.v3.Header` protobuf wire bytes directly into [`RatchetHeader`] without
+/// intermediate `Bytes` copies, matching `prost::Message::decode` last-value-wins semantics for
+/// duplicate singular fields and validating field bounds once resolved.
+fn decode_header_bytes(mut buf: &[u8]) -> Result<RatchetHeader> {
+    use prost::bytes::Buf as _;
+    use prost::encoding::{self, DecodeContext};
+
+    let mut raw_target_ek_id: &[u8] = &[];
+    let mut raw_kem_ct: &[u8] = &[];
+    let mut raw_kem_ek: &[u8] = &[];
+    let mut raw_epoch_id: &[u8] = &[];
+    let mut previous_chain_length = 0u32;
+    let mut message_number = 0u32;
+
+    let ctx = DecodeContext::default();
+    while buf.has_remaining() {
+        let (tag, wire_type) =
+            encoding::decode_key(&mut buf).map_err(|e| Error::new(ErrorKind::InvalidHeader, e))?;
+        match tag {
+            1 => raw_target_ek_id = read_bytes_slice(wire_type, &mut buf)?,
+            2 => raw_kem_ct = read_bytes_slice(wire_type, &mut buf)?,
+            3 => raw_kem_ek = read_bytes_slice(wire_type, &mut buf)?,
+            4 => raw_epoch_id = read_bytes_slice(wire_type, &mut buf)?,
+            5 => {
+                encoding::uint32::merge(
+                    wire_type,
+                    &mut previous_chain_length,
+                    &mut buf,
+                    ctx.clone(),
+                )
+                .map_err(|e| Error::new(ErrorKind::InvalidHeader, e))?;
+            }
+            6 => {
+                encoding::uint32::merge(wire_type, &mut message_number, &mut buf, ctx.clone())
+                    .map_err(|e| Error::new(ErrorKind::InvalidHeader, e))?;
+            }
+            _ => {
+                encoding::skip_field(wire_type, tag, &mut buf, ctx.clone())
+                    .map_err(|e| Error::new(ErrorKind::InvalidHeader, e))?;
+            }
+        }
+    }
+
+    if raw_kem_ct.len() > KEM_CT_LENGTH || raw_kem_ek.len() > KEM_EK_LENGTH {
+        return Err(ErrorKind::InvalidHeader.into());
+    }
+    let target_ek_id = if raw_target_ek_id.is_empty() {
         None
     } else {
-        let id: EkId = proto
-            .target_ek_id
-            .as_ref()
+        let id: EkId = raw_target_ek_id
             .try_into()
             .map_err(|_| ErrorKind::InvalidHeader)?;
         Some(id)
     };
-    let kem_ct = if proto.kem_ct.is_empty() {
+    let kem_ct = if raw_kem_ct.is_empty() {
         None
     } else {
-        Some(proto.kem_ct.to_vec())
+        Some(raw_kem_ct.to_vec())
     };
-    let epoch_id: EpochId = proto
-        .epoch_id
-        .as_ref()
+    let epoch_id: EpochId = raw_epoch_id
         .try_into()
         .map_err(|_| ErrorKind::InvalidHeader)?;
     const _: () = assert!(EK_ID_LENGTH == 16 && EPOCH_ID_LENGTH == 16);
     Ok(RatchetHeader {
         target_ek_id,
         kem_ct,
-        kem_ek: proto.kem_ek.to_vec(),
+        kem_ek: raw_kem_ek.to_vec(),
         epoch_id,
-        previous_chain_length: proto.previous_chain_length,
-        message_number: proto.message_number,
+        previous_chain_length,
+        message_number,
     })
 }
 
@@ -666,6 +755,8 @@ mod tests {
     use ratchetx2::{ek_id, epoch_id};
 
     use super::*;
+    #[cfg(feature = "serde")]
+    use crate::proto::Header;
 
     fn test_ad() -> [u8; 128] {
         // Simulates §5.2 session AD: account_id_A[32] || account_id_B[32] || TH_pre[64].
@@ -720,12 +811,12 @@ mod tests {
     ) -> EncryptedMessage {
         let mut header = party.open_header(header_key, message).unwrap().unwrap();
         alter(&mut header);
-        let proto_header = header_to_proto(&header);
+        let header_bytes = encode_header_bytes(&header);
         let enc_header = encrypt(
             header_key.as_bytes(),
             HEADER_INFO,
             &party.associated_data,
-            &proto_header.encode_to_vec(),
+            &header_bytes,
         )
         .unwrap();
         EncryptedMessage {
@@ -1520,5 +1611,124 @@ mod tests {
             let dup_json = format!("{},{entry}{}", &bob_json[..key_end], &bob_json[key_end..]);
             assert!(serde_json::from_str::<Party>(&dup_json).is_err());
         }
+    }
+
+    #[test]
+    fn direct_header_codec_matches_prost_header_byte_for_byte_and_rejects_oversized() {
+        let cases = [
+            RatchetHeader {
+                target_ek_id: None,
+                kem_ct: None,
+                kem_ek: vec![0x11; KEM_EK_LENGTH],
+                epoch_id: [0x22; EPOCH_ID_LENGTH],
+                previous_chain_length: 0,
+                message_number: 0,
+            },
+            RatchetHeader {
+                target_ek_id: Some([0x33; EK_ID_LENGTH]),
+                kem_ct: Some(vec![0x44; KEM_CT_LENGTH]),
+                kem_ek: vec![0x55; KEM_EK_LENGTH],
+                epoch_id: [0x66; EPOCH_ID_LENGTH],
+                previous_chain_length: 17,
+                message_number: 42,
+            },
+        ];
+
+        for h in cases {
+            let expected = crate::proto::Header {
+                target_ek_id: h
+                    .target_ek_id
+                    .map_or_else(Bytes::new, |id| Bytes::copy_from_slice(&id)),
+                kem_ct: h
+                    .kem_ct
+                    .as_deref()
+                    .map_or_else(Bytes::new, Bytes::copy_from_slice),
+                kem_ek: Bytes::copy_from_slice(&h.kem_ek),
+                epoch_id: Bytes::copy_from_slice(&h.epoch_id),
+                previous_chain_length: h.previous_chain_length,
+                message_number: h.message_number,
+            }
+            .encode_to_vec();
+            let direct = encode_header_bytes(&h);
+            assert_eq!(direct.as_slice(), expected.as_slice());
+
+            let decoded = decode_header_bytes(direct.as_slice()).unwrap();
+            assert_eq!(decoded.target_ek_id, h.target_ek_id);
+            assert_eq!(decoded.kem_ct, h.kem_ct);
+            assert_eq!(decoded.kem_ek, h.kem_ek);
+            assert_eq!(decoded.epoch_id, h.epoch_id);
+            assert_eq!(decoded.previous_chain_length, h.previous_chain_length);
+            assert_eq!(decoded.message_number, h.message_number);
+        }
+
+        // Unknown protobuf field is skipped cleanly while oversized `kem_ct` is rejected.
+        let mut with_unknown = encode_header_bytes(&RatchetHeader {
+            target_ek_id: None,
+            kem_ct: None,
+            kem_ek: vec![0x11; KEM_EK_LENGTH],
+            epoch_id: [0x22; EPOCH_ID_LENGTH],
+            previous_chain_length: 0,
+            message_number: 1,
+        })
+        .to_vec();
+        prost::encoding::uint32::encode(99, &7u32, &mut with_unknown);
+        assert_eq!(
+            decode_header_bytes(&with_unknown).unwrap().message_number,
+            1
+        );
+
+        let oversized_ct = crate::proto::Header {
+            kem_ct: Bytes::from(vec![0xAA; KEM_CT_LENGTH + 1]),
+            kem_ek: Bytes::from(vec![0xBB; KEM_EK_LENGTH]),
+            epoch_id: Bytes::from(vec![0xCC; EPOCH_ID_LENGTH]),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert_eq!(
+            decode_header_bytes(&oversized_ct).unwrap_err().kind(),
+            ErrorKind::InvalidHeader
+        );
+
+        // Duplicate singular field resolves last-value-wins (matching Prost `Header::decode`):
+        // an earlier oversized `epoch_id` overridden by a valid 16-byte `epoch_id` decodes cleanly.
+        let mut dup_epoch = Vec::new();
+        prost::encoding::bytes::encode(3, &vec![0x11; KEM_EK_LENGTH], &mut dup_epoch);
+        prost::encoding::bytes::encode(4, &vec![0x99; EPOCH_ID_LENGTH + 1], &mut dup_epoch);
+        prost::encoding::bytes::encode(4, &vec![0x22; EPOCH_ID_LENGTH], &mut dup_epoch);
+        let prost_hdr = crate::proto::Header::decode(dup_epoch.as_slice()).unwrap();
+        let direct_hdr = decode_header_bytes(&dup_epoch).unwrap();
+        assert_eq!(direct_hdr.epoch_id.as_slice(), prost_hdr.epoch_id.as_ref());
+        assert_eq!(direct_hdr.epoch_id, [0x22; EPOCH_ID_LENGTH]);
+    }
+
+    #[cfg(feature = "prost")]
+    #[test]
+    fn party_proto_repeated_merge_enforces_cumulative_256k_budget() {
+        let mut half = crate::proto::Party::default();
+        half.skipped_chains.push(crate::proto::SkippedChain {
+            epoch_id: vec![0x11; EPOCH_ID_LENGTH],
+            header_key: vec![0x22; KEY_LENGTH],
+            message_keys: (0..4000)
+                .map(|i| crate::proto::MessageKey {
+                    message_number: i,
+                    key: vec![0x33; KEY_LENGTH],
+                })
+                .collect(),
+            age: 0,
+            evicted: vec![],
+            evicted_below: 0,
+        });
+        let chunk = half.encode_to_vec();
+        assert!(chunk.len() > ratchetx2::proto::MAX_STATE_BYTES / 2);
+        assert!(chunk.len() <= ratchetx2::proto::MAX_STATE_BYTES);
+
+        let mut acc = crate::proto::Party::default();
+        acc.merge(chunk.as_slice()).unwrap();
+        assert!(acc.merge(chunk.as_slice()).is_err());
+
+        let delimited = half.encode_length_delimited_to_vec();
+        let mut acc2 = crate::proto::Party::default();
+        acc2.merge_length_delimited(delimited.as_slice()).unwrap();
+        assert!(acc2.merge_length_delimited(delimited.as_slice()).is_err());
     }
 }

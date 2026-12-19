@@ -313,6 +313,8 @@ impl MailboxStoreV3 for MemoryStore {
                 }
                 evict = Some(victim.token_hash);
             }
+        } else if self.quotas.max_authorized_peers == 0 {
+            return Err(ErrorKind::LimitExceeded.into());
         }
 
         let mailbox = inner.mailboxes.entry(record.recipient).or_default();
@@ -457,5 +459,94 @@ impl MailboxStoreV3 for MemoryStore {
         }
 
         Ok(revoked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::executor::block_on;
+    use pq_identity::{
+        DEFAULT_CERT_TTL_MS, DelegationCert, ML_KEM_1024_EK_LENGTH, OP_PUBLIC_KEY_LENGTH,
+        OP_SIGNATURE_LENGTH, OpSignature, ROOT_PUBLIC_KEY_LENGTH, ROOT_SIGNATURE_LENGTH,
+        RootPublicKey, spk_id,
+    };
+
+    use super::*;
+    use crate::{
+        HandshakeStoreV3, PublishV3Record, SpkPublishV3, StoredCapabilityManifestV3, StoredSpkV3,
+        V3_PROTOCOL_VERSION, hash_write_token,
+    };
+
+    #[test]
+    fn zero_max_authorized_peers_rejects_first_registration_without_allocating_mailbox() {
+        let store = MemoryStore::with_mailbox_quotas(16, 1024 * 1024, 1024 * 1024, 0);
+        let now = 1_750_000_000_000;
+        let root = RootPublicKey::from_bytes([0x51; ROOT_PUBLIC_KEY_LENGTH]);
+        let bob = root.account_id();
+        let cert = DelegationCert::from_raw_parts(
+            V3_PROTOCOL_VERSION,
+            root.as_bytes(),
+            &vec![0x11; OP_PUBLIC_KEY_LENGTH],
+            1,
+            now,
+            now + DEFAULT_CERT_TTL_MS,
+            &vec![0x22; ROOT_SIGNATURE_LENGTH],
+        )
+        .unwrap();
+        let ek = Bytes::from(vec![0x33; ML_KEM_1024_EK_LENGTH]);
+        let id = spk_id(&ek).unwrap();
+        let sig = OpSignature::from_slice(&vec![0x44; OP_SIGNATURE_LENGTH]).unwrap();
+        block_on(store.publish_v3(
+            PublishV3Record {
+                mutation: crate::owner::MutationStamp {
+                    operation_id: [0x11; 16],
+                    expected_base: crate::owner::OwnerBase::genesis(),
+                    effect_digest: [0x22; 64],
+                },
+                cert,
+                manifest: StoredCapabilityManifestV3 {
+                    version: V3_PROTOCOL_VERSION,
+                    audience: "relay.example".into(),
+                    account_id: bob,
+                    cert_seq: 1,
+                    manifest_seq: 1,
+                    generation: 1,
+                    issued_at: now,
+                    expires_at: now + DEFAULT_CERT_TTL_MS,
+                    spk_id: id,
+                    signature: sig.clone(),
+                    manifest_blob: Bytes::from_static(b"m"),
+                },
+                spk_update: SpkPublishV3::Install {
+                    spk: StoredSpkV3 {
+                        generation: 1,
+                        spk_id: id,
+                        spk_ek: ek,
+                        spk_sig: sig,
+                    },
+                    initial_opk_batch: None,
+                },
+                compromise_revoke: false,
+                notify_key: [0x55; 32].into(),
+                timestamp: now,
+            },
+            now,
+        ))
+        .unwrap();
+
+        let err = block_on(store.register_write_token_v3(
+            RegisterWriteTokenV3Record {
+                recipient: bob,
+                peer_slot_id: [0xAA; 32],
+                token_hash: hash_write_token(&[0xBB; 32]),
+                grant_version: 1,
+                pin_active: true,
+                timestamp: now,
+            },
+            now,
+        ))
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+        assert!(!store.inner.lock().mailboxes.contains_key(&bob));
     }
 }

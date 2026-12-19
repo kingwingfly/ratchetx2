@@ -305,6 +305,84 @@ impl RevokeWriteTokenV3Request {
     }
 }
 
+/// Compute the effective byte budget for a `FetchSignedV3` response (`MAX_FETCH_BYTES` when
+/// `req_max_bytes == 0`, otherwise `min(req_max_bytes, MAX_FETCH_BYTES)`).
+#[must_use]
+pub fn effective_fetch_max_bytes(req_max_bytes: u32) -> usize {
+    if req_max_bytes == 0 {
+        crate::limits::MAX_FETCH_BYTES
+    } else {
+        (req_max_bytes as usize).min(crate::limits::MAX_FETCH_BYTES)
+    }
+}
+
+/// Validate a [`FetchSignedV3Response`] against the request cursor (`after_sequence` and any
+/// piggybacked `ack_up_to_sequence`), message limit, effective byte budget
+/// ([`effective_fetch_max_bytes`]), ascending sequence numbers, per-envelope wire size caps
+/// (`MAX_HEADER_SIZE`, `MAX_INLINE_MESSAGE_SIZE`), and full carried-initial structural + size
+/// validation (`InitialBodyV3::validate`).
+pub fn validate_fetch_signed_v3_response(
+    after_sequence: u64,
+    ack_up_to_sequence: u64,
+    req_limit: u32,
+    req_max_bytes: u32,
+    resp: &FetchSignedV3Response,
+) -> Result<()> {
+    let invalid = |msg: &'static str| {
+        crate::Error::ambiguous_response(crate::ErrorKind::InvalidResponse, msg)
+    };
+    if req_limit > 0 && resp.messages.len() > req_limit as usize {
+        return Err(invalid(
+            "FetchSignedV3Response exceeded requested message limit",
+        ));
+    }
+    let effective_max_bytes = effective_fetch_max_bytes(req_max_bytes);
+    if resp.encoded_len() > effective_max_bytes {
+        return Err(invalid(
+            "FetchSignedV3Response exceeded requested byte budget",
+        ));
+    }
+    let mut prev_seq = after_sequence.max(ack_up_to_sequence);
+    for env in &resp.messages {
+        if env.sequence == 0 || env.sequence > crate::MAX_SAFE_INTEGER {
+            return Err(invalid("EnvelopeV3 sequence out of range"));
+        }
+        if env.sequence <= prev_seq {
+            return Err(invalid(
+                "EnvelopeV3 sequences are not strictly ascending above cursor",
+            ));
+        }
+        prev_seq = env.sequence;
+        if env.enqueued_at == 0 || env.enqueued_at > crate::MAX_SAFE_INTEGER {
+            return Err(invalid("EnvelopeV3 enqueued_at out of range"));
+        }
+        if env.token_hash.len() != WRITE_TOKEN_HASH_LENGTH {
+            return Err(invalid("EnvelopeV3 invalid token_hash length"));
+        }
+        let msg = env
+            .message
+            .as_ref()
+            .ok_or_else(|| invalid("EnvelopeV3 missing message"))?;
+        if msg.header.is_empty() || msg.content.is_empty() {
+            return Err(invalid(
+                "EnvelopeV3 message missing encrypted header or content",
+            ));
+        }
+        if msg.header.len() > crate::limits::MAX_HEADER_SIZE
+            || msg.header.len().saturating_add(msg.content.len())
+                > crate::limits::MAX_INLINE_MESSAGE_SIZE
+        {
+            return Err(invalid("EnvelopeV3 message exceeded inline size limit"));
+        }
+        if let Some(initial) = &env.initial_message {
+            initial.validate().map_err(|_| {
+                invalid("EnvelopeV3 carried initial failed structural or size validation")
+            })?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(feature = "server")]
 mod server {
     use bon::Builder;

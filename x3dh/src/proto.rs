@@ -22,13 +22,33 @@ use prost::{
 pub const MAX_STATE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Persisted prekey inventory with a bounded protobuf decoder.
-#[derive(Default, Clone, PartialEq, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
+#[derive(Default, Clone, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct LocalPrekeys {
     /// Retained generations, oldest first.
     pub generations: Vec<Generation>,
     /// Next OPK batch identifier, or zero when unset.
     pub next_batch_id: u64,
+    decoded_bytes: usize,
 }
+
+impl LocalPrekeys {
+    /// Construct a persisted prekey inventory message from its fields.
+    pub fn new(generations: Vec<Generation>, next_batch_id: u64) -> Self {
+        Self {
+            generations,
+            next_batch_id,
+            decoded_bytes: 0,
+        }
+    }
+}
+
+impl PartialEq for LocalPrekeys {
+    fn eq(&self, other: &Self) -> bool {
+        self.generations == other.generations && self.next_batch_id == other.next_batch_id
+    }
+}
+
+impl Eq for LocalPrekeys {}
 
 #[allow(deprecated)]
 impl Message for LocalPrekeys {
@@ -61,22 +81,44 @@ impl Message for LocalPrekeys {
         if tag == 1 && self.generations.len() >= crate::MAX_STORED_GENERATIONS {
             return Err(prost::DecodeError::new("too many prekey generations"));
         }
-        let remaining = MAX_STATE_BYTES.saturating_sub(self.encoded_len() + encoding::key_len(tag));
+        let prior = if self.decoded_bytes == 0 {
+            self.encoded_len()
+        } else {
+            self.decoded_bytes
+        };
+        let key_len = encoding::key_len(tag);
+        let Some(remaining) = MAX_STATE_BYTES.checked_sub(prior.saturating_add(key_len)) else {
+            return Err(prost::DecodeError::new("prekey state exceeds 8 MiB"));
+        };
+        let before = buf.remaining().min(remaining);
         let mut field = buf.take(remaining);
-        match tag {
+        let result = match tag {
             1 => encoding::message::merge_repeated(wire, &mut self.generations, &mut field, ctx),
             2 => encoding::uint64::merge(wire, &mut self.next_batch_id, &mut field, ctx),
             _ => encoding::skip_field(wire, tag, &mut field, ctx),
-        }
+        };
+        let consumed = before.saturating_sub(field.remaining());
+        self.decoded_bytes = prior.saturating_add(key_len).saturating_add(consumed);
+        result
     }
     fn merge(&mut self, mut buf: impl Buf) -> Result<(), prost::DecodeError> {
-        if buf.remaining().saturating_add(self.encoded_len()) > MAX_STATE_BYTES {
+        let prior = self.decoded_bytes.max(self.encoded_len());
+        let incoming = buf.remaining();
+        let Some(total) = prior.checked_add(incoming) else {
+            return Err(prost::DecodeError::new("prekey state exceeds 8 MiB"));
+        };
+        if total > MAX_STATE_BYTES {
             return Err(prost::DecodeError::new("prekey state exceeds 8 MiB"));
         }
         let ctx = DecodeContext::default();
         while buf.has_remaining() {
             let (tag, wire) = encoding::decode_key(&mut buf)?;
             self.merge_field(tag, wire, &mut buf, ctx.clone())?;
+        }
+        let consumed = incoming.saturating_sub(buf.remaining());
+        self.decoded_bytes = self.decoded_bytes.max(prior.saturating_add(consumed));
+        if self.encoded_len() > MAX_STATE_BYTES {
+            return Err(prost::DecodeError::new("prekey state exceeds 8 MiB"));
         }
         Ok(())
     }

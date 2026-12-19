@@ -44,7 +44,6 @@ use crate::{
         AckMessagesV3Request, AckMessagesV3Response, FetchSignedV3Request, FetchSignedV3Response,
         LocalMailboxV3, PushV3Request, PushV3Response, RegisterWriteTokenV3Request,
         RegisterWriteTokenV3Response, RevokeWriteTokenV3Request, RevokeWriteTokenV3Response,
-        WRITE_TOKEN_HASH_LENGTH,
     },
 };
 
@@ -751,6 +750,21 @@ impl<P: LocalPost> ConnectClient<P> {
         secret_response: bool,
         validate: impl FnOnce(&T) -> Result<()>,
     ) -> Result<T> {
+        self.call_validated_with_max_body(procedure, request, secret_response, None, validate)
+            .await
+    }
+
+    /// Variant of [`Self::call_validated`] that also bounds the raw HTTP 200 wire response size
+    /// BEFORE protobuf decoding (catching unknown fields or non-canonical encodings that shrink
+    /// on re-encode).
+    async fn call_validated_with_max_body<T: Message + Default>(
+        &self,
+        procedure: impl ConnectProcedure,
+        request: impl Message,
+        secret_response: bool,
+        max_ok_body_bytes: Option<usize>,
+        validate: impl FnOnce(&T) -> Result<()>,
+    ) -> Result<T> {
         let encoded = request.encode_to_vec();
         drop(request);
         let PostResponse {
@@ -790,6 +804,14 @@ impl<P: LocalPost> ConnectClient<P> {
                         "unexpected Connect response content-type {:?}",
                         header.as_deref().unwrap_or("")
                     ),
+                ));
+            }
+            if let Some(limit) = max_ok_body_bytes
+                && body.len() > limit
+            {
+                return Err(Error::ambiguous_response(
+                    ErrorKind::InvalidResponse,
+                    "Connect response body exceeded requested byte budget",
                 ));
             }
             let decoded = T::decode(body)
@@ -1381,47 +1403,23 @@ impl<P: LocalPost> LocalMailboxV3 for ConnectClient<P> {
         request: FetchSignedV3Request,
     ) -> Result<FetchSignedV3Response> {
         let after_sequence = request.after_sequence;
+        let ack_up_to_sequence = request.ack_up_to_sequence;
         let req_limit = request.limit;
         let req_max_bytes = request.max_bytes;
-        self.call_validated(
+        let max_body = crate::mailbox_v3::effective_fetch_max_bytes(req_max_bytes);
+        self.call_validated_with_max_body(
             ProcedureV3::FetchSignedV3,
             request,
             false,
+            Some(max_body),
             |resp: &FetchSignedV3Response| {
-                if req_limit > 0 && resp.messages.len() > req_limit as usize {
-                    return Err(invalid_ok_response(
-                        "FetchSignedV3Response exceeded requested message limit",
-                    ));
-                }
-                if req_max_bytes > 0 && resp.encoded_len() > req_max_bytes as usize {
-                    return Err(invalid_ok_response(
-                        "FetchSignedV3Response exceeded requested byte budget",
-                    ));
-                }
-                let mut prev_seq = after_sequence;
-                for env in &resp.messages {
-                    check_positive_safe(env.sequence, "EnvelopeV3 sequence out of range")?;
-                    if env.sequence <= prev_seq {
-                        return Err(invalid_ok_response(
-                            "EnvelopeV3 sequences are not strictly ascending above cursor",
-                        ));
-                    }
-                    prev_seq = env.sequence;
-                    check_positive_safe(env.enqueued_at, "EnvelopeV3 enqueued_at out of range")?;
-                    if env.token_hash.len() != WRITE_TOKEN_HASH_LENGTH {
-                        return Err(invalid_ok_response("EnvelopeV3 invalid token_hash length"));
-                    }
-                    let msg = env
-                        .message
-                        .as_ref()
-                        .ok_or_else(|| invalid_ok_response("EnvelopeV3 missing message"))?;
-                    if msg.header.is_empty() || msg.content.is_empty() {
-                        return Err(invalid_ok_response(
-                            "EnvelopeV3 message missing encrypted header or content",
-                        ));
-                    }
-                }
-                Ok(())
+                crate::mailbox_v3::validate_fetch_signed_v3_response(
+                    after_sequence,
+                    ack_up_to_sequence,
+                    req_limit,
+                    req_max_bytes,
+                    resp,
+                )
             },
         )
         .await
@@ -2356,7 +2354,7 @@ mod test {
     #[tokio::test]
     async fn connect_client_validates_request_correlation_and_detaches_start_upload_id() {
         use crate::handshake_v3::{CapabilityManifestV3, ListedInitialV3, MutationReceipt};
-        use crate::mailbox_v3::EnvelopeV3;
+        use crate::mailbox_v3::{EnvelopeV3, WRITE_TOKEN_HASH_LENGTH};
 
         struct AnsweringVec(u16, Vec<u8>);
         impl LocalPost for AnsweringVec {
@@ -2479,6 +2477,191 @@ mod test {
                 .await
                 .unwrap_err()
                 .kind(),
+            ErrorKind::InvalidResponse
+        );
+
+        // 4b. `fetch_signed_v3` enforces default 1 MiB ceiling when `max_bytes == 0`, exact
+        //     budget boundary, and per-envelope header/inline/carried-initial limits.
+        let valid_page = FetchSignedV3Response {
+            messages: vec![make_env(2)],
+            has_more: false,
+        };
+        let exact_len = valid_page.encoded_len() as u32;
+        assert!(
+            ConnectClient::new(AnsweringVec(200, valid_page.encode_to_vec()))
+                .fetch_signed_v3(FetchSignedV3Request {
+                    after_sequence: 1,
+                    limit: 10,
+                    max_bytes: exact_len,
+                    ..Default::default()
+                })
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(200, valid_page.encode_to_vec()))
+                .fetch_signed_v3(FetchSignedV3Request {
+                    after_sequence: 1,
+                    limit: 10,
+                    max_bytes: exact_len - 1,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+        // Oversized header (> 8 KiB), oversized inline (> 64 KiB), and oversized carried initial (> 24 KiB).
+        let mut bad_hdr_env = make_env(2);
+        bad_hdr_env.message.as_mut().unwrap().header =
+            Bytes::from(vec![0x11; limits::MAX_HEADER_SIZE + 1]);
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(
+                200,
+                FetchSignedV3Response {
+                    messages: vec![bad_hdr_env],
+                    has_more: false,
+                }
+                .encode_to_vec()
+            ))
+            .fetch_signed_v3(FetchSignedV3Request {
+                after_sequence: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidResponse
+        );
+        let mut bad_inline_env = make_env(2);
+        bad_inline_env.message.as_mut().unwrap().content =
+            Bytes::from(vec![0x22; limits::MAX_INLINE_MESSAGE_SIZE]);
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(
+                200,
+                FetchSignedV3Response {
+                    messages: vec![bad_inline_env],
+                    has_more: false,
+                }
+                .encode_to_vec()
+            ))
+            .fetch_signed_v3(FetchSignedV3Request {
+                after_sequence: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidResponse
+        );
+        let mut bad_carried_env = make_env(2);
+        bad_carried_env.initial_message = Some(crate::handshake_v3::InitialBodyV3 {
+            first_message: Some(party::EncryptedMessage {
+                header: Bytes::from_static(b"h"),
+                content: Bytes::from(vec![0x33; limits::MAX_INITIAL_MESSAGE_SIZE + 1]),
+            }),
+            ..Default::default()
+        });
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(
+                200,
+                FetchSignedV3Response {
+                    messages: vec![bad_carried_env],
+                    has_more: false,
+                }
+                .encode_to_vec()
+            ))
+            .fetch_signed_v3(FetchSignedV3Request {
+                after_sequence: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidResponse
+        );
+        // `max_bytes == 0` still enforces the 1 MiB `MAX_FETCH_BYTES` ceiling.
+        let mut big_msgs = Vec::new();
+        for seq in 2..=20u64 {
+            let mut env = make_env(seq);
+            env.message.as_mut().unwrap().content =
+                Bytes::from(vec![0x44; limits::MAX_INLINE_MESSAGE_SIZE - 1]);
+            big_msgs.push(env);
+        }
+        let over_mib = FetchSignedV3Response {
+            messages: big_msgs,
+            has_more: false,
+        };
+        assert!(over_mib.encoded_len() > limits::MAX_FETCH_BYTES);
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(200, over_mib.encode_to_vec()))
+                .fetch_signed_v3(FetchSignedV3Request {
+                    after_sequence: 1,
+                    max_bytes: 0,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+        // Raw wire response inflated with unknown trailing fields exceeding `max_bytes` MUST be
+        // rejected before decoding even though re-encoded `resp.encoded_len() <= max_bytes`.
+        let mut padded_wire = valid_page.encode_to_vec();
+        prost::encoding::bytes::encode(999, &vec![0xEF; 16], &mut padded_wire);
+        assert!(padded_wire.len() > exact_len as usize);
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(200, padded_wire))
+                .fetch_signed_v3(FetchSignedV3Request {
+                    after_sequence: 1,
+                    limit: 10,
+                    max_bytes: exact_len,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+        // Piggybacked `ack_up_to_sequence` raises the effective sequence lower bound above
+        // `after_sequence`: a response containing sequence <= ack_up_to_sequence MUST be rejected.
+        let acked_seq_page = FetchSignedV3Response {
+            messages: vec![make_env(6)],
+            has_more: false,
+        }
+        .encode_to_vec();
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(200, acked_seq_page))
+                .fetch_signed_v3(FetchSignedV3Request {
+                    after_sequence: 5,
+                    ack_up_to_sequence: 7,
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidResponse
+        );
+        // Structurally malformed carried initial (`InitialBodyV3::default()`) MUST be rejected.
+        let mut malformed_carried_env = make_env(2);
+        malformed_carried_env.initial_message = Some(crate::handshake_v3::InitialBodyV3::default());
+        assert_eq!(
+            ConnectClient::new(AnsweringVec(
+                200,
+                FetchSignedV3Response {
+                    messages: vec![malformed_carried_env],
+                    has_more: false,
+                }
+                .encode_to_vec()
+            ))
+            .fetch_signed_v3(FetchSignedV3Request {
+                after_sequence: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .kind(),
             ErrorKind::InvalidResponse
         );
 

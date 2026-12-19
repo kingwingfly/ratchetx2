@@ -23,7 +23,41 @@ run .github/scripts/check_zero_ecc.sh
 run cargo fmt --all -- --check
 run cargo clippy --locked --all-features --all-targets -- -D warnings
 
-# Each optional feature must build on its own too. Without protox, protoc compiles the protos.
+# Each optional feature must build on its own too without dev-dependency feature unification.
+# Check each library individually with `--lib --no-default-features` so hidden feature leaks fail CI.
+run cargo clippy --locked --lib --no-default-features -p ratchetx2 -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features serde -p ratchetx2 -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features prost -p ratchetx2 -- -D warnings
+run cargo clippy --locked --lib --no-default-features -p pq_identity -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features serde -p pq_identity -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features kat -p pq_identity -- -D warnings
+run cargo clippy --locked --lib --no-default-features -p x3dh -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features serde -p x3dh -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features prost -p x3dh -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features protox -p party -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features protox,serde -p party -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features protox,prost -p party -- -D warnings
+run cargo clippy --locked --lib --no-default-features -p storage -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features memory -p storage -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features serde -p storage -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features testing -p storage -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features protox -p protocol -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features protox,serde -p protocol -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features protox,server -p protocol -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features protox,connect -p protocol -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features protox -p session -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features protox,serde -p session -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features protox,prost -p session -- -D warnings
+run cargo clippy --locked --lib --no-default-features --features protox,connect -p session -- -D warnings
+if command -v protoc >/dev/null 2>&1; then
+    run cargo clippy --locked --lib --no-default-features --features prost-protoc -p x3dh -- -D warnings
+    run cargo clippy --locked --lib --no-default-features -p party -- -D warnings
+    run cargo clippy --locked --lib --no-default-features -p protocol -- -D warnings
+    run cargo clippy --locked --lib --no-default-features -p session -- -D warnings
+    run cargo clippy --locked --lib --no-default-features --features prost -p session -- -D warnings
+fi
+
+# Workspace-level test-target feature checks as well.
 run cargo clippy --locked --all-targets --no-default-features "${LIBS[@]}" -- -D warnings
 run cargo clippy --locked --all-targets --features serde "${LIBS[@]}" -- -D warnings
 run cargo clippy --locked --all-targets --features prost -p ratchetx2 -p x3dh -p party -p session -- -D warnings

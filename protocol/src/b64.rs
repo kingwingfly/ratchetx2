@@ -24,6 +24,7 @@ fn encode_with_into(alphabet: &[u8; 64], input: &[u8], out: &mut String) {
     }
 }
 
+#[cfg(any(test, feature = "connect"))]
 fn encode_with(alphabet: &[u8; 64], input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     encode_with_into(alphabet, input, &mut out);
