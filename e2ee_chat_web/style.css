@@ -1011,7 +1011,7 @@ h1, h2, h3 { margin: 0; font-weight: 550; color: var(--text-bright); }
   .clip-name:hover { color: var(--text); }
 }
 .clip-name:active { color: var(--text); }
-.clip.waiting { width: 240px; height: 135px; align-items: center; justify-content: center; color: var(--muted); font-size: 12px; text-align: center; overflow-wrap: anywhere; }
+.clip.waiting { width: 240px; height: 135px; align-items: center; justify-content: center; color: var(--muted); font: inherit; font-size: 12px; text-align: center; overflow-wrap: anywhere; cursor: pointer; }
 .clip.audio.waiting { height: 56px; }
 .file-card { display: flex; align-items: center; gap: 12px; max-width: 100%; padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--raised); text-align: left; cursor: pointer; }
 .file-card > span:last-child { min-width: 0; }

@@ -4170,3 +4170,95 @@ fn round7d3_preview_lanes_diagrams_keyboard_and_topbar_status_invariants() {
         Some("App update required.")
     );
 }
+
+#[test]
+fn round7d4_chunked_structured_media_retention_and_observer_fallback_invariants() {
+    use super::{
+        chat::rect_positively_intersects_viewport,
+        media::{FallbackMediaZone, classify_fallback_media_zone, should_evict_offscreen_media},
+        viewer::{
+            ARCHIVE_CHUNK_ENTRIES, ARCHIVE_INITIAL_ENTRIES, TABLE_CHUNK_ROWS, TABLE_INITIAL_ROWS,
+            next_structured_chunk_end, table_rows_per_chunk,
+        },
+    };
+
+    // 1. Round 7d #11: Structured table/archive chunk cursor advances monotonically & clamps,
+    //    and wide tables bound per-frame cell counts cleanly.
+    const {
+        assert!(TABLE_INITIAL_ROWS > 0 && TABLE_CHUNK_ROWS > 0);
+        assert!(ARCHIVE_INITIAL_ENTRIES > 0 && ARCHIVE_CHUNK_ENTRIES > 0);
+    }
+    assert_eq!(next_structured_chunk_end(120, 1000, 150), 270);
+    assert_eq!(next_structured_chunk_end(950, 1000, 150), 1000);
+    assert_eq!(next_structured_chunk_end(1000, 1000, 150), 1000);
+    assert_eq!(next_structured_chunk_end(0, 10, 0), 1);
+    assert_eq!(table_rows_per_chunk(4, 1_600, 120), 120);
+    assert_eq!(table_rows_per_chunk(100, 1_600, 120), 16);
+    assert_eq!(table_rows_per_chunk(10_000, 1_600, 120), 1);
+
+    // 2. Round 7d #12: Offscreen media eviction releases idle buffers while preserving playing,
+    //    focused, loading, and viewer-open media; dual-threshold fallback zones classify cleanly.
+    assert!(should_evict_offscreen_media(
+        true, false, false, false, false
+    ));
+    assert!(!should_evict_offscreen_media(
+        false, false, false, false, false
+    ));
+    assert!(!should_evict_offscreen_media(
+        true, true, false, false, false
+    ));
+    assert!(!should_evict_offscreen_media(
+        true, false, true, false, false
+    ));
+    assert!(!should_evict_offscreen_media(
+        true, false, false, true, false
+    ));
+    assert!(!should_evict_offscreen_media(
+        true, false, false, false, true
+    ));
+    assert_eq!(
+        classify_fallback_media_zone(150.0, 250.0, 200.0, 100.0, 100.0, 600.0),
+        FallbackMediaZone::Near
+    );
+    assert_eq!(
+        classify_fallback_media_zone(750.0, 850.0, 200.0, 100.0, 100.0, 600.0),
+        FallbackMediaZone::Near
+    );
+    assert_eq!(
+        classify_fallback_media_zone(900.0, 1000.0, 200.0, 100.0, 100.0, 600.0),
+        FallbackMediaZone::Retained
+    );
+    assert_eq!(
+        classify_fallback_media_zone(1550.0, 1650.0, 200.0, 100.0, 100.0, 600.0),
+        FallbackMediaZone::Far
+    );
+    assert_eq!(
+        classify_fallback_media_zone(100.0, 200.0, 0.0, 100.0, 100.0, 600.0),
+        FallbackMediaZone::UnlaidOut
+    );
+
+    // 3. Round 7d #23: Transcript fallback geometry check requires strictly positive overlap area.
+    let viewport = (100.0, 600.0, 0.0, 400.0);
+    assert!(rect_positively_intersects_viewport(
+        (150.0, 200.0, 10.0, 300.0),
+        viewport
+    ));
+    // Edge-touching zero-area intersection is NOT positively visible.
+    assert!(!rect_positively_intersects_viewport(
+        (600.0, 650.0, 10.0, 300.0),
+        viewport
+    ));
+    assert!(!rect_positively_intersects_viewport(
+        (50.0, 100.0, 10.0, 300.0),
+        viewport
+    ));
+    // Zero-size or non-finite rect fails closed.
+    assert!(!rect_positively_intersects_viewport(
+        (200.0, 200.0, 10.0, 300.0),
+        viewport
+    ));
+    assert!(!rect_positively_intersects_viewport(
+        (f64::NAN, 200.0, 10.0, 300.0),
+        viewport
+    ));
+}

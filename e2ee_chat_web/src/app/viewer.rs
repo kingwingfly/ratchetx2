@@ -48,7 +48,11 @@ pub(super) use self::{
         plan_enhance_block, preview_fragment_candidates,
     },
     slides::{SlideKeyAction, slide_keydown_action, slide_scale_step},
-    structured::{archive_summary_note, sanitize_archive_path},
+    structured::{
+        ARCHIVE_CHUNK_ENTRIES, ARCHIVE_INITIAL_ENTRIES, TABLE_CHUNK_ROWS, TABLE_INITIAL_ROWS,
+        archive_summary_note, next_structured_chunk_end, sanitize_archive_path,
+        table_rows_per_chunk,
+    },
 };
 
 /// Accessible ID of the viewer title heading referenced by `<dialog aria-labelledby>` (`P2-13`).
@@ -307,8 +311,8 @@ pub(super) fn Viewer() -> impl IntoView {
                 <CodeView text=text.clone() language=*language original=original.clone() />
             }
             .into_any(),
-            Kind::Table(table) => table_view(table),
-            Kind::Archive(listing) => archive_view(listing),
+            Kind::Table(_) => table_view(Arc::clone(&entry)),
+            Kind::Archive(_) => archive_view(Arc::clone(&entry)),
             Kind::Cards(cards) => cards_view(cards),
             Kind::Diff(_) => {
                 view! { <DiffView preview=Arc::clone(&entry) virtual_lines /> }.into_any()

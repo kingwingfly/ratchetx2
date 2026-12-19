@@ -335,20 +335,26 @@ pub(super) fn ChatPane(peer: AccountId) -> impl IntoView {
 /// Pixels from the bottom of a chat within which it still follows the latest message.
 const FOLLOW_SLACK: i32 = 40;
 
-/// RAII wrapper keeping transcript DOM observers alive and disconnecting them cleanly on unmount.
+/// RAII wrapper keeping transcript DOM observers (and optional geometry fallback listeners when
+/// `IntersectionObserver` is unavailable) alive and disconnecting them cleanly on unmount.
 struct TranscriptObservers {
-    intersection: IntersectionObserver,
-    _on_intersect: Closure<dyn FnMut(js_sys::Array, IntersectionObserver)>,
+    intersection: Option<IntersectionObserver>,
+    _on_intersect: Option<Closure<dyn FnMut(js_sys::Array, IntersectionObserver)>>,
     mutation: Option<MutationObserver>,
     _on_mutate: Option<Closure<dyn FnMut(js_sys::Array, MutationObserver)>>,
     resize: Option<ResizeObserver>,
     _on_resize: Option<Closure<dyn FnMut(js_sys::Array, ResizeObserver)>>,
+    _fallback_scroll: Option<crate::util::EventListener>,
+    _fallback_resize: Option<crate::util::EventListener>,
+    fallback_raf: Option<RafSlot>,
 }
 
 impl Drop for TranscriptObservers {
     fn drop(&mut self) {
-        let _ = self.intersection.take_records();
-        self.intersection.disconnect();
+        if let Some(io) = &self.intersection {
+            let _ = io.take_records();
+            io.disconnect();
+        }
         if let Some(m) = &self.mutation {
             let _ = m.take_records();
             m.disconnect();
@@ -356,7 +362,35 @@ impl Drop for TranscriptObservers {
         if let Some(r) = &self.resize {
             r.disconnect();
         }
+        if let Some(raf) = self.fallback_raf {
+            raf.cancel();
+        }
     }
+}
+
+/// Whether a row's client rect has strictly positive overlap area with its scroll container's
+/// client viewport rect (used by the rAF geometry fallback when `IntersectionObserver` is
+/// unavailable) (`Round 7d #23`).
+pub(super) fn rect_positively_intersects_viewport(
+    row: (f64, f64, f64, f64),
+    viewport: (f64, f64, f64, f64),
+) -> bool {
+    let (r_top, r_bottom, r_left, r_right) = row;
+    let (v_top, v_bottom, v_left, v_right) = viewport;
+    if !(r_top.is_finite()
+        && r_bottom.is_finite()
+        && r_left.is_finite()
+        && r_right.is_finite()
+        && v_top.is_finite()
+        && v_bottom.is_finite()
+        && v_left.is_finite()
+        && v_right.is_finite())
+    {
+        return false;
+    }
+    let overlap_h = r_bottom.min(v_bottom) - r_top.max(v_top);
+    let overlap_w = r_right.min(v_right) - r_left.max(v_left);
+    overlap_h > 0.0 && overlap_w > 0.0
 }
 
 /// Whether an `IntersectionObserverEntry` represents positive visible intersection area rather
@@ -600,6 +634,7 @@ fn Messages(
         let _ = initial_positioned.try_set_value(true);
 
         let visible_set = visible_rows.get_value();
+        let visible_for_io = Rc::clone(&visible_set);
         let on_intersect = Closure::<dyn FnMut(js_sys::Array, IntersectionObserver)>::new(
             move |entries: js_sys::Array, _| {
                 let batch = entries.iter().filter_map(|entry| {
@@ -611,7 +646,7 @@ fn Messages(
                     Some((idx, is_positively_visible(&entry)))
                 });
                 let (added, removed) = {
-                    let mut set = visible_set.borrow_mut();
+                    let mut set = visible_for_io.borrow_mut();
                     collapse_visibility_batch(&mut set, batch)
                 };
                 if added.is_empty() && removed.is_empty() {
@@ -635,30 +670,156 @@ fn Messages(
         let options = IntersectionObserverInit::new();
         options.set_root(Some(el.as_ref()));
         options.set_threshold(&wasm_bindgen::JsValue::from_f64(0.01));
-        let Ok(intersection) =
+        let intersection =
             IntersectionObserver::new_with_options(on_intersect.as_ref().unchecked_ref(), &options)
-        else {
-            return;
-        };
+                .ok();
 
-        // Observe all existing `[data-index]` rows immediately after initial positioning.
-        if let Ok(nodes) = el.query_selector_all("[data-index]") {
-            for i in 0..nodes.length() {
-                if let Some(node) = nodes.get(i)
-                    && let Ok(row) = node.dyn_into::<web_sys::Element>()
-                {
-                    intersection.observe(&row);
+        let (fallback_raf, fallback_scroll, fallback_resize, fallback_trigger) =
+            if let Some(ref io) = intersection {
+                // Observe all existing `[data-index]` rows immediately after initial positioning.
+                if let Ok(nodes) = el.query_selector_all("[data-index]") {
+                    for i in 0..nodes.length() {
+                        if let Some(node) = nodes.get(i)
+                            && let Ok(row) = node.dyn_into::<web_sys::Element>()
+                        {
+                            io.observe(&row);
+                        }
+                    }
+                }
+                (None, None, None, None)
+            } else {
+                // Shared rAF-coalesced geometry fallback when `IntersectionObserver` is unavailable so
+                // genuine per-row viewport visibility tracking still works (`Round 7d #23`).
+                let raf = RafSlot::new();
+                let scan_el: web_sys::Element = el.clone().into();
+                let scan_visible = Rc::clone(&visible_set);
+                let schedule_geometry_scan: Rc<dyn Fn()> = Rc::new(move || {
+                    let scan_el = scan_el.clone();
+                    let scan_visible = Rc::clone(&scan_visible);
+                    raf.schedule(move || {
+                        if !scan_el.is_connected() {
+                            return;
+                        }
+                        let frame = scan_el.get_bounding_client_rect();
+                        let v_left = frame.left() + f64::from(scan_el.client_left());
+                        let v_right = v_left + f64::from(scan_el.client_width());
+                        let v_top = frame.top() + f64::from(scan_el.client_top());
+                        let v_bottom = v_top + f64::from(scan_el.client_height());
+                        let viewport = (v_top, v_bottom, v_left, v_right);
+                        let mut present_events = Vec::new();
+                        let mut seen_indices = BTreeSet::new();
+                        if let Ok(nodes) = scan_el.query_selector_all("[data-index]") {
+                            for i in 0..nodes.length() {
+                                if let Some(node) = nodes.get(i)
+                                    && let Ok(row) = node.dyn_into::<web_sys::Element>()
+                                    && let Some(idx) = row
+                                        .get_attribute("data-index")
+                                        .and_then(|s| s.parse::<u64>().ok())
+                                {
+                                    seen_indices.insert(idx);
+                                    let rect = row.get_bounding_client_rect();
+                                    let vis = rect_positively_intersects_viewport(
+                                        (rect.top(), rect.bottom(), rect.left(), rect.right()),
+                                        viewport,
+                                    );
+                                    present_events.push((idx, vis));
+                                }
+                            }
+                        }
+                        let (added, removed) = {
+                            let mut set = scan_visible.borrow_mut();
+                            let stale_removed: Vec<(u64, bool)> = set
+                                .iter()
+                                .copied()
+                                .filter(|idx| !seen_indices.contains(idx))
+                                .map(|idx| (idx, false))
+                                .collect();
+                            collapse_visibility_batch(
+                                &mut set,
+                                present_events.into_iter().chain(stale_removed),
+                            )
+                        };
+                        if added.is_empty() && removed.is_empty() {
+                            return;
+                        }
+                        let Some(cur_open_gen) = active_open_gen.try_get_value() else {
+                            return;
+                        };
+                        let needs_ack = engine().update_visible_message_indices_for_gen(
+                            peer,
+                            cur_open_gen,
+                            &added,
+                            &removed,
+                        );
+                        if needs_ack {
+                            trigger_read_flush();
+                        }
+                    });
+                });
+                let on_scroll_scan = Rc::clone(&schedule_geometry_scan);
+                let scroll_listener =
+                    crate::util::EventListener::new(el.as_ref(), "scroll", move |_| {
+                        on_scroll_scan()
+                    });
+                let on_resize_scan = Rc::clone(&schedule_geometry_scan);
+                let resize_listener = web_sys::window().map(|win| {
+                    crate::util::EventListener::new(win.as_ref(), "resize", move |_| {
+                        on_resize_scan()
+                    })
+                });
+                schedule_geometry_scan();
+                (
+                    Some(raf),
+                    Some(scroll_listener),
+                    resize_listener,
+                    Some(schedule_geometry_scan),
+                )
+            };
+        engine().set_viewport_read_tracking(true);
+
+        // Keep bottom-follow pinned when composer growth, upload tray, or viewport resize shrinks
+        // `.messages` while the user intends to follow (`P2 #11`), and in `IntersectionObserver`
+        // fallback mode also observe every `[data-index]` row so image decode / media metadata /
+        // placeholder height changes update read visibility without a scroll event (`Round 7d #23`).
+        let trigger_for_resize = fallback_trigger.clone();
+        let on_resize =
+            Closure::<dyn FnMut(js_sys::Array, ResizeObserver)>::new(move |_: js_sys::Array, _| {
+                if follow.try_get_value() == Some(true) {
+                    schedule_scroll_sync(None);
+                }
+                if let Some(ref trigger) = trigger_for_resize {
+                    trigger();
+                }
+            });
+        let resize = ResizeObserver::new(on_resize.as_ref().unchecked_ref()).ok();
+        if let Some(ref r) = resize {
+            r.observe(el.as_ref());
+            if intersection.is_none()
+                && let Ok(nodes) = el.query_selector_all("[data-index]")
+            {
+                for i in 0..nodes.length() {
+                    if let Some(node) = nodes.get(i)
+                        && let Ok(row) = node.dyn_into::<web_sys::Element>()
+                    {
+                        r.observe(&row);
+                    }
                 }
             }
         }
-        engine().set_viewport_read_tracking(true);
 
         // Watch childList mutations so prepended, appended, and removed rows are tracked automatically.
         let io_for_mut = intersection.clone();
+        let resize_for_mut = if intersection.is_none() {
+            resize.clone()
+        } else {
+            None
+        };
         let visible_for_mut = visible_rows.get_value();
+        let trigger_for_mut = fallback_trigger;
         let on_mutate = Closure::<dyn FnMut(js_sys::Array, MutationObserver)>::new(
             move |records: js_sys::Array, _| {
                 let mut removed_indices = Vec::new();
+                let mut mutated_rows = false;
                 for record in records.iter() {
                     let record: MutationRecord = record.unchecked_into();
                     let added_nodes = record.added_nodes();
@@ -667,7 +828,13 @@ fn Messages(
                             && let Ok(row) = node.dyn_into::<web_sys::Element>()
                             && row.has_attribute("data-index")
                         {
-                            io_for_mut.observe(&row);
+                            mutated_rows = true;
+                            if let Some(ref io) = io_for_mut {
+                                io.observe(&row);
+                            }
+                            if let Some(ref ro) = resize_for_mut {
+                                ro.observe(&row);
+                            }
                         }
                     }
                     let removed_nodes = record.removed_nodes();
@@ -678,7 +845,13 @@ fn Messages(
                                 .get_attribute("data-index")
                                 .and_then(|s| s.parse::<u64>().ok())
                         {
-                            io_for_mut.unobserve(&row);
+                            mutated_rows = true;
+                            if let Some(ref io) = io_for_mut {
+                                io.unobserve(&row);
+                            }
+                            if let Some(ref ro) = resize_for_mut {
+                                ro.unobserve(&row);
+                            }
                             if visible_for_mut.borrow_mut().remove(&idx) {
                                 removed_indices.push(idx);
                             }
@@ -695,6 +868,9 @@ fn Messages(
                         &removed_indices,
                     );
                 }
+                if mutated_rows && let Some(ref trigger) = trigger_for_mut {
+                    trigger();
+                }
             },
         );
         let mutation = MutationObserver::new(on_mutate.as_ref().unchecked_ref()).ok();
@@ -704,19 +880,7 @@ fn Messages(
             let _ = m.observe_with_options(el.as_ref(), &init);
         }
 
-        // Keep bottom-follow pinned when composer growth, upload tray, or viewport resize shrinks
-        // `.messages` while the user intends to follow (`P2 #11`).
-        let on_resize =
-            Closure::<dyn FnMut(js_sys::Array, ResizeObserver)>::new(move |_: js_sys::Array, _| {
-                if follow.try_get_value() == Some(true) {
-                    schedule_scroll_sync(None);
-                }
-            });
-        let resize = ResizeObserver::new(on_resize.as_ref().unchecked_ref()).ok();
-        if let Some(ref r) = resize {
-            r.observe(el.as_ref());
-        }
-
+        let on_intersect = intersection.is_some().then_some(on_intersect);
         observers.set_value(Some(TranscriptObservers {
             intersection,
             _on_intersect: on_intersect,
@@ -724,6 +888,9 @@ fn Messages(
             _on_mutate: Some(on_mutate),
             resize,
             _on_resize: Some(on_resize),
+            _fallback_scroll: fallback_scroll,
+            _fallback_resize: fallback_resize,
+            fallback_raf,
         }));
     });
 
