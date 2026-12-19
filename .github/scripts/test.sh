@@ -53,10 +53,10 @@ run env RUSTFLAGS='--cfg getrandom_backend="custom"' cargo check --locked --targ
 
 # The web client, ephemeral KDF & O3 SLH-DSA signer workers, and Cloudflare Worker, which enable
 # the wasm_js backend themselves.
-run cargo clippy --locked --target wasm32-unknown-unknown -p e2ee_chat_kdf -p e2ee_chat_signer -- -D warnings
-run cargo clippy --locked --target wasm32-unknown-unknown --all-targets -p e2ee_chat_signer -- -D warnings
-run cargo clippy --locked --target wasm32-unknown-unknown -p e2ee_chat_web -p e2ee_chat_worker -- -D warnings
-run cargo clippy --locked --target wasm32-unknown-unknown --features conformance -p e2ee_chat_worker -- -D warnings
+run cargo clippy --locked --target wasm32-unknown-unknown --all-targets -p e2ee_chat_kdf -p e2ee_chat_signer -- -D warnings
+run cargo clippy --locked --target wasm32-unknown-unknown -p e2ee_chat_web -- -D warnings
+run cargo clippy --locked --target wasm32-unknown-unknown --all-targets -p e2ee_chat_worker -- -D warnings
+run cargo clippy --locked --target wasm32-unknown-unknown --all-targets --features conformance -p e2ee_chat_worker -- -D warnings
 
 # Preview library feature isolation and workers for WebAssembly.
 run cargo clippy --locked --target wasm32-unknown-unknown --no-default-features -p e2ee_chat_preview -- -D warnings

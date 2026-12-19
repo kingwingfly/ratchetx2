@@ -19,6 +19,12 @@ use crate::objects::sql::{SqlExec, checked_integer, params};
 
 pub(super) const DEDUP_TTL_MS: u64 = MAILBOX_DEDUP_TTL_MS;
 pub(super) const MAX_DEDUP_TOMBSTONES_PER_TOKEN: u64 = 4096;
+/// Maximum expired `dedup` rows deleted in a single DO alarm invocation.
+pub(super) const DEDUP_EXPIRE_BATCH_LIMIT: u64 = 512;
+/// Maximum expired `dedup` rows swept across tokens during a single `PushV3` when overdue rows
+/// exist (keeping cross-token clock-regression behavior aligned with `MemoryStore::sweep_dedup`
+/// while bounding write-path work).
+const DEDUP_PUSH_SWEEP_LIMIT: u64 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MailboxQuotaSnapshot {
@@ -53,68 +59,151 @@ pub(super) fn check_positive_safe_int(value: u64) -> StorageResult<()> {
 /// total_bytes}` after rows are deleted from `mailbox_v3` (by prefix ACK or retention expiry),
 /// preserving `recipient_stats.last_sequence` monotonically.
 ///
-/// Returns `(deleted_count, earliest_revoked_tombstone_at)` where the optional deadline is set if
-/// deleting these messages emptied a revoked peer grant that now becomes eligible for tombstone
-/// pruning once `REVOCATION_TOMBSTONE_TTL_MS` elapses.
+/// Fails closed with `StorageErrorKind::Corrupt` (triggering transaction rollback) if any deleted
+/// row's persisted `bytes` disagrees with its actual payload length, if any matching `peer_grants`
+/// or `recipient_stats` row is missing or has understated counters, or if a zeroed counter leaves
+/// non-zero bytes or remaining queued rows behind.
+///
+/// When `now_ms` is supplied, any emptied revoked `peer_grants` tombstone whose
+/// `REVOCATION_TOMBSTONE_TTL_MS` has already elapsed is deleted immediately inside the same
+/// transaction; otherwise returns `(deleted_count, earliest_revoked_tombstone_at)` for scheduling.
 pub(super) fn apply_deleted_usage<S: SqlExec>(
     sql: &S,
     deleted: Vec<DeletedPeerBytesRow>,
-) -> WorkerResult<(u64, Option<u64>)> {
+    now_ms: Option<u64>,
+) -> WorkerResult<StorageResult<(u64, Option<u64>)>> {
     #[derive(serde::Deserialize)]
     struct PeerAfterDeleteRow {
         message_count: u64,
+        total_bytes: u64,
         revoked_at: u64,
     }
 
+    #[derive(serde::Deserialize)]
+    struct StatsAfterDeleteRow {
+        message_count: u64,
+        total_bytes: u64,
+    }
+
     if deleted.is_empty() {
-        return Ok((0, None));
+        return Ok(Ok((0, None)));
     }
     let total_count = deleted.len() as u64;
     let mut total_bytes = 0u64;
     let mut by_peer: HashMap<Vec<u8>, (u64, u64)> = HashMap::new();
     for row in deleted {
-        total_bytes = total_bytes.saturating_add(row.bytes);
+        if row.bytes != row.actual_bytes {
+            return Ok(Err(StorageError::new(
+                StorageErrorKind::Corrupt,
+                format!(
+                    "corrupt stored mailbox bytes mismatch: recorded {}, actual {}",
+                    row.bytes, row.actual_bytes
+                ),
+            )));
+        }
+        let Some(next_total) = total_bytes.checked_add(row.bytes) else {
+            return Ok(Err(StorageError::new(
+                StorageErrorKind::Corrupt,
+                "deleted mailbox byte total overflow",
+            )));
+        };
+        total_bytes = next_total;
         let entry = by_peer.entry(row.peer_slot_id.into_vec()).or_insert((0, 0));
+        let Some(next_peer_bytes) = entry.1.checked_add(row.bytes) else {
+            return Ok(Err(StorageError::new(
+                StorageErrorKind::Corrupt,
+                "deleted peer mailbox byte total overflow",
+            )));
+        };
         entry.0 = entry.0.saturating_add(1);
-        entry.1 = entry.1.saturating_add(row.bytes);
+        entry.1 = next_peer_bytes;
     }
     let mut earliest_revoked_prune: Option<u64> = None;
     for (peer_slot_id, (count, bytes)) in by_peer {
-        let updated: Option<PeerAfterDeleteRow> = sql.query_opt(
+        let Some(peer) = sql.query_opt::<PeerAfterDeleteRow>(
             "UPDATE peer_grants \
-             SET message_count = max(0, message_count - ?), \
-                 total_bytes = max(0, total_bytes - ?) \
+             SET message_count = message_count - ?, \
+                 total_bytes = total_bytes - ? \
              WHERE peer_slot_id = ? \
-             RETURNING message_count, revoked_at",
-            params![count, bytes, peer_slot_id.as_slice()]?,
-        )?;
-        if let Some(peer) = updated
-            && peer.message_count == 0
-            && peer.revoked_at > 0
-        {
-            let live_tokens: CountRow = sql.query_one(
-                "SELECT count(*) AS count FROM write_tokens WHERE peer_slot_id = ?",
-                params![peer_slot_id.as_slice()]?,
-            )?;
-            if live_tokens.count == 0 {
-                let prune_at = peer
-                    .revoked_at
-                    .saturating_add(REVOCATION_TOMBSTONE_TTL_MS)
-                    .saturating_add(1)
-                    .min(MAX_SAFE_INTEGER);
-                earliest_revoked_prune =
-                    Some(earliest_revoked_prune.map_or(prune_at, |cur| cur.min(prune_at)));
+               AND message_count >= ? \
+               AND total_bytes >= ? \
+             RETURNING message_count, total_bytes, revoked_at",
+            params![count, bytes, peer_slot_id.as_slice(), count, bytes]?,
+        )?
+        else {
+            return Ok(Err(StorageError::new(
+                StorageErrorKind::Corrupt,
+                "inconsistent peer_grants mailbox counters",
+            )));
+        };
+        if peer.message_count == 0 {
+            let has_remaining = sql
+                .query_opt::<CountRow>(
+                    "SELECT 1 AS count FROM mailbox_v3 WHERE peer_slot_id = ? LIMIT 1",
+                    params![peer_slot_id.as_slice()]?,
+                )?
+                .is_some();
+            if peer.total_bytes != 0 || has_remaining {
+                return Ok(Err(StorageError::new(
+                    StorageErrorKind::Corrupt,
+                    "inconsistent peer_grants mailbox counters after deletion",
+                )));
+            }
+            if peer.revoked_at > 0 {
+                let live_tokens: CountRow = sql.query_one(
+                    "SELECT count(*) AS count FROM write_tokens WHERE peer_slot_id = ?",
+                    params![peer_slot_id.as_slice()]?,
+                )?;
+                if live_tokens.count == 0 {
+                    if now_ms.is_some_and(|now| {
+                        now > REVOCATION_TOMBSTONE_TTL_MS
+                            && peer.revoked_at < now - REVOCATION_TOMBSTONE_TTL_MS
+                    }) {
+                        sql.exec(
+                            "DELETE FROM peer_grants WHERE peer_slot_id = ?",
+                            params![peer_slot_id.as_slice()]?,
+                        )?;
+                    } else {
+                        let prune_at = peer
+                            .revoked_at
+                            .saturating_add(REVOCATION_TOMBSTONE_TTL_MS)
+                            .saturating_add(1)
+                            .min(MAX_SAFE_INTEGER);
+                        earliest_revoked_prune =
+                            Some(earliest_revoked_prune.map_or(prune_at, |cur| cur.min(prune_at)));
+                    }
+                }
             }
         }
     }
-    sql.exec(
+    let Some(updated_stats) = sql.query_opt::<StatsAfterDeleteRow>(
         "UPDATE recipient_stats \
-         SET message_count = max(0, message_count - ?), \
-             total_bytes = max(0, total_bytes - ?) \
-         WHERE only = 0",
-        params![total_count, total_bytes]?,
-    )?;
-    Ok((total_count, earliest_revoked_prune))
+         SET message_count = message_count - ?, \
+             total_bytes = total_bytes - ? \
+         WHERE only = 0 \
+           AND message_count >= ? \
+           AND total_bytes >= ? \
+         RETURNING message_count, total_bytes",
+        params![total_count, total_bytes, total_count, total_bytes]?,
+    )?
+    else {
+        return Ok(Err(StorageError::new(
+            StorageErrorKind::Corrupt,
+            "inconsistent recipient_stats mailbox counters",
+        )));
+    };
+    if updated_stats.message_count == 0 {
+        let has_remaining = sql
+            .query_opt::<CountRow>("SELECT 1 AS count FROM mailbox_v3 LIMIT 1", vec![])?
+            .is_some();
+        if updated_stats.total_bytes != 0 || has_remaining {
+            return Ok(Err(StorageError::new(
+                StorageErrorKind::Corrupt,
+                "inconsistent recipient_stats mailbox counters after deletion",
+            )));
+        }
+    }
+    Ok(Ok((total_count, earliest_revoked_prune)))
 }
 
 /// Prunes empty revoked `peer_grants` tombstones once
@@ -139,9 +228,10 @@ pub(super) fn prune_expired_peer_grants_sql<S: SqlExec>(sql: &S, now_ms: u64) ->
 fn ack_messages_sql<S: SqlExec>(
     sql: &S,
     up_to_sequence: u64,
-) -> WorkerResult<Option<(u64, Option<u64>)>> {
+    now_ms: Option<u64>,
+) -> WorkerResult<StorageResult<(u64, Option<u64>)>> {
     if up_to_sequence == 0 || up_to_sequence > MAX_SAFE_INTEGER {
-        return Ok(None);
+        return Ok(Err(StorageErrorKind::InvalidArgument.into()));
     }
     let last_sequence = sql
         .query_opt::<LastSequenceRow>(
@@ -150,14 +240,15 @@ fn ack_messages_sql<S: SqlExec>(
         )?
         .map_or(0, |row| row.last_sequence);
     if up_to_sequence > last_sequence {
-        return Ok(None);
+        return Ok(Err(StorageErrorKind::InvalidArgument.into()));
     }
     let deleted: Vec<DeletedPeerBytesRow> = sql.query(
-        "DELETE FROM mailbox_v3 WHERE sequence <= ? RETURNING peer_slot_id, bytes",
+        "DELETE FROM mailbox_v3 WHERE sequence <= ? \
+         RETURNING peer_slot_id, bytes, \
+                   (length(header) + length(content) + coalesce(length(carried_initial), 0)) AS actual_bytes",
         params![up_to_sequence]?,
     )?;
-    let usage = apply_deleted_usage(sql, deleted)?;
-    Ok(Some(usage))
+    apply_deleted_usage(sql, deleted, now_ms)
 }
 
 impl<S: SqlExec> IdentityStore<'_, S> {
@@ -191,9 +282,57 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         Ok(row.grant_version > peer.revoked_below_version)
     }
 
+    /// Read-only pre-check predicting the earliest not-yet-due revoked `peer_grants` tombstone
+    /// prune deadline that an ACK through `up_to_sequence` would unlock, so the DO alarm can be
+    /// armed BEFORE mutating `mailbox_v3`.
+    pub(super) fn earliest_revoked_tombstone_for_ack(
+        &self,
+        up_to_sequence: u64,
+        now_ms: u64,
+    ) -> WorkerResult<Option<u64>> {
+        if up_to_sequence == 0 || up_to_sequence > MAX_SAFE_INTEGER || !self.has_tables()? {
+            return Ok(None);
+        }
+        let last_sequence = self
+            .sql
+            .query_opt::<LastSequenceRow>(
+                "SELECT last_sequence FROM recipient_stats WHERE only = 0",
+                vec![],
+            )?
+            .map_or(0, |row| row.last_sequence);
+        if up_to_sequence > last_sequence {
+            return Ok(None);
+        }
+        let min_not_yet_due = now_ms.saturating_sub(REVOCATION_TOMBSTONE_TTL_MS);
+        let oldest = self
+            .sql
+            .query_opt::<OldestRow>(
+                "SELECT min(pg.revoked_at) AS oldest \
+                 FROM peer_grants pg \
+                 WHERE pg.revoked_at > 0 \
+                   AND pg.revoked_at >= ? \
+                   AND pg.message_count > 0 \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM write_tokens w WHERE w.peer_slot_id = pg.peer_slot_id \
+                   ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM mailbox_v3 m \
+                       WHERE m.peer_slot_id = pg.peer_slot_id AND m.sequence > ? \
+                   )",
+                params![min_not_yet_due, up_to_sequence]?,
+            )?
+            .and_then(|row| row.oldest);
+        Ok(oldest.map(|ts| {
+            ts.saturating_add(REVOCATION_TOMBSTONE_TTL_MS)
+                .saturating_add(1)
+                .min(MAX_SAFE_INTEGER)
+        }))
+    }
+
     /// Auth-before-dedup unified append into `mailbox_v3` authorized by 64-byte `token_hash`.
     /// Returns `(sequence, inserted)` where `inserted` is `true` only for a brand-new row (not a
     /// deduplicated retry). Never allocates DO tables for unknown accounts or rejected tokens.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn push_v3(
         &self,
         token_hash: &WriteTokenHash,
@@ -203,6 +342,29 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         client_message_id: Option<&[u8; 16]>,
         now_ms: u64,
     ) -> StorageResult<(u64, bool)> {
+        self.push_v3_with_alarm(
+            token_hash,
+            header,
+            content,
+            carried_initial,
+            client_message_id,
+            now_ms,
+        )
+        .map(|(seq, inserted, _)| (seq, inserted))
+    }
+
+    /// Auth-before-dedup unified append into `mailbox_v3`, returning `(sequence, inserted,
+    /// earliest_revoked_tombstone_at)` where the optional deadline is populated if reclaiming
+    /// expired rows on quota pressure emptied a not-yet-due revoked peer grant.
+    pub(super) fn push_v3_with_alarm(
+        &self,
+        token_hash: &WriteTokenHash,
+        header: &[u8],
+        content: &[u8],
+        carried_initial: Option<&[u8]>,
+        client_message_id: Option<&[u8; 16]>,
+        now_ms: u64,
+    ) -> StorageResult<(u64, bool, Option<u64>)> {
         check_positive_safe_int(now_ms)?;
         storage::rules::validate_mailbox_push_payload(header, content, carried_initial)?;
         if !self.has_tables().map_err(sql_err)? {
@@ -210,7 +372,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
         }
 
         self.sql
-            .transaction_sync_result(|sql| -> WorkerResult<StorageResult<(u64, bool)>> {
+            .transaction_sync_result(|sql| -> WorkerResult<StorageResult<(u64, bool, Option<u64>)>> {
                 // 1. Auth-before-dedup: verify 64-byte `write_tokens` with constant-time comparison
                 //    AND `grant_version > peer_grants.revoked_below_version` BEFORE inspecting `dedup`.
                 let Some(token_row) = sql.query_opt::<WriteTokenAuthRow>(
@@ -225,7 +387,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     return Ok(Err(StorageErrorKind::WriteTokenRejected.into()));
                 }
                 let peer_slot_id = token_row.peer_slot_id;
-                let Some(peer) = sql.query_opt::<PeerGrantRow>(
+                let Some(mut peer) = sql.query_opt::<PeerGrantRow>(
                     "SELECT max_version, revoked_below_version, active_token_hash, \
                      message_count, total_bytes \
                      FROM peer_grants WHERE peer_slot_id = ?",
@@ -238,7 +400,50 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     return Ok(Err(StorageErrorKind::WriteTokenRejected.into()));
                 }
 
-                // 2. Deduplication lookup scoped to `(token_hash, client_message_id)`.
+                // 2. Expired dedup pruning gated by a single O(1) `dedup_by_expiry` probe: when
+                //    any expired row exists, prune this token's expired rows plus a bounded
+                //    cross-token sweep (matching `MemoryStore::sweep_dedup` + `prune_dedup` under
+                //    both single-token and cross-token clock regression), then look up
+                //    `(token_hash, client_message_id)`.
+                if sql
+                    .query_opt::<CountRow>(
+                        "SELECT 1 AS count FROM dedup WHERE expires_at <= ? LIMIT 1",
+                        params![now_ms]?,
+                    )?
+                    .is_some()
+                {
+                    let existing_dedup_count = sql
+                        .query_opt::<CountRow>(
+                            "SELECT count FROM dedup_counts WHERE token_hash = ?",
+                            params![token_hash.as_slice()]?,
+                        )?
+                        .map_or(0, |row| row.count);
+                    if existing_dedup_count > 0 {
+                        sql.exec(
+                            "DELETE FROM dedup WHERE token_hash = ? AND expires_at <= ?",
+                            params![token_hash.as_slice(), now_ms]?,
+                        )?;
+                        let pruned = sql
+                            .query_opt::<CountRow>("SELECT changes() AS count", vec![])?
+                            .map_or(0, |row| row.count);
+                        if pruned > 0 {
+                            let remaining = existing_dedup_count.saturating_sub(pruned);
+                            if remaining == 0 {
+                                sql.exec(
+                                    "DELETE FROM dedup_counts WHERE token_hash = ?",
+                                    params![token_hash.as_slice()]?,
+                                )?;
+                            } else {
+                                sql.exec(
+                                    "UPDATE dedup_counts SET count = ? WHERE token_hash = ?",
+                                    params![remaining, token_hash.as_slice()]?,
+                                )?;
+                            }
+                        }
+                    }
+                    let _ = expire_dedup_batch_sql(sql, now_ms, DEDUP_PUSH_SWEEP_LIMIT)?;
+                }
+
                 let mut replacing_expired_dedup = false;
                 if let Some(cid) = client_message_id
                     && let Some(existing) = sql.query_opt::<DedupRow>(
@@ -248,17 +453,19 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     )?
                 {
                     if existing.expires_at > now_ms {
-                        return Ok(Ok((existing.sequence, false)));
+                        return Ok(Ok((existing.sequence, false, None)));
                     }
                     replacing_expired_dedup = true;
                 }
 
                 // 3. Enforce per-peer and recipient-wide quotas in O(1) charging FULL
                 //    `header + content + carried_initial` bytes BEFORE allocating sequence.
+                //    On quota rejection, reclaim expired `mailbox_v3` rows once transactionally
+                //    (preserving `last_sequence` and `dedup` tombstones) and reevaluate quota.
                 let incoming_bytes = (header.len() as u64)
                     .saturating_add(content.len() as u64)
                     .saturating_add(carried_initial.map_or(0, |m| m.len() as u64));
-                let stats = sql
+                let mut stats = sql
                     .query_opt::<RecipientStatsRow>(
                         "SELECT last_sequence, message_count, total_bytes, authorized_peer_count \
                          FROM recipient_stats WHERE only = 0",
@@ -271,6 +478,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                         authorized_peer_count: 0,
                     });
 
+                let mut revoked_tombstone_at: Option<u64> = None;
                 let quota = MailboxQuotaSnapshot {
                     peer_message_count: peer.message_count,
                     peer_bytes: peer.total_bytes,
@@ -278,7 +486,53 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     recipient_bytes: stats.total_bytes,
                 };
                 if !within_mailbox_quotas(quota, incoming_bytes) {
-                    return Ok(Err(StorageErrorKind::MailboxFull.into()));
+                    let expire_before = now_ms.saturating_sub(self.retention_ms);
+                    let expired: Vec<DeletedPeerBytesRow> = sql.query(
+                        "DELETE FROM mailbox_v3 WHERE created_at < ? \
+                         RETURNING peer_slot_id, bytes, \
+                                   (length(header) + length(content) + coalesce(length(carried_initial), 0)) AS actual_bytes",
+                        params![expire_before]?,
+                    )?;
+                    if expired.is_empty() {
+                        return Ok(Err(StorageErrorKind::MailboxFull.into()));
+                    }
+                    let (_, reclaimed_tombstone_at) =
+                        match apply_deleted_usage(sql, expired, Some(now_ms))? {
+                            Ok(usage) => usage,
+                            Err(err) => return Ok(Err(err)),
+                        };
+                    revoked_tombstone_at = reclaimed_tombstone_at;
+                    let Some(refreshed_peer) = sql.query_opt::<PeerGrantRow>(
+                        "SELECT max_version, revoked_below_version, active_token_hash, \
+                         message_count, total_bytes \
+                         FROM peer_grants WHERE peer_slot_id = ?",
+                        params![peer_slot_id.as_ref()]?,
+                    )?
+                    else {
+                        return Ok(Err(StorageErrorKind::WriteTokenRejected.into()));
+                    };
+                    peer = refreshed_peer;
+                    stats = sql
+                        .query_opt::<RecipientStatsRow>(
+                            "SELECT last_sequence, message_count, total_bytes, authorized_peer_count \
+                             FROM recipient_stats WHERE only = 0",
+                            vec![],
+                        )?
+                        .unwrap_or(RecipientStatsRow {
+                            last_sequence: 0,
+                            message_count: 0,
+                            total_bytes: 0,
+                            authorized_peer_count: 0,
+                        });
+                    let refreshed_quota = MailboxQuotaSnapshot {
+                        peer_message_count: peer.message_count,
+                        peer_bytes: peer.total_bytes,
+                        recipient_message_count: stats.message_count,
+                        recipient_bytes: stats.total_bytes,
+                    };
+                    if !within_mailbox_quotas(refreshed_quota, incoming_bytes) {
+                        return Ok(Err(StorageErrorKind::MailboxFull.into()));
+                    }
                 }
 
                 let Some(next_sequence) = stats
@@ -337,7 +591,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                         replacing_expired_dedup,
                     )?;
                 }
-                Ok(Ok((next_sequence, true)))
+                Ok(Ok((next_sequence, true, revoked_tombstone_at)))
             })
             .map_err(sql_err)?
     }
@@ -345,7 +599,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
     /// Reads unexpired unified mailbox messages strictly after `after_sequence`, optionally
     /// atomically executing a piggybacked monotonic prefix ACK (`sequence <= ack_up_to_sequence`)
     /// first. Never allocates DO tables for unknown accounts.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn fetch_signed_v3(
         &self,
         after_sequence: u64,
@@ -360,7 +614,7 @@ impl<S: SqlExec> IdentityStore<'_, S> {
 
     /// Reads unexpired unified mailbox messages strictly after `after_sequence`, returning the page
     /// plus an optional revoked-peer tombstone expiry deadline if a piggybacked ACK emptied a
-    /// revoked peer slot.
+    /// not-yet-due revoked peer slot.
     pub(super) fn fetch_signed_v3_with_alarm(
         &self,
         after_sequence: u64,
@@ -389,11 +643,10 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                 |sql| -> WorkerResult<StorageResult<(MailboxPageV3, Option<u64>)>> {
                     let mut revoked_tombstone_at = None;
                     if ack_up_to_sequence > 0 {
-                        let Some((_, tombstone_at)) = ack_messages_sql(sql, ack_up_to_sequence)?
-                        else {
-                            return Ok(Err(StorageErrorKind::InvalidArgument.into()));
-                        };
-                        revoked_tombstone_at = tombstone_at;
+                        match ack_messages_sql(sql, ack_up_to_sequence, Some(now_ms))? {
+                            Ok((_, tombstone_at)) => revoked_tombstone_at = tombstone_at,
+                            Err(err) => return Ok(Err(err)),
+                        }
                     }
 
                     if limit == 0 {
@@ -414,10 +667,14 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                         )));
                     }
 
-                    // Step 1: lightweight metadata query (limit + 1 so `has_more` is exact).
+                    // Step 1: lightweight metadata query (limit + 1 so `has_more` is exact),
+                    // validating persisted `bytes` against SQLite `length(...)` before page
+                    // selection so overstated first rows fail closed instead of wedging fetches.
                     let query_limit = u64::from(limit).saturating_add(1);
                     let metas: Vec<MessageMetaRow> = sql.query(
-                        "SELECT sequence, bytes FROM mailbox_v3 \
+                        "SELECT sequence, bytes, \
+                                (length(header) + length(content) + coalesce(length(carried_initial), 0)) AS actual_bytes \
+                         FROM mailbox_v3 \
                          WHERE sequence > ? AND created_at >= ? \
                          ORDER BY sequence LIMIT ?",
                         params![after_sequence, cutoff, query_limit]?,
@@ -433,6 +690,15 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                         if taken >= limit as usize {
                             has_more = true;
                             break;
+                        }
+                        if meta.bytes != meta.actual_bytes {
+                            return Ok(Err(StorageError::new(
+                                StorageErrorKind::Corrupt,
+                                format!(
+                                    "corrupt stored mailbox bytes mismatch: recorded {}, actual {}",
+                                    meta.bytes, meta.actual_bytes
+                                ),
+                            )));
                         }
                         let next_bytes = total_bytes.saturating_add(meta.bytes);
                         if next_bytes > max_size {
@@ -453,9 +719,10 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                         )));
                     };
 
-                    // Step 2: materialize ONLY the exact rows within `limit` and `max_size`.
+                    // Step 2: materialize ONLY the exact rows within `limit` and `max_size`,
+                    // validating persisted `bytes` against actual payload lengths inside the tx.
                     let rows: Vec<MailboxRow> = sql.query(
-                        "SELECT created_at, sequence, token_hash, header, content, carried_initial \
+                        "SELECT created_at, sequence, token_hash, header, content, carried_initial, bytes \
                          FROM mailbox_v3 \
                          WHERE sequence > ? AND sequence <= ? AND created_at >= ? \
                          ORDER BY sequence",
@@ -485,29 +752,26 @@ impl<S: SqlExec> IdentityStore<'_, S> {
 
     /// Explicitly deletes all messages with `sequence <= up_to_sequence`, preserving
     /// `recipient_stats.last_sequence` monotonically.
-    #[cfg(test)]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn ack_messages_v3(&self, up_to_sequence: u64) -> StorageResult<u64> {
-        self.ack_messages_v3_with_alarm(up_to_sequence)
+        self.ack_messages_v3_with_alarm(up_to_sequence, None)
             .map(|(deleted, _)| deleted)
     }
 
-    /// Explicitly deletes all messages with `sequence <= up_to_sequence`, returning `(deleted,
-    /// earliest_revoked_tombstone_at)` if any revoked peer slot just emptied.
+    /// Explicitly deletes all messages with `sequence <= up_to_sequence`, immediately pruning any
+    /// already-due empty revoked peer grants when `now_ms` is supplied, and returning `(deleted,
+    /// earliest_revoked_tombstone_at)` if any not-yet-due revoked peer slot just emptied.
     pub(super) fn ack_messages_v3_with_alarm(
         &self,
         up_to_sequence: u64,
+        now_ms: Option<u64>,
     ) -> StorageResult<(u64, Option<u64>)> {
         check_positive_safe_int(up_to_sequence)?;
         if !self.has_tables().map_err(sql_err)? {
             return Err(StorageErrorKind::InvalidArgument.into());
         }
         self.sql
-            .transaction_sync_result(|sql| -> WorkerResult<StorageResult<(u64, Option<u64>)>> {
-                match ack_messages_sql(sql, up_to_sequence)? {
-                    Some(usage) => Ok(Ok(usage)),
-                    None => Ok(Err(StorageErrorKind::InvalidArgument.into())),
-                }
-            })
+            .transaction_sync_result(|sql| ack_messages_sql(sql, up_to_sequence, now_ms))
             .map_err(sql_err)?
     }
 
@@ -879,33 +1143,72 @@ impl<S: SqlExec> IdentityStore<'_, S> {
             .map_err(sql_err)?
     }
 
-    /// Expires `dedup` rows, updates `dedup_counts`, and prunes zeroed `dedup_counts` rows
-    /// (`DELETE FROM dedup_counts WHERE count <= 0`) in one transaction.
+    /// Deletes at most `DEDUP_EXPIRE_BATCH_LIMIT` expired `dedup` rows ordered by
+    /// `dedup_by_expiry`, updates and prunes ONLY the affected `dedup_counts` entries, and returns
+    /// `true` when additional overdue `dedup` rows still remain for follow-up alarm runs.
+    pub(super) fn expire_dedup_bounded(&self, now_ms: u64) -> WorkerResult<bool> {
+        self.sql
+            .transaction_sync(|sql| expire_dedup_batch_sql(sql, now_ms, DEDUP_EXPIRE_BATCH_LIMIT))
+    }
+
+    /// Drains all expired `dedup` rows in bounded batches (test helper).
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(super) fn expire_dedup(&self, now_ms: u64) -> WorkerResult<()> {
-        self.sql.transaction_sync(|sql| {
-            let expired: Vec<TokenCountRow> = sql.query(
-                "SELECT token_hash, count(*) AS count FROM dedup \
-                 WHERE expires_at <= ? GROUP BY token_hash",
-                params![now_ms]?,
-            )?;
-            if !expired.is_empty() {
-                sql.exec("DELETE FROM dedup WHERE expires_at <= ?", params![now_ms]?)?;
-                for row in expired {
-                    sql.exec(
-                        "UPDATE dedup_counts SET count = max(0, count - ?) WHERE token_hash = ?",
-                        params![row.count, row.token_hash.as_ref()]?,
-                    )?;
-                }
-            }
-            sql.exec("DELETE FROM dedup_counts WHERE count <= 0", vec![])?;
-            Ok(())
-        })
+        while self.expire_dedup_bounded(now_ms)? {}
+        Ok(())
     }
 
     /// Prunes empty revoked `peer_grants` tombstones past `REVOCATION_TOMBSTONE_TTL_MS`.
     pub(super) fn prune_expired_peer_grants(&self, now_ms: u64) -> WorkerResult<()> {
         prune_expired_peer_grants_sql(self.sql, now_ms)
     }
+}
+
+fn expire_dedup_batch_sql<S: SqlExec>(sql: &S, now_ms: u64, limit: u64) -> WorkerResult<bool> {
+    let deleted: Vec<TokenHashRow> = sql.query(
+        "DELETE FROM dedup \
+         WHERE rowid IN ( \
+             SELECT rowid FROM dedup \
+             WHERE expires_at <= ? \
+             ORDER BY expires_at ASC \
+             LIMIT ? \
+         ) \
+         RETURNING token_hash",
+        params![now_ms, limit]?,
+    )?;
+    if deleted.is_empty() {
+        return Ok(false);
+    }
+    let deleted_len = deleted.len() as u64;
+    let mut by_token: HashMap<Vec<u8>, u64> = HashMap::new();
+    for row in deleted {
+        *by_token.entry(row.token_hash.into_vec()).or_insert(0) += 1;
+    }
+    for (token_hash, count) in by_token {
+        let updated: Option<CountRow> = sql.query_opt(
+            "UPDATE dedup_counts \
+             SET count = max(0, count - ?) \
+             WHERE token_hash = ? \
+             RETURNING count",
+            params![count, token_hash.as_slice()]?,
+        )?;
+        if updated.is_some_and(|row| row.count == 0) {
+            sql.exec(
+                "DELETE FROM dedup_counts WHERE token_hash = ? AND count <= 0",
+                params![token_hash.as_slice()]?,
+            )?;
+        }
+    }
+    if deleted_len < limit {
+        return Ok(false);
+    }
+    let more = sql
+        .query_opt::<CountRow>(
+            "SELECT 1 AS count FROM dedup WHERE expires_at <= ? LIMIT 1",
+            params![now_ms]?,
+        )?
+        .is_some();
+    Ok(more)
 }
 
 fn record_tombstone<S: SqlExec>(
@@ -1756,13 +2059,677 @@ mod tests {
             );
 
             // ACKing the final queued message empties the revoked peer grant and returns its
-            // exact tombstone prune deadline.
-            let (deleted, tombstone_at) = store.ack_messages_v3_with_alarm(1).unwrap();
+            // exact tombstone prune deadline when not yet due.
+            let (deleted, tombstone_at) = store
+                .ack_messages_v3_with_alarm(1, Some(revoke_at + 10))
+                .unwrap();
             assert_eq!(deleted, 1);
             assert_eq!(
                 tombstone_at,
                 Some(revoke_at + REVOCATION_TOMBSTONE_TTL_MS + 1)
             );
+        }
+
+        #[test]
+        fn ack_messages_immediately_prunes_already_due_revoked_peer_grant() {
+            let env = TestIdentity::new(100_000);
+            let now = 1_100_000;
+            let bob = publish_bob(&env, now);
+            let store = env.store();
+
+            store
+                .register_write_token_v3(
+                    &RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: tok(1),
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .unwrap();
+            let (seq1, _) = store.push_v3(&tok(1), b"h", b"b", None, None, now).unwrap();
+            assert_eq!(seq1, 1);
+
+            let revoke_at = now + 50;
+            store
+                .revoke_write_token_v3(
+                    &RevokeWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: None,
+                        min_grant_version: 2,
+                        target_through_version: None,
+                    },
+                    revoke_at,
+                )
+                .unwrap();
+
+            let after_ttl = revoke_at + REVOCATION_TOMBSTONE_TTL_MS + 1;
+            assert_eq!(
+                store
+                    .earliest_revoked_tombstone_for_ack(1, after_ttl)
+                    .unwrap(),
+                None
+            );
+            let (deleted, tombstone_at) = store
+                .ack_messages_v3_with_alarm(1, Some(after_ttl))
+                .unwrap();
+            assert_eq!(deleted, 1);
+            assert_eq!(tombstone_at, None);
+            let remaining: CountRow = env
+                .sql
+                .query_one(
+                    "SELECT count(*) AS count FROM peer_grants WHERE peer_slot_id = ?",
+                    params![slot(1).as_slice()].unwrap(),
+                )
+                .unwrap();
+            assert_eq!(remaining.count, 0);
+        }
+
+        #[test]
+        fn push_v3_reclaims_expired_rows_on_quota_rejection_preserving_sequence_and_dedup() {
+            let retention = 10_000;
+            let env = TestIdentity::new(retention);
+            let now = 1_500_000;
+            let bob = publish_bob(&env, now);
+            let store = env.store();
+
+            store
+                .register_write_token_v3(
+                    &RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: tok(1),
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .unwrap();
+
+            // Fill peer's byte quota using a small number of large messages, keeping one dedup ID.
+            let cid_old = [0xAA; 16];
+            let payload = vec![0x77; 32 * 1024];
+            let (seq1, inserted) = store
+                .push_v3(&tok(1), b"hdr", &payload, None, Some(&cid_old), now)
+                .unwrap();
+            assert_eq!((seq1, inserted), (1, true));
+            // Simulate a full peer queue of expired rows by pushing 1 more row and filling quota
+            // via 2,000 expired rows directly matching real accounting.
+            let mut total_bytes = (3 + payload.len()) as u64;
+            env.sql
+                .transaction_sync(|sql| {
+                    for seq in 2..=(MAX_QUEUE_MESSAGES as u64) {
+                        sql.exec(
+                            "INSERT INTO mailbox_v3 \
+                             (sequence, peer_slot_id, token_hash, header, content, carried_initial, bytes, created_at) \
+                             VALUES (?, ?, ?, ?, ?, NULL, 2, ?)",
+                            params![
+                                seq,
+                                slot(1).as_slice(),
+                                tok(1).as_slice(),
+                                b"h".as_slice(),
+                                b"c".as_slice(),
+                                now
+                            ]?,
+                        )?;
+                        total_bytes += 2;
+                    }
+                    sql.exec(
+                        "UPDATE peer_grants SET message_count = ?, total_bytes = ? WHERE peer_slot_id = ?",
+                        params![MAX_QUEUE_MESSAGES as u64, total_bytes, slot(1).as_slice()]?,
+                    )?;
+                    sql.exec(
+                        "UPDATE recipient_stats SET last_sequence = ?, message_count = ?, total_bytes = ? WHERE only = 0",
+                        params![MAX_QUEUE_MESSAGES as u64, MAX_QUEUE_MESSAGES as u64, total_bytes]?,
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            // Before retention elapses, push MUST still reject with MailboxFull.
+            assert_eq!(
+                store
+                    .push_v3(&tok(1), b"h", b"new", None, None, now + retention)
+                    .unwrap_err()
+                    .kind(),
+                StorageErrorKind::MailboxFull
+            );
+
+            // Once retention elapses (`created_at < now_ms - retention`), push MUST reclaim the
+            // expired rows transactionally, preserve `last_sequence` and `dedup`, and succeed!
+            let after_exp = now + retention + 1;
+            let (next_seq, next_inserted) = store
+                .push_v3(&tok(1), b"h", b"new", None, None, after_exp)
+                .unwrap();
+            assert_eq!(next_seq, MAX_QUEUE_MESSAGES as u64 + 1);
+            assert!(next_inserted);
+
+            let s = stats(&env);
+            assert_eq!(s.last_sequence, MAX_QUEUE_MESSAGES as u64 + 1);
+            assert_eq!(s.message_count, 1);
+            assert_eq!(s.total_bytes, 4);
+
+            // Dedup tombstone from seq 1 (24h TTL > 10s retention) MUST still be preserved!
+            assert_eq!(
+                store
+                    .push_v3(
+                        &tok(1),
+                        b"hdr",
+                        &payload,
+                        None,
+                        Some(&cid_old),
+                        after_exp + 1
+                    )
+                    .unwrap(),
+                (1, false)
+            );
+        }
+
+        #[test]
+        fn ack_and_expiry_fail_closed_and_roll_back_on_understated_counters() {
+            let env = TestIdentity::new(10_000);
+            let now = 1_600_000;
+            let bob = publish_bob(&env, now);
+            let store = env.store();
+
+            store
+                .register_write_token_v3(
+                    &RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: tok(1),
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .unwrap();
+            store
+                .push_v3(&tok(1), b"hdr", b"payload", None, None, now)
+                .unwrap();
+
+            // Understate `peer_grants.total_bytes` -> ACK must fail as Corrupt and roll back deletion.
+            env.sql
+                .exec(
+                    "UPDATE peer_grants SET total_bytes = 1 WHERE peer_slot_id = ?",
+                    params![slot(1).as_slice()].unwrap(),
+                )
+                .unwrap();
+            assert_eq!(
+                store.ack_messages_v3(1).unwrap_err().kind(),
+                StorageErrorKind::Corrupt
+            );
+            let rows_after_peer_err: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM mailbox_v3", vec![])
+                .unwrap();
+            assert_eq!(rows_after_peer_err.count, 1);
+
+            // Restore peer counters, understate `recipient_stats.message_count` -> ACK & expiry roll back!
+            env.sql
+                .exec(
+                    "UPDATE peer_grants SET total_bytes = 10 WHERE peer_slot_id = ?",
+                    params![slot(1).as_slice()].unwrap(),
+                )
+                .unwrap();
+            env.sql
+                .exec(
+                    "UPDATE recipient_stats SET message_count = 0 WHERE only = 0",
+                    vec![],
+                )
+                .unwrap();
+            assert_eq!(
+                store.ack_messages_v3(1).unwrap_err().kind(),
+                StorageErrorKind::Corrupt
+            );
+            assert!(store.expire_messages_and_initials(now + 20_000).is_err());
+            let rows_after_stats_err: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM mailbox_v3", vec![])
+                .unwrap();
+            assert_eq!(rows_after_stats_err.count, 1);
+        }
+
+        #[test]
+        fn fetch_signed_v3_rejects_understated_mailbox_bytes_and_rolls_back_piggybacked_ack() {
+            let env = TestIdentity::new(100_000);
+            let now = 1_700_000;
+            let bob = publish_bob(&env, now);
+            let store = env.store();
+
+            store
+                .register_write_token_v3(
+                    &RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: tok(1),
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .unwrap();
+            store
+                .push_v3(&tok(1), b"h1", b"first-body", None, None, now)
+                .unwrap();
+            store
+                .push_v3(&tok(1), b"h2", b"second-body-much-longer", None, None, now)
+                .unwrap();
+
+            // Tamper with persisted `bytes` on seq 2 so it claims only 1 byte.
+            env.sql
+                .exec("UPDATE mailbox_v3 SET bytes = 1 WHERE sequence = 2", vec![])
+                .unwrap();
+
+            let err = store.fetch_signed_v3(0, 10, 16, 1, now).unwrap_err();
+            assert_eq!(err.kind(), StorageErrorKind::Corrupt);
+
+            // Piggybacked ACK of seq 1 MUST have rolled back.
+            let count: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM mailbox_v3", vec![])
+                .unwrap();
+            assert_eq!(count.count, 2);
+
+            // Deleting a row with understated `bytes` MUST fail closed instead of leaving phantom
+            // bytes charged to `peer_grants` / `recipient_stats`.
+            assert_eq!(
+                store.ack_messages_v3(2).unwrap_err().kind(),
+                StorageErrorKind::Corrupt
+            );
+            let count_after_ack: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM mailbox_v3", vec![])
+                .unwrap();
+            assert_eq!(count_after_ack.count, 2);
+
+            // Overstating the first row's `bytes` beyond `max_size` MUST fail as Corrupt in Step 1
+            // instead of returning an indefinitely empty page with `has_more = true`.
+            env.sql
+                .exec(
+                    "UPDATE mailbox_v3 SET bytes = 25 WHERE sequence = 2",
+                    vec![],
+                )
+                .unwrap();
+            env.sql
+                .exec(
+                    "UPDATE mailbox_v3 SET bytes = 99999999 WHERE sequence = 1",
+                    vec![],
+                )
+                .unwrap();
+            assert_eq!(
+                store
+                    .fetch_signed_v3(0, 10, 1024, 0, now)
+                    .unwrap_err()
+                    .kind(),
+                StorageErrorKind::Corrupt
+            );
+        }
+
+        #[test]
+        fn partial_ack_does_not_delete_revoked_grant_or_orphan_rows_when_peer_count_understated() {
+            let env = TestIdentity::new(100_000);
+            let now = 1_750_000;
+            let bob = publish_bob(&env, now);
+            let store = env.store();
+
+            store
+                .register_write_token_v3(
+                    &RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: tok(1),
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .unwrap();
+            store
+                .push_v3(&tok(1), b"h1", b"body1", None, None, now)
+                .unwrap();
+            store
+                .push_v3(&tok(1), b"h2", b"body2", None, None, now + 1)
+                .unwrap();
+
+            let revoke_at = now + 10;
+            store
+                .revoke_write_token_v3(
+                    &RevokeWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: None,
+                        min_grant_version: 2,
+                        target_through_version: None,
+                    },
+                    revoke_at,
+                )
+                .unwrap();
+
+            // Understate `peer_grants.message_count = 1` (while 2 messages remain) and advance
+            // past tombstone TTL. Partial ACK of seq 1 MUST roll back as Corrupt instead of
+            // deleting `peer_grants` and orphaning seq 2.
+            env.sql
+                .exec(
+                    "UPDATE peer_grants SET message_count = 1, total_bytes = 7 WHERE peer_slot_id = ?",
+                    params![slot(1).as_slice()].unwrap(),
+                )
+                .unwrap();
+            let after_ttl = revoke_at + REVOCATION_TOMBSTONE_TTL_MS + 1;
+            assert_eq!(
+                store
+                    .ack_messages_v3_with_alarm(1, Some(after_ttl))
+                    .unwrap_err()
+                    .kind(),
+                StorageErrorKind::Corrupt
+            );
+            let remaining_msgs: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM mailbox_v3", vec![])
+                .unwrap();
+            let remaining_grant: CountRow = env
+                .sql
+                .query_one(
+                    "SELECT count(*) AS count FROM peer_grants WHERE peer_slot_id = ?",
+                    params![slot(1).as_slice()].unwrap(),
+                )
+                .unwrap();
+            assert_eq!(remaining_msgs.count, 2);
+            assert_eq!(remaining_grant.count, 1);
+        }
+
+        #[test]
+        fn expire_dedup_bounded_deletes_in_capped_batches_and_reports_remaining_work() {
+            let env = TestIdentity::new(100_000);
+            let now = 1_800_000;
+            let bob = publish_bob(&env, now);
+            let store = env.store();
+
+            store
+                .register_write_token_v3(
+                    &RegisterWriteTokenV3Record {
+                        recipient: bob,
+                        peer_slot_id: slot(1),
+                        token_hash: tok(1),
+                        grant_version: 1,
+                        pin_active: true,
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .unwrap();
+
+            let total_rows = DEDUP_EXPIRE_BATCH_LIMIT + 37;
+            env.sql
+                .transaction_sync(|sql| {
+                    for i in 0..total_rows {
+                        let mut cid = [0u8; 16];
+                        cid[..8].copy_from_slice(&i.to_be_bytes());
+                        sql.exec(
+                            "INSERT INTO dedup (token_hash, client_message_id, sequence, created_at, expires_at) \
+                             VALUES (?, ?, ?, ?, ?)",
+                            params![tok(1).as_slice(), cid.as_slice(), i + 1, now, now + 100 + i]?,
+                        )?;
+                    }
+                    sql.exec(
+                        "INSERT INTO dedup_counts (token_hash, count) VALUES (?, ?)",
+                        params![tok(1).as_slice(), total_rows]?,
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            let expire_now = now + 100 + total_rows;
+            // First bounded call deletes exactly DEDUP_EXPIRE_BATCH_LIMIT rows and reports more work.
+            assert!(store.expire_dedup_bounded(expire_now).unwrap());
+            let after_first: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM dedup", vec![])
+                .unwrap();
+            assert_eq!(after_first.count, 37);
+            let count_row: CountRow = env
+                .sql
+                .query_one(
+                    "SELECT count FROM dedup_counts WHERE token_hash = ?",
+                    params![tok(1).as_slice()].unwrap(),
+                )
+                .unwrap();
+            assert_eq!(count_row.count, 37);
+
+            // Second bounded call deletes the remaining 37 rows, removes `dedup_counts`, and reports caught up.
+            assert!(!store.expire_dedup_bounded(expire_now).unwrap());
+            let after_second: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM dedup", vec![])
+                .unwrap();
+            assert_eq!(after_second.count, 0);
+            let remaining_counts: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM dedup_counts", vec![])
+                .unwrap();
+            assert_eq!(remaining_counts.count, 0);
+        }
+
+        #[test]
+        fn dedup_clock_regression_matches_memory_store_parity() {
+            use futures_util::FutureExt;
+            use storage::{MailboxStoreV3, MemoryStore};
+
+            let env = TestIdentity::new(100_000);
+            let now = 2_000_000;
+            let bob = publish_bob(&env, now);
+            let sqlite = env.store();
+
+            let memory = MemoryStore::default();
+            let (root, _) = bob_account();
+            let cert = DelegationCert::from_raw_parts(
+                V3_PROTOCOL_VERSION,
+                root.as_bytes(),
+                &vec![0x11; OP_PUBLIC_KEY_LENGTH],
+                1,
+                now,
+                now + DEFAULT_CERT_TTL_MS,
+                &vec![0x33; ROOT_SIGNATURE_LENGTH],
+            )
+            .unwrap();
+            let ek = Bytes::from(vec![0x44; ML_KEM_1024_EK_LENGTH]);
+            let id = spk_id(&ek).unwrap();
+            let sig = OpSignature::from_slice(&vec![0x55; OP_SIGNATURE_LENGTH]).unwrap();
+            let spk = StoredSpkV3 {
+                generation: 1,
+                spk_id: id,
+                spk_ek: ek,
+                spk_sig: sig.clone(),
+            };
+            let manifest = StoredCapabilityManifestV3 {
+                version: V3_PROTOCOL_VERSION,
+                audience: "relay.example".into(),
+                account_id: bob,
+                cert_seq: 1,
+                manifest_seq: 1,
+                generation: 1,
+                issued_at: now,
+                expires_at: now + DEFAULT_CERT_TTL_MS,
+                spk_id: id,
+                signature: sig,
+                manifest_blob: Bytes::from_static(b"manifest"),
+            };
+            storage::HandshakeStoreV3::publish_v3(
+                &memory,
+                PublishV3Record {
+                    mutation: storage::testing::test_mutation(0, 0, 0),
+                    cert,
+                    manifest,
+                    spk_update: SpkPublishV3::Install {
+                        spk,
+                        initial_opk_batch: None,
+                    },
+                    compromise_revoke: false,
+                    notify_key: [0x77; 32].into(),
+                    timestamp: now,
+                },
+                now,
+            )
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+
+            let grant_a = RegisterWriteTokenV3Record {
+                recipient: bob,
+                peer_slot_id: slot(1),
+                token_hash: tok(1),
+                grant_version: 1,
+                pin_active: true,
+                timestamp: now,
+            };
+            let grant_b = RegisterWriteTokenV3Record {
+                recipient: bob,
+                peer_slot_id: slot(2),
+                token_hash: tok(2),
+                grant_version: 1,
+                pin_active: true,
+                timestamp: now,
+            };
+            for grant in [grant_a, grant_b] {
+                sqlite.register_write_token_v3(&grant, now).unwrap();
+                memory
+                    .register_write_token_v3(grant, now)
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap();
+            }
+
+            // Single-token clock regression: A -> B (same token at A expiry) -> A (1 ms earlier).
+            let cid_a = [0xAA; 16];
+            let cid_b = [0xBB; 16];
+            let sql_1 = sqlite
+                .push_v3(&tok(1), b"h", b"a", None, Some(&cid_a), now)
+                .unwrap()
+                .0;
+            let mem_1 = memory
+                .push_v3(
+                    &bob,
+                    &tok(1),
+                    Bytes::from_static(b"h"),
+                    Bytes::from_static(b"a"),
+                    None,
+                    Some(cid_a),
+                    now,
+                )
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            assert_eq!((sql_1, mem_1), (1, 1));
+
+            let exp_ts = now + DEDUP_TTL_MS;
+            let sql_2 = sqlite
+                .push_v3(&tok(1), b"h", b"b", None, Some(&cid_b), exp_ts)
+                .unwrap()
+                .0;
+            let mem_2 = memory
+                .push_v3(
+                    &bob,
+                    &tok(1),
+                    Bytes::from_static(b"h"),
+                    Bytes::from_static(b"b"),
+                    None,
+                    Some(cid_b),
+                    exp_ts,
+                )
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            assert_eq!((sql_2, mem_2), (2, 2));
+
+            let regressed = exp_ts - 1;
+            let sql_3 = sqlite
+                .push_v3(&tok(1), b"h", b"a", None, Some(&cid_a), regressed)
+                .unwrap()
+                .0;
+            let mem_3 = memory
+                .push_v3(
+                    &bob,
+                    &tok(1),
+                    Bytes::from_static(b"h"),
+                    Bytes::from_static(b"a"),
+                    None,
+                    Some(cid_a),
+                    regressed,
+                )
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            assert_eq!((sql_3, mem_3), (3, 3));
+
+            // Cross-token clock regression: token A -> token B (at A expiry) -> retry token A 1 ms earlier.
+            let cid_c = [0xCC; 16];
+            let cid_d = [0xDD; 16];
+            let t2 = exp_ts + 10_000;
+            let sql_4 = sqlite
+                .push_v3(&tok(1), b"h", b"c", None, Some(&cid_c), t2)
+                .unwrap()
+                .0;
+            let mem_4 = memory
+                .push_v3(
+                    &bob,
+                    &tok(1),
+                    Bytes::from_static(b"h"),
+                    Bytes::from_static(b"c"),
+                    None,
+                    Some(cid_c),
+                    t2,
+                )
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            assert_eq!((sql_4, mem_4), (4, 4));
+
+            let exp_t2 = t2 + DEDUP_TTL_MS;
+            let sql_5 = sqlite
+                .push_v3(&tok(2), b"h", b"d", None, Some(&cid_d), exp_t2)
+                .unwrap()
+                .0;
+            let mem_5 = memory
+                .push_v3(
+                    &bob,
+                    &tok(2),
+                    Bytes::from_static(b"h"),
+                    Bytes::from_static(b"d"),
+                    None,
+                    Some(cid_d),
+                    exp_t2,
+                )
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            assert_eq!((sql_5, mem_5), (5, 5));
+
+            let sql_6 = sqlite
+                .push_v3(&tok(1), b"h", b"c", None, Some(&cid_c), exp_t2 - 1)
+                .unwrap()
+                .0;
+            let mem_6 = memory
+                .push_v3(
+                    &bob,
+                    &tok(1),
+                    Bytes::from_static(b"h"),
+                    Bytes::from_static(b"c"),
+                    None,
+                    Some(cid_c),
+                    exp_t2 - 1,
+                )
+                .now_or_never()
+                .unwrap()
+                .unwrap();
+            assert_eq!((sql_6, mem_6), (6, 6));
         }
     }
 }

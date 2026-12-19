@@ -310,6 +310,7 @@ export async function signRefillPrekeysV3(params: {
   rootSeed: number;
   opSeed: number;
   certSeq: number;
+  expectedBase?: { cert_seq: number; manifest_seq: number; max_batch_id: number };
   audience?: string;
   timestamp: number;
   generation: number;
@@ -328,7 +329,7 @@ export async function signRefillPrekeysV3(params: {
     merkle_root_hex: string;
   }>({
     action: "sign_refill_prekeys_v3",
-    expected_base: { cert_seq: params.certSeq, manifest_seq: 2, max_batch_id: 1 },
+    expected_base: params.expectedBase ?? { cert_seq: params.certSeq, manifest_seq: 2, max_batch_id: 1 },
     root_seed: params.rootSeed,
     op_seed: params.opSeed,
     cert_seq: params.certSeq,
@@ -477,6 +478,7 @@ export async function signRevokeWriteTokenV3(params: {
   peerSlotId: Uint8Array;
   tokenHash?: Uint8Array;
   minGrantVersion: number;
+  targetThroughVersion?: number;
 }): Promise<Uint8Array> {
   const res = await pqcCall<{ request_b64: string }>({
     action: "sign_revoke_write_token_v3",
@@ -488,6 +490,7 @@ export async function signRevokeWriteTokenV3(params: {
     peer_slot_id_hex: hex(params.peerSlotId),
     token_hash_hex: params.tokenHash ? hex(params.tokenHash) : undefined,
     min_grant_version: params.minGrantVersion,
+    target_through_version: params.targetThroughVersion,
   });
   return base64Decode(res.request_b64);
 }
@@ -746,9 +749,11 @@ export interface DecodedInitialMessageV3 {
 export function decodeListInitialMessagesV3Response(bytes: Uint8Array): {
   messages: DecodedInitialMessageV3[];
   hasMore: boolean;
+  requiredBytes: number;
 } {
   const messages: DecodedInitialMessageV3[] = [];
   let hasMore = false;
+  let requiredBytes = 0;
   for (const field of decodePbFields(bytes)) {
     if (field.fieldNumber === 1 && field.bytes) {
       let id = 0n;
@@ -770,9 +775,11 @@ export function decodeListInitialMessagesV3Response(bytes: Uint8Array): {
       messages.push({ id, enqueuedAt, version, senderAccountId, spkId });
     } else if (field.fieldNumber === 2 && field.varint !== undefined) {
       hasMore = field.varint !== 0n;
+    } else if (field.fieldNumber === 3 && field.varint !== undefined) {
+      requiredBytes = Number(field.varint);
     }
   }
-  return { messages, hasMore };
+  return { messages, hasMore, requiredBytes };
 }
 
 export function decodeAckInitialMessagesV3Response(bytes: Uint8Array): number {

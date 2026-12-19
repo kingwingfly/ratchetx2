@@ -37,6 +37,43 @@ const SELECT_IDENTITY_CERT: &str = "SELECT root_pk, cert_seq, op_pk, issued_at, 
      cert_blob, revoked_before_seq, notify_key, notify_key_gen, max_batch_id \
      FROM identity_cert WHERE only = 0";
 
+/// Historical v7 `initial_v3_payload_hash` digest format (`b"initial_v3/payload_hash\0"`).
+///
+/// Used solely as a backward-compatibility fallback when checking migrated v7 `acked_initial_v3`
+/// tombstones whose full message bodies were no longer stored at v7 -> v8 upgrade time.
+fn legacy_v7_initial_v3_payload_hash(msg: &StoredInitialMessageV3) -> [u8; 64] {
+    use sha2::{Digest, Sha512};
+
+    let mut h = Sha512::new();
+    h.update(b"initial_v3/payload_hash\0");
+    h.update(msg.version.to_be_bytes());
+    h.update(msg.sender_account_id.as_bytes());
+    h.update(msg.recipient_account_id.as_bytes());
+    h.update(msg.handshake_id);
+    h.update(msg.manifest_digest);
+    h.update(msg.spk_id);
+    h.update((msg.ct_spk.len() as u32).to_be_bytes());
+    h.update(&msg.ct_spk);
+    match (&msg.opk_id, &msg.ct_opk) {
+        (Some(opk_id), Some(ct_opk)) => {
+            h.update([1u8]);
+            h.update(opk_id);
+            h.update((ct_opk.len() as u32).to_be_bytes());
+            h.update(ct_opk);
+        }
+        _ => {
+            h.update([0u8]);
+        }
+    }
+    h.update((msg.ek_a1.len() as u32).to_be_bytes());
+    h.update(&msg.ek_a1);
+    h.update((msg.first_header.len() as u32).to_be_bytes());
+    h.update(&msg.first_header);
+    h.update((msg.first_content.len() as u32).to_be_bytes());
+    h.update(&msg.first_content);
+    h.finalize().into()
+}
+
 fn stored_receipt<S: SqlExec>(
     sql: &S,
     id: &[u8; 16],
@@ -622,9 +659,10 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                     Ok(Err(status)) => return Ok(Ok(status)),
                     Err(err) => return Ok(Err(err)),
                 };
-                let receipt = plan
-                    .receipt(&stamp)
-                    .map_err(|e| WorkerError::RustError(e.to_string()))?;
+                let receipt = match plan.receipt(&stamp) {
+                    Ok(receipt) => receipt,
+                    Err(err) => return Ok(Err(err)),
+                };
                 if !ready {
                     super::schema::create_schema(sql)?;
                 }
@@ -921,14 +959,102 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                          FROM opk_leaves ORDER BY batch_id ASC, leaf_index ASC LIMIT 1",
                         vec![],
                     )? {
+                        let Some(batch_row) = sql.query_opt::<OpkBatchRow>(
+                            "SELECT leaf_count, merkle_root, batch_sig, leaf_hashes \
+                             FROM opk_batches \
+                             WHERE batch_id = ? AND batch_sig IS NOT NULL AND leaf_hashes IS NOT NULL",
+                            params![leaf.batch_id]?,
+                        )?
+                        else {
+                            return Ok(Err(StorageError::new(
+                                StorageErrorKind::Corrupt,
+                                "opk leaf references missing or exhausted batch",
+                            )));
+                        };
+
+                        let leaf_hashes = match batch_row.decode_leaf_hashes() {
+                            Ok(hashes) => hashes,
+                            Err(err) => {
+                                return Ok(Err(StorageError::new(
+                                    StorageErrorKind::Corrupt,
+                                    err.to_string(),
+                                )));
+                            }
+                        };
+                        let merkle_root = match fixed_blob(batch_row.merkle_root, "merkle_root") {
+                            Ok(root) => root,
+                            Err(err) => {
+                                return Ok(Err(StorageError::new(
+                                    StorageErrorKind::Corrupt,
+                                    err.to_string(),
+                                )));
+                            }
+                        };
+                        let opk_id = match fixed_blob(leaf.opk_id, "opk_id") {
+                            Ok(id) => id,
+                            Err(err) => {
+                                return Ok(Err(StorageError::new(
+                                    StorageErrorKind::Corrupt,
+                                    err.to_string(),
+                                )));
+                            }
+                        };
+                        let batch_sig = match OpSignature::from_slice(&batch_row.batch_sig) {
+                            Ok(sig) => sig,
+                            Err(_) => {
+                                return Ok(Err(StorageError::new(
+                                    StorageErrorKind::Corrupt,
+                                    "corrupt stored batch_sig length",
+                                )));
+                            }
+                        };
+                        let (derived_opk_id, derived_leaf_hash) =
+                            match pq_identity::opk_leaf_hash_from_ek(leaf.leaf_index, &leaf.opk_ek)
+                            {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    return Ok(Err(StorageError::new(
+                                        StorageErrorKind::Corrupt,
+                                        format!("corrupt stored opk leaf ek: {err}"),
+                                    )));
+                                }
+                            };
+                        if derived_opk_id != opk_id
+                            || leaf_hashes.get(leaf.leaf_index as usize) != Some(&derived_leaf_hash)
+                        {
+                            return Ok(Err(StorageError::new(
+                                StorageErrorKind::Corrupt,
+                                "stored opk leaf does not match batch leaf hash or opk_id",
+                            )));
+                        }
+                        let tree = match OpkMerkleTree::from_leaf_hashes(leaf_hashes) {
+                            Ok(tree) => tree,
+                            Err(err) => {
+                                return Ok(Err(StorageError::new(
+                                    StorageErrorKind::Corrupt,
+                                    format!("corrupt opk_batches tree: {err}"),
+                                )));
+                            }
+                        };
+                        if tree.root() != merkle_root {
+                            return Ok(Err(StorageError::new(
+                                StorageErrorKind::Corrupt,
+                                "stored opk_batches merkle_root mismatch",
+                            )));
+                        }
+                        let merkle_proof = match tree.proof(leaf.leaf_index) {
+                            Ok(proof) => proof,
+                            Err(err) => {
+                                return Ok(Err(StorageError::new(
+                                    StorageErrorKind::Corrupt,
+                                    format!("corrupt opk leaf_index: {err}"),
+                                )));
+                            }
+                        };
+
                         sql.exec(
                             "DELETE FROM opk_leaves WHERE batch_id = ? AND leaf_index = ?",
                             params![leaf.batch_id, leaf.leaf_index]?,
-                        )?;
-                        let batch_row: OpkBatchRow = sql.query_one(
-                            "SELECT leaf_count, merkle_root, batch_sig, leaf_hashes \
-                             FROM opk_batches WHERE batch_id = ?",
-                            params![leaf.batch_id]?,
                         )?;
                         let remaining: CountRow = sql.query_one(
                             "SELECT count(*) AS count FROM opk_leaves WHERE batch_id = ?",
@@ -941,21 +1067,6 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                                 params![leaf.batch_id]?,
                             )?;
                         }
-
-                        let leaf_hashes = batch_row.decode_leaf_hashes()?;
-                        let tree = OpkMerkleTree::from_leaf_hashes(leaf_hashes).map_err(|e| {
-                            WorkerError::RustError(format!("corrupt opk_batches tree: {e}"))
-                        })?;
-                        let merkle_proof = tree.proof(leaf.leaf_index).map_err(|e| {
-                            WorkerError::RustError(format!("corrupt opk leaf_index: {e}"))
-                        })?;
-                        let merkle_root = fixed_blob(batch_row.merkle_root, "merkle_root")?;
-                        let batch_sig =
-                            OpSignature::from_slice(&batch_row.batch_sig).map_err(|_| {
-                                WorkerError::RustError("corrupt stored batch_sig length".into())
-                            })?;
-                        let opk_id = fixed_blob(leaf.opk_id, "opk_id")?;
-
                         sql.exec(
                             "INSERT INTO claim_timestamps(claimed_at) VALUES (?)",
                             params![now_ms]?,
@@ -1084,6 +1195,25 @@ impl<S: SqlExec> IdentityStore<'_, S> {
                         ]?,
                     )? {
                         if bool::from(acked.payload_hash.as_ref().ct_eq(payload_hash.as_slice())) {
+                            return Ok(Ok((
+                                InitialDispositionV3::Added {
+                                    id: acked.id,
+                                    enqueued_at: acked.enqueued_at,
+                                },
+                                false,
+                            )));
+                        }
+                        let legacy_hash = legacy_v7_initial_v3_payload_hash(&message);
+                        if bool::from(acked.payload_hash.as_ref().ct_eq(legacy_hash.as_slice())) {
+                            sql.exec(
+                                "UPDATE acked_initial_v3 SET payload_hash = ? \
+                                 WHERE sender_account_id = ? AND handshake_id = ?",
+                                params![
+                                    payload_hash.as_slice(),
+                                    message.sender_account_id.as_bytes().as_slice(),
+                                    message.handshake_id.as_slice()
+                                ]?,
+                            )?;
                             return Ok(Ok((
                                 InitialDispositionV3::Added {
                                     id: acked.id,
@@ -2120,5 +2250,264 @@ mod tests {
             )
             .unwrap();
         assert_eq!(remaining_buckets.count, 0);
+    }
+
+    #[test]
+    fn legacy_v7_acked_initial_retry_upgrades_digest_without_extending_expiry() {
+        let env = TestIdentity::new(INBOX_TTL_MS);
+        let store = env.store();
+        let now = 1_750_000_000_000;
+        let alice = test_root_pk(0x01).account_id();
+        let bob_root = test_root_pk(0x02);
+        let bob = bob_root.account_id();
+        let spk1 = test_spk(1, 0x21, 0x31);
+        let cert1 = test_cert(bob_root, 0x11, 1, now, now + DEFAULT_CERT_TTL_MS);
+
+        store
+            .publish_v3(
+                PublishV3Record {
+                    mutation: storage::testing::test_mutation(0, 0, 0),
+                    cert: cert1,
+                    manifest: test_manifest(bob, 1, 1, &spk1, now, 0x41),
+                    spk_update: SpkPublishV3::Install {
+                        spk: spk1.clone(),
+                        initial_opk_batch: None,
+                    },
+                    compromise_revoke: false,
+                    notify_key: [0xA1; 32].into(),
+                    timestamp: now,
+                },
+                now,
+            )
+            .unwrap();
+
+        let mut msg_with_opk = test_initial(alice, bob, spk1.spk_id, 0x61, 48);
+        let ct_opk = Bytes::from(vec![0x62; ML_KEM_1024_CT_LENGTH]);
+        msg_with_opk.handshake_id =
+            compute_handshake_id(&msg_with_opk.ct_spk, Some(&ct_opk)).unwrap();
+        msg_with_opk.opk_id = Some([0x63; 64]);
+        msg_with_opk.ct_opk = Some(ct_opk);
+
+        let msg_no_opk = test_initial(alice, bob, spk1.spk_id, 0x71, 48);
+
+        for (idx, msg) in [msg_no_opk, msg_with_opk].into_iter().enumerate() {
+            let legacy_hash = legacy_v7_initial_v3_payload_hash(&msg);
+            let canonical_hash = initial_v3_payload_hash(&msg);
+            assert_ne!(legacy_hash, canonical_hash);
+            let original_id = 100 + idx as u64;
+            let original_enqueued = now - 5_000;
+            let original_expiry = now + 500_000;
+            env.sql
+                .exec(
+                    "INSERT INTO acked_initial_v3 \
+                     (sender_account_id, handshake_id, id, enqueued_at, payload_hash, expires_at) \
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                    params![
+                        msg.sender_account_id.as_bytes().as_slice(),
+                        msg.handshake_id.as_slice(),
+                        original_id,
+                        original_enqueued,
+                        legacy_hash.as_slice(),
+                        original_expiry
+                    ]
+                    .unwrap(),
+                )
+                .unwrap();
+
+            // Mutated body with same `(sender, handshake_id)` must still be rejected.
+            let mut mutated = msg.clone();
+            mutated.first_content = Bytes::from(vec![0xFF; 48]);
+            assert_eq!(
+                store
+                    .store_initial_v3(mutated, 10, now + 10)
+                    .unwrap_err()
+                    .kind(),
+                StorageErrorKind::InvalidArgument
+            );
+
+            // Exact retry matches legacy v7 digest, upgrades stored digest in place, and preserves `expires_at`.
+            assert_eq!(
+                store.store_initial_v3(msg.clone(), 10, now + 20).unwrap(),
+                (
+                    InitialDispositionV3::Added {
+                        id: original_id,
+                        enqueued_at: original_enqueued,
+                    },
+                    false
+                )
+            );
+            #[derive(serde::Deserialize)]
+            struct AckDigestRow {
+                payload_hash: crate::objects::sql::Blob,
+                expires_at: u64,
+            }
+            let upgraded: AckDigestRow = env
+                .sql
+                .query_one(
+                    "SELECT payload_hash, expires_at FROM acked_initial_v3 \
+                     WHERE sender_account_id = ? AND handshake_id = ?",
+                    params![
+                        msg.sender_account_id.as_bytes().as_slice(),
+                        msg.handshake_id.as_slice()
+                    ]
+                    .unwrap(),
+                )
+                .unwrap();
+            assert_eq!(upgraded.payload_hash.as_ref(), canonical_hash.as_slice());
+            assert_eq!(upgraded.expires_at, original_expiry);
+
+            // Subsequent retry hits the upgraded canonical digest.
+            assert_eq!(
+                store.store_initial_v3(msg, 10, now + 30).unwrap(),
+                (
+                    InitialDispositionV3::Added {
+                        id: original_id,
+                        enqueued_at: original_enqueued,
+                    },
+                    false
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn claim_bundle_v3_rejects_corrupt_opk_leaf_or_root_and_rolls_back_atomically() {
+        for tamper_case in ["opk_ek", "opk_id", "merkle_root"] {
+            let env = TestIdentity::new(INBOX_TTL_MS);
+            let store = env.store();
+            let now = 1_750_000_000_000;
+            let bob_root = test_root_pk(0x04);
+            let bob = bob_root.account_id();
+            let cert1 = test_cert(bob_root, 0x11, 1, now, now + DEFAULT_CERT_TTL_MS);
+            let spk1 = test_spk(1, 0x21, 0x31);
+            let batch1 = test_opk_batch(1, 1, 1, 0x51, 0x61);
+
+            store
+                .publish_v3(
+                    PublishV3Record {
+                        mutation: storage::testing::test_mutation(0, 0, 0),
+                        cert: cert1,
+                        manifest: test_manifest(bob, 1, 1, &spk1, now, 0x41),
+                        spk_update: SpkPublishV3::Install {
+                            spk: spk1,
+                            initial_opk_batch: Some(batch1.clone()),
+                        },
+                        compromise_revoke: false,
+                        notify_key: [0xA1; 32].into(),
+                        timestamp: now,
+                    },
+                    now,
+                )
+                .unwrap();
+
+            match tamper_case {
+                "opk_ek" => {
+                    let mut bad_ek = batch1.leaves[0].opk_ek.to_vec();
+                    bad_ek[0] ^= 0xFF;
+                    env.sql
+                        .exec(
+                            "UPDATE opk_leaves SET opk_ek = ? WHERE batch_id = 1 AND leaf_index = 0",
+                            params![bad_ek.as_slice()].unwrap(),
+                        )
+                        .unwrap();
+                }
+                "opk_id" => {
+                    let mut bad_id = batch1.leaves[0].opk_id;
+                    bad_id[0] ^= 0xFF;
+                    env.sql
+                        .exec(
+                            "UPDATE opk_leaves SET opk_id = ? WHERE batch_id = 1 AND leaf_index = 0",
+                            params![bad_id.as_slice()].unwrap(),
+                        )
+                        .unwrap();
+                }
+                "merkle_root" => {
+                    let mut bad_root = batch1.merkle_root;
+                    bad_root[0] ^= 0xFF;
+                    env.sql
+                        .exec(
+                            "UPDATE opk_batches SET batch_sig = batch_sig WHERE batch_id = 1",
+                            vec![],
+                        )
+                        .unwrap();
+                    env.sql
+                        .exec_batch("DROP TRIGGER opk_batch_descriptor_immutable;")
+                        .unwrap();
+                    env.sql
+                        .exec(
+                            "UPDATE opk_batches SET merkle_root = ? WHERE batch_id = 1",
+                            params![bad_root.as_slice()].unwrap(),
+                        )
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            let err = store.claim_bundle_v3(bob, Some(1), now + 10).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                StorageErrorKind::Corrupt,
+                "tamper case {tamper_case} must return Corrupt"
+            );
+
+            // Leaf, live batch, and claim_timestamps MUST remain completely untouched.
+            let leaves: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM opk_leaves", vec![])
+                .unwrap();
+            let live_batches: CountRow = env
+                .sql
+                .query_one(
+                    "SELECT count(*) AS count FROM opk_batches WHERE batch_sig IS NOT NULL",
+                    vec![],
+                )
+                .unwrap();
+            let claims: CountRow = env
+                .sql
+                .query_one("SELECT count(*) AS count FROM claim_timestamps", vec![])
+                .unwrap();
+            assert_eq!(leaves.count, 1, "{tamper_case} must not delete leaf");
+            assert_eq!(
+                live_batches.count, 1,
+                "{tamper_case} must not exhaust batch"
+            );
+            assert_eq!(
+                claims.count, 0,
+                "{tamper_case} must not record claim timestamp"
+            );
+        }
+    }
+
+    #[test]
+    fn publish_v3_preserves_storage_error_kind_when_receipt_construction_fails() {
+        let env = TestIdentity::new(INBOX_TTL_MS);
+        let store = env.store();
+        let now = 1_750_000_000_000;
+        let bob_root = test_root_pk(0x05);
+        let bob = bob_root.account_id();
+        let cert1 = test_cert(bob_root, 0x11, 1, now, now + DEFAULT_CERT_TTL_MS);
+        let spk1 = test_spk(1, 0x21, 0x31);
+        let mut manifest = test_manifest(bob, 1, 1, &spk1, now, 0x41);
+        manifest.audience = String::new(); // Causes `ManifestBody::digest()` -> InvalidArgument.
+
+        let err = store
+            .publish_v3(
+                PublishV3Record {
+                    mutation: storage::testing::test_mutation(0, 0, 0),
+                    cert: cert1,
+                    manifest,
+                    spk_update: SpkPublishV3::Install {
+                        spk: spk1,
+                        initial_opk_batch: None,
+                    },
+                    compromise_revoke: false,
+                    notify_key: [0xA1; 32].into(),
+                    timestamp: now,
+                },
+                now,
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), StorageErrorKind::InvalidArgument);
+        assert!(!store.has_tables().unwrap());
     }
 }
