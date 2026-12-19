@@ -16,8 +16,11 @@ run() {
     echo
 }
 
-REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-cd "$REPO_ROOT/e2ee_chat_worker"
+REPO_ROOT="$(
+    CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." &&
+    pwd -P
+)"
+cd -- "$REPO_ROOT/e2ee_chat_worker"
 
 # 1. Production build check (never includes `--features conformance`).
 run worker-build --release

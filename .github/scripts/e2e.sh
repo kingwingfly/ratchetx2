@@ -16,8 +16,11 @@ run() {
     echo
 }
 
-REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-cd "$REPO_ROOT"
+REPO_ROOT="$(
+    CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." &&
+    pwd -P
+)"
+cd -- "$REPO_ROOT"
 
 if [ "${E2E_SKIP_WASM_TESTS:-0}" != "1" ]; then
     # Assert wasm-bindgen-test-runner matches Cargo.lock's wasm-bindgen version before running wasm tests.
@@ -176,13 +179,25 @@ verify_web_bundle() {
 
     # Assert `<meta name="e2ee-worker-manifest">` contains all 12 expected worker keys
     # pointing to existing hashed `/assets/*_loader.js` or `/assets/call-crypto-worker-*.js` files.
-    node - "$dist_dir" <<'EOF'
+    node - "$dist_dir" "$REPO_ROOT/e2ee_chat_web/scripts/js_tokenize.cjs" <<'EOF'
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
 const distDir = process.argv[2];
+const { tokenizeJs: sharedTokenizeJs } = require(process.argv[3]);
 const html = fs.readFileSync(path.join(distDir, 'index.html'), 'utf8');
+const sha256Hex16 = (filePath) =>
+  crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex').slice(0, 16);
+function extractTagAttrValues(tag, attrName) {
+  const values = [];
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'gi');
+  let m;
+  while ((m = re.exec(tag)) !== null) {
+    values.push(m[1] !== undefined ? m[1] : m[2]);
+  }
+  return values;
+}
 const match = html.match(/<meta\s+name="e2ee-worker-manifest"\s+content='([^']+)'\s*\/?>/);
 if (!match) {
   console.error('e2e.sh: missing <meta name="e2ee-worker-manifest"> in dist/index.html');
@@ -214,12 +229,13 @@ for (const key of expectedKeys) {
   const url = manifest[key];
   let pattern;
   if (key === 'call-crypto') {
-    pattern = /^\/assets\/call-crypto-worker-[0-9a-f]{8,}\.js$/;
+    pattern = /^\/assets\/call-crypto-worker-([0-9a-f]{16})\.js$/;
   } else {
     const expectedPrefix = key === 'vault_kdf' || key === 'slh_signer' ? key : `preview_${key}`;
-    pattern = new RegExp(`^/assets/${expectedPrefix}-[0-9a-f]{8,}_loader\\.js$`);
+    pattern = new RegExp(`^/assets/${expectedPrefix}-([0-9a-f]{16})_loader\\.js$`);
   }
-  if (typeof url !== 'string' || !pattern.test(url)) {
+  const urlMatch = typeof url === 'string' ? url.match(pattern) : null;
+  if (!urlMatch) {
     console.error(`e2e.sh: invalid worker manifest URL for "${key}": ${String(url)}`);
     process.exit(1);
   }
@@ -227,6 +243,45 @@ for (const key of expectedKeys) {
   if (!fs.existsSync(diskPath)) {
     console.error(`e2e.sh: worker script missing on disk for "${key}": ${diskPath}`);
     process.exit(1);
+  }
+  const actualHash = sha256Hex16(diskPath);
+  if (urlMatch[1] !== actualHash) {
+    console.error(
+      `e2e.sh: worker script hash mismatch for "${key}": ${url} (expected ${actualHash})`,
+    );
+    process.exit(1);
+  }
+  if (key !== 'call-crypto') {
+    const expectedPrefix = key === 'vault_kdf' || key === 'slh_signer' ? key : `preview_${key}`;
+    const loaderSrc = fs.readFileSync(diskPath, 'utf8');
+    const jsRef = loaderSrc.match(/importScripts\("([^"]+)"\)/);
+    const wasmRef = loaderSrc.match(/module_or_path:"([^"]+)"/);
+    if (!jsRef || !wasmRef) {
+      console.error(`e2e.sh: could not parse worker loader JS/WASM URLs in ${url}`);
+      process.exit(1);
+    }
+    const jsMatch = jsRef[1].match(new RegExp(`^/assets/${expectedPrefix}-([0-9a-f]{16})\\.js$`));
+    const wasmMatch = wasmRef[1].match(new RegExp(`^/assets/${expectedPrefix}-([0-9a-f]{16})_bg\\.wasm$`));
+    if (!jsMatch || !wasmMatch) {
+      console.error(`e2e.sh: invalid worker asset URLs inside ${url}: ${jsRef[1]}, ${wasmRef[1]}`);
+      process.exit(1);
+    }
+    const jsDiskPath = path.join(distDir, jsRef[1].slice(1));
+    const wasmDiskPath = path.join(distDir, wasmRef[1].slice(1));
+    if (!fs.existsSync(jsDiskPath) || !fs.existsSync(wasmDiskPath)) {
+      console.error(`e2e.sh: missing worker JS/WASM referenced by ${url}`);
+      process.exit(1);
+    }
+    const actualJsHash = sha256Hex16(jsDiskPath);
+    if (jsMatch[1] !== actualJsHash) {
+      console.error(`e2e.sh: worker JS hash mismatch for "${key}": ${jsRef[1]} (expected ${actualJsHash})`);
+      process.exit(1);
+    }
+    const actualWasmHash = sha256Hex16(wasmDiskPath);
+    if (wasmMatch[1] !== actualWasmHash) {
+      console.error(`e2e.sh: worker WASM hash mismatch for "${key}": ${wasmRef[1]} (expected ${actualWasmHash})`);
+      process.exit(1);
+    }
   }
 }
 
@@ -241,7 +296,10 @@ if (!Array.isArray(webManifest.icons) || webManifest.icons.length < 4) {
   process.exit(1);
 }
 for (const icon of webManifest.icons) {
-  if (typeof icon.src !== 'string' || !/^\/assets\/[a-z0-9_-]+-[0-9a-f]{8,}\.png$/.test(icon.src)) {
+  const iconMatch = typeof icon.src === 'string'
+    ? icon.src.match(/^\/assets\/[a-z0-9_-]+-([0-9a-f]{16})\.png$/)
+    : null;
+  if (!iconMatch) {
     console.error(`e2e.sh: invalid hashed manifest icon URL: ${String(icon.src)}`);
     process.exit(1);
   }
@@ -250,14 +308,36 @@ for (const icon of webManifest.icons) {
     console.error(`e2e.sh: manifest icon missing on disk: ${iconDiskPath}`);
     process.exit(1);
   }
+  const actualIconHash = sha256Hex16(iconDiskPath);
+  if (iconMatch[1] !== actualIconHash) {
+    console.error(`e2e.sh: manifest icon hash mismatch for ${icon.src} (expected ${actualIconHash})`);
+    process.exit(1);
+  }
 }
-const appleIconMatch = html.match(/<link\s+rel="apple-touch-icon"[^>]*href="([^"]+)"/);
-if (!appleIconMatch || !/^\/assets\/apple-touch-icon-[0-9a-f]{8,}\.png$/.test(appleIconMatch[1])) {
-  console.error('e2e.sh: missing or unhashed apple-touch-icon in dist/index.html');
+const linkTags = html.match(/<link\b[^>]*>/gi) || [];
+const appleLinks = linkTags.filter((tag) =>
+  extractTagAttrValues(tag, 'rel').includes('apple-touch-icon'),
+);
+if (appleLinks.length !== 1) {
+  console.error(`e2e.sh: expected 1 apple-touch-icon link in dist/index.html, found ${appleLinks.length}`);
   process.exit(1);
 }
-if (!fs.existsSync(path.join(distDir, appleIconMatch[1].slice(1)))) {
-  console.error(`e2e.sh: apple-touch-icon missing on disk: ${appleIconMatch[1]}`);
+const appleHrefs = extractTagAttrValues(appleLinks[0], 'href');
+const appleHrefMatch = appleHrefs.length === 1
+  ? appleHrefs[0].match(/^\/assets\/apple-touch-icon-([0-9a-f]{16})\.png$/)
+  : null;
+if (!appleHrefMatch) {
+  console.error(`e2e.sh: missing or unhashed apple-touch-icon href in dist/index.html: ${JSON.stringify(appleHrefs)}`);
+  process.exit(1);
+}
+const appleDiskPath = path.join(distDir, appleHrefs[0].slice(1));
+if (!fs.existsSync(appleDiskPath)) {
+  console.error(`e2e.sh: apple-touch-icon missing on disk: ${appleHrefs[0]}`);
+  process.exit(1);
+}
+const actualAppleHash = sha256Hex16(appleDiskPath);
+if (appleHrefMatch[1] !== actualAppleHash) {
+  console.error(`e2e.sh: apple-touch-icon hash mismatch for ${appleHrefs[0]} (expected ${actualAppleHash})`);
   process.exit(1);
 }
 
@@ -349,307 +429,10 @@ if (fs.existsSync(snippetsRoot)) {
 expectedSnippets.sort((a, b) => Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8')));
 
 function tokenizeJs(src, label) {
-  const tokens = [];
-  const len = src.length;
-  let i = 0;
-  let braceDepth = 0;
-  const templateBraceStack = [];
-  const parenControlStack = [];
-  const controlParenKeywords = new Set(['if', 'while', 'for', 'with']);
-  const regexAllowedKeywords = new Set([
-    'return', 'throw', 'case', 'default', 'delete', 'void', 'typeof',
-    'yield', 'await', 'in', 'instanceof', 'new', 'of', 'else', 'do',
-  ]);
-  const exprBraceKeywords = new Set([
-    'return', 'throw', 'case', 'delete', 'void', 'typeof',
-    'yield', 'await', 'in', 'instanceof', 'of',
-  ]);
-  const exprBracePunct = new Set([
-    '=', '(', '[', ',', ':', '?', '!', '~', '+', '-', '*', '/', '%', '&', '|', '^', '<', '>',
-    '=>', '==', '!=', '===', '!==', '<=', '>=', '&&', '||', '??', '**',
-    '<<', '>>', '>>>', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>=', '>>>=',
-    '**=', '&&=', '||=', '??=', '...',
-  ]);
-  const braceKindStack = [];
-  const regexDisallowPunct = new Set([')', ']', '++', '--']);
-  const memberPunct = new Set(['.', '?.', '#']);
-  const punct3 = new Set(['===', '!==', '>>>', '...', '<<=', '>>=', '**=', '&&=', '||=', '??=']);
-  const punct2 = new Set([
-    '++', '--', '=>', '==', '!=', '<=', '>=', '&&', '||', '??', '**',
-    '<<', '>>', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=',
-  ]);
-
-  function failParse(msg) {
+  return sharedTokenizeJs(src, label, (msg) => {
     console.error(`e2e.sh: ${msg}`);
     process.exit(1);
-  }
-
-  const lastToken = () => (tokens.length > 0 ? tokens[tokens.length - 1] : null);
-  const isIdentStart = (ch, code) =>
-    (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_' || ch === '$' || code >= 0x80;
-  const isIdentPart = (ch, code) => isIdentStart(ch, code) || (ch >= '0' && ch <= '9');
-
-  function opensExprBrace() {
-    const prev = lastToken();
-    if (!prev) return false;
-    if (prev.type === 'template_head') return true;
-    if (prev.type === 'punct') return exprBracePunct.has(prev.value);
-    if (prev.type === 'ident') {
-      const beforePrev = tokens.length >= 2 ? tokens[tokens.length - 2] : null;
-      if (beforePrev && beforePrev.type === 'punct' && memberPunct.has(beforePrev.value)) {
-        return false;
-      }
-      return exprBraceKeywords.has(prev.value);
-    }
-    return false;
-  }
-
-  function regexAllowed() {
-    const prev = lastToken();
-    if (!prev) return true;
-    if (prev.type === 'punct') {
-      if (prev.value === ')') return Boolean(prev.afterControl);
-      if (prev.value === '}') return !prev.isExpr;
-      return !regexDisallowPunct.has(prev.value);
-    }
-    if (prev.type === 'ident') {
-      const beforePrev = tokens.length >= 2 ? tokens[tokens.length - 2] : null;
-      if (beforePrev && beforePrev.type === 'punct' && memberPunct.has(beforePrev.value)) {
-        return false;
-      }
-      return regexAllowedKeywords.has(prev.value);
-    }
-    return prev.type === 'template_head';
-  }
-
-  function decodeStringLiteral(raw) {
-    const inner = raw.slice(1, -1);
-    const simpleEsc = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v' };
-    let out = '';
-    for (let k = 0; k < inner.length; k++) {
-      const ch = inner[k];
-      if (ch !== '\\') {
-        out += ch;
-        continue;
-      }
-      if (++k >= inner.length) break;
-      const esc = inner[k];
-      if (esc === '\r') {
-        if (inner[k + 1] === '\n') k++;
-      } else if (esc === '\n' || esc === '\u2028' || esc === '\u2029') {
-        // Line continuation
-      } else if (simpleEsc[esc]) {
-        out += simpleEsc[esc];
-      } else if (esc === '0' && !/[0-9]/.test(inner[k + 1] || '')) {
-        out += '\0';
-      } else if (esc === 'x' && /^[0-9a-fA-F]{2}$/.test(inner.slice(k + 1, k + 3))) {
-        out += String.fromCharCode(parseInt(inner.slice(k + 1, k + 3), 16));
-        k += 2;
-      } else if (esc === 'u' && inner[k + 1] === '{') {
-        const endBrace = inner.indexOf('}', k + 2);
-        if (endBrace !== -1) {
-          out += String.fromCodePoint(parseInt(inner.slice(k + 2, endBrace), 16));
-          k = endBrace;
-        }
-      } else if (esc === 'u' && /^[0-9a-fA-F]{4}$/.test(inner.slice(k + 1, k + 5))) {
-        out += String.fromCharCode(parseInt(inner.slice(k + 1, k + 5), 16));
-        k += 4;
-      } else {
-        out += esc;
-      }
-    }
-    return out;
-  }
-
-  function scanTemplateChunk(start, isOpening) {
-    while (i < len) {
-      const ch = src[i];
-      if (ch === '\\') {
-        i += src[i + 1] === '\r' && src[i + 2] === '\n' ? 3 : 2;
-        continue;
-      }
-      if (ch === '`') {
-        i++;
-        if (isOpening) {
-          tokens.push({
-            type: 'template_nosub',
-            quote: '`',
-            value: decodeStringLiteral(src.slice(start, i)),
-            start,
-            end: i,
-            braceDepth,
-          });
-        } else {
-          tokens.push({ type: 'template_tail', start, end: i, braceDepth });
-        }
-        return;
-      }
-      if (ch === '$' && src[i + 1] === '{') {
-        i += 2;
-        tokens.push({ type: 'template_head', start, end: i, braceDepth });
-        braceDepth++;
-        templateBraceStack.push(braceDepth);
-        return;
-      }
-      i++;
-    }
-    failParse(`unterminated template literal in ${label} at offset ${start}`);
-  }
-
-  if (src.startsWith('#!')) {
-    while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
-  }
-
-  while (i < len) {
-    const ch = src[i];
-    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f' || ch === '\v' || ch === '\ufeff') {
-      i++;
-      continue;
-    }
-    if (ch === '/') {
-      if (src[i + 1] === '/') {
-        i += 2;
-        while (i < len && src[i] !== '\n' && src[i] !== '\r') i++;
-        continue;
-      }
-      if (src[i + 1] === '*') {
-        i += 2;
-        while (i < len && !(src[i] === '*' && src[i + 1] === '/')) i++;
-        if (i >= len) failParse(`unterminated block comment in ${label}`);
-        i += 2;
-        continue;
-      }
-      if (regexAllowed()) {
-        const start = i++;
-        let inClass = false;
-        let closed = false;
-        while (i < len) {
-          const rc = src[i];
-          if (rc === '\\') {
-            i += 2;
-            continue;
-          }
-          if (rc === '[') inClass = true;
-          else if (rc === ']') inClass = false;
-          else if (rc === '/' && !inClass) {
-            i++;
-            while (i < len && /[a-zA-Z]/.test(src[i])) i++;
-            closed = true;
-            break;
-          } else if (rc === '\n' || rc === '\r') {
-            failParse(`unterminated regex literal in ${label} at offset ${start}`);
-          }
-          i++;
-        }
-        if (!closed) failParse(`unterminated regex literal in ${label} at offset ${start}`);
-        tokens.push({ type: 'regex', start, end: i, braceDepth });
-        continue;
-      }
-    }
-    if (ch === "'" || ch === '"') {
-      const start = i++;
-      let closed = false;
-      while (i < len) {
-        const sc = src[i];
-        if (sc === '\\') {
-          i += src[i + 1] === '\r' && src[i + 2] === '\n' ? 3 : 2;
-          continue;
-        }
-        if (sc === ch) {
-          i++;
-          closed = true;
-          break;
-        }
-        if (sc === '\n' || sc === '\r') failParse(`unterminated string literal in ${label} at offset ${start}`);
-        i++;
-      }
-      if (!closed) failParse(`unterminated string literal in ${label} at offset ${start}`);
-      tokens.push({
-        type: 'string',
-        quote: ch,
-        value: decodeStringLiteral(src.slice(start, i)),
-        start,
-        end: i,
-        braceDepth,
-      });
-      continue;
-    }
-    if (ch === '`') {
-      scanTemplateChunk(i++, true);
-      continue;
-    }
-    if (ch === '{') {
-      braceKindStack.push(opensExprBrace() ? 'expr' : 'block');
-      tokens.push({ type: 'punct', value: '{', start: i, end: i + 1, braceDepth });
-      braceDepth++;
-      i++;
-      continue;
-    }
-    if (ch === '}') {
-      const start = i++;
-      if (templateBraceStack.length > 0 && templateBraceStack[templateBraceStack.length - 1] === braceDepth) {
-        templateBraceStack.pop();
-        braceDepth--;
-        scanTemplateChunk(start, false);
-        continue;
-      }
-      braceDepth--;
-      const kind = braceKindStack.length > 0 ? braceKindStack.pop() : 'block';
-      tokens.push({ type: 'punct', value: '}', start, end: i, braceDepth, isExpr: kind === 'expr' });
-      continue;
-    }
-    if (ch === '(') {
-      const prev = lastToken();
-      const beforePrev = tokens.length >= 2 ? tokens[tokens.length - 2] : null;
-      const prevIsMember = beforePrev && beforePrev.type === 'punct' && memberPunct.has(beforePrev.value);
-      const isControl = !prevIsMember && Boolean(
-        prev && prev.type === 'ident' && (
-          controlParenKeywords.has(prev.value) ||
-          (prev.value === 'await' && beforePrev && beforePrev.type === 'ident' && beforePrev.value === 'for')
-        ),
-      );
-      parenControlStack.push(isControl);
-      tokens.push({ type: 'punct', value: '(', start: i, end: i + 1, braceDepth });
-      i++;
-      continue;
-    }
-    if (ch === ')') {
-      const afterControl = parenControlStack.length > 0 ? parenControlStack.pop() : false;
-      tokens.push({ type: 'punct', value: ')', start: i, end: i + 1, braceDepth, afterControl });
-      i++;
-      continue;
-    }
-    if ((ch >= '0' && ch <= '9') || (ch === '.' && src[i + 1] >= '0' && src[i + 1] <= '9')) {
-      const start = i++;
-      while (i < len) {
-        const nc = src[i];
-        if ((nc === 'e' || nc === 'E') && (src[i + 1] === '+' || src[i + 1] === '-')) i += 2;
-        else if (/[0-9a-zA-Z_.]/.test(nc)) i++;
-        else break;
-      }
-      tokens.push({ type: 'number', start, end: i, braceDepth });
-      continue;
-    }
-    if (isIdentStart(ch, src.charCodeAt(i))) {
-      const start = i++;
-      while (i < len && isIdentPart(src[i], src.charCodeAt(i))) i++;
-      tokens.push({ type: 'ident', value: src.slice(start, i), start, end: i, braceDepth });
-      continue;
-    }
-    const two = src.slice(i, i + 2);
-    let p = ch;
-    if (src.slice(i, i + 4) === '>>>=') p = '>>>=';
-    else if (punct3.has(src.slice(i, i + 3))) p = src.slice(i, i + 3);
-    else if (two === '?.' && !(src[i + 2] >= '0' && src[i + 2] <= '9')) p = '?.';
-    else if (punct2.has(two)) p = two;
-    tokens.push({ type: 'punct', value: p, start: i, end: i + p.length, braceDepth });
-    i += p.length;
-  }
-
-  if (braceDepth !== 0) {
-    failParse(`unbalanced braces while parsing ${label} (braceDepth=${braceDepth})`);
-  }
-  return tokens;
+  });
 }
 
 function extractEsmSpecifiers(tokens) {

@@ -18,6 +18,12 @@ run() {
     echo
 }
 
+REPO_ROOT="$(
+    CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." &&
+    pwd -P
+)"
+cd -- "$REPO_ROOT"
+
 run cargo fetch --locked
 run .github/scripts/check_zero_ecc.sh
 run cargo fmt --all -- --check
@@ -101,7 +107,10 @@ run cargo clippy --locked --target wasm32-unknown-unknown --features audio,worke
 run cargo clippy --locked --target wasm32-unknown-unknown --features search,worker --bins -p e2ee_chat_preview -- -D warnings
 run cargo clippy --locked --target wasm32-unknown-unknown --features diagram,worker --bins -p e2ee_chat_preview -- -D warnings
 run cargo clippy --locked --target wasm32-unknown-unknown --no-default-features --features markdown,worker -p e2ee_chat_preview -- -D warnings
-run cargo clippy --locked --target wasm32-unknown-unknown --features code,worker --bins -p e2ee_chat_preview -- -D warnings
+run cargo clippy --locked --target wasm32-unknown-unknown --no-default-features --features code-web,worker --bin preview_code_web -p e2ee_chat_preview -- -D warnings
+run cargo clippy --locked --target wasm32-unknown-unknown --no-default-features --features code-systems,worker --bin preview_code_systems -p e2ee_chat_preview -- -D warnings
+run cargo clippy --locked --target wasm32-unknown-unknown --no-default-features --features code-apps,worker --bin preview_code_apps -p e2ee_chat_preview -- -D warnings
+run cargo clippy --locked --target wasm32-unknown-unknown --no-default-features --features code-scripts,worker --bin preview_code_scripts -p e2ee_chat_preview -- -D warnings
 
 # When a browser WebDriver (CHROMEDRIVER) and wasm-bindgen-test-runner are present (e.g. local
 # verification runs), also run `e2ee_chat_signer`'s headless browser KAT & zeroing suite here.
