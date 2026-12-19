@@ -54,14 +54,192 @@ pub fn is_raster_image_mime(mime: &str) -> bool {
     RASTER_IMAGE_MIMES.contains(&mime)
 }
 
-/// Parse an RFC 9110 media type string with [`mime::Mime`], rejecting any ASCII control characters
-/// (such as CR/LF/NUL header-injection attempts), empty type/subtype (e.g. `"video/"`), and
-/// malformed parameter syntax without panicking.
-pub fn parse_mime(raw: &str) -> Option<mime::Mime> {
+/// Whether `b` is an RFC 9110 §5.6.2 HTTP token character (`tchar`).
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+/// Validate an RFC 9110 §5.6.4 `quoted-string` (`"..."` with `\`-escaped `quoted-pair` octets).
+fn is_valid_quoted_string(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return false;
+    }
+    let mut i = 1usize;
+    let end = bytes.len() - 1;
+    while i < end {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i >= end {
+                    return false;
+                }
+                let b = bytes[i];
+                // RFC 9110 §5.6.4 quoted-pair: HTAB / SP / VCHAR / obs-text.
+                if !(b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80) {
+                    return false;
+                }
+                i += 1;
+            }
+            b'"' => return false,
+            b if b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80 => i += 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Unescape a validated RFC 9110 §5.6.4 `quoted-string` into a form that pinned `mime 0.3` can
+/// parse verbatim, returning `None` if the unescaped value is empty or contains `"` or HTAB
+/// (`0x09`) — all of which `mime 0.3` cannot represent.
+fn unescape_quoted_string_for_mime(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    if bytes.len() < 3 {
+        return None;
+    }
+    let inner = &bytes[1..bytes.len() - 1];
+    let mut unescaped = Vec::with_capacity(inner.len());
+    let mut i = 0usize;
+    while i < inner.len() {
+        let b = if inner[i] == b'\\' {
+            i += 1;
+            *inner.get(i)?
+        } else {
+            inner[i]
+        };
+        if b == b'"' || b == b'\t' {
+            return None;
+        }
+        unescaped.push(b);
+        i += 1;
+    }
+    if unescaped.is_empty() {
+        return None;
+    }
+    String::from_utf8(unescaped).ok()
+}
+
+/// Normalize and validate an RFC 9110 §5.6.6 media type (`type/subtype *( OWS ";" OWS [ parameter ] )`),
+/// stripping OWS before `;` (which pinned `mime` rejects), unescaping representable RFC 9110 §5.6.4
+/// quoted-pairs (so `p="a\;b"` exposes `a;b`), and rejecting empty unquoted parameter values such
+/// as `audio/mp4; codecs=` (which pinned `mime` erroneously accepts). Strictly valid RFC 9110
+/// quoted-string parameters that `mime 0.3` cannot represent (`""`, unescaped `"`, or embedded
+/// HTAB) are validated and omitted from the string handed to `mime::Mime::from_str`.
+fn normalize_rfc9110_mime(raw: &str) -> Option<String> {
     if raw.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F) {
         return None;
     }
-    let parsed = raw.trim_matches([' ', '\t']).parse::<mime::Mime>().ok()?;
+    let trimmed = raw.trim_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (essence_raw, params_rest) = match trimmed.split_once(';') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (trimmed, None),
+    };
+    let essence = essence_raw.trim_end_matches([' ', '\t']);
+    let (ty, sub) = essence.split_once('/')?;
+    if ty.is_empty()
+        || sub.is_empty()
+        || !ty.bytes().all(is_http_tchar)
+        || !sub.bytes().all(is_http_tchar)
+    {
+        return None;
+    }
+    let Some(params_rest) = params_rest else {
+        return Some(essence.to_string());
+    };
+    let mut out = String::with_capacity(trimmed.len());
+    out.push_str(essence);
+    let bytes = params_rest.as_bytes();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    loop {
+        let at_end = i == bytes.len();
+        let at_sep = !at_end && !in_quotes && bytes[i] == b';';
+        if at_end || at_sep {
+            let seg = params_rest[seg_start..i].trim_matches([' ', '\t']);
+            if !seg.is_empty() {
+                let (name, value) = seg.split_once('=')?;
+                if name.is_empty() || !name.bytes().all(is_http_tchar) || value.is_empty() {
+                    return None;
+                }
+                if value.starts_with('"') {
+                    if !is_valid_quoted_string(value) {
+                        return None;
+                    }
+                    if let Some(unescaped) = unescape_quoted_string_for_mime(value) {
+                        out.push_str("; ");
+                        out.push_str(name);
+                        out.push_str("=\"");
+                        out.push_str(&unescaped);
+                        out.push('"');
+                    }
+                } else {
+                    if !value.bytes().all(is_http_tchar) {
+                        return None;
+                    }
+                    out.push_str("; ");
+                    out.push_str(name);
+                    out.push('=');
+                    out.push_str(value);
+                }
+            }
+            if at_end {
+                break;
+            }
+            seg_start = i + 1;
+        } else if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if bytes[i] == b'\\' {
+                escaped = true;
+            } else if bytes[i] == b'"' {
+                in_quotes = false;
+            }
+        } else if bytes[i] == b'"' {
+            in_quotes = true;
+        }
+        i += 1;
+    }
+    if in_quotes {
+        return None;
+    }
+    Some(out)
+}
+
+/// Parse an RFC 9110 media type string with [`mime::Mime`], rejecting any ASCII control characters
+/// (such as CR/LF/NUL header-injection attempts), empty type/subtype (e.g. `"video/"`), empty
+/// unquoted parameter values (e.g. `"audio/mp4; codecs="`), and malformed parameter syntax while
+/// normalizing valid RFC 9110 §5.6.6 whitespace around `;` without panicking.
+///
+/// Representable RFC 9110 §5.6.4 quoted-pairs (such as `p="a\;b"`) are unescaped for `mime`'s
+/// parameter accessors. Because pinned `mime 0.3` cannot represent empty quoted values (`""`),
+/// unescaped `"` inside quotes, or embedded HTAB, parameters with those valid RFC 9110 values are
+/// still syntax-checked and then omitted from the returned [`mime::Mime`]'s parameter list while
+/// preserving its exact `type_()`, `subtype()`, and `essence_str()`.
+pub fn parse_mime(raw: &str) -> Option<mime::Mime> {
+    let normalized = normalize_rfc9110_mime(raw)?;
+    let parsed = normalized.parse::<mime::Mime>().ok()?;
     if parsed.type_().as_str().is_empty() || parsed.subtype().as_str().is_empty() {
         return None;
     }
@@ -214,10 +392,18 @@ pub fn is_pdf(data: &[u8]) -> bool {
     infer::archive::is_pdf(infer_prefix(data)) && data.starts_with(b"%PDF-")
 }
 
-/// Discriminate ISO Base Media File Format (`ftyp`) containers by major and compatible brands,
-/// separating AVIF (`image/avif`), QuickTime (`video/quicktime`), M4A/M4B/M4P (`audio/mp4`),
-/// unsupported HEIF/HEIC (`MediaKind::Unsupported`), and generic MP4 (`video/mp4`).
-pub fn sniff_isobmff(data: &[u8]) -> Option<MediaKind> {
+/// Brand-level classification of a structurally valid ISO Base Media File Format (`ftyp`) header
+/// without walking `moov` track boxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IsobmffBrand {
+    Avif,
+    QuickTime,
+    Heif,
+    AudioBrand,
+    Generic,
+}
+
+fn parse_isobmff_brand(data: &[u8]) -> Option<IsobmffBrand> {
     // R41-P3-5: Require at least 16 actual bytes (8B header + 4B major + 4B minor version).
     if data.len() < 16 || &data[4..8] != b"ftyp" {
         return None;
@@ -275,13 +461,13 @@ pub fn sniff_isobmff(data: &[u8]) -> Option<MediaKind> {
             .any(|brand| matches!(brand, b"avif" | b"avis"))
         || infer::image::is_avif(prefix)
     {
-        return Some(MediaKind::Image("image/avif"));
+        return Some(IsobmffBrand::Avif);
     }
     if major == b"qt  " {
-        return Some(MediaKind::Video("video/quicktime"));
+        return Some(IsobmffBrand::QuickTime);
     }
     if matches!(major, b"M4A " | b"M4B " | b"M4P ") {
-        return Some(MediaKind::Audio("audio/mp4"));
+        return Some(IsobmffBrand::AudioBrand);
     }
     // R45-P3-7: Classify HEIC/HEIF still images as `Unsupported` whether the HEIF brand appears as
     // the major brand OR in the parsed `ftyp` compatible-brand list (e.g. `isom` major brand with
@@ -310,7 +496,7 @@ pub fn sniff_isobmff(data: &[u8]) -> Option<MediaKind> {
             .any(|brand| is_heif_brand(brand.as_slice()))
         || infer::image::is_heif(prefix)
     {
-        return Some(MediaKind::Unsupported);
+        return Some(IsobmffBrand::Heif);
     }
     // R39-P3-4: Audio-only AAC/ALAC containers often use `isom`/`mp42` as the major brand with
     // `M4A `/`M4B `/`M4P ` listed among compatible brands inside the declared `ftyp` box.
@@ -320,16 +506,93 @@ pub fn sniff_isobmff(data: &[u8]) -> Option<MediaKind> {
         .iter()
         .any(|brand| matches!(brand, b"M4A " | b"M4B " | b"M4P "))
     {
-        return Some(MediaKind::Audio("audio/mp4"));
+        return Some(IsobmffBrand::AudioBrand);
     }
-    // R46-P3-7: Generic ISO BMFF brands (e.g. FFmpeg AAC-only MP4 with `isom`/`iso6`/`iso2`/`mp41`
-    // and no `M4A ` compatible brand) carry track-handler metadata inside `moov/trak/mdia/hdlr`;
-    // classify as `audio/mp4` when bounded inspection finds at least one `soun` track and zero
-    // `vide`/`pict` tracks.
-    if isobmff_audio_only(data) {
-        return Some(MediaKind::Audio("audio/mp4"));
+    Some(IsobmffBrand::Generic)
+}
+
+/// Discriminate ISO Base Media File Format (`ftyp`) containers by major/compatible brands and
+/// bounded `moov` track-handler inspection, separating AVIF (`image/avif`), QuickTime
+/// (`video/quicktime`), M4A/M4B/M4P (`audio/mp4`, unless track handlers reveal an actual `vide`
+/// or `pict` track), unsupported HEIF/HEIC (`MediaKind::Unsupported`), and generic MP4
+/// (`video/mp4` or audio-only `audio/mp4`).
+pub fn sniff_isobmff(data: &[u8]) -> Option<MediaKind> {
+    match parse_isobmff_brand(data)? {
+        IsobmffBrand::Avif => Some(MediaKind::Image("image/avif")),
+        IsobmffBrand::QuickTime => Some(MediaKind::Video("video/quicktime")),
+        IsobmffBrand::Heif => Some(MediaKind::Unsupported),
+        IsobmffBrand::AudioBrand => match inspect_isobmff_tracks(data) {
+            IsobmffTracks::HasVideo => Some(MediaKind::Video("video/mp4")),
+            IsobmffTracks::AudioOnly | IsobmffTracks::Indeterminate => {
+                Some(MediaKind::Audio("audio/mp4"))
+            }
+        },
+        IsobmffBrand::Generic => match inspect_isobmff_tracks(data) {
+            IsobmffTracks::AudioOnly => Some(MediaKind::Audio("audio/mp4")),
+            IsobmffTracks::HasVideo | IsobmffTracks::Indeterminate => {
+                Some(MediaKind::Video("video/mp4"))
+            }
+        },
     }
-    Some(MediaKind::Video("video/mp4"))
+}
+
+/// Checked header of one ISO BMFF box shared between [`sniff`](crate::sniff) and `audio`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Mp4BoxHeader {
+    pub box_type: [u8; 4],
+    #[cfg(feature = "audio")]
+    pub len_raw: u32,
+    pub payload_start: usize,
+    /// Declared end of this box (`None` on `usize` overflow for 64-bit `largesize`).
+    pub box_end: Option<usize>,
+}
+
+/// Parse one ISO BMFF box header at `offset` within `buf` bounded by `parent_end`, handling
+/// 32-bit sizes, 64-bit `largesize` (`size == 1`), and to-parent-end boxes (`size == 0`) with
+/// checked arithmetic. Returns `None` on invalid or truncated headers (`size < 8`, `largesize < 16`,
+/// or header extending past `parent_end.min(buf.len())`).
+pub(crate) fn parse_mp4_box_header(
+    buf: &[u8],
+    offset: usize,
+    parent_end: usize,
+) -> Option<Mp4BoxHeader> {
+    let limit = parent_end.min(buf.len());
+    let header_end = offset.checked_add(8)?;
+    if header_end > limit {
+        return None;
+    }
+    let header = &buf[offset..header_end];
+    let len_raw = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let box_type = [header[4], header[5], header[6], header[7]];
+    let (payload_start, box_end) = match len_raw {
+        0 => (header_end, Some(parent_end)),
+        1 => {
+            let ext_end = offset.checked_add(16)?;
+            if ext_end > limit {
+                return None;
+            }
+            let ext = &buf[header_end..ext_end];
+            let largesize = u64::from_be_bytes([
+                ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+            ]);
+            if largesize < 16 {
+                return None;
+            }
+            let end = usize::try_from(largesize)
+                .ok()
+                .and_then(|size| offset.checked_add(size));
+            (ext_end, end)
+        }
+        n if n < 8 => return None,
+        n => (header_end, offset.checked_add(n as usize)),
+    };
+    Some(Mp4BoxHeader {
+        box_type,
+        #[cfg(feature = "audio")]
+        len_raw,
+        payload_start,
+        box_end,
+    })
 }
 
 /// Step outcome when parsing one ISO BMFF box header at `offset` within `buf` (`R48-P3-4`).
@@ -353,83 +616,55 @@ fn is_mp4_media_or_fragment_box(box_type: &[u8; 4]) -> bool {
     matches!(box_type, b"moof" | b"mdat" | b"styp" | b"sidx" | b"mfra")
 }
 
-/// Parse one ISO BMFF box header at `offset` within `buf`. Supports standard 32-bit sizes,
-/// 64-bit `largesize` (`size == 1`), and to-end boxes (`size == 0`) with checked arithmetic.
+/// Parse one ISO BMFF box header at `offset` within `buf`.
 fn next_mp4_box_step(buf: &[u8], offset: usize) -> Mp4BoxStep {
     if offset == buf.len() {
         return Mp4BoxStep::Eof;
     }
-    let Some(header_end) = offset.checked_add(8) else {
+    let Some(hdr) = parse_mp4_box_header(buf, offset, buf.len()) else {
         return Mp4BoxStep::Malformed;
     };
-    let Some(header) = buf.get(offset..header_end) else {
-        return Mp4BoxStep::Malformed;
-    };
-    let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
-    let box_type = [header[4], header[5], header[6], header[7]];
-    let (payload_start, box_end_opt) = if size32 == 1 {
-        let Some(ext_end) = offset.checked_add(16) else {
-            return Mp4BoxStep::Malformed;
-        };
-        let Some(ext) = buf.get(header_end..ext_end) else {
-            return Mp4BoxStep::Malformed;
-        };
-        let largesize = u64::from_be_bytes([
-            ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
-        ]);
-        if largesize < 16 {
-            return Mp4BoxStep::Malformed;
-        }
-        let end = usize::try_from(largesize)
-            .ok()
-            .and_then(|size| offset.checked_add(size));
-        (ext_end, end)
-    } else if size32 == 0 {
-        (header_end, Some(buf.len()))
-    } else {
-        if size32 < 8 {
-            return Mp4BoxStep::Malformed;
-        }
-        (header_end, offset.checked_add(size32 as usize))
-    };
-    let Some(box_end) = box_end_opt else {
-        return if is_mp4_media_or_fragment_box(&box_type) {
+    let Some(box_end) = hdr.box_end else {
+        return if is_mp4_media_or_fragment_box(&hdr.box_type) {
             Mp4BoxStep::TruncatedMediaOrFragment
         } else {
             Mp4BoxStep::Malformed
         };
     };
     if box_end > buf.len() {
-        return if is_mp4_media_or_fragment_box(&box_type) {
+        return if is_mp4_media_or_fragment_box(&hdr.box_type) {
             Mp4BoxStep::TruncatedMediaOrFragment
         } else {
             Mp4BoxStep::Malformed
         };
     }
-    if box_end <= offset || payload_start > box_end {
+    if box_end <= offset || hdr.payload_start > box_end {
         return Mp4BoxStep::Malformed;
     }
     Mp4BoxStep::Box {
-        box_type,
-        payload_start,
+        box_type: hdr.box_type,
+        payload_start: hdr.payload_start,
         box_end,
     }
 }
 
-/// Inspect bounded `moov` -> `trak` -> `mdia` -> `hdlr` track handlers in an ISO BMFF buffer and
-/// return `true` iff at least one `soun` track and zero `vide`/`pict` tracks are present, failing
-/// closed (`false` -> `video/mp4`) whenever any container walk stops early due to a box-count cap,
-/// malformed top-level or child box, chained `ftyp`, or truncated non-media/fragment box
-/// (`R46-P3-7`, `R47-P3-4`, `R48-P3-4`).
-///
-/// Once a complete `moov` box has confirmed audio-only tracks, scanning continues across up to
-/// `MAX_TOP_BOXES` top-level boxes while tracking `in_media_or_fragment` so concatenated MP4s
-/// (chained `ftyp`), dual-`moov` video polyglots, and trailing malformed boxes after `mdat`/`moof`
-/// still fail closed to `video/mp4`. Returning `has_audio` is allowed cleanly at EOF, on a
-/// `TruncatedMediaOrFragment` chunk boundary after a validated audio `moov`, or when reaching
-/// `MAX_TOP_BOXES` inside an uninterrupted validated media/fragment stream (preserving long
-/// Safari fMP4 voice notes with >64 fragments).
-fn isobmff_audio_only(data: &[u8]) -> bool {
+/// Track-level classification returned by [`inspect_isobmff_tracks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IsobmffTracks {
+    /// Complete validated `moov` with at least one `soun` track and zero `vide`/`pict` tracks.
+    AudioOnly,
+    /// Explicit `vide` or `pict` track handler discovered inside a `moov` box.
+    HasVideo,
+    /// No conclusive track table (e.g. header-only prefix without `moov`, or malformed/over-budget).
+    Indeterminate,
+}
+
+/// Inspect bounded `moov` -> `trak` -> `mdia` -> `hdlr` track handlers in an ISO BMFF buffer:
+/// returns [`IsobmffTracks::HasVideo`] on any `vide`/`pict` handler, [`IsobmffTracks::AudioOnly`]
+/// when at least one `soun` track and zero `vide`/`pict` tracks are confirmed with a clean top-level
+/// walk, and [`IsobmffTracks::Indeterminate`] when track metadata is absent, truncated, malformed,
+/// or hits a traversal cap (`R46-P3-7`, `R47-P3-4`, `R48-P3-4`).
+fn inspect_isobmff_tracks(data: &[u8]) -> IsobmffTracks {
     const MAX_TOP_BOXES: usize = 64;
     const MAX_MOOV_BOXES: usize = 128;
     const MAX_TRAK_BOXES: usize = 64;
@@ -448,13 +683,19 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                 box_end,
             } => (box_type, payload_start, box_end),
             Mp4BoxStep::Eof => break,
-            Mp4BoxStep::TruncatedMediaOrFragment => return has_audio,
-            Mp4BoxStep::Malformed => return false,
+            Mp4BoxStep::TruncatedMediaOrFragment => {
+                return if has_audio {
+                    IsobmffTracks::AudioOnly
+                } else {
+                    IsobmffTracks::Indeterminate
+                };
+            }
+            Mp4BoxStep::Malformed => return IsobmffTracks::Indeterminate,
         };
         top_off = box_end;
         if &box_type == b"ftyp" {
             if saw_ftyp {
-                return false;
+                return IsobmffTracks::Indeterminate;
             }
             saw_ftyp = true;
             if in_media_or_fragment {
@@ -487,7 +728,9 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                     box_end,
                 } => (box_type, payload_start, box_end),
                 Mp4BoxStep::Eof => break,
-                Mp4BoxStep::TruncatedMediaOrFragment | Mp4BoxStep::Malformed => return false,
+                Mp4BoxStep::TruncatedMediaOrFragment | Mp4BoxStep::Malformed => {
+                    return IsobmffTracks::Indeterminate;
+                }
             };
             moov_off = m_end;
             if &m_type != b"trak" {
@@ -503,7 +746,9 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                         box_end,
                     } => (box_type, payload_start, box_end),
                     Mp4BoxStep::Eof => break,
-                    Mp4BoxStep::TruncatedMediaOrFragment | Mp4BoxStep::Malformed => return false,
+                    Mp4BoxStep::TruncatedMediaOrFragment | Mp4BoxStep::Malformed => {
+                        return IsobmffTracks::Indeterminate;
+                    }
                 };
                 trak_off = t_end;
                 if &t_type != b"mdia" {
@@ -520,7 +765,7 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                         } => (box_type, payload_start, box_end),
                         Mp4BoxStep::Eof => break,
                         Mp4BoxStep::TruncatedMediaOrFragment | Mp4BoxStep::Malformed => {
-                            return false;
+                            return IsobmffTracks::Indeterminate;
                         }
                     };
                     mdia_off = d_end;
@@ -530,41 +775,86 @@ fn isobmff_audio_only(data: &[u8]) -> bool {
                     let hdlr = &mdia[d_start..d_end];
                     // ISO/IEC 14496-12 HandlerBox: 4B version+flags, 4B pre_defined,
                     // 4B handler_type, 12B reserved[3] (= 24B fixed payload before name).
-                    // Fail closed (`false` -> `video/mp4`) on truncated `hdlr` payloads
-                    // (< 24 bytes, `R49-P3-4`, `R50-P3-2`).
                     if hdlr.len() < 24 {
-                        return false;
+                        return IsobmffTracks::Indeterminate;
                     }
                     match &hdlr[8..12] {
                         b"soun" => moov_has_audio = true,
-                        b"vide" | b"pict" => return false,
+                        b"vide" | b"pict" => return IsobmffTracks::HasVideo,
                         _ => {}
                     }
                 }
                 if mdia_off != mdia.len() {
-                    return false;
+                    return IsobmffTracks::Indeterminate;
                 }
             }
             if trak_off != trak.len() {
-                return false;
+                return IsobmffTracks::Indeterminate;
             }
         }
         if moov_off != moov.len() {
-            return false;
+            return IsobmffTracks::Indeterminate;
         }
         has_audio |= moov_has_audio;
     }
     if top_off != data.len() {
         if !(has_audio && in_media_or_fragment && !non_media_after_media) {
-            return false;
+            return IsobmffTracks::Indeterminate;
         }
         return match next_mp4_box_step(data, top_off) {
-            Mp4BoxStep::Box { box_type, .. } => is_mp4_media_or_fragment_box(&box_type),
-            Mp4BoxStep::TruncatedMediaOrFragment | Mp4BoxStep::Eof => true,
-            Mp4BoxStep::Malformed => false,
+            Mp4BoxStep::Box { box_type, .. } if is_mp4_media_or_fragment_box(&box_type) => {
+                IsobmffTracks::AudioOnly
+            }
+            Mp4BoxStep::TruncatedMediaOrFragment | Mp4BoxStep::Eof => IsobmffTracks::AudioOnly,
+            _ => IsobmffTracks::Indeterminate,
         };
     }
-    has_audio
+    if has_audio {
+        IsobmffTracks::AudioOnly
+    } else {
+        IsobmffTracks::Indeterminate
+    }
+}
+
+/// Checked header of one Ogg page shared between [`sniff`](crate::sniff) and `audio`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OggPageHeader<'a> {
+    pub header_type: u8,
+    #[cfg(feature = "audio")]
+    pub serial: u32,
+    #[cfg_attr(not(feature = "audio"), expect(dead_code))]
+    pub lacing: &'a [u8],
+    pub body_start: usize,
+    pub body_len: usize,
+    pub page_end: Option<usize>,
+}
+
+/// Parse one Ogg page capture header and segment lacing table at `offset` within `buf`, validating
+/// `"OggS"` magic and version `0` with checked arithmetic. Returns `None` if the 27-byte header or
+/// lacing table is truncated or has invalid magic/version.
+pub(crate) fn parse_ogg_page_header(buf: &[u8], offset: usize) -> Option<OggPageHeader<'_>> {
+    let table_start = offset.checked_add(27)?;
+    let header = buf.get(offset..table_start)?;
+    if &header[0..4] != b"OggS" || header[4] != 0 {
+        return None;
+    }
+    let header_type = header[5];
+    #[cfg(feature = "audio")]
+    let serial = u32::from_le_bytes([header[14], header[15], header[16], header[17]]);
+    let page_segments = usize::from(header[26]);
+    let body_start = table_start.checked_add(page_segments)?;
+    let lacing = buf.get(table_start..body_start)?;
+    let body_len: usize = lacing.iter().map(|&b| usize::from(b)).sum();
+    let page_end = body_start.checked_add(body_len);
+    Some(OggPageHeader {
+        header_type,
+        #[cfg(feature = "audio")]
+        serial,
+        lacing,
+        body_start,
+        body_len,
+        page_end,
+    })
 }
 
 /// Walk bounded Ogg beginning-of-stream (`BOS`, `header_type & 0x02 != 0`) pages strictly within
@@ -593,32 +883,20 @@ fn ogg_has_video_bos(data: &[u8]) -> bool {
         if is_non_bos_page_prefix(&bounded[offset..]) {
             return false;
         }
-        let Some(header) = bounded.get(offset..offset.saturating_add(27)) else {
+        let Some(page) = parse_ogg_page_header(bounded, offset) else {
             return true;
         };
-        if &header[0..4] != b"OggS" || header[4] != 0 {
+        if page.header_type & !0x07 != 0 {
             return true;
         }
-        let header_type = header[5];
-        if header_type & !0x07 != 0 {
-            return true;
-        }
-        if header_type & 0x02 == 0 {
+        if page.header_type & 0x02 == 0 {
             return false;
         }
-        let page_segments = usize::from(header[26]);
-        let Some(body_start) = offset
-            .checked_add(27)
-            .and_then(|v| v.checked_add(page_segments))
-        else {
-            return true;
-        };
-        let Some(lacing) = bounded.get(offset + 27..body_start) else {
-            return true;
-        };
-        let body_len: usize = lacing.iter().map(|&b| usize::from(b)).sum();
-        let body_end = body_start.saturating_add(body_len).min(bounded.len());
-        let payload = &bounded[body_start..body_end];
+        let body_end = page
+            .body_start
+            .saturating_add(page.body_len)
+            .min(bounded.len());
+        let payload = &bounded[page.body_start..body_end];
         if payload.starts_with(b"\x80theora")
             || payload.starts_with(b"BBCD")
             || payload.starts_with(b"KW-DIRAC")
@@ -629,7 +907,7 @@ fn ogg_has_video_bos(data: &[u8]) -> bool {
         {
             return true;
         }
-        let Some(next_offset) = body_start.checked_add(body_len) else {
+        let Some(next_offset) = page.page_end else {
             return true;
         };
         if next_offset > bounded.len() || next_offset <= offset {
@@ -859,8 +1137,13 @@ fn inspect_webm_track_entry(entry: &[u8]) -> Option<bool> {
     if offset != entry.len() {
         return None;
     }
+    // RFC 9559 §5.1.4.1.21: `CodecID` is mandatory and non-empty on every `TrackEntry`.
+    let id = codec_id?.trim_ascii();
+    if id.is_empty() {
+        return None;
+    }
     match track_type? {
-        2 => Some(true),
+        2 => (id.len() > 2 && id[..2].eq_ignore_ascii_case(b"A_")).then_some(true),
         17 | 33 => Some(false),
         _ => None,
     }
@@ -1024,15 +1307,54 @@ fn sniff_ebml(data: &[u8]) -> Option<MediaKind> {
     }
 }
 
-/// Sniff a basic web raster image (PNG, JPEG, GIF, WebP) from magic bytes. Never classifies SVG.
+/// Prefix-safe validation of a Windows ICO container header and bounded directory entries
+/// (`ICONDIR` + `ICONDIRENTRY`), rejecting short prefixes, directory-only stubs without image
+/// payload, and 256-byte ISOBMFF `ftyp` boxes whose size bytes `[0, 0, 1, 0]` collide with ICO
+/// magic. Like [`is_valid_bmp`], entry byte ranges are checked for structural consistency and
+/// overflow rather than requiring the complete trailing image payload so bounded file prefixes
+/// remain sniffable.
+fn is_valid_ico(data: &[u8]) -> bool {
+    const MAX_CHECKED_ENTRIES: usize = 64;
+    if data.len() < 22 || !data.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        return false;
+    }
+    let count = usize::from(u16::from_le_bytes([data[4], data[5]]));
+    if count == 0 {
+        return false;
+    }
+    let Some(dir_end) = count.checked_mul(16).and_then(|n| n.checked_add(6)) else {
+        return false;
+    };
+    if data.len() <= dir_end {
+        return false;
+    }
+    for idx in 0..count.min(MAX_CHECKED_ENTRIES) {
+        let base = 6 + idx * 16;
+        let entry = &data[base..base + 16];
+        if entry[3] != 0 {
+            return false;
+        }
+        let bytes_in_res = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
+        let image_offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]);
+        if bytes_in_res == 0
+            || (image_offset as usize) < dir_end
+            || image_offset.checked_add(bytes_in_res).is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Sniff a basic web raster image (PNG, JPEG, GIF, WebP) from complete magic signatures. Never
+/// classifies SVG.
 pub fn sniff_basic_image(data: &[u8]) -> Option<&'static str> {
     let prefix = infer_prefix(data);
-    if infer::image::is_png(prefix) {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         Some("image/png")
     } else if infer::image::is_jpeg(prefix) {
         Some("image/jpeg")
-    } else if infer::image::is_gif(prefix) && data.starts_with(b"GIF8") {
-        // Guard `infer`'s 3-byte `"GIF"` check so plain text starting with `"GIF"` is rejected.
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
         Some("image/gif")
     } else if infer::image::is_webp(prefix) && data.starts_with(b"RIFF") {
         // Guard `infer`'s offset-8 `"WEBP"` check so non-RIFF buffers are rejected.
@@ -1043,12 +1365,13 @@ pub fn sniff_basic_image(data: &[u8]) -> Option<&'static str> {
 }
 
 /// Sniff a safe raster image suitable for embedded audio cover art (PNG, JPEG, GIF, WebP, AVIF,
-/// strict BMP). Never classifies SVG or ICO.
+/// strict BMP). Never classifies SVG or ICO, and uses O(1) `ftyp` brand recognition rather than
+/// walking MP4 `moov` track boxes.
 pub fn sniff_cover_image(data: &[u8]) -> Option<&'static str> {
     if let Some(mime) = sniff_basic_image(data) {
         return Some(mime);
     }
-    if matches!(sniff_isobmff(data), Some(MediaKind::Image("image/avif"))) {
+    if matches!(parse_isobmff_brand(data), Some(IsobmffBrand::Avif)) {
         return Some("image/avif");
     }
     if is_valid_bmp(data) {
@@ -1058,16 +1381,13 @@ pub fn sniff_cover_image(data: &[u8]) -> Option<&'static str> {
 }
 
 /// Sniff any safe raster image displayed by browsers (PNG, JPEG, GIF, WebP, AVIF, strict BMP, or
-/// non-empty ICO). Never classifies SVG.
+/// structurally validated ICO). Structurally recognized ISOBMFF containers take precedence over
+/// ambiguous ICO matches. Never classifies SVG.
 pub fn sniff_raster_image(data: &[u8]) -> Option<&'static str> {
     if let Some(mime) = sniff_cover_image(data) {
         return Some(mime);
     }
-    if infer::image::is_ico(infer_prefix(data))
-        && data
-            .get(4..6)
-            .is_some_and(|count| u16::from_le_bytes([count[0], count[1]]) > 0)
-    {
+    if parse_isobmff_brand(data).is_none() && is_valid_ico(data) {
         return Some("image/x-icon");
     }
     None
@@ -1378,8 +1698,11 @@ mod tests {
         assert_eq!(sniff_basic_image(b"GIF87a...."), Some("image/gif"));
         assert_eq!(sniff_basic_image(b"RIFF\x24\0\0\0WEBP"), Some("image/webp"));
 
-        // Plain-text / forged prefixes must NOT false-positive.
+        // Plain-text / forged / truncated prefixes must NOT false-positive.
         assert_eq!(sniff_basic_image(b"GIF image documentation"), None);
+        assert_eq!(sniff_basic_image(b"GIF8 plain text note"), None);
+        assert_eq!(sniff_basic_image(b"\x89PNG"), None);
+        assert_eq!(sniff_basic_image(b"\x89PNGxxxx"), None);
         assert_eq!(sniff_basic_image(b"12345678WEBP trailing"), None);
 
         // Cover & raster image sniffing include AVIF & strict BMP (and ICO for raster only).
@@ -1394,19 +1717,61 @@ mod tests {
         mif1_avif.extend_from_slice(b"ftypmif1\0\0\0\0avif\0\0\0\0");
         assert_eq!(sniff_cover_image(&mif1_avif), Some("image/avif"));
 
-        let ico = b"\x00\x00\x01\x00\x01\x00\x10\x10";
-        assert_eq!(sniff_cover_image(ico), None);
-        assert_eq!(sniff_raster_image(ico), Some("image/x-icon"));
+        let build_ico = |count: u16| -> Vec<u8> {
+            let dir_end = 6u32 + u32::from(count) * 16;
+            let payload_len = usize::from(count) * 4;
+            let mut out = Vec::with_capacity(dir_end as usize + payload_len);
+            out.extend_from_slice(&[0x00, 0x00, 0x01, 0x00]);
+            out.extend_from_slice(&count.to_le_bytes());
+            for i in 0..count {
+                out.extend_from_slice(&[16, 16, 0, 0]); // w, h, colors, reserved=0
+                out.extend_from_slice(&1u16.to_le_bytes()); // planes
+                out.extend_from_slice(&32u16.to_le_bytes()); // bpp
+                out.extend_from_slice(&4u32.to_le_bytes()); // bytes_in_res
+                out.extend_from_slice(&(dir_end + u32::from(i) * 4).to_le_bytes());
+            }
+            out.resize(dir_end as usize + payload_len, 0);
+            out
+        };
+        let ico = build_ico(1);
+        assert_eq!(sniff_cover_image(&ico), None);
+        assert_eq!(sniff_raster_image(&ico), Some("image/x-icon"));
+        // Directory-only stub (zero payload bytes after directory) is rejected.
+        assert_eq!(sniff_raster_image(&ico[..22]), None);
         // R35-P3-6: 256-image ICO has little-endian count `0x0100` (low byte 0, high byte 1).
-        let ico_256 = b"\x00\x00\x01\x00\x00\x01\x10\x10";
-        assert_eq!(sniff_cover_image(ico_256), None);
-        assert_eq!(sniff_raster_image(ico_256), Some("image/x-icon"));
+        let ico_256 = build_ico(256);
+        assert_eq!(sniff_cover_image(&ico_256), None);
+        assert_eq!(sniff_raster_image(&ico_256), Some("image/x-icon"));
+        // Prefix containing the full directory + partial payload stays sniffable.
+        assert_eq!(
+            sniff_raster_image(&ico_256[..6 + 256 * 16 + 4]),
+            Some("image/x-icon")
+        );
+        // Truncated 8-byte stub and zero-count ICO are rejected.
+        assert_eq!(
+            sniff_raster_image(b"\x00\x00\x01\x00\x01\x00\x10\x10"),
+            None
+        );
         assert_eq!(
             sniff_raster_image(b"\x00\x00\x01\x00\x00\x00\x10\x10"),
             None
         );
         assert_eq!(sniff_raster_image(b"\x00\x00\x01\x00\x00\x00"), None);
         assert_eq!(sniff_raster_image(b"\x00\x00\x01\x00\x01"), None);
+
+        // A 256-byte ISOBMFF `ftyp` box starts with `[0, 0, 1, 0, 'f', 't']` (same 4-byte prefix
+        // as ICO); ISOBMFF precedence + ICO directory validation must classify it as MP4, not ICO.
+        let mut mp4_256_ftyp = Vec::with_capacity(256);
+        mp4_256_ftyp.extend_from_slice(&256u32.to_be_bytes());
+        mp4_256_ftyp.extend_from_slice(b"ftypisom\0\0\0\0");
+        while mp4_256_ftyp.len() < 256 {
+            mp4_256_ftyp.extend_from_slice(b"isom");
+        }
+        assert_eq!(sniff_raster_image(&mp4_256_ftyp), None);
+        assert_eq!(
+            sniff_media("video.mp4", &mp4_256_ftyp, TEST_SVG_MAX),
+            Some(MediaKind::Video("video/mp4"))
+        );
 
         // SVG MUST NEVER be classified as a raster/basic/cover image.
         let svg = b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"></svg>";
@@ -1781,6 +2146,52 @@ mod tests {
             mime_essence(r#"video/mp4; codecs="avc1.42E01E""#).as_deref(),
             Some("video/mp4")
         );
+        // RFC 9110 §5.6.6: OWS before `;` and quoted empty values are accepted; empty unquoted
+        // terminal parameter values and whitespace around `=` are rejected.
+        assert_eq!(
+            mime_essence("audio/mp4 ; codecs=mp4a.40.2").as_deref(),
+            Some("audio/mp4")
+        );
+        assert_eq!(
+            mime_essence(r#"audio/mp4 ; codecs="a ; b" ; profile=2"#).as_deref(),
+            Some("audio/mp4")
+        );
+        assert_eq!(
+            mime_essence(r#"audio/mp4; codecs="""#).as_deref(),
+            Some("audio/mp4")
+        );
+        assert_eq!(
+            mime_essence(r#"audio/mp4; codecs="a\"b"; profile=2"#).as_deref(),
+            Some("audio/mp4")
+        );
+        assert_eq!(
+            parse_mime(r#"audio/mp4; codecs="a\"b"; profile=2"#)
+                .and_then(|m| m.get_param("profile").map(|v| v.as_str().to_string()))
+                .as_deref(),
+            Some("2")
+        );
+        // Representable RFC 9110 §5.6.4 quoted-pairs are unescaped for `mime` accessors.
+        let unescaped = parse_mime(r#"audio/mp4; p="a\;b"; q="a\\b""#).expect("valid quoted-pair");
+        assert_eq!(unescaped.get_param("p").map(|v| v.as_str()), Some("a;b"));
+        assert_eq!(unescaped.get_param("q").map(|v| v.as_str()), Some(r"a\b"));
+        assert_eq!(
+            mime_essence("audio/mp4; codecs=\"a\tb\"; ; ").as_deref(),
+            Some("audio/mp4")
+        );
+        assert_eq!(mime_essence(r#"audio/mp4; codecs="a;b"extra"#), None);
+        assert_eq!(mime_essence(r#"audio/mp4; codecs="unterminated\"#), None);
+        assert_eq!(mime_essence("audio/mp4; codecs="), None);
+        assert_eq!(mime_essence("audio/mp4; codecs= ; profile=2"), None);
+        assert_eq!(mime_essence("audio/mp4; codecs = mp4a"), None);
+        assert_eq!(
+            stream_media_mime("audio/mp4 ; codecs=mp4a.40.2"),
+            "audio/mp4"
+        );
+        assert_eq!(
+            stream_media_mime("audio/mp4; codecs="),
+            "application/octet-stream"
+        );
+
         assert_eq!(mime_essence(""), None);
         assert_eq!(mime_essence("not-a-mime"), None);
         assert_eq!(mime_essence("video/mp4; badparam"), None);
@@ -2939,5 +3350,120 @@ mod tests {
             long_utf16le.extend_from_slice(&(ch as u16).to_le_bytes());
         }
         assert_eq!(sniff_media("doc.txt", &long_utf16le, TEST_SVG_MAX), None);
+    }
+
+    #[test]
+    fn m4a_brand_with_video_track_classifies_as_video_and_webm_requires_audio_codec_id() {
+        fn mp4_box(box_type: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(box_type);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn hdlr_box(handler_type: &[u8; 4]) -> Vec<u8> {
+            let mut payload = Vec::with_capacity(25);
+            payload.extend_from_slice(&[0u8; 4]);
+            payload.extend_from_slice(&[0u8; 4]);
+            payload.extend_from_slice(handler_type);
+            payload.extend_from_slice(&[0u8; 12]);
+            payload.push(0);
+            mp4_box(b"hdlr", &payload)
+        }
+        fn trak_box(handler_type: &[u8; 4]) -> Vec<u8> {
+            mp4_box(b"trak", &mp4_box(b"mdia", &hdlr_box(handler_type)))
+        }
+
+        // MP4 branded `M4A ` (major or compatible) that actually contains a `vide` + `soun` track
+        // MUST classify as `video/mp4`, while header-only `M4A ` retains `audio/mp4`.
+        for ftyp_payload in [
+            b"M4A \0\0\0\0isomM4A ".as_slice(),
+            b"isom\0\0\0\0iso2M4A ".as_slice(),
+        ] {
+            let ftyp = mp4_box(b"ftyp", ftyp_payload);
+            assert_eq!(
+                sniff_media("header_only.m4a", &ftyp, TEST_SVG_MAX),
+                Some(MediaKind::Audio("audio/mp4"))
+            );
+            let mut tracks = trak_box(b"soun");
+            tracks.extend_from_slice(&trak_box(b"vide"));
+            let mut with_video = ftyp.clone();
+            with_video.extend_from_slice(&mp4_box(b"moov", &tracks));
+            assert_eq!(
+                sniff_media("actually_video.m4a", &with_video, TEST_SVG_MAX),
+                Some(MediaKind::Video("video/mp4"))
+            );
+            let mut audio_only = ftyp;
+            audio_only.extend_from_slice(&mp4_box(b"moov", &trak_box(b"soun")));
+            assert_eq!(
+                sniff_media("audio_only.m4a", &audio_only, TEST_SVG_MAX),
+                Some(MediaKind::Audio("audio/mp4"))
+            );
+        }
+
+        // WebM audio TrackEntry missing `CodecID` or with empty/non-audio `CodecID` fails closed
+        // to `video/webm`.
+        fn ebml_elem(id: u32, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let id_bytes = id.to_be_bytes();
+            let start = id_bytes.iter().position(|&b| b != 0).unwrap_or(3);
+            out.extend_from_slice(&id_bytes[start..]);
+            assert!(payload.len() < 127);
+            out.push(0x80 | (payload.len() as u8));
+            out.extend_from_slice(payload);
+            out
+        }
+        let header = ebml_elem(EBML_ID_HEADER, &ebml_elem(EBML_ID_DOCTYPE, b"webm"));
+        for bad_entry in [
+            // Missing CodecID
+            ebml_elem(EBML_ID_TRACK_TYPE, &[2]),
+            // Empty CodecID
+            [
+                ebml_elem(EBML_ID_TRACK_TYPE, &[2]),
+                ebml_elem(EBML_ID_CODEC_ID, b""),
+            ]
+            .concat(),
+            // Non-audio CodecID on TrackType=2
+            [
+                ebml_elem(EBML_ID_TRACK_TYPE, &[2]),
+                ebml_elem(EBML_ID_CODEC_ID, b"S_TEXT/UTF8"),
+            ]
+            .concat(),
+        ] {
+            let tracks = ebml_elem(EBML_ID_TRACKS, &ebml_elem(EBML_ID_TRACK_ENTRY, &bad_entry));
+            let mut webm = header.clone();
+            webm.extend_from_slice(&ebml_elem(EBML_ID_SEGMENT, &tracks));
+            assert_eq!(
+                sniff_media("bad_codec.webm", &webm, TEST_SVG_MAX),
+                Some(MediaKind::Video("video/webm"))
+            );
+        }
+        // Subtitle/metadata tracks alongside valid audio also require a non-empty `CodecID`.
+        let valid_audio_entry = ebml_elem(
+            EBML_ID_TRACK_ENTRY,
+            &[
+                ebml_elem(EBML_ID_TRACK_TYPE, &[2]),
+                ebml_elem(EBML_ID_CODEC_ID, b"A_OPUS"),
+            ]
+            .concat(),
+        );
+        for bad_aux in [
+            ebml_elem(EBML_ID_TRACK_TYPE, &[17]),
+            [
+                ebml_elem(EBML_ID_TRACK_TYPE, &[33]),
+                ebml_elem(EBML_ID_CODEC_ID, b"   "),
+            ]
+            .concat(),
+        ] {
+            let mut entries = valid_audio_entry.clone();
+            entries.extend_from_slice(&ebml_elem(EBML_ID_TRACK_ENTRY, &bad_aux));
+            let tracks = ebml_elem(EBML_ID_TRACKS, &entries);
+            let mut webm = header.clone();
+            webm.extend_from_slice(&ebml_elem(EBML_ID_SEGMENT, &tracks));
+            assert_eq!(
+                sniff_media("bad_aux_codec.webm", &webm, TEST_SVG_MAX),
+                Some(MediaKind::Video("video/webm"))
+            );
+        }
     }
 }
