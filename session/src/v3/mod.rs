@@ -40,17 +40,19 @@ mod peer;
 mod receive;
 
 pub use inbox::{
-    AcceptedInboxBatch, ListedInitialMessages, ListedInitialPage, parse_listed_initial_messages_v3,
-    parse_listed_initial_page_v3,
+    ChallengedInboxBatch, ListedInitialMessages, ListedInitialPage,
+    parse_listed_initial_messages_v3, parse_listed_initial_page_v3,
 };
 pub use initiate::{
     ClaimTicket, ClaimedPeerBundle, PreparedInitiateV3, claim_peer_bundle_v3, send_initial_v3_with,
 };
 pub use mailbox::MailboxPage;
 pub use peer::{VerifiedPeerManifest, check_server_info_v3_with, get_peer_manifest_v3_with};
+pub(crate) use receive::PendingInboundHandshake;
 pub use receive::{
-    AcceptInitialOutcome, AcceptedInitial, ProvisionalInboundInitial, ProvisionalInitialOutcome,
-    VerifiedInboundInitial, fetch_and_verify_sender_cert_v3, verify_sender_cert_offline,
+    AcceptInitialOutcome, AcceptedInitial, ChallengeInitialOutcome, PreparedChallengeV3,
+    ProvisionalInboundInitial, ProvisionalInitialOutcome, VerifiedInboundInitial,
+    fetch_and_verify_sender_cert_v3, verify_sender_cert_offline,
 };
 
 impl<H> Client<H> {

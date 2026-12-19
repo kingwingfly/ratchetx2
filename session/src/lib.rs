@@ -41,11 +41,12 @@ pub use error::{Error, ErrorKind, Result};
 pub use grants::PendingGrant;
 use hmac::{Hmac, KeyInit, Mac};
 pub(crate) use peer_session::Active;
-pub use peer_session::{Role, Session, SessionState};
+pub use peer_session::{CompletedChallengeV3, Role, Session, SessionState};
 pub use pins::PeerCertPin;
 pub use pq_identity::{
     self, AccountId, CERT_BODY_DIGEST_LENGTH, CERT_BODY_LENGTH, CERT_DIGEST_LENGTH,
     CERT_RENEWAL_AGE_MS, DEFAULT_CERT_TTL_MS, DelegationCert, DelegationCertBody,
+    IK_KEM_PUBLIC_KEY_LENGTH, IK_KEM_SECRET_KEY_SEED_LENGTH, IkKemPublicKey, IkKemSecretKey,
     MIN_INITIAL_RUNWAY_MS, OpPublicKey, OpSecretKey, PEER_SLOT_KEY_LENGTH, ROOT_PUBLIC_KEY_LENGTH,
     RootPublicKey, RootSecretKey, RootSignature, derive_peer_slot_key,
 };
@@ -95,6 +96,21 @@ pub const MAX_PEER_PINS: usize = 4_096;
 /// Maximum committed inbound `InitialBodyV3::carried_digest` entries retained for deduplicating
 /// carried mailbox initials and post-persist/pre-ack inbox crash replays.
 pub const MAX_PROCESSED_INITIAL_DIGESTS: usize = 256;
+
+/// Maximum gracefully superseded `ML-KEM-1024` identity keys retained until certificate expiry
+/// so in-flight Flight-2 challenges referencing a superseded `cert_seq` can still complete.
+pub const MAX_RETAINED_IK_KEM_KEYS: usize = 8;
+
+/// Maximum responder-side pending deniable handshakes awaiting Flight-3 confirmation.
+pub const MAX_PENDING_INBOUND_HANDSHAKES: usize = 64;
+
+/// Maximum responder-side pending deniable handshakes retained concurrently per peer (`3`, so 3
+/// ephemeral Flight-3 confirmation grants + 1 pinned active grant never exceed the relay's 4-grant
+/// per-peer cap).
+pub const MAX_PENDING_INBOUND_PER_PEER: usize = 3;
+
+/// Maximum lifetime of an unconfirmed responder-side pending deniable handshake (35 days).
+pub const PENDING_INBOUND_TTL_MS: u64 = 35 * 24 * 60 * 60 * 1000;
 
 /// Number of earlier sessions with a peer that a [`Session`] keeps, only to decrypt messages sent
 /// on them; see [`Session::keep`].
@@ -207,10 +223,32 @@ impl<H: fmt::Debug> fmt::Debug for Client<H> {
     }
 }
 
+/// Gracefully superseded `ML-KEM-1024` identity key retained until certificate expiry (wiped on
+/// compromise revocation).
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct RetainedIkKemKey {
+    pub(crate) cert_seq: u64,
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::ik_kem_secret_key"))]
+    pub(crate) key: IkKemSecretKey,
+    pub(crate) expires_at: u64,
+}
+
+impl ZeroizeOnDrop for RetainedIkKemKey {}
+
+impl fmt::Debug for RetainedIkKemKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RetainedIkKemKey")
+            .field("cert_seq", &self.cert_seq)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Persisted Pure-PQC v3 client state.
 ///
-/// Zeroizes all secret material (`active_op_key`, `pending_op_key`, `peer_slot_key`, `notify_key`,
-/// `pending_notify_key`, and `prekeys`) on drop; [`Debug`] redacts every secret key.
+/// Zeroizes all secret material (`active_op_key`, `active_ik_kem_key`, `retained_ik_kem_keys`,
+/// `pending_inbound_handshakes`, `peer_slot_key`, `notify_key`, and `prekeys`) on drop; [`Debug`]
+/// redacts every secret key.
 #[cfg_attr(
     feature = "serde",
     derive(serde::Serialize, serde::Deserialize),
@@ -220,6 +258,8 @@ pub struct ClientState {
     pub(crate) root_pk: RootPublicKey,
     #[cfg_attr(feature = "serde", serde(with = "serde_helpers::op_secret_key"))]
     pub(crate) active_op_key: OpSecretKey,
+    #[cfg_attr(feature = "serde", serde(with = "serde_helpers::ik_kem_secret_key"))]
+    pub(crate) active_ik_kem_key: IkKemSecretKey,
     pub(crate) active_cert: DelegationCert,
     pub(crate) pending_mutation: Option<PendingMutation>,
     pub(crate) relay_cert_seq: u64,
@@ -256,6 +296,10 @@ pub struct ClientState {
         serde(serialize_with = "serialize_processed_initial_digests")
     )]
     pub(crate) processed_initial_digests: VecDeque<[u8; 64]>,
+    /// Gracefully superseded `ML-KEM-1024` identity keys retained until expiry (at most 8).
+    pub(crate) retained_ik_kem_keys: Vec<RetainedIkKemKey>,
+    /// Responder-side pending deniable handshakes awaiting Flight-3 confirmation (at most 64).
+    pub(crate) pending_inbound_handshakes: Vec<PendingInboundHandshake>,
 }
 
 impl ZeroizeOnDrop for ClientState {}
@@ -295,22 +339,26 @@ impl fmt::Debug for ClientState {
 }
 
 impl ClientState {
-    /// Construct a fresh [`ClientState`] from a verified initial `(active_op_key, active_cert)`
-    /// pair and a stable private `peer_slot_key` (derived at vault creation via
-    /// [`pq_identity::derive_peer_slot_key`] or generated from CSPRNG).
+    /// Construct a fresh [`ClientState`] from a verified initial
+    /// `(active_op_key, active_ik_kem_key, active_cert)` tuple and a stable private `peer_slot_key`
+    /// (derived at vault creation via [`pq_identity::derive_peer_slot_key`] or generated from CSPRNG).
     pub fn from_initial_cert(
         active_op_key: OpSecretKey,
+        active_ik_kem_key: IkKemSecretKey,
         active_cert: DelegationCert,
         peer_slot_key: Zeroizing<[u8; PEER_SLOT_KEY_LENGTH]>,
     ) -> Result<Self> {
         active_cert.validate_cheap(None, None)?;
-        if active_cert.op_pk_bytes() != active_op_key.public_key().as_bytes() {
+        if active_cert.op_pk_bytes() != active_op_key.public_key().as_bytes()
+            || active_cert.ik_kem_pk_bytes() != active_ik_kem_key.public_key().as_bytes()
+        {
             return Err(ErrorKind::InvalidKeys.into());
         }
         let root_pk = active_cert.root_pk();
         let state = Self {
             root_pk,
             active_op_key,
+            active_ik_kem_key,
             active_cert,
             pending_mutation: None,
             relay_cert_seq: 0,
@@ -330,9 +378,28 @@ impl ClientState {
             next_grant_version: 1,
             peer_pins: BTreeMap::new(),
             processed_initial_digests: VecDeque::new(),
+            retained_ik_kem_keys: Vec::new(),
+            pending_inbound_handshakes: Vec::new(),
         };
         state.validate()?;
         Ok(state)
+    }
+
+    pub(crate) fn retain_superseded_ik_kem_key(
+        &mut self,
+        cert_seq: u64,
+        key: IkKemSecretKey,
+        expires_at: u64,
+    ) {
+        self.retained_ik_kem_keys.retain(|k| k.cert_seq != cert_seq);
+        self.retained_ik_kem_keys.push(RetainedIkKemKey {
+            cert_seq,
+            key,
+            expires_at,
+        });
+        while self.retained_ik_kem_keys.len() > MAX_RETAINED_IK_KEM_KEYS {
+            self.retained_ik_kem_keys.remove(0);
+        }
     }
 
     /// Account's 64-byte `SLH-DSA-SHA2-256f` root public key.
@@ -588,7 +655,9 @@ impl ClientState {
         self.active_cert
             .validate_cheap(Some(&account_id), Some(&self.root_pk))
             .map_err(|_| Error::from(ErrorKind::MalformedState))?;
-        if self.active_cert.op_pk_bytes() != self.active_op_key.public_key().as_bytes() {
+        if self.active_cert.op_pk_bytes() != self.active_op_key.public_key().as_bytes()
+            || self.active_cert.ik_kem_pk_bytes() != self.active_ik_kem_key.public_key().as_bytes()
+        {
             return Err(ErrorKind::MalformedState.into());
         }
         if !self.prekeys.all_generations_belong_to(&account_id) {
@@ -645,6 +714,34 @@ impl ClientState {
                 return Err(ErrorKind::MalformedState.into());
             }
         }
+        if self.retained_ik_kem_keys.len() > MAX_RETAINED_IK_KEM_KEYS
+            || self.pending_inbound_handshakes.len() > MAX_PENDING_INBOUND_HANDSHAKES
+        {
+            return Err(ErrorKind::MalformedState.into());
+        }
+        for (idx, entry) in self.retained_ik_kem_keys.iter().enumerate() {
+            if entry.cert_seq == 0
+                || entry.cert_seq >= self.active_cert.cert_seq()
+                || entry.expires_at == 0
+                || entry.expires_at > MAX_SAFE_INTEGER
+                || self.retained_ik_kem_keys[..idx]
+                    .iter()
+                    .any(|prev| prev.cert_seq == entry.cert_seq)
+            {
+                return Err(ErrorKind::MalformedState.into());
+            }
+        }
+        for (idx, pending) in self.pending_inbound_handshakes.iter().enumerate() {
+            pending.validate(&account_id)?;
+            if self.pending_inbound_handshakes[..idx].iter().any(|prev| {
+                prev.handshake_id == pending.handshake_id
+                    || prev.initial_digest == pending.initial_digest
+                    || prev.inbound_token_hash == pending.inbound_token_hash
+                    || prev.confirm_token_hash == pending.confirm_token_hash
+            }) {
+                return Err(ErrorKind::MalformedState.into());
+            }
+        }
         Ok(())
     }
 }
@@ -682,6 +779,8 @@ struct RawClientState {
     root_pk: RootPublicKey,
     #[serde(with = "serde_helpers::op_secret_key")]
     active_op_key: OpSecretKey,
+    #[serde(with = "serde_helpers::ik_kem_secret_key")]
+    active_ik_kem_key: IkKemSecretKey,
     active_cert: DelegationCert,
     pending_mutation: Option<PendingMutation>,
     #[serde(default)]
@@ -709,6 +808,16 @@ struct RawClientState {
         deserialize_with = "serde_helpers::deserialize_bounded_vec_bytes_64::<_, MAX_PROCESSED_INITIAL_DIGESTS>"
     )]
     processed_initial_digests: Vec<[u8; 64]>,
+    #[serde(
+        default,
+        deserialize_with = "serde_helpers::deserialize_bounded_vec::<_, _, MAX_RETAINED_IK_KEM_KEYS>"
+    )]
+    retained_ik_kem_keys: Vec<RetainedIkKemKey>,
+    #[serde(
+        default,
+        deserialize_with = "serde_helpers::deserialize_bounded_vec::<_, _, MAX_PENDING_INBOUND_HANDSHAKES>"
+    )]
+    pending_inbound_handshakes: Vec<PendingInboundHandshake>,
 }
 
 /// Legacy states persisted before `relay_cert_seq` existed left it `0` even when `manifest_seq > 0`.
@@ -746,6 +855,7 @@ impl TryFrom<RawClientState> for ClientState {
         let state = Self {
             root_pk: raw.root_pk,
             active_op_key: raw.active_op_key,
+            active_ik_kem_key: raw.active_ik_kem_key,
             active_cert: raw.active_cert,
             pending_mutation: raw.pending_mutation,
             relay_cert_seq,
@@ -763,6 +873,8 @@ impl TryFrom<RawClientState> for ClientState {
             next_grant_version: raw.next_grant_version,
             peer_pins,
             processed_initial_digests: raw.processed_initial_digests.into(),
+            retained_ik_kem_keys: raw.retained_ik_kem_keys,
+            pending_inbound_handshakes: raw.pending_inbound_handshakes,
         };
         state.validate()?;
         Ok(state)
@@ -775,6 +887,7 @@ impl From<&ClientState> for proto::ClientState {
         Self {
             root_pk: state.root_pk.as_bytes().to_vec(),
             active_op_key_seed: state.active_op_key.to_seed().to_vec(),
+            active_ik_kem_seed: state.active_ik_kem_key.to_seed().to_vec(),
             active_cert: Some((&state.active_cert).into()),
             pending_mutation: state.pending_mutation.as_ref().map(Into::into),
             relay_cert_seq: state.relay_cert_seq,
@@ -804,6 +917,20 @@ impl From<&ClientState> for proto::ClientState {
                 .iter()
                 .map(|d| d.to_vec())
                 .collect(),
+            retained_ik_kem_keys: state
+                .retained_ik_kem_keys
+                .iter()
+                .map(|k| proto::RetainedIkKemKey {
+                    cert_seq: k.cert_seq,
+                    seed: k.key.to_seed().to_vec(),
+                    expires_at: k.expires_at,
+                })
+                .collect(),
+            pending_inbound_handshakes: state
+                .pending_inbound_handshakes
+                .iter()
+                .map(Into::into)
+                .collect(),
         }
     }
 }
@@ -816,12 +943,16 @@ impl TryFrom<&proto::ClientState> for ClientState {
         if state.manifest_bindings.len() > MAX_STORED_MANIFEST_DIGESTS
             || state.peer_pins.len() > MAX_PEER_PINS
             || state.processed_initial_digests.len() > MAX_PROCESSED_INITIAL_DIGESTS
+            || state.retained_ik_kem_keys.len() > MAX_RETAINED_IK_KEM_KEYS
+            || state.pending_inbound_handshakes.len() > MAX_PENDING_INBOUND_HANDSHAKES
         {
             return Err(ErrorKind::MalformedState.into());
         }
         let root_pk = RootPublicKey::from_slice(&state.root_pk)
             .map_err(|_| Error::from(ErrorKind::MalformedState))?;
         let active_op_key = OpSecretKey::from_seed_slice(&state.active_op_key_seed)
+            .map_err(|_| Error::from(ErrorKind::MalformedState))?;
+        let active_ik_kem_key = IkKemSecretKey::from_seed_slice(&state.active_ik_kem_seed)
             .map_err(|_| Error::from(ErrorKind::MalformedState))?;
         let active_cert = DelegationCert::try_from(
             state
@@ -882,6 +1013,23 @@ impl TryFrom<&proto::ClientState> for ClientState {
                 .map_err(|_| Error::from(ErrorKind::MalformedState))?;
             processed_initial_digests.push_back(d);
         }
+        let retained_ik_kem_keys = state
+            .retained_ik_kem_keys
+            .iter()
+            .map(|k| {
+                Ok(RetainedIkKemKey {
+                    cert_seq: k.cert_seq,
+                    key: IkKemSecretKey::from_seed_slice(&k.seed)
+                        .map_err(|_| Error::from(ErrorKind::MalformedState))?,
+                    expires_at: k.expires_at,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let pending_inbound_handshakes = state
+            .pending_inbound_handshakes
+            .iter()
+            .map(PendingInboundHandshake::try_from)
+            .collect::<Result<Vec<_>>>()?;
 
         let relay_cert_seq = normalize_legacy_relay_cert_seq(
             state.relay_cert_seq,
@@ -891,6 +1039,7 @@ impl TryFrom<&proto::ClientState> for ClientState {
         let restored = Self {
             root_pk,
             active_op_key,
+            active_ik_kem_key,
             active_cert,
             pending_mutation,
             relay_cert_seq,
@@ -908,6 +1057,8 @@ impl TryFrom<&proto::ClientState> for ClientState {
             next_grant_version: state.next_grant_version,
             peer_pins,
             processed_initial_digests,
+            retained_ik_kem_keys,
+            pending_inbound_handshakes,
         };
         restored.validate()?;
         Ok(restored)
@@ -916,8 +1067,8 @@ impl TryFrom<&proto::ClientState> for ClientState {
 
 impl<H> Client<H> {
     /// Generate a brand-new `SLH-DSA-SHA2-256f` root key, initial `ML-DSA-87` operational key,
-    /// `DelegationCert` (`cert_seq = 1`, 90-day TTL), and stable `peer_slot_key`, returning
-    /// `(Client, RootSecretKey)`.
+    /// initial `ML-KEM-1024` deniable identity key, `DelegationCert` (`cert_seq = 1`, 90-day TTL),
+    /// and stable `peer_slot_key`, returning `(Client, RootSecretKey)`.
     ///
     /// Suitable for native apps and tests; browser callers should sign in the ephemeral
     /// `slh_signer` Web Worker and construct via [`Client::from_initial_cert`].
@@ -942,23 +1093,61 @@ impl<H> Client<H> {
         let issued_at = clock.now();
         let prepared = prepare_initial_cert(root_sk.public_key(), issued_at)?;
         let signed = prepared.sign_with_root(root_sk)?;
-        let (op_key, cert) = signed.into_parts();
+        let (op_key, ik_kem_key, cert) = signed.into_parts();
         let peer_slot_key = generate_peer_slot_key()?;
-        Self::from_initial_cert(handshake, op_key, cert, peer_slot_key, clock)
+        Self::from_initial_cert(handshake, op_key, ik_kem_key, cert, peer_slot_key, clock)
     }
 
-    /// Construct a fresh [`Client`] from an externally signed initial `(active_op_key, active_cert)`
-    /// pair (e.g. produced by the browser `slh_signer` Web Worker) and a stable private
-    /// `peer_slot_key`.
+    /// Construct a fresh [`Client`] from an externally signed initial
+    /// `(active_op_key, active_ik_kem_key, active_cert)` tuple (e.g. produced by the browser
+    /// `slh_signer` Web Worker) and a stable private `peer_slot_key`.
     pub fn from_initial_cert(
         handshake: H,
         active_op_key: OpSecretKey,
+        active_ik_kem_key: IkKemSecretKey,
         active_cert: DelegationCert,
         peer_slot_key: Zeroizing<[u8; PEER_SLOT_KEY_LENGTH]>,
         clock: ServerClock,
     ) -> Result<Self> {
-        let state = ClientState::from_initial_cert(active_op_key, active_cert, peer_slot_key)?;
+        let state = ClientState::from_initial_cert(
+            active_op_key,
+            active_ik_kem_key,
+            active_cert,
+            peer_slot_key,
+        )?;
         Ok(Self::restore(handshake, state).with_clock(clock))
+    }
+
+    /// Look up the local `ML-KEM-1024` deniable identity key matching `cert_seq` (active cert or
+    /// any retained unexpired gracefully-superseded cert).
+    #[must_use]
+    pub fn ik_kem_key_for_cert_seq(&self, cert_seq: u64) -> Option<&IkKemSecretKey> {
+        if self.state.active_cert.cert_seq() == cert_seq {
+            return Some(&self.state.active_ik_kem_key);
+        }
+        let now_ms = self.clock.now();
+        self.state
+            .retained_ik_kem_keys
+            .iter()
+            .find(|k| {
+                k.cert_seq == cert_seq
+                    && (now_ms == 0
+                        || now_ms <= k.expires_at.saturating_add(protocol::MAX_CLOCK_SKEW))
+            })
+            .map(|k| &k.key)
+    }
+
+    /// Prune gracefully superseded `ML-KEM-1024` identity keys whose certificate expiry plus
+    /// [`protocol::MAX_CLOCK_SKEW`] has elapsed at `now_ms`.
+    pub fn prune_expired_retained_ik_kem_keys(&mut self, now_ms: u64) -> usize {
+        if now_ms == 0 {
+            return 0;
+        }
+        let before = self.state.retained_ik_kem_keys.len();
+        self.state
+            .retained_ik_kem_keys
+            .retain(|k| now_ms <= k.expires_at.saturating_add(protocol::MAX_CLOCK_SKEW));
+        before - self.state.retained_ik_kem_keys.len()
     }
 
     /// Restore a [`Client`] over `handshake` from a saved [`ClientState`].
@@ -1194,15 +1383,46 @@ impl<H> Client<H> {
         Ok(version)
     }
 
+    /// Commit a grant version previously validated via [`peek_grant_version`](Self::peek_grant_version).
+    pub(crate) fn commit_grant_version(&mut self, allocated: u64) {
+        let next = allocated.saturating_add(1);
+        if next > self.state.next_grant_version {
+            self.state.next_grant_version = next;
+        }
+    }
+
     /// Allocate and advance the next strictly positive identity-wide monotonic grant version.
     pub fn allocate_grant_version(&mut self) -> Result<u64> {
-        let version = self.state.next_grant_version.max(1);
-        let next = version
-            .checked_add(1)
-            .filter(|&n| n <= MAX_SAFE_INTEGER)
-            .ok_or(ErrorKind::CounterExhausted)?;
-        self.state.next_grant_version = next;
+        let version = self.peek_grant_version()?;
+        self.commit_grant_version(version);
         Ok(version)
+    }
+
+    /// Merge caller-supplied SPK preservation IDs with every unexpired pending inbound handshake's
+    /// `prekey_spk_id` after pruning expired pending inbounds at `now_ms`.
+    pub(crate) fn effective_preserve_spk_ids_at(
+        &mut self,
+        now_ms: u64,
+        caller_preserve: &[PrekeyId],
+    ) -> Vec<PrekeyId> {
+        let _ = self.prune_expired_pending_inbounds(now_ms);
+        let mut merged = caller_preserve.to_vec();
+        for spk_id in self.pending_inbound_spk_ids() {
+            if !merged.contains(&spk_id) {
+                merged.push(spk_id);
+            }
+        }
+        merged
+    }
+
+    /// Merge caller-supplied SPK preservation IDs with every unexpired pending inbound handshake's
+    /// `prekey_spk_id` using the client clock.
+    pub(crate) fn effective_preserve_spk_ids(
+        &mut self,
+        caller_preserve: &[PrekeyId],
+    ) -> Vec<PrekeyId> {
+        let now_ms = self.clock.now().min(MAX_SAFE_INTEGER);
+        self.effective_preserve_spk_ids_at(now_ms, caller_preserve)
     }
 
     /// Advance `mailbox_cursor` and `pending_mailbox_ack` monotonically after durably processing

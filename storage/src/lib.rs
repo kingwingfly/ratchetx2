@@ -352,11 +352,13 @@ mod unit_tests {
 
         let root_pk = RootPublicKey::from_bytes([0x11u8; ROOT_PUBLIC_KEY_LENGTH]);
         let op_pk_bytes = vec![0x22u8; OP_PUBLIC_KEY_LENGTH];
+        let ik_kem_pk_bytes = vec![0x02u8; pq_identity::IK_KEM_PUBLIC_KEY_LENGTH];
         let sig_bytes = vec![0x33u8; ROOT_SIGNATURE_LENGTH];
         let cert = DelegationCert::from_raw_parts(
             3,
             root_pk.as_bytes(),
             &op_pk_bytes,
+            &ik_kem_pk_bytes,
             1,
             1_000,
             1_000 + DEFAULT_CERT_TTL_MS,
@@ -433,11 +435,13 @@ mod serde_tests {
         let root_pk = RootPublicKey::from_bytes([0x10; ROOT_PUBLIC_KEY_LENGTH]);
         let account_id = root_pk.account_id();
         let op_pk_bytes = vec![0x20u8; OP_PUBLIC_KEY_LENGTH];
+        let ik_kem_pk_bytes = vec![0x02u8; pq_identity::IK_KEM_PUBLIC_KEY_LENGTH];
         let root_sig_bytes = vec![0x30u8; ROOT_SIGNATURE_LENGTH];
         let cert = DelegationCert::from_raw_parts(
             V3_PROTOCOL_VERSION,
             root_pk.as_bytes(),
             &op_pk_bytes,
+            &ik_kem_pk_bytes,
             1,
             1_000_000,
             1_000_000 + DEFAULT_CERT_TTL_MS,

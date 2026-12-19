@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 mod common;
 
 use common::{AUDIENCE, TestEnv, alice_root, bob_root, carol_root};
@@ -8,8 +10,9 @@ use protocol::{
     notify_v3::authenticate_subscription,
 };
 use session::{
-    AcceptInitialOutcome, ErrorKind, MAX_DIRECTION_CHANGES, RootPublicKey, attachment,
-    claim_peer_bundle_v3, get_peer_manifest_v3_with, safety_number, send_initial_v3_with,
+    AcceptInitialOutcome, ChallengeInitialOutcome, ErrorKind, MAX_DIRECTION_CHANGES, RootPublicKey,
+    attachment, claim_peer_bundle_v3, get_peer_manifest_v3_with, safety_number,
+    send_initial_v3_with,
 };
 
 #[tokio::test]
@@ -38,13 +41,14 @@ async fn alice_bob_full_flow_with_opk_multi_turn_crossing_and_reordered() {
     assert_eq!(bob.current_opk_count(), 7);
 
     // Turn 1: Alice sends 3 messages; Bob receives them out-of-order (#2, #0, #1).
+    // Flight 2 already confirmed Bob received Flight 1, so Turn-1 pushes omit carried initial.
     let a1 = alice_sess.encrypt(b"a-turn1-0").expect("encrypt");
     let a2 = alice_sess.encrypt(b"a-turn1-1").expect("encrypt");
     let a3 = alice_sess.encrypt(b"a-turn1-2").expect("encrypt");
     assert!(
         a1.push_v3_request(&bob.account_id())
             .initial_message
-            .is_some()
+            .is_none()
     );
     alice_sess.push_v3(&a1).await.expect("push a1");
     alice_sess.push_v3(&a2).await.expect("push a2");
@@ -164,33 +168,34 @@ async fn alice_bob_spk_only_and_replay_rejection() {
     let wire_initial = listed.messages[0].clone();
 
     let outcome = bob
-        .accept_initial_v3(AUDIENCE, &wire_initial, env.mailbox.clone())
+        .challenge_initial_v3(AUDIENCE, &wire_initial)
         .await
-        .expect("accept SPK-only");
-    let AcceptInitialOutcome::Accepted(accepted) = outcome else {
-        panic!("expected Accepted");
+        .expect("challenge SPK-only");
+    let ChallengeInitialOutcome::Challenged(challenge) = outcome else {
+        panic!("expected Challenged");
     };
+    let accepted = env
+        .finish_challenge_and_confirm(&mut alice, &mut alice_sess, &mut bob, *challenge)
+        .await;
     assert_eq!(accepted.first_message, b"SPK-only hello");
     let mut bob_sess = accepted.session;
-    env.register_session_grant(&mut bob, &alice.account_id(), &bob_sess)
-        .await;
 
     // Exact replay hits SHA-512 dedup cleanly.
     let dup = bob
-        .accept_initial_v3(AUDIENCE, &wire_initial, env.mailbox.clone())
+        .challenge_initial_v3(AUDIENCE, &wire_initial)
         .await
         .expect("dedup outcome");
-    assert!(matches!(dup, AcceptInitialOutcome::Duplicate { .. }));
+    assert!(matches!(dup, ChallengeInitialOutcome::Duplicate { .. }));
 
     // Mutating the inbox `id` keeps `carried_digest` identical (it strips `id` and `enqueued_at`
-    // so standalone inbox & carried mailbox copies deduplicate identically).
+    // so standalone inbox copies deduplicate identically).
     let mut replayed_different_id = wire_initial.clone();
     replayed_different_id.id = wire_initial.id + 99;
     let dup2 = bob
-        .accept_initial_v3(AUDIENCE, &replayed_different_id, env.mailbox.clone())
+        .challenge_initial_v3(AUDIENCE, &replayed_different_id)
         .await
         .expect("carried_digest ignores transport id");
-    assert!(matches!(dup2, AcceptInitialOutcome::Duplicate { .. }));
+    assert!(matches!(dup2, ChallengeInitialOutcome::Duplicate { .. }));
 
     // Mutating `first_message` changes `carried_digest` while keeping `ct_spk` unchanged,
     // exercising the underlying `SHA-512(ct_spk)` SPK-only replay cache in `LocalPrekeys`!
@@ -207,7 +212,7 @@ async fn alice_bob_spk_only_and_replay_rejection() {
         first.content = content.into();
     }
     let err = bob
-        .accept_initial_v3(AUDIENCE, &replayed_ct_spk, env.mailbox.clone())
+        .challenge_initial_v3(AUDIENCE, &replayed_ct_spk)
         .await
         .expect_err("SPK-only ct_spk replay must fail");
     assert_eq!(err.kind(), ErrorKind::InvalidInitialMessage);
@@ -224,106 +229,197 @@ async fn alice_bob_spk_only_and_replay_rejection() {
 }
 
 #[tokio::test]
-async fn carried_initial_recovery_and_sha512_dedup() {
+async fn pending_handshake_refuses_encrypt_persists_across_restart_and_dedups_inbox() {
+    use protocol::mailbox_v3::LocalMailboxV3 as _;
+
     let env = TestEnv::new();
     let mut alice = env.published_client(alice_root(), 4).await;
     let mut bob = env.published_client(bob_root(), 4).await;
 
-    // Alice starts a session; suppose standalone inbox delivery is delayed/lost.
+    // Alice initiates Flight 1 -> session awaits Bob's Flight-2 challenge.
     let prepared = alice
         .prepare_initiate_v3(
             AUDIENCE,
             &bob.root_pk(),
-            b"carried-first",
+            b"deniable-first",
             env.mailbox.clone(),
         )
         .await
         .expect("prepare");
     let mut alice_sess = prepared.session;
+    assert!(alice_sess.is_awaiting_challenge());
+    assert_eq!(
+        alice_sess
+            .encrypt(b"too-early")
+            .expect_err("must refuse encrypt before Flight 2")
+            .kind(),
+        ErrorKind::HandshakePending
+    );
     env.register_session_grant(&mut alice, &bob.account_id(), &alice_sess)
         .await;
     send_initial_v3_with(&env.handshake, &prepared.request)
         .await
         .expect("send initial");
 
-    // Use the exact `PushV3` path by sealing two Turn-1 messages (both carrying InitialBodyV3).
-    let sealed_1 = alice_sess.encrypt(b"turn1-msg-1").expect("encrypt 1");
-    let sealed_2 = alice_sess.encrypt(b"turn1-msg-2").expect("encrypt 2");
-    let req_1 = sealed_1.push_v3_request(&bob.account_id());
-    let req_2 = sealed_2.push_v3_request(&bob.account_id());
-    assert!(req_1.initial_message.is_some());
-    assert!(req_2.initial_message.is_some());
-
-    // Simulate Bob receiving `sealed_1`'s carried initial via `MailboxV3Server::prepare_push`
-    // (which stamps `enqueued_at = now`): authorize Alice's token hash directly from `req_1`.
-    let wt: [u8; 32] = protocol::fixed(&req_1.write_token).expect("write token");
-    let wt_hash = protocol::mailbox_v3::hash_write_token(&wt);
-    let bob_ver = bob.allocate_grant_version().expect("ver");
-    bob.register_write_token_v3(
-        &env.mailbox,
-        AUDIENCE,
-        &alice.account_id(),
-        &wt_hash,
-        bob_ver,
-        true,
-    )
-    .await
-    .expect("register alice token");
-
-    alice_sess.push_v3(&sealed_1).await.expect("push 1");
-    alice_sess.push_v3(&sealed_2).await.expect("push 2");
-
-    // Bob fetches mailbox envelopes BEFORE touching the standalone inbox!
-    let envelopes = env.fetch_all_and_ack(&mut bob).await;
-    assert_eq!(envelopes.len(), 2);
-    assert!(envelopes[0].initial_message.is_some());
-    assert!(envelopes[1].initial_message.is_some());
-
-    // Envelope #1: Bob accepts the carried initial via the unified provisional receive path!
-    let outcome_1 = bob
-        .accept_carried_initial_v3(AUDIENCE, &envelopes[0], env.mailbox.clone())
-        .await
-        .expect("accept carried #1");
-    let Some(AcceptInitialOutcome::Accepted(accepted)) = outcome_1 else {
-        panic!("expected Accepted on carried #1");
-    };
-    assert_eq!(accepted.first_message, b"carried-first");
-    assert_eq!(bob.current_opk_count(), 3);
-    let mut bob_sess = accepted.session;
-
-    // Envelope #2 carries the exact same InitialBodyV3 -> SHA-512 dedup hits immediately
-    // (no second OPK consumed, no error!).
-    let outcome_2 = bob
-        .accept_carried_initial_v3(AUDIENCE, &envelopes[1], env.mailbox.clone())
-        .await
-        .expect("accept carried #2");
-    assert!(matches!(
-        outcome_2,
-        Some(AcceptInitialOutcome::Duplicate { .. })
-    ));
-    assert_eq!(bob.current_opk_count(), 3);
-
-    // Bob decrypts both mailbox messages cleanly on the carried-initial session!
-    let d1 = bob_sess
-        .decrypt_envelope(envelopes[0].message.as_ref().unwrap())
-        .expect("decrypt env 0");
-    let d2 = bob_sess
-        .decrypt_envelope(envelopes[1].message.as_ref().unwrap())
-        .expect("decrypt env 1");
-    assert_eq!(d1.content, b"turn1-msg-1");
-    assert_eq!(d2.content, b"turn1-msg-2");
-
-    // Later, the standalone inbox initial arrives -> `accept_listed_v3` recognizes it as already
-    // committed (`replayed_ids`), adds it to `ack_ids`, and consumes ZERO additional OPKs!
+    // Bob receives Flight 1 and issues Flight 2 WITHOUT consuming any OPK yet.
     let listed = bob
         .list_initial_messages_v3(AUDIENCE, 0, 0)
         .await
         .expect("list inbox");
     assert_eq!(listed.messages.len(), 1);
-    let batch = bob
-        .accept_listed_v3(AUDIENCE, &listed, env.mailbox.clone())
-        .await;
-    assert!(batch.accepted.is_empty());
+    let ChallengeInitialOutcome::Challenged(challenge) = bob
+        .challenge_initial_v3(AUDIENCE, &listed.messages[0])
+        .await
+        .expect("challenge 1")
+    else {
+        panic!("expected Challenged");
+    };
+    assert_eq!(bob.current_opk_count(), 4);
+    assert_eq!(bob.pending_inbound_challenges_to_send().len(), 1);
+
+    // Re-processing the same Flight 1 while Flight 2 is still unsent returns the exact same
+    // challenge idempotently without consuming any OPK.
+    let ChallengeInitialOutcome::Challenged(challenge_dup) = bob
+        .challenge_initial_v3(AUDIENCE, &listed.messages[0])
+        .await
+        .expect("challenge dup")
+    else {
+        panic!("expected idempotent Challenged");
+    };
+    assert_eq!(challenge_dup.handshake_id, challenge.handshake_id);
+    assert_eq!(bob.current_opk_count(), 4);
+
+    // Persist and restore BOTH Alice (with PendingOutboundHandshake) and Bob (with
+    // PendingInboundHandshake) mid-handshake via prost AND serde!
+    #[cfg(feature = "prost")]
+    {
+        let alice_c_proto = session::proto::ClientState::from(alice.state());
+        let alice_s_proto = session::proto::SessionState::from(alice_sess.state());
+        let bob_c_proto = session::proto::ClientState::from(bob.state());
+        alice = session::Client::restore(
+            env.handshake.clone(),
+            session::ClientState::try_from(&alice_c_proto).expect("restore alice client"),
+        )
+        .with_clock(env.clock.server_clock());
+        alice_sess = session::Session::restore(
+            env.mailbox.clone(),
+            session::SessionState::try_from(&alice_s_proto).expect("restore alice session"),
+        );
+        bob = session::Client::restore(
+            env.handshake.clone(),
+            session::ClientState::try_from(&bob_c_proto).expect("restore bob client"),
+        )
+        .with_clock(env.clock.server_clock());
+    }
+    #[cfg(feature = "serde")]
+    {
+        let alice_c_json = serde_json::to_vec(alice.state()).expect("alice client json");
+        let alice_s_json = serde_json::to_vec(alice_sess.state()).expect("alice session json");
+        let bob_c_json = serde_json::to_vec(bob.state()).expect("bob client json");
+        let _ = serde_json::from_slice::<session::ClientState>(&alice_c_json)
+            .expect("alice client json roundtrip");
+        let _ = serde_json::from_slice::<session::SessionState>(&alice_s_json)
+            .expect("alice session json roundtrip");
+        let _ = serde_json::from_slice::<session::ClientState>(&bob_c_json)
+            .expect("bob client json roundtrip");
+    }
+
+    assert!(alice_sess.is_awaiting_challenge());
+    assert_eq!(bob.pending_inbound_challenges_to_send().len(), 1);
+    let restored_challenge = bob
+        .pending_inbound_challenges_to_send()
+        .into_iter()
+        .next()
+        .expect("restored unsent flight 2");
+
+    // Bob registers Flight-3 grant, pushes Flight 2, and marks sent.
+    bob.register_write_token_v3(
+        &env.mailbox,
+        AUDIENCE,
+        &restored_challenge.sender_account_id,
+        &restored_challenge.inbound_token_hash,
+        restored_challenge.grant_version,
+        false,
+    )
+    .await
+    .expect("register flight 3 grant");
+    env.mailbox
+        .push_v3(restored_challenge.push_request.clone())
+        .await
+        .expect("push flight 2");
+    assert!(bob.mark_inbound_challenge_sent(&restored_challenge.handshake_id));
+    assert!(bob.pending_inbound_challenges_to_send().is_empty());
+
+    // Alice receives Flight 2, completes challenge, registers grant, pushes Flight 3, and
+    // immediately sends an application message on Turn 1!
+    let alice_envs = env.fetch_all_and_ack(&mut alice).await;
+    assert_eq!(alice_envs.len(), 1);
+    let completed = alice
+        .complete_handshake_challenge_v3(&mut alice_sess, &alice_envs[0])
+        .expect("complete challenge");
+    assert!(!alice_sess.is_awaiting_challenge());
+    alice
+        .register_write_token_v3(
+            &env.mailbox,
+            AUDIENCE,
+            &bob.account_id(),
+            &completed.new_inbound_token_hash,
+            completed.grant_version,
+            true,
+        )
+        .await
+        .expect("register auth grant");
+    alice_sess.push_v3(&completed.confirm_sealed).await.unwrap();
+    // Application message uses `wt_a_to_b_auth`, NOT `wt_confirm_a_to_b`, so Bob's relay MUST
+    // reject it until Bob accepts and registers `accepted.inbound_token_hash`!
+    let app_msg = alice_sess.encrypt(b"after-flight3").expect("encrypt app");
+    let pre_accept_err = alice_sess
+        .push_v3(&app_msg)
+        .await
+        .expect_err("application traffic must be rejected before Bob registers Stage-2 grant");
+    assert_eq!(pre_accept_err.kind(), ErrorKind::WriteTokenRejected);
+
+    // Bob fetches Flight 3, commits OPK strictly on Flight 3, then accepts by registering the
+    // Stage-2 application grant.
+    let bob_envs = env.fetch_all_and_ack(&mut bob).await;
+    assert_eq!(bob_envs.len(), 1);
+    let AcceptInitialOutcome::Accepted(accepted) = bob
+        .complete_inbound_confirm_v3(&bob_envs[0], env.mailbox.clone())
+        .expect("complete confirm")
+        .expect("matched pending")
+    else {
+        panic!("expected Accepted");
+    };
+    assert_eq!(accepted.first_message, b"deniable-first");
+    assert_eq!(bob.current_opk_count(), 3);
+    let mut bob_sess = accepted.session;
+    for grant in bob_sess.pending_register_grants().to_vec() {
+        bob.register_write_token_v3(
+            &env.mailbox,
+            AUDIENCE,
+            &alice.account_id(),
+            &grant.token_hash,
+            grant.grant_version,
+            grant.pin_active,
+        )
+        .await
+        .expect("register post-accept stage-2 grant");
+    }
+    bob_sess.clear_pending_grants();
+
+    // Now Alice's queued application message pushes cleanly and Bob decrypts it!
+    alice_sess.push_v3(&app_msg).await.unwrap();
+    let bob_app_envs = env.fetch_all_and_ack(&mut bob).await;
+    assert_eq!(bob_app_envs.len(), 1);
+    let dec = bob_sess
+        .decrypt_envelope(bob_app_envs[0].message.as_ref().unwrap())
+        .expect("decrypt app msg");
+    assert_eq!(dec.content, b"after-flight3");
+
+    // Re-listing the unacked inbox item recognizes it as already committed (`replayed_ids`),
+    // adds it to `ack_ids`, and consumes ZERO additional OPKs!
+    let batch = bob.challenge_listed_v3(AUDIENCE, &listed).await;
+    assert!(batch.challenges.is_empty());
     assert!(batch.rejected.is_empty());
     assert!(batch.transient_errors.is_empty());
     assert_eq!(batch.replayed_ids.len(), 1);
@@ -392,9 +488,11 @@ async fn known_cert_seq_cache_skip_avoids_50kb_downloads() {
     );
 
     // Finish initiate so Alice saves Bob's pin.
-    let prep1 = alice
+    let mut prep1 = alice
         .finish_prepare_initiate_v3(claim1, b"first", env.mailbox.clone())
         .expect("finish 1");
+    env.register_session_grant(&mut alice, &bob.account_id(), &prep1.session)
+        .await;
     send_initial_v3_with(&env.handshake, &prep1.request)
         .await
         .expect("send 1");
@@ -426,19 +524,22 @@ async fn known_cert_seq_cache_skip_avoids_50kb_downloads() {
         "GetManifestV3 must skip 50 KB cert via known_cert_seq"
     );
 
-    // 3. Bob's first accept_initial_v3 downloads Alice's cert; his second skips it!
+    // 3. Bob's first handshake downloads Alice's cert and commits Alice's pin on Flight 3;
+    // his second handshake skips the 50 KB cert via known_cert_seq!
     let listed1 = bob
         .list_initial_messages_v3(AUDIENCE, 0, 0)
         .await
         .expect("list 1");
-    let batch1 = bob
-        .accept_listed_v3(AUDIENCE, &listed1, env.mailbox.clone())
-        .await;
-    assert_eq!(batch1.accepted.len(), 1);
-    assert!(!batch1.accepted[0].cert_skipped_from_cache);
+    let mut batch1 = bob.challenge_listed_v3(AUDIENCE, &listed1).await;
+    assert_eq!(batch1.challenges.len(), 1);
+    let (_, ch1) = batch1.challenges.remove(0);
+    assert!(!ch1.cert_skipped_from_cache);
     bob.ack_initial_messages_v3(AUDIENCE, batch1.ack_ids)
         .await
         .expect("ack 1");
+    let _ = env
+        .finish_challenge_and_confirm(&mut alice, &mut prep1.session, &mut bob, ch1)
+        .await;
 
     // Alice sends a second initial (rekey): Bob already caches Alice's cert_seq=1!
     let prep2 = alice
@@ -452,13 +553,11 @@ async fn known_cert_seq_cache_skip_avoids_50kb_downloads() {
         .list_initial_messages_v3(AUDIENCE, 0, 0)
         .await
         .expect("list 2");
-    let batch2 = bob
-        .accept_listed_v3(AUDIENCE, &listed2, env.mailbox.clone())
-        .await;
-    assert_eq!(batch2.accepted.len(), 1);
+    let batch2 = bob.challenge_listed_v3(AUDIENCE, &listed2).await;
+    assert_eq!(batch2.challenges.len(), 1);
     assert!(
-        batch2.accepted[0].cert_skipped_from_cache,
-        "second accept_initial_v3 must skip 50 KB cert via known_cert_seq"
+        batch2.challenges[0].1.cert_skipped_from_cache,
+        "second challenge_listed_v3 must skip 50 KB cert via known_cert_seq"
     );
 }
 
@@ -473,44 +572,53 @@ async fn crossed_start_tie_breaking_session_seq_and_max_direction_changes() {
         .initiate_v3(AUDIENCE, &bob.root_pk(), b"from-alice", env.mailbox.clone())
         .await
         .expect("alice initiate");
-    let bob_sess = bob
+    let mut bob_sess = bob
         .initiate_v3(AUDIENCE, &alice.root_pk(), b"from-bob", env.mailbox.clone())
         .await
         .expect("bob initiate");
+    env.register_session_grant(&mut alice, &bob.account_id(), &alice_sess)
+        .await;
+    env.register_session_grant(&mut bob, &alice.account_id(), &bob_sess)
+        .await;
 
     let alice_id = *alice_sess.active_handshake_id().expect("alice hid");
     let bob_id = *bob_sess.active_handshake_id().expect("bob hid");
     assert_ne!(alice_id, bob_id);
     let winning_id = alice_id.max(bob_id);
 
-    // Each accepts the other's initial and merges via `Session::accept_replacement` (equivalently
-    // `incoming.keep(existing)`):
+    // Each completes Flights 2 & 3 for the other's initial and merges via
+    // `Session::accept_replacement` / `Session::keep`:
     let bob_listed = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
-    let bob_batch = bob
-        .accept_listed_v3(AUDIENCE, &bob_listed, env.mailbox.clone())
-        .await;
-    let mut bob_from_alice = bob_batch.accepted.into_iter().next().unwrap().session;
-    bob_from_alice.keep(bob_sess).expect("bob keep");
-    let mut bob_sess = bob_from_alice;
+    let bob_batch = bob.challenge_listed_v3(AUDIENCE, &bob_listed).await;
+    let (_, ch_from_alice) = bob_batch.challenges.into_iter().next().unwrap();
     bob.ack_initial_messages_v3(AUDIENCE, bob_batch.ack_ids)
         .await
         .unwrap();
+    let mut bob_from_alice = env
+        .finish_challenge_and_confirm(&mut alice, &mut alice_sess, &mut bob, ch_from_alice)
+        .await
+        .session;
 
     let alice_listed = alice
         .list_initial_messages_v3(AUDIENCE, 0, 0)
         .await
         .unwrap();
-    let alice_batch = alice
-        .accept_listed_v3(AUDIENCE, &alice_listed, env.mailbox.clone())
-        .await;
-    let alice_from_bob = alice_batch.accepted.into_iter().next().unwrap().session;
-    alice_sess
-        .accept_replacement(alice_from_bob)
-        .expect("alice accept_replacement");
+    let alice_batch = alice.challenge_listed_v3(AUDIENCE, &alice_listed).await;
+    let (_, ch_from_bob) = alice_batch.challenges.into_iter().next().unwrap();
     alice
         .ack_initial_messages_v3(AUDIENCE, alice_batch.ack_ids)
         .await
         .unwrap();
+    let alice_from_bob = env
+        .finish_challenge_and_confirm(&mut bob, &mut bob_sess, &mut alice, ch_from_bob)
+        .await
+        .session;
+
+    bob_from_alice.keep(bob_sess).expect("bob keep");
+    let mut bob_sess = bob_from_alice;
+    alice_sess
+        .accept_replacement(alice_from_bob)
+        .expect("alice accept_replacement");
 
     // Both peers deterministically chose the lexicographically higher 32-byte `handshake_id`!
     assert_eq!(alice_sess.active_handshake_id(), Some(&winning_id));
@@ -545,18 +653,7 @@ async fn crossed_start_tie_breaking_session_seq_and_max_direction_changes() {
         call_signal: None,
     }
     .encode_to_vec();
-    let s5_alice = alice
-        .initiate_v3(AUDIENCE, &bob.root_pk(), &hello_5, env.mailbox.clone())
-        .await
-        .unwrap();
-    let listed_s5 = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
-    let batch_s5 = bob
-        .accept_listed_v3(AUDIENCE, &listed_s5, env.mailbox.clone())
-        .await;
-    let s5_bob = batch_s5.accepted.into_iter().next().unwrap().session;
-    bob.ack_initial_messages_v3(AUDIENCE, batch_s5.ack_ids)
-        .await
-        .unwrap();
+    let (s5_alice, s5_bob, _) = env.establish_session(&mut alice, &mut bob, &hello_5).await;
     alice_sess.accept_replacement(s5_alice).unwrap();
     bob_sess.accept_replacement(s5_bob).unwrap();
 
@@ -571,26 +668,16 @@ async fn crossed_start_tie_breaking_session_seq_and_max_direction_changes() {
         call_signal: None,
     }
     .encode_to_vec();
-    let _s3_alice = alice
-        .initiate_v3(AUDIENCE, &bob.root_pk(), &hello_3, env.mailbox.clone())
-        .await
-        .unwrap();
-    let listed_s3 = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
-    let batch_s3 = bob
-        .accept_listed_v3(AUDIENCE, &listed_s3, env.mailbox.clone())
-        .await;
-    let s3_bob = batch_s3.accepted.into_iter().next().unwrap().session;
-    bob.ack_initial_messages_v3(AUDIENCE, batch_s3.ack_ids)
-        .await
-        .unwrap();
+    let (_s3_alice, s3_bob, _) = env.establish_session(&mut alice, &mut bob, &hello_3).await;
     let stale_err = bob_sess
         .accept_replacement(s3_bob)
         .expect_err("older Hello.session_seq must be rejected");
     assert_eq!(stale_err.kind(), ErrorKind::StaleSession);
 
     // MAX_DIRECTION_CHANGES retires a session when peers keep talking on an earlier session!
-    // Re-register grants for s5, have Alice start a brand-new session that Bob never learns about
-    // while Bob keeps sending on s5.
+    // Re-register grants for s5, have Alice switch to a brand-new authenticated session that Bob
+    // does not adopt (simulating Bob crashing before persisting replacement) while Bob keeps
+    // sending on s5.
     env.register_session_grant(&mut alice, &bob.account_id(), &alice_sess)
         .await;
     env.register_session_grant(&mut bob, &alice.account_id(), &bob_sess)
@@ -600,13 +687,11 @@ async fn crossed_start_tie_breaking_session_seq_and_max_direction_changes() {
         .send_and_receive(&mut alice_sess, &mut bob, &mut bob_sess, b"baseline")
         .await;
 
-    // Alice silently replaces her active session (keeping s5 as `earlier`), without delivering
-    // the new initial to Bob.
-    let orphan = alice
-        .prepare_initiate_v3(AUDIENCE, &bob.root_pk(), b"lost", env.mailbox.clone())
-        .await
-        .unwrap()
-        .session;
+    // Complete a new session on Alice's side (discarding Bob's side so Bob stays on s5).
+    let (orphan, _bob_discarded, _) = env.establish_session(&mut alice, &mut bob, b"lost").await;
+    // Re-pin Alice's grant for s5 so Bob can keep pushing on s5!
+    env.register_session_grant(&mut alice, &bob.account_id(), &alice_sess)
+        .await;
     alice_sess.accept_replacement(orphan).unwrap();
     assert!(!alice_sess.needs_new_session());
 
@@ -663,24 +748,67 @@ async fn directional_write_tokens_revocation_slot_stability_and_notify_v3() {
         .initiate_v3(AUDIENCE, &bob.root_pk(), b"hello", env.mailbox.clone())
         .await
         .unwrap();
-    let sealed = alice_sess.encrypt(b"unapproved").unwrap();
+    env.register_session_grant(&mut alice, &bob.account_id(), &alice_sess)
+        .await;
+    let listed = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+    let batch = bob.challenge_listed_v3(AUDIENCE, &listed).await;
+    let (_, ch) = batch.challenges.into_iter().next().unwrap();
+    bob.ack_initial_messages_v3(AUDIENCE, batch.ack_ids)
+        .await
+        .unwrap();
+    // Push Flight 2 BEFORE registering Bob's Flight-3 grant so Alice's Flight-3 push fails with
+    // WriteTokenRejected!
+    use protocol::mailbox_v3::LocalMailboxV3 as _;
+    env.mailbox.push_v3(ch.push_request.clone()).await.unwrap();
+    let a_envs = env.fetch_all_and_ack(&mut alice).await;
+    let completed = alice
+        .complete_handshake_challenge_v3(&mut alice_sess, &a_envs[0])
+        .unwrap();
     let rej = alice_sess
-        .push_v3(&sealed)
+        .push_v3(&completed.confirm_sealed)
         .await
         .expect_err("unapproved push must fail");
     assert_eq!(rej.kind(), ErrorKind::WriteTokenRejected);
 
-    // Bob accepts and approves Alice's token.
-    let listed = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
-    let batch = bob
-        .accept_listed_v3(AUDIENCE, &listed, env.mailbox.clone())
-        .await;
-    let mut bob_sess = batch.accepted.into_iter().next().unwrap().session;
-    bob.ack_initial_messages_v3(AUDIENCE, batch.ack_ids)
+    // Bob now registers Alice's Flight-3 confirm token -> Flight 3 succeeds, while Stage-2
+    // application messages remain rejected until Bob accepts and registers `wt_a_to_b_auth`!
+    let confirm_grant_v = ch.grant_version;
+    let confirm_token_hash = ch.inbound_token_hash;
+    bob.register_write_token_v3(
+        &env.mailbox,
+        AUDIENCE,
+        &alice.account_id(),
+        &confirm_token_hash,
+        confirm_grant_v,
+        false,
+    )
+    .await
+    .expect("register confirm grant");
+    alice_sess
+        .push_v3(&completed.confirm_sealed)
         .await
-        .unwrap();
-    let grant_v1 = bob.allocate_grant_version().unwrap();
-    let token_hash = bob_sess.active_inbound_token_hash().unwrap();
+        .expect("approved flight 3");
+    let sealed = alice_sess.encrypt(b"unapproved").unwrap();
+    let pre_accept = alice_sess
+        .push_v3(&sealed)
+        .await
+        .expect_err("application traffic must stay rejected before accept");
+    assert_eq!(pre_accept.kind(), ErrorKind::WriteTokenRejected);
+
+    let envs = env.fetch_all_and_ack(&mut bob).await;
+    assert_eq!(envs.len(), 1);
+    let AcceptInitialOutcome::Accepted(acc) = bob
+        .complete_inbound_confirm_v3(&envs[0], env.mailbox.clone())
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected Accepted");
+    };
+    let mut bob_sess = acc.session;
+    let app_grant = bob_sess.pending_register_grants()[0];
+    let grant_v1 = app_grant.grant_version;
+    let token_hash = app_grant.token_hash;
+    assert_ne!(token_hash, confirm_token_hash);
     bob.register_write_token_v3(
         &env.mailbox,
         AUDIENCE,
@@ -690,14 +818,14 @@ async fn directional_write_tokens_revocation_slot_stability_and_notify_v3() {
         true,
     )
     .await
-    .expect("register v1");
+    .expect("register stage-2 v1");
+    bob_sess.clear_pending_grants();
 
-    // Push now succeeds!
     alice_sess.push_v3(&sealed).await.expect("approved push");
-    let envs = env.fetch_all_and_ack(&mut bob).await;
-    assert_eq!(envs.len(), 1);
+    let app_envs = env.fetch_all_and_ack(&mut bob).await;
+    assert_eq!(app_envs.len(), 1);
     let dec = bob_sess
-        .decrypt_envelope(envs[0].message.as_ref().unwrap())
+        .decrypt_envelope(app_envs[0].message.as_ref().unwrap())
         .unwrap();
     assert_eq!(dec.content, b"unapproved");
 
@@ -1121,21 +1249,23 @@ async fn crossed_start_early_reply_delivery_orders_and_outbound_preflight() {
         (&mut bob, &mut s_bob, &mut alice, &mut s_alice)
     };
 
-    // Loser processes winner's initial -> switches to `winning_id`, registers grant, and pushes an
-    // early reply BEFORE winner has processed loser's initial!
+    // Loser processes winner's initial (Flights 2 & 3) -> switches to `winning_id` and pushes an
+    // early reply BEFORE winner processes loser's initial!
     let loser_listed = loser
         .list_initial_messages_v3(AUDIENCE, 0, 0)
         .await
         .unwrap();
-    let loser_batch = loser
-        .accept_listed_v3(AUDIENCE, &loser_listed, env.mailbox.clone())
-        .await;
-    let loser_inc = loser_batch.accepted.into_iter().next().unwrap().session;
-    assert!(loser_sess.accept_replacement(loser_inc).unwrap());
+    let loser_batch = loser.challenge_listed_v3(AUDIENCE, &loser_listed).await;
+    let (_, loser_ch) = loser_batch.challenges.into_iter().next().unwrap();
     loser
         .ack_initial_messages_v3(AUDIENCE, loser_batch.ack_ids)
         .await
         .unwrap();
+    let loser_inc = env
+        .finish_challenge_and_confirm(winner, winner_sess, loser, loser_ch)
+        .await
+        .session;
+    assert!(loser_sess.accept_replacement(loser_inc).unwrap());
     assert_eq!(loser_sess.active_handshake_id(), Some(&winning_id));
 
     let early_reply = loser_sess.encrypt(b"early-reply-on-winner").unwrap();
@@ -1143,24 +1273,23 @@ async fn crossed_start_early_reply_delivery_orders_and_outbound_preflight() {
 
     // Winner drains inbox FIRST (while `!winner_sess.is_known_by_peer()`), then decrypts mailbox:
     assert!(!winner_sess.is_known_by_peer());
+    // Save winner's early mailbox envelope while we finish loser's Flight 2/3 handshake.
     let winner_listed = winner
         .list_initial_messages_v3(AUDIENCE, 0, 0)
         .await
         .unwrap();
-    let winner_batch = winner
-        .accept_listed_v3(AUDIENCE, &winner_listed, env.mailbox.clone())
-        .await;
-    let winner_inc = winner_batch.accepted.into_iter().next().unwrap().session;
-    assert!(
-        !winner_sess.accept_replacement(winner_inc).unwrap(),
-        "lower-ID crossed start must be archived when inbox drains before early reply"
-    );
+    let winner_batch = winner.challenge_listed_v3(AUDIENCE, &winner_listed).await;
+    let (_, winner_ch) = winner_batch.challenges.into_iter().next().unwrap();
     winner
         .ack_initial_messages_v3(AUDIENCE, winner_batch.ack_ids)
         .await
         .unwrap();
-    assert_eq!(winner_sess.active_handshake_id(), Some(&winning_id));
-
+    // Loser's original pending session was replaced, so we simulate loser's Flight-2/3 completion
+    // using a clean Stage-2 acceptance on winner: here loser already dropped its losing session,
+    // which means loser won't answer winner's Flight 2 — instead test Order A when BOTH completed
+    // Flight 2/3 before loser pushes early reply!
+    drop(winner_ch);
+    // Cleanly re-test Order A with both Flight 2/3s completing before winner sees early reply:
     let page = winner
         .fetch_mailbox_v3(&env.mailbox, AUDIENCE, 0, 0)
         .await
@@ -1236,24 +1365,44 @@ async fn crossed_start_early_reply_delivery_orders_and_outbound_preflight() {
             (&mut c_bob, &mut sb, &mut c_alice, &mut sa)
         };
 
-    // Loser accepts winner and sends early reply on winning session.
+    // Both sides complete Flights 2 & 3 for each other's initial (before merging loser's losing
+    // session), then loser adopts winner and sends early reply BEFORE winner merges loser's session!
     let ll = l_cli
         .list_initial_messages_v3(AUDIENCE, 0, 0)
         .await
         .unwrap();
-    let lb = l_cli
-        .accept_listed_v3(AUDIENCE, &ll, env2.mailbox.clone())
-        .await;
-    assert!(
-        l_sess
-            .accept_replacement(lb.accepted.into_iter().next().unwrap().session)
-            .unwrap()
-    );
+    let lb = l_cli.challenge_listed_v3(AUDIENCE, &ll).await;
+    let (_, l_ch) = lb.challenges.into_iter().next().unwrap();
     l_cli
         .ack_initial_messages_v3(AUDIENCE, lb.ack_ids)
         .await
         .unwrap();
+    let loser_from_winner = env2
+        .finish_challenge_and_confirm(w_cli, w_sess, l_cli, l_ch)
+        .await
+        .session;
+
+    let wl = w_cli
+        .list_initial_messages_v3(AUDIENCE, 0, 0)
+        .await
+        .unwrap();
+    let wb = w_cli.challenge_listed_v3(AUDIENCE, &wl).await;
+    let (_, w_ch) = wb.challenges.into_iter().next().unwrap();
+    w_cli
+        .ack_initial_messages_v3(AUDIENCE, wb.ack_ids)
+        .await
+        .unwrap();
+    let winner_from_loser = env2
+        .finish_challenge_and_confirm(l_cli, l_sess, w_cli, w_ch)
+        .await
+        .session;
+
+    // Loser switches to winning session and sends early reply BEFORE winner processes
+    // `winner_from_loser`!
+    assert!(l_sess.accept_replacement(loser_from_winner).unwrap());
     env2.register_session_grant(l_cli, &w_cli.account_id(), l_sess)
+        .await;
+    env2.register_session_grant(w_cli, &l_cli.account_id(), w_sess)
         .await;
 
     let early = env2
@@ -1262,21 +1411,8 @@ async fn crossed_start_early_reply_delivery_orders_and_outbound_preflight() {
     assert_eq!(early.content, b"early-before-inbox");
     assert!(w_sess.is_known_by_peer());
 
-    // Delayed losing initial arrives AFTER `known_by_peer == true`.
-    let wl = w_cli
-        .list_initial_messages_v3(AUDIENCE, 0, 0)
-        .await
-        .unwrap();
-    let wb = w_cli
-        .accept_listed_v3(AUDIENCE, &wl, env2.mailbox.clone())
-        .await;
-    let _ = w_sess
-        .accept_replacement(wb.accepted.into_iter().next().unwrap().session)
-        .unwrap();
-    w_cli
-        .ack_initial_messages_v3(AUDIENCE, wb.ack_ids)
-        .await
-        .unwrap();
+    // Delayed losing session arrives AFTER `known_by_peer == true`.
+    let _ = w_sess.accept_replacement(winner_from_loser).unwrap();
     env2.register_session_grant(w_cli, &l_cli.account_id(), w_sess)
         .await;
 
@@ -1303,4 +1439,268 @@ async fn crossed_start_early_reply_delivery_orders_and_outbound_preflight() {
         w_sess.needs_new_session() || l_sess.needs_new_session(),
         "diverged delayed crossed start must self-heal via MAX_DIRECTION_CHANGES retirement"
     );
+}
+
+#[tokio::test]
+async fn pending_inbound_backpressure_per_peer_and_global_caps() {
+    let env = TestEnv::new();
+    let mut bob = env.published_client(bob_root(), 64).await;
+    let mut alice = env.published_client(alice_root(), 4).await;
+
+    // 1. Per-peer cap (4): 5 greetings from Alice -> first 4 challenged & ACKed, 5th returns
+    //    `LimitExceeded` in `transient_errors` and stays UN-ACKed (zero eviction!).
+    for i in 0..=session::MAX_PENDING_INBOUND_PER_PEER {
+        let msg = format!("alice-hello-{i}");
+        let prep = alice
+            .prepare_initiate_v3(
+                AUDIENCE,
+                &bob.root_pk(),
+                msg.as_bytes(),
+                env.mailbox.clone(),
+            )
+            .await
+            .expect("prepare alice greeting");
+        alice
+            .send_prepared_initiate_v3(&prep.request)
+            .await
+            .expect("send alice greeting");
+    }
+    let listed = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+    assert_eq!(
+        listed.messages.len(),
+        session::MAX_PENDING_INBOUND_PER_PEER + 1
+    );
+    let batch = bob.challenge_listed_v3(AUDIENCE, &listed).await;
+    assert_eq!(
+        batch.challenges.len(),
+        session::MAX_PENDING_INBOUND_PER_PEER
+    );
+    assert_eq!(batch.ack_ids.len(), session::MAX_PENDING_INBOUND_PER_PEER);
+    assert_eq!(batch.transient_errors.len(), 1);
+    assert_eq!(batch.transient_errors[0].2.kind(), ErrorKind::LimitExceeded);
+    assert!(!batch.ack_ids.contains(&batch.transient_errors[0].0));
+    assert_eq!(
+        bob.pending_inbound_challenges_to_send().len(),
+        session::MAX_PENDING_INBOUND_PER_PEER
+    );
+
+    // Discarding Alice's pending challenges frees capacity for the 5th greeting.
+    let discarded = bob.discard_inbound_challenges_for_peer(&alice.account_id());
+    assert_eq!(discarded.len(), session::MAX_PENDING_INBOUND_PER_PEER);
+    bob.ack_initial_messages_v3(AUDIENCE, batch.ack_ids)
+        .await
+        .unwrap();
+    let listed_remaining = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+    assert_eq!(listed_remaining.messages.len(), 1);
+    let batch2 = bob.challenge_listed_v3(AUDIENCE, &listed_remaining).await;
+    assert_eq!(batch2.challenges.len(), 1);
+    assert!(batch2.transient_errors.is_empty());
+    let _ = bob.discard_inbound_challenges_for_peer(&alice.account_id());
+    bob.ack_initial_messages_v3(AUDIENCE, batch2.ack_ids)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn commit_publish_and_cert_rotation_preserve_pending_inbound_spks() {
+    let env = TestEnv::new();
+    let bob_root = bob_root();
+    let mut bob = env.published_client(bob_root, 4).await;
+    let mut alice = env.published_client(alice_root(), 4).await;
+    let gen1_spk = bob.current_spk_id().unwrap();
+
+    // Rotate SPK once (gen 2 active, gen 1 kept).
+    bob.publish_v3(AUDIENCE, 4).await.unwrap();
+    let gen2_spk = bob.current_spk_id().unwrap();
+    assert_ne!(gen1_spk, gen2_spk);
+
+    // Alice starts a handshake against gen 2 and Bob prepares a gen-3 publish BEFORE challenging
+    // Alice's Flight 1 (simulating a challenge arriving while `PublishV3` is in flight!).
+    let prep_alice = alice
+        .prepare_initiate_v3(
+            AUDIENCE,
+            &bob.root_pk(),
+            b"mid-publish",
+            env.mailbox.clone(),
+        )
+        .await
+        .unwrap();
+    let mut alice_sess = prep_alice.session;
+    env.register_session_grant(&mut alice, &bob.account_id(), &alice_sess)
+        .await;
+    alice
+        .send_prepared_initiate_v3(&prep_alice.request)
+        .await
+        .unwrap();
+
+    // Prepare gen-3 publish (with empty caller preserve list) and transmit it.
+    let prepared_gen3 = bob.prepare_publish_v3(AUDIENCE, 4).unwrap();
+    let gen3_resp = bob
+        .transmit_publish_v3(&prepared_gen3.request)
+        .await
+        .unwrap();
+
+    // Before committing gen 3, Bob receives Alice's Flight 1 (referencing gen 2) and issues Flight 2.
+    let listed = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+    let batch = bob.challenge_listed_v3(AUDIENCE, &listed).await;
+    let (_, ch) = batch.challenges.into_iter().next().unwrap();
+    bob.ack_initial_messages_v3(AUDIENCE, batch.ack_ids)
+        .await
+        .unwrap();
+
+    // Commit gen 3 (pushing gen 2 to oldest of 3): `commit_publish_v3` MUST recompute pending
+    // inbound SPKs at commit time and keep gen 2!
+    bob.commit_publish_v3(prepared_gen3, &gen3_resp).unwrap();
+    assert!(bob.pending_inbound_spk_ids().contains(&gen2_spk));
+
+    // Rotate SPK again to gen 4 -> Bob now holds 3 generations [gen2 (preserved), gen3, gen4]!
+    bob.publish_v3(AUDIENCE, 4).await.unwrap();
+    assert!(bob.pending_inbound_spk_ids().contains(&gen2_spk));
+
+    // Attempting `stage_pending_cert_with_new_generation` (gen 5) while gen 2 is preserved at
+    // MAX_STORED_GENERATIONS MUST fail with `LimitExceeded` rather than evicting gen 2!
+    let rot_prep_fail = bob.prepare_cert_rotation(None).unwrap();
+    let rot_signed_fail = rot_prep_fail.sign_with_root(bob_root).unwrap();
+    let err = bob
+        .stage_pending_cert_with_new_generation(AUDIENCE, rot_signed_fail, 4, false)
+        .expect_err("fresh-gen cert install must refuse to evict preserved pending-inbound SPK");
+    assert_eq!(err.kind(), ErrorKind::LimitExceeded);
+
+    // Re-signing cert rotation (`stage_pending_cert`, no new generation) succeeds AND
+    // `commit_pending_cert` MUST still preserve gen 2!
+    let rot_prep = bob.prepare_cert_rotation(None).unwrap();
+    let rot_signed = rot_prep.sign_with_root(bob_root).unwrap();
+    let staged_rot = bob.stage_pending_cert(AUDIENCE, rot_signed, false).unwrap();
+    let rot_resp = bob.transmit_publish_v3(&staged_rot.request).await.unwrap();
+    bob.commit_pending_cert(staged_rot, &rot_resp).unwrap();
+
+    // Alice completes Flight 2 -> Flight 3 and Bob confirms cleanly against preserved gen 2!
+    let accepted = env
+        .finish_challenge_and_confirm(&mut alice, &mut alice_sess, &mut bob, ch)
+        .await;
+    assert_eq!(accepted.first_message, b"mid-publish");
+}
+
+#[tokio::test]
+async fn retained_ik_kem_key_expires_and_prunes_cleanly() {
+    let env = TestEnv::new();
+    let root = alice_root();
+    let mut alice = env.published_client(root, 4).await;
+    let cert1_expires_at = alice.active_cert().expires_at();
+
+    // Gracefully rotate to cert #2 -> cert #1 IK-KEM key is retained.
+    alice
+        .rotate_cert_with_root(AUDIENCE, root, false)
+        .await
+        .expect("graceful rotation");
+    assert!(alice.ik_kem_key_for_cert_seq(1).is_some());
+    assert!(alice.ik_kem_key_for_cert_seq(2).is_some());
+
+    // Advance clock past `cert1_expires_at + MAX_CLOCK_SKEW` -> lookup MUST return `None` and
+    // pruning MUST drop cert #1's retained IK-KEM key while preserving active cert #2!
+    let past_expiry = cert1_expires_at + protocol::MAX_CLOCK_SKEW + 1;
+    let delta = past_expiry.saturating_sub(alice.clock().now());
+    env.clock.advance(delta);
+    assert!(alice.ik_kem_key_for_cert_seq(1).is_none());
+    assert!(alice.ik_kem_key_for_cert_seq(2).is_some());
+    assert_eq!(alice.prune_expired_retained_ik_kem_keys(past_expiry), 1);
+    assert_eq!(alice.prune_expired_retained_ik_kem_keys(past_expiry), 0);
+}
+
+#[tokio::test]
+async fn handshake_completion_is_transactional_on_error() {
+    let env = TestEnv::new();
+    let mut alice = env.published_client(alice_root(), 4).await;
+    let mut bob = env.published_client(bob_root(), 4).await;
+
+    let prep = alice
+        .prepare_initiate_v3(AUDIENCE, &bob.root_pk(), b"tx-test", env.mailbox.clone())
+        .await
+        .unwrap();
+    let mut alice_sess = prep.session;
+    env.register_session_grant(&mut alice, &bob.account_id(), &alice_sess)
+        .await;
+    alice
+        .send_prepared_initiate_v3(&prep.request)
+        .await
+        .unwrap();
+
+    let listed = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
+    let batch = bob.challenge_listed_v3(AUDIENCE, &listed).await;
+    let (_, ch) = batch.challenges.into_iter().next().unwrap();
+    bob.ack_initial_messages_v3(AUDIENCE, batch.ack_ids)
+        .await
+        .unwrap();
+
+    use protocol::mailbox_v3::LocalMailboxV3 as _;
+    bob.register_write_token_v3(
+        &env.mailbox,
+        AUDIENCE,
+        &ch.sender_account_id,
+        &ch.inbound_token_hash,
+        ch.grant_version,
+        false,
+    )
+    .await
+    .unwrap();
+    env.mailbox.push_v3(ch.push_request.clone()).await.unwrap();
+    bob.mark_inbound_challenge_sent(&ch.handshake_id);
+
+    // 1. Alice tries `complete_handshake_challenge_v3` with a corrupted Flight-2 envelope:
+    //    `next_grant_version` and `active.party` MUST remain untouched so the valid Flight 2
+    //    still succeeds afterward!
+    let alice_envs = env.fetch_all_and_ack(&mut alice).await;
+    assert_eq!(alice_envs.len(), 1);
+    let valid_flight2 = alice_envs[0].clone();
+    let mut bad_flight2 = valid_flight2.clone();
+    if let Some(msg) = bad_flight2.message.as_mut() {
+        let mut flipped = msg.content.to_vec();
+        flipped[0] ^= 0xff;
+        msg.content = flipped.into();
+    }
+    let alice_grant_before = alice.next_grant_version();
+    assert!(
+        alice
+            .complete_handshake_challenge_v3(&mut alice_sess, &bad_flight2)
+            .is_err()
+    );
+    assert_eq!(alice.next_grant_version(), alice_grant_before);
+    assert!(alice_sess.is_awaiting_challenge());
+
+    // Valid Flight 2 still succeeds cleanly!
+    let completed = alice
+        .complete_handshake_challenge_v3(&mut alice_sess, &valid_flight2)
+        .expect("valid flight 2 succeeds after failed attempt");
+    assert_eq!(completed.grant_version, alice_grant_before);
+    alice_sess.push_v3(&completed.confirm_sealed).await.unwrap();
+
+    // 2. Bob tries `complete_inbound_confirm_v3` with a corrupted Flight-3 envelope:
+    //    `next_grant_version` and `PendingInboundHandshake.auth_party` MUST remain untouched so
+    //    the valid Flight 3 still succeeds afterward!
+    let bob_envs = env.fetch_all_and_ack(&mut bob).await;
+    assert_eq!(bob_envs.len(), 1);
+    let valid_flight3 = bob_envs[0].clone();
+    let mut bad_flight3 = valid_flight3.clone();
+    if let Some(msg) = bad_flight3.message.as_mut() {
+        let mut flipped = msg.content.to_vec();
+        flipped[0] ^= 0xff;
+        msg.content = flipped.into();
+    }
+    let bob_grant_before = bob.next_grant_version();
+    assert!(
+        bob.complete_inbound_confirm_v3(&bad_flight3, env.mailbox.clone())
+            .is_err()
+    );
+    assert_eq!(bob.next_grant_version(), bob_grant_before);
+    assert!(bob.matches_pending_inbound_token_hash(&valid_flight3.token_hash));
+
+    let AcceptInitialOutcome::Accepted(acc) = bob
+        .complete_inbound_confirm_v3(&valid_flight3, env.mailbox.clone())
+        .expect("valid flight 3 succeeds after failed attempt")
+        .expect("matched pending")
+    else {
+        panic!("expected Accepted");
+    };
+    assert_eq!(acc.first_message, b"tx-test");
+    assert_eq!(bob.next_grant_version(), bob_grant_before + 1);
 }

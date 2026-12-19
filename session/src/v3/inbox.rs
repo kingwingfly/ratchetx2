@@ -18,7 +18,7 @@ use crate::{
 };
 
 use super::receive::{
-    AcceptedInitial, ProvisionalInitialOutcome, VerifiedInboundInitial,
+    PreparedChallengeV3, ProvisionalInitialOutcome, VerifiedInboundInitial,
     fetch_and_verify_sender_cert_v3,
 };
 
@@ -64,18 +64,20 @@ impl ListedInitialPage {
     }
 }
 
-/// Batch result from [`Client::accept_listed_v3`].
+/// Batch result from [`Client::challenge_listed_v3`].
 ///
-/// Persist [`Client::state`] and every session in `accepted` durably BEFORE acknowledging
-/// `ack_ids` via [`Client::ack_initial_messages_v3`].
+/// Persist [`Client::state`], register each challenge's `inbound_token_hash` on Bob's mailbox
+/// relay, transmit each Flight-2 `push_request` via `PushV3`, mark it sent (or discard on
+/// `WriteTokenRejected`), and acknowledge `ack_ids` via [`Client::ack_initial_messages_v3`].
 ///
 /// Transient errors (e.g. relay unreachable during `GetManifestV3` or `ClockSkew`) are placed in
 /// `transient_errors` and EXCLUDED from `ack_ids` so valid pending initials are never lost.
 #[derive(Debug)]
-pub struct AcceptedInboxBatch<M> {
-    /// Initial messages accepted and committed locally (with OPKs consumed / SPK replays saved).
-    pub accepted: Vec<AcceptedInitial<M>>,
-    /// Inbox IDs safe to acknowledge after durable persistence: malformed IDs, accepted IDs,
+pub struct ChallengedInboxBatch {
+    /// Flight-2 challenges issued and persisted in [`ClientState`](crate::ClientState) (with
+    /// OPKs still UNCONSUMED until Flight 3 confirms), paired with their inbox row IDs.
+    pub challenges: Vec<(u64, PreparedChallengeV3)>,
+    /// Inbox IDs safe to acknowledge after durable persistence: malformed IDs, challenged IDs,
     /// duplicate/replayed IDs (`replayed_ids`), and permanent local/crypto rejections.
     pub ack_ids: Vec<u64>,
     /// Inbox IDs recognized as already committed (`processed_initial_digests` hit or SPK-only
@@ -274,29 +276,25 @@ impl<H: LocalHandshakeV3> Client<H> {
         Ok(total)
     }
 
-    /// Process one page returned by [`Client::list_initial_messages_v3`] through the unified
-    /// provisional receive path.
+    /// Process one page returned by [`Client::list_initial_messages_v3`] through the deniable
+    /// 1.5-RTT provisional receive + Flight-2 challenge path.
     ///
     /// Cancellation-safe: performs all asynchronous `GetManifestV3` lookups in Phase 1 without
-    /// mutating `self`, then commits prekey consumption, peer pins, and processed digests in a
-    /// synchronous Phase 2 immediately before returning [`AcceptedInboxBatch`]. Dropping the
-    /// future mid-page leaves `self` completely untouched so a retry can obtain every session.
-    ///
-    /// - Deduplicates identical `carried_digest`s within the page strictly AFTER acceptance or
-    ///   confirmed replay (never before transient failures) and against persisted
-    ///   `processed_initial_digests`.
-    /// - Places transient relay/clock failures in `transient_errors` WITHOUT adding their IDs to
-    ///   `ack_ids` so valid pending greetings are never dropped on transient errors.
-    /// - Places accepted, replayed, malformed, and permanently rejected IDs in `ack_ids`.
-    pub async fn accept_listed_v3<M: Clone>(
+    /// mutating `self`, then persists `PendingInboundHandshake` entries and
+    /// emits Flight-2 challenges in a synchronous Phase 2 immediately before returning
+    /// [`ChallengedInboxBatch`]. Dropping the future mid-page leaves `self` completely untouched.
+    pub async fn challenge_listed_v3(
         &mut self,
         audience: &str,
         listed: &ListedInitialMessages,
-        mailbox: M,
-    ) -> AcceptedInboxBatch<M> {
+    ) -> ChallengedInboxBatch {
         enum StagedItem {
             Malformed(u64),
             Replayed(u64),
+            ExistingPending {
+                id: u64,
+                handshake_id: [u8; x3dh::HANDSHAKE_ID_LENGTH],
+            },
             Transient(u64, AccountId, Error),
             Rejected(u64, AccountId, Error),
             Verified {
@@ -311,9 +309,16 @@ impl<H: LocalHandshakeV3> Client<H> {
         let mut staged = Vec::with_capacity(listed.messages.len());
         let mut staged_digests = BTreeSet::<[u8; 64]>::new();
         let mut staged_pins = HashMap::<AccountId, PeerCertPin>::new();
-        let mut staged_batch_opks = HashMap::<(u64, u64), BTreeSet<x3dh::PrekeyId>>::new();
-        let mut staged_spk_replays = HashMap::<u64, BTreeSet<[u8; 64]>>::new();
         let mut staged_new_peers = 0usize;
+        let mut staged_spk_only = HashMap::<u64, BTreeSet<[u8; 64]>>::new();
+        for p in &self.state.pending_inbound_handshakes {
+            if let Some(d) = p.prekey_spk_only_replay_digest {
+                staged_spk_only
+                    .entry(p.prekey_generation)
+                    .or_default()
+                    .insert(d);
+            }
+        }
 
         // Phase 1 (async, strictly read-only on `self`): run provisional checks and sender cert
         // lookups while tracking staged pins and digests locally for within-page consistency.
@@ -339,6 +344,14 @@ impl<H: LocalHandshakeV3> Client<H> {
                         staged.push(StagedItem::Replayed(msg.id));
                         continue;
                     }
+                    Ok(ProvisionalInitialOutcome::PendingChallenge { handshake_id, .. }) => {
+                        staged_digests.insert(digest);
+                        staged.push(StagedItem::ExistingPending {
+                            id: msg.id,
+                            handshake_id,
+                        });
+                        continue;
+                    }
                     Ok(ProvisionalInitialOutcome::Provisional(p)) => *p,
                     Err(err) if err.is_replayed() => {
                         staged_digests.insert(digest);
@@ -354,24 +367,21 @@ impl<H: LocalHandshakeV3> Client<H> {
                         continue;
                     }
                 };
-            let spk_replay_usage = self
+            let spk_only_usage = self
                 .state
                 .prekeys
                 .spk_only_replay_usage(&provisional.provisional);
-            if let Some((gen_num, replay_digest, current_count)) = spk_replay_usage {
-                let staged_for_gen = staged_spk_replays.get(&gen_num);
-                if staged_for_gen.is_some_and(|set| set.contains(&replay_digest)) {
-                    staged_digests.insert(digest);
-                    staged.push(StagedItem::Replayed(msg.id));
-                    continue;
-                }
-                let used_in_page = staged_for_gen.map_or(0, BTreeSet::len);
-                if current_count.saturating_add(used_in_page) >= x3dh::MAX_CONFIRMED_PER_GENERATION
+            if let Some((gen_num, replay_digest, committed_count)) = spk_only_usage {
+                let pending_for_gen = staged_spk_only.get(&gen_num);
+                let already_seen = pending_for_gen.is_some_and(|set| set.contains(&replay_digest));
+                let pending_len = pending_for_gen.map_or(0, BTreeSet::len);
+                if already_seen
+                    || committed_count + pending_len >= x3dh::MAX_CONFIRMED_PER_GENERATION
                 {
                     staged.push(StagedItem::Rejected(
                         msg.id,
                         claimed_sender,
-                        Error::from(x3dh::Error::from(x3dh::ErrorKind::ReplayCacheFull)),
+                        ErrorKind::InvalidInitialMessage.into(),
                     ));
                     continue;
                 }
@@ -389,39 +399,6 @@ impl<H: LocalHandshakeV3> Client<H> {
             .await
             {
                 Ok(verified) => {
-                    // Check locally predictable transient refusals before staging pins/digests so
-                    // a deferred item does not suppress or alter subsequent items in the page.
-                    let batch_usage = self.state.prekeys.opk_batch_usage(verified.accepted());
-                    let mut duplicate_staged_opk = false;
-                    if let Some((gen_num, batch_id, opk_id, remaining)) = batch_usage {
-                        let already_staged = staged_batch_opks.get(&(gen_num, batch_id));
-                        if already_staged.is_some_and(|set| set.contains(&opk_id)) {
-                            duplicate_staged_opk = true;
-                        } else {
-                            let used_in_page = already_staged.map_or(0, BTreeSet::len);
-                            if remaining.saturating_sub(used_in_page) <= 1
-                                && self.is_opk_batch_protected(gen_num, batch_id)
-                            {
-                                staged.push(StagedItem::Transient(
-                                    msg.id,
-                                    claimed_sender,
-                                    ErrorKind::StaleVersion.into(),
-                                ));
-                                continue;
-                            }
-                        }
-                    }
-                    if duplicate_staged_opk {
-                        // Phase 2 will observe `OneTimePrekeyNotFound` after the earlier item
-                        // consumes `opk_id`; avoid mutating staged pins/digests for this item.
-                        staged.push(StagedItem::Verified {
-                            id: msg.id,
-                            sender: claimed_sender,
-                            digest,
-                            verified: Box::new(verified),
-                        });
-                        continue;
-                    }
                     let is_known_peer = self.state.peer_pins.contains_key(&sender_id)
                         || staged_pins.contains_key(&sender_id);
                     if !is_known_peer
@@ -437,14 +414,8 @@ impl<H: LocalHandshakeV3> Client<H> {
                     if !is_known_peer {
                         staged_new_peers += 1;
                     }
-                    if let Some((gen_num, batch_id, opk_id, _)) = batch_usage {
-                        staged_batch_opks
-                            .entry((gen_num, batch_id))
-                            .or_default()
-                            .insert(opk_id);
-                    }
-                    if let Some((gen_num, replay_digest, _)) = spk_replay_usage {
-                        staged_spk_replays
+                    if let Some((gen_num, replay_digest, _)) = spk_only_usage {
+                        staged_spk_only
                             .entry(gen_num)
                             .or_default()
                             .insert(replay_digest);
@@ -471,23 +442,15 @@ impl<H: LocalHandshakeV3> Client<H> {
             }
         }
 
-        // Pre-clone all caller-provided mailbox handles BEFORE any live mutation to `self` so a
-        // panic in `M::clone()` leaves client state completely untouched (`Round 8c diff #4`).
-        let verified_count = staged
-            .iter()
-            .filter(|item| matches!(item, StagedItem::Verified { .. }))
-            .count();
-        let mut mailboxes: Vec<M> = (0..verified_count).map(|_| mailbox.clone()).collect();
-
-        // Phase 2 (strictly synchronous, zero `.await` points and zero caller callbacks): commit
-        // all staged outcomes onto `self` and build the final batch atomically before returning.
+        // Phase 2 (strictly synchronous, zero `.await` points): persist pending inbound challenges
+        // and build the final batch atomically before returning.
         let mut ack_ids: Vec<u64> = listed
             .malformed_ids
             .iter()
             .copied()
             .filter(|&id| can_ack(id))
             .collect();
-        let mut accepted = Vec::with_capacity(listed.messages.len());
+        let mut challenges = Vec::with_capacity(listed.messages.len());
         let mut replayed_ids = Vec::new();
         let mut rejected = Vec::new();
         let mut transient_errors = Vec::new();
@@ -498,6 +461,14 @@ impl<H: LocalHandshakeV3> Client<H> {
                 StagedItem::Malformed(id) => ack_ids.push(id),
                 StagedItem::Replayed(id) => {
                     replayed_ids.push(id);
+                    ack_ids.push(id);
+                }
+                StagedItem::ExistingPending { id, handshake_id } => {
+                    if let Some(prepared) = self.pending_inbound_challenge_by_id(&handshake_id) {
+                        challenges.push((id, prepared));
+                    } else {
+                        replayed_ids.push(id);
+                    }
                     ack_ids.push(id);
                 }
                 StagedItem::Transient(id, sender, err) => {
@@ -513,19 +484,16 @@ impl<H: LocalHandshakeV3> Client<H> {
                     digest,
                     verified,
                 } => {
-                    let mb = mailboxes
-                        .pop()
-                        .expect("pre-cloned one mailbox handle per verified item");
                     if committed_or_replayed_digests.contains(&digest) {
                         replayed_ids.push(id);
                         ack_ids.push(id);
                         continue;
                     }
-                    match self.commit_accept_initial_v3(*verified, mb) {
-                        Ok(item) => {
+                    match self.issue_handshake_challenge_v3(*verified) {
+                        Ok(prepared) => {
                             committed_or_replayed_digests.insert(digest);
                             ack_ids.push(id);
-                            accepted.push(item);
+                            challenges.push((id, prepared));
                         }
                         Err(err) if err.is_replayed() => {
                             committed_or_replayed_digests.insert(digest);
@@ -544,9 +512,6 @@ impl<H: LocalHandshakeV3> Client<H> {
             }
         }
 
-        // Defensive consistency invariant (`Round 8c #11`): never acknowledge an ID that also
-        // recorded a transient error (e.g. if a caller manually constructed `ListedInitialMessages`
-        // with duplicate malformed/valid IDs), and deduplicate `ack_ids`.
         if !transient_errors.is_empty() {
             let transient_id_set: BTreeSet<u64> =
                 transient_errors.iter().map(|(id, _, _)| *id).collect();
@@ -555,8 +520,8 @@ impl<H: LocalHandshakeV3> Client<H> {
         let mut seen_ack = BTreeSet::new();
         ack_ids.retain(|id| seen_ack.insert(*id));
 
-        AcceptedInboxBatch {
-            accepted,
+        ChallengedInboxBatch {
+            challenges,
             ack_ids,
             replayed_ids,
             rejected,

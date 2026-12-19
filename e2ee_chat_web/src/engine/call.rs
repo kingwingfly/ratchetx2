@@ -51,8 +51,8 @@ use crate::{
             IncomingCallState, MAX_BUFFERED_REMOTE_ICE, MAX_OUTBOUND_ICE_BATCHES,
             OfferDeliveryState, ReceivedMailboxCallSignal, RekeyRetryAction, StagedAcceptedCall,
             TornDownCall, call_id_hex, compute_ice_expires_at_ms, end_reason_to_outcome,
-            enforce_relay_policy, is_offer_stale, parse_ice_response_json,
-            remaining_offer_ring_timeout_ms, resolve_call_glare, should_refresh_ice_credentials,
+            is_offer_stale, parse_ice_response_json, remaining_offer_ring_timeout_ms,
+            resolve_call_glare, should_refresh_ice_credentials,
         },
     },
     content::{

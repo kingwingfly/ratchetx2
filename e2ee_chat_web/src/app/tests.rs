@@ -5346,9 +5346,8 @@ fn round8g1_bootstrap_pip_insets_device_scroll_files_and_forced_colors() {
     assert!(css.contains("@container call-pip (max-width: 120px)"));
     assert!(css.contains(".call-mini-pip[data-pip-pad-t=\"24\"]"));
     assert!(css.contains(".call-device-option { flex: none;"));
-    assert!(css.contains(".call-device-menu { position: absolute;"));
     assert!(css.contains(
-        ".call-device-field:last-child .call-device-menu { top: auto; bottom: calc(100% + 6px); }"
+        ".call-device-menu { position: absolute; left: 0; right: 0; top: auto; bottom: calc(100% + 6px);"
     ));
     assert!(css.contains("dialog.modal.wide[open]"));
     assert!(css.contains("scroll-padding-block-start: 34px;"));

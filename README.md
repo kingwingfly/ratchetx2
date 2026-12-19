@@ -4,8 +4,8 @@
 
 **Cryptographic posture (Pure-PQC v3)**: **NIST Category-5 pure post-quantum cryptography** across the entire application layer and `Cargo.lock`, with zero elliptic-curve or RSA primitives (permanently enforced in CI):
 
-- **Root identity & delegation**: `SLH-DSA-SHA2-256f` (FIPS 205) 64-byte root keys certifying rotating `ML-DSA-87` (FIPS 204) operational signing keys (90-day TTL, silent day-50 renewal, graceful rotation and compromise revocation).
-- **Key agreement & continuous ratchet**: `ML-KEM-1024` (FIPS 203) 1-RTT handshake with RFC 9162 `SHA-512` Merkle one-time prekey batches and an every-turn causal `ML-KEM-1024` Double Ratchet (`ratchetx2 1.0.0`).
+- **Root identity & delegation**: `SLH-DSA-SHA2-256f` (FIPS 205) 64-byte root keys certifying rotating `ML-DSA-87` (FIPS 204) operational signing keys and certified `ML-KEM-1024` deniable identity keys (90-day TTL, silent day-50 renewal, graceful rotation and compromise revocation).
+- **Key agreement & continuous ratchet**: Pure-PQC `ML-KEM-1024` (FIPS 203) deniable 1.5-RTT implicit-KEM handshake (zero signatures over handshake transcripts or messages) with RFC 9162 `SHA-512` Merkle one-time prekey batches and an every-turn causal `ML-KEM-1024` Double Ratchet (`ratchetx2 1.0.0`).
 - **Symmetric primitives & hashing**: `SHA-512` / `HKDF-SHA512` / `HMAC-SHA512`, `XChaCha20-Poly1305` / `AES-256-GCM`, and `Argon2id`.
 - *Scope note*: While `ML-KEM-1024`, `ML-DSA-87`, and `SHA-512` align with NSA CNSA 2.0 Category-5 selections, NSA CNSA 2.0 explicitly excludes `SLH-DSA`, so this suite is described accurately as **NIST Category-5 pure-PQC** (not strict CNSA 2.0). Both root and operational keys reside in the same unlocked browser vault (the two-tier design provides a compact 64-byte hash-based root identity for invite links/QR codes and fast runtime signing, not hardware compartmentalization). Edge TLS and WebPKI certificates remain outside the application layer.
 
@@ -22,8 +22,8 @@ The TUI chat client, `e2ee_chat_client`, is archived: its last version is at the
 Libraries; only `ratchetx2` (`1.0.0`) is published on crates.io:
 
 - **[ratchetx2](ratchetx2/README.md)** (`1.0.0`): pure post-quantum `ML-KEM-1024` every-turn causal Double Ratchet
-- **`pq_identity`**: two-tier pure-PQC identity (`SLH-DSA-SHA2-256f` root + rotating `ML-DSA-87` operational keys), 90-day delegation certificates, anti-equivocation pinning, and RFC 9162 `SHA-512` Merkle OPK batch trees (replaces the removed `xeddsa` crate)
-- **[x3dh](x3dh/README.md)**: Pure-PQC v3 1-RTT key agreement over `ML-KEM-1024`, `ML-DSA-87`, and Merkle OPK batches, without I/O
+- **`pq_identity`**: two-tier pure-PQC identity (`SLH-DSA-SHA2-256f` root + rotating `ML-DSA-87` operational keys + certified `ML-KEM-1024` deniable identity keys), 90-day delegation certificates, anti-equivocation pinning, and RFC 9162 `SHA-512` Merkle OPK batch trees (replaces the removed `xeddsa` crate)
+- **[x3dh](x3dh/README.md)**: Pure-PQC v3 deniable 1.5-RTT implicit-KEM key agreement over `ML-KEM-1024`, `ML-DSA-87`, and Merkle OPK batches, without I/O
 - **[party](party/README.md)**: a chat party: `ratchetx2 1.0.0` double ratchet with pre-decapsulation header encryption and the `party.v3` encrypted message format
 - **[storage](storage/README.md)**: what the servers store, as traits over typed Pure-PQC v3 records, with an in-memory backend and conformance suites
 - **[protocol](protocol/README.md)**: the Pure-PQC v3 handshake, mailbox, notification, and attachment protocol (protobuf), its client traits, the servers' logic, and Connect over any HTTP stack

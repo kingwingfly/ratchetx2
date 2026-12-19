@@ -8,8 +8,8 @@ use sha2::{Digest, Sha512};
 use subtle::ConstantTimeEq;
 
 use crate::{
-    AccountId, Error, OP_PUBLIC_KEY_LENGTH, OpPublicKey, ROOT_PUBLIC_KEY_LENGTH, Result,
-    RootPublicKey, RootSecretKey, RootSignature,
+    AccountId, Error, IK_KEM_PUBLIC_KEY_LENGTH, IkKemPublicKey, OP_PUBLIC_KEY_LENGTH, OpPublicKey,
+    ROOT_PUBLIC_KEY_LENGTH, Result, RootPublicKey, RootSecretKey, RootSignature,
 };
 
 /// Wire version for Pure-PQC v3 delegation certificates.
@@ -23,8 +23,9 @@ pub const DELEGATION_CERT_CONTEXT: &[u8] = b"ratchetx2.delegation.v3";
 pub const CERT_DIGEST_DOMAIN: &[u8] = b"ratchetx2.cert-digest.v3\0";
 
 /// Exact byte length of canonical `cert_body_bytes`:
-/// `u32be(version) || root_pk[64] || op_pk[2592] || u64be(cert_seq) || u64be(issued_at) || u64be(expires_at)`.
-pub const CERT_BODY_LENGTH: usize = 4 + ROOT_PUBLIC_KEY_LENGTH + OP_PUBLIC_KEY_LENGTH + 8 + 8 + 8;
+/// `u32be(version) || root_pk[64] || op_pk[2592] || ik_kem_pk[1568] || u64be(cert_seq) || u64be(issued_at) || u64be(expires_at)`.
+pub const CERT_BODY_LENGTH: usize =
+    4 + ROOT_PUBLIC_KEY_LENGTH + OP_PUBLIC_KEY_LENGTH + IK_KEM_PUBLIC_KEY_LENGTH + 8 + 8 + 8;
 
 /// Length in bytes of `cert_body_digest = SHA-512(cert_body_bytes)`.
 pub const CERT_BODY_DIGEST_LENGTH: usize = 64;
@@ -59,7 +60,7 @@ pub const SUPERSEDED_CERT_RETENTION_MS: u64 = 35 * MS_PER_DAY;
 pub const MAX_CLOCK_SKEW_MS: u64 = 5 * 60 * 1_000;
 
 const _: () = {
-    assert!(CERT_BODY_LENGTH == 2_684);
+    assert!(CERT_BODY_LENGTH == 4_252);
 };
 
 fn validate_timestamp(ts: u64) -> Result<()> {
@@ -90,12 +91,13 @@ fn validate_cert_fields_cheap(
     Ok(())
 }
 
-/// Unsigned canonical body of a v3 [`DelegationCert`] (`2,684` bytes).
+/// Unsigned canonical body of a v3 [`DelegationCert`] (`4,252` bytes).
 #[derive(Clone, PartialEq, Eq)]
 pub struct DelegationCertBody {
     version: u32,
     root_pk: RootPublicKey,
     op_pk_bytes: Box<[u8; OP_PUBLIC_KEY_LENGTH]>,
+    ik_kem_pk_bytes: Box<[u8; IK_KEM_PUBLIC_KEY_LENGTH]>,
     cert_seq: u64,
     issued_at: u64,
     expires_at: u64,
@@ -107,6 +109,7 @@ impl DelegationCertBody {
     pub fn new(
         root_pk: RootPublicKey,
         op_pk: &OpPublicKey,
+        ik_kem_pk: &IkKemPublicKey,
         cert_seq: u64,
         issued_at: u64,
         expires_at: u64,
@@ -116,6 +119,7 @@ impl DelegationCertBody {
             version: DELEGATION_CERT_VERSION,
             root_pk,
             op_pk_bytes: op_pk.to_boxed_bytes(),
+            ik_kem_pk_bytes: ik_kem_pk.to_boxed_bytes(),
             cert_seq,
             issued_at,
             expires_at,
@@ -127,19 +131,20 @@ impl DelegationCertBody {
     pub fn new_with_default_ttl(
         root_pk: RootPublicKey,
         op_pk: &OpPublicKey,
+        ik_kem_pk: &IkKemPublicKey,
         cert_seq: u64,
         issued_at: u64,
     ) -> Result<Self> {
         let expires_at = issued_at
             .checked_add(DEFAULT_CERT_TTL_MS)
             .ok_or(Error::InvalidCertValidity)?;
-        Self::new(root_pk, op_pk, cert_seq, issued_at, expires_at)
+        Self::new(root_pk, op_pk, ik_kem_pk, cert_seq, issued_at, expires_at)
     }
 
-    /// Parse and strictly validate canonical 2,684-byte `cert_body_bytes`.
+    /// Parse and strictly validate canonical 4,252-byte `cert_body_bytes`.
     ///
     /// Performs zero ML-DSA matrix expansion so ephemeral `SLH-DSA` signer workers can validate
-    /// requests cheaply before signing.
+    /// requests cheaply before signing, while checking FIPS 203 modulus bounds on `ik_kem_pk`.
     pub fn from_body_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != CERT_BODY_LENGTH {
             return Err(Error::InvalidCertBodyLength);
@@ -147,18 +152,19 @@ impl DelegationCertBody {
         let version = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let root_end = 4 + ROOT_PUBLIC_KEY_LENGTH;
         let op_end = root_end + OP_PUBLIC_KEY_LENGTH;
+        let ik_kem_end = op_end + IK_KEM_PUBLIC_KEY_LENGTH;
         let cert_seq = u64::from_be_bytes(
-            bytes[op_end..op_end + 8]
+            bytes[ik_kem_end..ik_kem_end + 8]
                 .try_into()
                 .expect("exact 8-byte slice"),
         );
         let issued_at = u64::from_be_bytes(
-            bytes[op_end + 8..op_end + 16]
+            bytes[ik_kem_end + 8..ik_kem_end + 16]
                 .try_into()
                 .expect("exact 8-byte slice"),
         );
         let expires_at = u64::from_be_bytes(
-            bytes[op_end + 16..op_end + 24]
+            bytes[ik_kem_end + 16..ik_kem_end + 24]
                 .try_into()
                 .expect("exact 8-byte slice"),
         );
@@ -171,25 +177,28 @@ impl DelegationCertBody {
             .into_boxed_slice()
             .try_into()
             .map_err(|_| Error::InvalidOpPublicKey)?;
+        let ik_kem_pk = IkKemPublicKey::from_slice(&bytes[op_end..ik_kem_end])?;
 
         Ok(Self {
             version,
             root_pk,
             op_pk_bytes,
+            ik_kem_pk_bytes: ik_kem_pk.to_boxed_bytes(),
             cert_seq,
             issued_at,
             expires_at,
         })
     }
 
-    /// Encode the canonical 2,684-byte `cert_body_bytes`:
-    /// `u32be(version) || root_pk[64] || op_pk[2592] || u64be(cert_seq) || u64be(issued_at) || u64be(expires_at)`.
+    /// Encode the canonical 4,252-byte `cert_body_bytes`:
+    /// `u32be(version) || root_pk[64] || op_pk[2592] || ik_kem_pk[1568] || u64be(cert_seq) || u64be(issued_at) || u64be(expires_at)`.
     #[must_use]
     pub fn to_body_bytes(&self) -> Box<[u8; CERT_BODY_LENGTH]> {
         encode_body_bytes(
             self.version,
             &self.root_pk,
             &self.op_pk_bytes,
+            &self.ik_kem_pk_bytes,
             self.cert_seq,
             self.issued_at,
             self.expires_at,
@@ -203,6 +212,7 @@ impl DelegationCertBody {
             self.version,
             &self.root_pk,
             &self.op_pk_bytes,
+            &self.ik_kem_pk_bytes,
             self.cert_seq,
             self.issued_at,
             self.expires_at,
@@ -239,6 +249,19 @@ impl DelegationCertBody {
         OpPublicKey::from_bytes(&self.op_pk_bytes)
     }
 
+    /// Raw 1,568-byte certified `ML-KEM-1024` identity public key.
+    #[must_use]
+    pub fn ik_kem_pk_bytes(&self) -> &[u8; IK_KEM_PUBLIC_KEY_LENGTH] {
+        &self.ik_kem_pk_bytes
+    }
+
+    /// Return the validated certified [`IkKemPublicKey`].
+    #[must_use]
+    pub fn ik_kem_public_key(&self) -> IkKemPublicKey {
+        IkKemPublicKey::from_bytes(&self.ik_kem_pk_bytes)
+            .expect("DelegationCertBody always holds a validated ML-KEM-1024 key")
+    }
+
     /// Monotonic delegation sequence number (`1..=MAX_SAFE_INTEGER`).
     #[must_use]
     pub const fn cert_seq(&self) -> u64 {
@@ -270,12 +293,12 @@ impl fmt::Debug for DelegationCertBody {
     }
 }
 
-/// Validate canonical 2,684-byte `cert_body_bytes` structure and bounds.
+/// Validate canonical 4,252-byte `cert_body_bytes` structure and bounds.
 pub fn validate_cert_body_bytes(bytes: &[u8]) -> Result<DelegationCertBody> {
     DelegationCertBody::from_body_bytes(bytes)
 }
 
-/// Validate canonical 2,684-byte `cert_body_bytes` AND assert its embedded `root_pk` matches
+/// Validate canonical 4,252-byte `cert_body_bytes` AND assert its embedded `root_pk` matches
 /// `expected_root_pk`.
 ///
 /// Used by `e2ee_chat_signer` before running `SLH-DSA-SHA2-256f` signing so the worker can never
@@ -295,6 +318,7 @@ fn encode_body_bytes(
     version: u32,
     root_pk: &RootPublicKey,
     op_pk_bytes: &[u8; OP_PUBLIC_KEY_LENGTH],
+    ik_kem_pk_bytes: &[u8; IK_KEM_PUBLIC_KEY_LENGTH],
     cert_seq: u64,
     issued_at: u64,
     expires_at: u64,
@@ -303,19 +327,21 @@ fn encode_body_bytes(
     vec.extend_from_slice(&version.to_be_bytes());
     vec.extend_from_slice(root_pk.as_bytes());
     vec.extend_from_slice(op_pk_bytes.as_slice());
+    vec.extend_from_slice(ik_kem_pk_bytes.as_slice());
     vec.extend_from_slice(&cert_seq.to_be_bytes());
     vec.extend_from_slice(&issued_at.to_be_bytes());
     vec.extend_from_slice(&expires_at.to_be_bytes());
     debug_assert_eq!(vec.len(), CERT_BODY_LENGTH);
     vec.into_boxed_slice()
         .try_into()
-        .expect("encoded cert body is exactly 2,684 bytes")
+        .expect("encoded cert body is exactly 4,252 bytes")
 }
 
 fn compute_body_digest(
     version: u32,
     root_pk: &RootPublicKey,
     op_pk_bytes: &[u8; OP_PUBLIC_KEY_LENGTH],
+    ik_kem_pk_bytes: &[u8; IK_KEM_PUBLIC_KEY_LENGTH],
     cert_seq: u64,
     issued_at: u64,
     expires_at: u64,
@@ -324,6 +350,7 @@ fn compute_body_digest(
         .chain_update(version.to_be_bytes())
         .chain_update(root_pk.as_bytes())
         .chain_update(op_pk_bytes.as_slice())
+        .chain_update(ik_kem_pk_bytes.as_slice())
         .chain_update(cert_seq.to_be_bytes())
         .chain_update(issued_at.to_be_bytes())
         .chain_update(expires_at.to_be_bytes())
@@ -334,12 +361,14 @@ fn compute_body_digest(
 }
 
 /// Version-3 delegation certificate binding a 64-byte `SLH-DSA-SHA2-256f` root key to a rotating
-/// 2,592-byte `ML-DSA-87` operational signing key.
+/// 2,592-byte `ML-DSA-87` operational signing key and a rotating 1,568-byte `ML-KEM-1024`
+/// deniable identity encapsulation key.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DelegationCert {
     version: u32,
     root_pk: RootPublicKey,
     op_pk_bytes: Arc<[u8; OP_PUBLIC_KEY_LENGTH]>,
+    ik_kem_pk_bytes: Arc<[u8; IK_KEM_PUBLIC_KEY_LENGTH]>,
     cert_seq: u64,
     issued_at: u64,
     expires_at: u64,
@@ -354,18 +383,21 @@ impl DelegationCert {
     pub fn sign(
         root_sk: &RootSecretKey,
         op_pk: &OpPublicKey,
+        ik_kem_pk: &IkKemPublicKey,
         cert_seq: u64,
         issued_at: u64,
         expires_at: u64,
     ) -> Result<Self> {
         let root_pk = root_sk.public_key();
-        let body = DelegationCertBody::new(root_pk, op_pk, cert_seq, issued_at, expires_at)?;
+        let body =
+            DelegationCertBody::new(root_pk, op_pk, ik_kem_pk, cert_seq, issued_at, expires_at)?;
         let body_bytes = body.to_body_bytes();
         let signature = root_sk.try_sign(DELEGATION_CERT_CONTEXT, body_bytes.as_slice())?;
         Ok(Self {
             version: body.version,
             root_pk: body.root_pk,
             op_pk_bytes: Arc::from(body.op_pk_bytes),
+            ik_kem_pk_bytes: Arc::from(body.ik_kem_pk_bytes),
             cert_seq: body.cert_seq,
             issued_at: body.issued_at,
             expires_at: body.expires_at,
@@ -377,13 +409,14 @@ impl DelegationCert {
     pub fn sign_with_default_ttl(
         root_sk: &RootSecretKey,
         op_pk: &OpPublicKey,
+        ik_kem_pk: &IkKemPublicKey,
         cert_seq: u64,
         issued_at: u64,
     ) -> Result<Self> {
         let expires_at = issued_at
             .checked_add(DEFAULT_CERT_TTL_MS)
             .ok_or(Error::InvalidCertValidity)?;
-        Self::sign(root_sk, op_pk, cert_seq, issued_at, expires_at)
+        Self::sign(root_sk, op_pk, ik_kem_pk, cert_seq, issued_at, expires_at)
     }
 
     /// Sign a [`DelegationCert`] with an explicit optional 32-byte FIPS 205 randomizer (`None`
@@ -395,13 +428,15 @@ impl DelegationCert {
     pub fn sign_with_opt_rand(
         root_sk: &RootSecretKey,
         op_pk: &OpPublicKey,
+        ik_kem_pk: &IkKemPublicKey,
         cert_seq: u64,
         issued_at: u64,
         expires_at: u64,
         opt_rand: Option<&[u8; crate::SLH_RANDOMIZER_LENGTH]>,
     ) -> Result<Self> {
         let root_pk = root_sk.public_key();
-        let body = DelegationCertBody::new(root_pk, op_pk, cert_seq, issued_at, expires_at)?;
+        let body =
+            DelegationCertBody::new(root_pk, op_pk, ik_kem_pk, cert_seq, issued_at, expires_at)?;
         let body_bytes = body.to_body_bytes();
         let signature =
             root_sk.sign_with_opt_rand(DELEGATION_CERT_CONTEXT, body_bytes.as_slice(), opt_rand)?;
@@ -409,6 +444,7 @@ impl DelegationCert {
             version: body.version,
             root_pk: body.root_pk,
             op_pk_bytes: Arc::from(body.op_pk_bytes),
+            ik_kem_pk_bytes: Arc::from(body.ik_kem_pk_bytes),
             cert_seq: body.cert_seq,
             issued_at: body.issued_at,
             expires_at: body.expires_at,
@@ -426,6 +462,7 @@ impl DelegationCert {
             version: body.version,
             root_pk: body.root_pk,
             op_pk_bytes: Arc::from(body.op_pk_bytes),
+            ik_kem_pk_bytes: Arc::from(body.ik_kem_pk_bytes),
             cert_seq: body.cert_seq,
             issued_at: body.issued_at,
             expires_at: body.expires_at,
@@ -433,13 +470,15 @@ impl DelegationCert {
         }
     }
 
-    /// Construct a [`DelegationCert`] from already-owned parts without copying `op_pk` or the
-    /// 49,856-byte `SLH-DSA` signature.
+    /// Construct a [`DelegationCert`] from already-owned parts without copying `op_pk`, `ik_kem_pk`,
+    /// or the 49,856-byte `SLH-DSA` signature.
     #[cfg(feature = "serde")]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_owned_parts(
         version: u32,
         root_pk: RootPublicKey,
         op_pk_bytes: Box<[u8; OP_PUBLIC_KEY_LENGTH]>,
+        ik_kem_pk_bytes: Box<[u8; IK_KEM_PUBLIC_KEY_LENGTH]>,
         cert_seq: u64,
         issued_at: u64,
         expires_at: u64,
@@ -449,6 +488,7 @@ impl DelegationCert {
             version,
             root_pk,
             op_pk_bytes: Arc::from(op_pk_bytes),
+            ik_kem_pk_bytes: Arc::from(ik_kem_pk_bytes),
             cert_seq,
             issued_at,
             expires_at,
@@ -461,10 +501,12 @@ impl DelegationCert {
     /// verification methods explicitly.
     ///
     /// Performs zero ML-DSA matrix expansion and zero SLH-DSA verification.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_raw_parts(
         version: u32,
         root_pk: &[u8],
         op_pk: &[u8],
+        ik_kem_pk: &[u8],
         cert_seq: u64,
         issued_at: u64,
         expires_at: u64,
@@ -477,11 +519,18 @@ impl DelegationCert {
         let op_pk_bytes: Arc<[u8; OP_PUBLIC_KEY_LENGTH]> = Arc::<[u8]>::from(op_pk)
             .try_into()
             .map_err(|_| Error::InvalidOpPublicKey)?;
+        if ik_kem_pk.len() != IK_KEM_PUBLIC_KEY_LENGTH {
+            return Err(Error::InvalidKemPublicKey);
+        }
+        let ik_kem_pk_bytes: Arc<[u8; IK_KEM_PUBLIC_KEY_LENGTH]> = Arc::<[u8]>::from(ik_kem_pk)
+            .try_into()
+            .map_err(|_| Error::InvalidKemPublicKey)?;
         let signature = RootSignature::from_slice(signature)?;
         Ok(Self {
             version,
             root_pk,
             op_pk_bytes,
+            ik_kem_pk_bytes,
             cert_seq,
             issued_at,
             expires_at,
@@ -519,6 +568,17 @@ impl DelegationCert {
         OpPublicKey::from_bytes(&self.op_pk_bytes)
     }
 
+    /// Borrow the raw 1,568-byte certified `ML-KEM-1024` identity public key bytes.
+    #[must_use]
+    pub fn ik_kem_pk_bytes(&self) -> &[u8; IK_KEM_PUBLIC_KEY_LENGTH] {
+        &self.ik_kem_pk_bytes
+    }
+
+    /// Validate and return the certified [`IkKemPublicKey`].
+    pub fn ik_kem_public_key(&self) -> Result<IkKemPublicKey> {
+        IkKemPublicKey::from_bytes(&self.ik_kem_pk_bytes)
+    }
+
     /// Monotonic delegation sequence number.
     #[must_use]
     pub const fn cert_seq(&self) -> u64 {
@@ -543,13 +603,14 @@ impl DelegationCert {
         &self.signature
     }
 
-    /// Return the canonical 2,684-byte signed body (`cert_body_bytes`).
+    /// Return the canonical 4,252-byte signed body (`cert_body_bytes`).
     #[must_use]
     pub fn cert_body_bytes(&self) -> Box<[u8; CERT_BODY_LENGTH]> {
         encode_body_bytes(
             self.version,
             &self.root_pk,
             &self.op_pk_bytes,
+            &self.ik_kem_pk_bytes,
             self.cert_seq,
             self.issued_at,
             self.expires_at,
@@ -564,6 +625,7 @@ impl DelegationCert {
             self.version,
             &self.root_pk,
             &self.op_pk_bytes,
+            &self.ik_kem_pk_bytes,
             self.cert_seq,
             self.issued_at,
             self.expires_at,
@@ -579,6 +641,7 @@ impl DelegationCert {
             .chain_update(self.version.to_be_bytes())
             .chain_update(self.root_pk.as_bytes())
             .chain_update(self.op_pk_bytes.as_slice())
+            .chain_update(self.ik_kem_pk_bytes.as_slice())
             .chain_update(self.cert_seq.to_be_bytes())
             .chain_update(self.issued_at.to_be_bytes())
             .chain_update(self.expires_at.to_be_bytes())
@@ -594,6 +657,7 @@ impl DelegationCert {
     /// - `1 <= cert_seq <= MAX_SAFE_INTEGER`
     /// - `1 <= issued_at < expires_at <= MAX_SAFE_INTEGER`
     /// - `expires_at - issued_at <= 95 days`
+    /// - `ik_kem_pk` satisfies FIPS 203 `ML-KEM-1024` coefficient modulus bounds (`< 3329`)
     /// - If `expected_account_id` is `Some`, `AccountId(root_pk) == expected_account_id`
     /// - If `expected_root_pk` is `Some`, `root_pk == expected_root_pk`
     pub fn validate_cheap(
@@ -602,6 +666,7 @@ impl DelegationCert {
         expected_root_pk: Option<&RootPublicKey>,
     ) -> Result<()> {
         validate_cert_fields_cheap(self.version, self.cert_seq, self.issued_at, self.expires_at)?;
+        let _ = IkKemPublicKey::from_bytes(&self.ik_kem_pk_bytes)?;
         if let Some(expected_root) = expected_root_pk
             && self.root_pk != *expected_root
         {
@@ -940,15 +1005,17 @@ pub enum CertPinOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{OpSecretKey, RootSecretKey};
+    use crate::{IkKemSecretKey, OpSecretKey, RootSecretKey};
 
     #[test]
-    fn delegation_cert_clone_shares_backing_signature_and_op_pk_buffers() {
+    fn delegation_cert_clone_shares_backing_signature_and_key_buffers() {
         let root_sk = RootSecretKey::from_seeds(&[0x11; 32], &[0x22; 32], &[0x33; 32]);
         let op_sk = OpSecretKey::from_seed(&[0x44; 32]);
+        let ik_kem_sk = IkKemSecretKey::from_seed(&[0x55; 64]);
         let cert = DelegationCert::sign_with_default_ttl(
             &root_sk,
             &op_sk.public_key(),
+            &ik_kem_sk.public_key(),
             1,
             1_700_000_000_000,
         )
@@ -962,6 +1029,10 @@ mod tests {
         assert!(core::ptr::eq(
             cert.op_pk_bytes().as_ptr(),
             cloned.op_pk_bytes().as_ptr(),
+        ));
+        assert!(core::ptr::eq(
+            cert.ik_kem_pk_bytes().as_ptr(),
+            cloned.ik_kem_pk_bytes().as_ptr(),
         ));
         let boxed = cloned.signature().clone().into_boxed_bytes();
         assert_eq!(boxed.as_slice(), cert.signature().as_slice());

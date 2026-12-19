@@ -5,12 +5,13 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Pure post-quantum 1-RTT handshake (ML-KEM-1024 + ML-DSA-87 + RFC 9162 Merkle OPK batches), without I/O."
+description = "Pure post-quantum deniable 1.5-RTT implicit-KEM handshake (ML-KEM-1024 + RFC 9162 Merkle OPK batches), without I/O."
 publish = false
 
 [dependencies]
 getrandom.workspace = true
 hkdf.workspace = true
+hmac.workspace = true
 ml-kem.workspace = true
 pq_identity = { path = "../pq_identity" }
 prost = { workspace = true, optional = true }

@@ -9,7 +9,7 @@ import "party_state.proto";
 import "x3dh.proto";
 
 // A persisted v3 delegation certificate binding a root SLH-DSA-SHA2-256f key to an ML-DSA-87
-// operational signing key.
+// operational signing key and an ML-KEM-1024 deniable identity key.
 message DelegationCert {
   // Certificate format version (3).
   uint32 version = 1;
@@ -23,8 +23,10 @@ message DelegationCert {
   uint64 issued_at = 5;
   // Expiration timestamp in milliseconds since the Unix epoch.
   uint64 expires_at = 6;
-  // SLH-DSA-SHA2-256f signature over canonical 2,684-byte cert_body_bytes (49,856 bytes).
+  // SLH-DSA-SHA2-256f signature over canonical 4,252-byte cert_body_bytes (49,856 bytes).
   bytes signature = 7;
+  // Certified ML-KEM-1024 deniable identity encapsulation key (1,568 bytes).
+  bytes ik_kem_pk = 8;
 }
 
 // Per-peer root key pin, delegation-certificate anti-rollback/anti-equivocation pin, manifest
@@ -87,6 +89,69 @@ message PendingMutation {
   bytes request = 7;
   // Secret seed present only for rotations.
   bytes candidate_op_key_seed = 8;
+  // Secret 64-byte ML-KEM-1024 identity seed present only for rotations.
+  bytes candidate_ik_kem_seed = 9;
+}
+
+// Gracefully superseded ML-KEM-1024 identity key retained until cert expiry so in-flight
+// Flight-2 challenges referencing the superseded cert_seq can still complete. Wiped on
+// compromise revocation.
+message RetainedIkKemKey {
+  // Superseded certificate sequence number (1..=2^53 - 1).
+  uint64 cert_seq = 1;
+  // Secret 64-byte FIPS 203 ML-KEM-1024 (d || z) seed. Secret.
+  bytes seed = 2;
+  // Superseded certificate expiration timestamp in ms since Unix epoch.
+  uint64 expires_at = 3;
+}
+
+// Responder-side pending deniable implicit-KEM handshake held between Flight 2 (challenge)
+// and Flight 3 (confirm) before OPK consumption or replay-cache commit.
+message PendingInboundHandshake {
+  // Deterministic 32-byte handshake identifier.
+  bytes handshake_id = 1;
+  // Canonical 64-byte SHA-512 deduplication digest of Flight 1.
+  bytes initial_digest = 2;
+  // Verified 32-byte AccountId of the initiator.
+  bytes sender_account_id = 3;
+  // Stage-2 64-byte TH_auth transcript commitment.
+  bytes transcript_hash_auth = 4;
+  // Expected 32-byte Flight-3 key-confirmation MAC. Secret.
+  bytes expected_confirm_tag_a = 5;
+  // Application payload from Flight 1 (<= 8,192 bytes), released only on Flight-3 confirmation.
+  bytes user_payload = 6;
+  // Prekey generation number for deferred LocalPrekeys::confirm.
+  uint64 prekey_generation = 7;
+  // 64-byte spk_id for deferred LocalPrekeys::confirm.
+  bytes prekey_spk_id = 8;
+  // Optional 64-byte opk_id to consume on Flight-3 confirmation (empty if SPK-only).
+  bytes prekey_opk_id = 9;
+  // Optional 64-byte SHA-512(ct_spk) replay digest (empty if OPK-based).
+  bytes prekey_spk_only_replay_digest = 10;
+  // Stage-2 mutually authenticated Party (init_initiator) ready to decrypt Flight 3.
+  party.v3.Party auth_party = 11;
+  // Authenticated 32-byte outgoing write token (wt_b_to_a_auth). Secret.
+  bytes send_write_token = 12;
+  // Authenticated 64-byte inbound write-token hash (hash(wt_a_to_b_auth)) for post-accept Stage-2 traffic.
+  bytes inbound_token_hash = 13;
+  // Verified monotone PeerCertPin to upsert upon Flight-3 confirmation.
+  PeerCertPin updated_pin = 14;
+  // Verified sender DelegationCert sequence number.
+  uint64 sender_cert_seq = 15;
+  // Whether sender cert was satisfied from cache.
+  bool cert_skipped_from_cache = 16;
+  // Peer's Hello.session_seq carried inside Flight 1.
+  uint64 incoming_session_seq = 17;
+  // Encoded PushV3Request for retrying Flight-2 delivery until confirmed sent (empty once sent).
+  bytes flight2_push_request = 18;
+  // Whether Flight-2 PushV3 has been confirmed delivered to the peer's mailbox.
+  bool flight2_sent = 19;
+  // Local/server creation timestamp in ms since Unix epoch (for bounded expiry pruning).
+  uint64 created_at = 20;
+  // Monotonic grant version allocated for confirm_token_hash.
+  uint64 grant_version = 21;
+  // Dedicated 64-byte Flight-3 confirmation write-token hash (hash(wt_confirm_a_to_b)).
+  bytes confirm_token_hash = 22;
 }
 
 // A v3 client's persisted state: root public key, {active, pending} ML-DSA-87 operational keys
@@ -135,6 +200,12 @@ message ClientState {
   uint64 relay_cert_seq = 24;
   // Last confirmed allocation watermark.
   optional uint64 max_batch_id = 25;
+  // Active ML-KEM-1024 deniable identity secret key seed (64 bytes). Secret.
+  bytes active_ik_kem_seed = 26;
+  // Gracefully superseded ML-KEM-1024 identity keys retained until expiry (at most 8). Secret.
+  repeated RetainedIkKemKey retained_ik_kem_keys = 27;
+  // Responder-side pending deniable handshakes awaiting Flight-3 confirm (at most 64). Secret.
+  repeated PendingInboundHandshake pending_inbound_handshakes = 28;
 }
 
 // Local role in the original handshake.
@@ -167,6 +238,25 @@ message PendingGrant {
   bool pin_active = 3;
 }
 
+// Initiator-side pending deniable implicit-KEM handshake held between Flight 1 and Flight 2.
+// Destroyed immediately upon Flight-2 completion so ephemeral dk_a1_seed is erased.
+message PendingOutboundHandshake {
+  // Deterministic 32-byte handshake identifier (must match SessionState.handshake_id).
+  bytes handshake_id = 1;
+  // Alice's DelegationCert cert_seq referenced in Flight 1.
+  uint64 cert_seq_a = 2;
+  // Alice's 64-byte DelegationCert::cert_digest referenced in Flight 1.
+  bytes cert_digest_a = 3;
+  // 64-byte SHA-512(user_payload) bound into TH_auth.
+  bytes user_payload_hash = 4;
+  // 64-byte Stage-1 TH_pre bound into TH_auth.
+  bytes th_pre = 5;
+  // Stage-1 32-byte pre_master_secret. Secret.
+  bytes pre_master_secret = 6;
+  // Ephemeral Turn-1 64-byte ML-KEM-1024 (d || z) seed. Secret.
+  bytes dk_a1_seed = 7;
+}
+
 // A v3 session's persisted state with one peer.
 message SessionState {
   // The active double-ratchet party (absent once retired until a new session starts).
@@ -179,7 +269,7 @@ message SessionState {
   // Authenticated party ordering for the active session: MUST be ROLE_INITIATOR or
   // ROLE_RESPONDER when `party` is present, and ROLE_UNSPECIFIED when retired (`party` absent).
   Role role = 17;
-  // Encoded InitialBodyV3 carried until known_by_peer (<= 24 KiB; empty once known or retired).
+  // Encoded InitialBodyV3 carried until Flight 2 completes (<= 24 KiB; empty once completed).
   bytes initial_message = 5;
   // Earlier sessions with the peer, latest first, which only decrypt (at most 3).
   repeated EarlierSession others = 6;
@@ -203,6 +293,8 @@ message SessionState {
   bytes inbound_token_hash = 15;
   // Pending write-token registrations queued for this peer (at most 4).
   repeated PendingGrant pending_register_grants = 16;
+  // Initiator-side pending deniable handshake state awaiting Bob's Flight-2 challenge.
+  PendingOutboundHandshake pending_outbound_handshake = 18;
 }
 
 // What was done last on a session.

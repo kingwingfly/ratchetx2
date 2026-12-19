@@ -1896,6 +1896,10 @@ pub struct ContactState {
     /// (`Round 8e DR #9`), preserving verified receipts across page reloads and teardowns.
     #[prost(message, repeated, tag = "40")]
     pub pending_download_receipts: Vec<PendingDownloadReceipt>,
+    /// Sealed Flight-3 `HandshakeConfirm` envelope produced by Alice's
+    /// `complete_handshake_challenge_v3` awaiting `PushV3` confirmation on Bob's mailbox.
+    #[prost(message, optional, tag = "41")]
+    pub pending_handshake_confirm: Option<OutgoingRecord>,
 }
 
 /// Durable overflow download receipt intent persisted on [`ContactState`] when `events.downloaded`
@@ -1980,6 +1984,9 @@ impl ContactState {
             && let Some(rec) = &mut sealed.record
         {
             rec.zeroize_secrets();
+        }
+        if let Some(confirm) = &mut self.pending_handshake_confirm {
+            confirm.zeroize_secrets();
         }
     }
 }

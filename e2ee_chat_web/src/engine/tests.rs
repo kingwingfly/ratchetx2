@@ -64,11 +64,12 @@ fn make_v3_client(root_sk: &RootSecretKey, now_ms: u64) -> (Client<Connect>, Arc
     let clock = ServerClock::with_local_clock(move || clock_read.load(Ordering::Relaxed));
     let prepared = prepare_initial_cert(root_sk.public_key(), now_ms).unwrap();
     let signed = prepared.sign_with_root(root_sk).unwrap();
-    let (op_key, cert) = signed.into_parts();
+    let (op_key, ik_kem_key, cert) = signed.into_parts();
     let peer_slot_key = Zeroizing::new([0x33u8; PEER_SLOT_KEY_LENGTH]);
     let client = Client::from_initial_cert(
         Fetch::client(TEST_SERVER),
         op_key,
+        ik_kem_key,
         cert,
         peer_slot_key,
         clock,
@@ -239,18 +240,63 @@ fn v3_handshake_pair_with_seq(
         .unwrap()
         .delivered(1, now_ms);
 
-    let prov = match bob.begin_accept_initial_v3(TEST_AUDIENCE, &wire).unwrap() {
+    let mut alice_session = prepared.session;
+    let accepted = complete_offline_handshake(&mut alice, &mut alice_session, &mut bob, &wire);
+
+    (alice, bob, alice_session, accepted.session, wire)
+}
+
+fn complete_offline_handshake(
+    alice: &mut Client<Connect>,
+    alice_session: &mut Session<Connect>,
+    bob: &mut Client<Connect>,
+    wire: &session::protocol::handshake_v3::ListedInitialV3,
+) -> session::AcceptedInitial<Connect> {
+    use session::protocol::mailbox_v3::{EnvelopeV3, hash_write_token};
+
+    let prov = match bob.begin_accept_initial_v3(TEST_AUDIENCE, wire).unwrap() {
         session::ProvisionalInitialOutcome::Provisional(p) => p,
         _ => panic!("expected provisional initial"),
     };
     let verified =
         session::verify_sender_cert_offline(*prov, alice.active_cert().clone(), None, 0, None)
             .unwrap();
-    let accepted = bob
-        .commit_accept_initial_v3(verified, Fetch::client(TEST_SERVER))
+    let ch = bob.issue_handshake_challenge_v3(verified).unwrap();
+    let f2_wt: [u8; 32] = ch
+        .push_request
+        .write_token
+        .as_ref()
+        .try_into()
+        .expect("32-byte flight 2 token");
+    let f2_env = EnvelopeV3 {
+        sequence: 1,
+        enqueued_at: wire.enqueued_at,
+        token_hash: bytes::Bytes::copy_from_slice(&hash_write_token(&f2_wt)),
+        message: ch.push_request.message.clone(),
+        initial_message: None,
+    };
+    let completed = alice
+        .complete_handshake_challenge_v3(alice_session, &f2_env)
         .unwrap();
-
-    (alice, bob, prepared.session, accepted.session, wire)
+    alice_session.remove_pending_grant(&completed.new_inbound_token_hash, completed.grant_version);
+    let f3_env = EnvelopeV3 {
+        sequence: 1,
+        enqueued_at: wire.enqueued_at,
+        token_hash: bytes::Bytes::copy_from_slice(&ch.inbound_token_hash),
+        message: Some(completed.confirm_sealed.message.clone()),
+        initial_message: None,
+    };
+    let outcome = bob
+        .complete_inbound_confirm_v3(&f3_env, Fetch::client(TEST_SERVER))
+        .unwrap()
+        .expect("matched pending inbound");
+    match outcome {
+        session::AcceptInitialOutcome::Accepted(mut acc) => {
+            acc.session.clear_pending_grants();
+            *acc
+        }
+        session::AcceptInitialOutcome::Duplicate { .. } => panic!("unexpected duplicate"),
+    }
 }
 
 type ChunkMap = HashMap<(AccountId, Vec<u8>, u32), Vec<u8>>;
@@ -296,6 +342,7 @@ struct MemoryVault {
     #[cfg(not(target_arch = "wasm32"))]
     put_chunk_dropped_early: Cell<bool>,
     save_count: Cell<usize>,
+    forget_count: Cell<usize>,
     put_chunk_count: Cell<usize>,
     upload_write_count: Cell<usize>,
     put_chunk_and_write_upload_attempted_count: Cell<usize>,
@@ -866,6 +913,7 @@ impl VaultStore for MemoryVault {
         if self.fail_save.get() {
             return Err(crate::vault::Error::Storage("forget failed".into()));
         }
+        self.forget_count.set(self.forget_count.get() + 1);
         self.entries.borrow_mut().retain(|(p, _), _| p != peer);
         self.files.borrow_mut().retain(|(p, _), _| p != peer);
         self.outbox.borrow_mut().retain(|(p, _), _| p != peer);
@@ -1424,7 +1472,10 @@ fn farewell_v3_encoding_and_strip_initial_modes() {
     );
     assert_eq!(full.len(), 1);
     let req = farewell_push_v3_request(&full[0]).expect("decodes PushV3Request");
-    assert!(req.initial_message.is_some());
+    // Under 1.5-RTT deniable handshakes, Flight 2 already confirmed Flight 1, so active Stage-2
+    // farewells carry no redundant `initial_message`.
+    assert!(req.message.is_some());
+    assert!(req.initial_message.is_none());
 }
 
 #[test]
@@ -1708,9 +1759,11 @@ fn peer_cert_pin_rejects_equivocation_and_rollback() {
     let now_ms = 1_700_000_000_000;
     let alice_sk = fixture_alice_root();
     let op1 = OpSecretKey::try_generate().unwrap();
+    let ik1 = pq_identity::IkKemSecretKey::try_generate().unwrap();
     let cert1 = DelegationCert::sign(
         &alice_sk,
         &op1.public_key(),
+        &ik1.public_key(),
         2,
         now_ms,
         now_ms + DEFAULT_CERT_TTL_MS,
@@ -1720,9 +1773,11 @@ fn peer_cert_pin_rejects_equivocation_and_rollback() {
 
     // Another cert at same cert_seq=2 with different op_pk -> equivocation!
     let op2 = OpSecretKey::try_generate().unwrap();
+    let ik2 = pq_identity::IkKemSecretKey::try_generate().unwrap();
     let equiv_cert = DelegationCert::sign(
         &alice_sk,
         &op2.public_key(),
+        &ik2.public_key(),
         2,
         now_ms,
         now_ms + DEFAULT_CERT_TTL_MS,
@@ -1737,6 +1792,7 @@ fn peer_cert_pin_rejects_equivocation_and_rollback() {
     let older_cert = DelegationCert::sign(
         &alice_sk,
         &op2.public_key(),
+        &ik2.public_key(),
         1,
         now_ms,
         now_ms + DEFAULT_CERT_TTL_MS,
@@ -2112,10 +2168,18 @@ mod cert_rotation_recovery_tests {
                 ProcedureV3::AckInitialMessagesV3 => {
                     AckInitialMessagesV3Response { deleted: 1 }.encode_to_vec()
                 }
+                ProcedureV3::RegisterWriteTokenV3 => {
+                    session::protocol::mailbox_v3::RegisterWriteTokenV3Response {}.encode_to_vec()
+                }
+                ProcedureV3::PushV3 => {
+                    session::protocol::mailbox_v3::PushV3Response { sequence: 1 }.encode_to_vec()
+                }
                 proc => panic!("unexpected inbox RPC {proc:?}"),
             };
             Ok((200, reply))
         });
+        let (_, _, _, prebuilt_bob_sess, _) = v3_handshake_pair(now);
+        let mut prebuilt_bob_sess = Some(prebuilt_bob_sess);
         futures::executor::block_on(async {
             // A first greeting rejected on revocation still reaches the activity log.
             engine.take_initial_messages().await.unwrap();
@@ -2129,8 +2193,32 @@ mod cert_rotation_recovery_tests {
                     .iter()
                     .any(|(_, _, line)| line.contains("delegation certificate revoked"))
             );
-            response.replace(sender);
+            response.replace(sender.clone());
             engine.take_initial_messages().await.unwrap();
+            // Install the established contact (simulating Flight-3 completion) so subsequent
+            // rejected initials exercise contact-level `security_alert` gating.
+            {
+                let mut guard = engine.lock_inner().await;
+                let live = guard.as_mut().unwrap();
+                let cert1 =
+                    DelegationCert::try_from(sender.cert.as_ref().unwrap()).expect("alice cert");
+                live.client
+                    .upsert_peer_pin(PeerCertPin::from_verified_cert(cert1.clone(), 0).unwrap())
+                    .unwrap();
+                live.contacts.push(super::super::Contact {
+                    peer,
+                    root_pk: cert1.root_pk(),
+                    session: prebuilt_bob_sess.take().unwrap(),
+                    deferred_carried: 0,
+                    state: ContactState {
+                        peer: peer.as_bytes().to_vec(),
+                        root_pk: cert1.root_pk().as_bytes().to_vec(),
+                        conversation_gen: 1,
+                        ..Default::default()
+                    },
+                });
+                live.save_state().await.unwrap();
+            }
             delivery.replace(messages[1].clone());
             // The second initial declares cert 2, while both the pin and the relay report 1.
             engine.take_initial_messages().await.unwrap();
@@ -2174,6 +2262,9 @@ mod cert_rotation_recovery_tests {
                 let cert = DelegationCert::sign(
                     &fixture_alice_root(),
                     &OpSecretKey::try_generate().unwrap().public_key(),
+                    &pq_identity::IkKemSecretKey::try_generate()
+                        .unwrap()
+                        .public_key(),
                     3,
                     now,
                     now + DEFAULT_CERT_TTL_MS,
@@ -2269,12 +2360,15 @@ mod cert_rotation_recovery_tests {
             let live = guard.as_ref().unwrap();
             assert_eq!(live.state.name, "interleaved save");
             assert_eq!(live.state.pending_inbox_acks, [1]);
-            assert_eq!(live.contacts[0].state.history_len, 1);
+            // Under 1.5-RTT, greeting #1 is durably persisted as a PendingInboundHandshake
+            // (Flight 2 ready to flush) while greeting #2 stays Provisional (zero OPKs consumed).
+            let _ = peer;
+            assert_eq!(live.client.pending_inbound_challenges_to_send().len(), 1);
             assert!(matches!(
                 live.client
                     .begin_accept_initial_v3(TEST_AUDIENCE, &messages[0])
                     .unwrap(),
-                session::ProvisionalInitialOutcome::Duplicate { .. }
+                session::ProvisionalInitialOutcome::PendingChallenge { .. }
             ));
             assert!(matches!(
                 live.client
@@ -2282,11 +2376,6 @@ mod cert_rotation_recovery_tests {
                     .unwrap(),
                 session::ProvisionalInitialOutcome::Provisional(_)
             ));
-            assert_eq!(live.vault.entries.borrow().len(), 1);
-            let entry = live.vault.entry(&peer, 0).await.unwrap().unwrap();
-            assert!(
-                matches!(entry.content.unwrap().kind, Some(Kind::Hello(h)) if h.name == "greeting 1")
-            );
         });
     }
 
@@ -2313,6 +2402,14 @@ mod cert_rotation_recovery_tests {
                         let req = AckInitialMessagesV3Request::decode(body.as_slice()).unwrap();
                         assert_eq!(req.ids, [1]);
                         AckInitialMessagesV3Response { deleted: 1 }.encode_to_vec()
+                    }
+                    ProcedureV3::RegisterWriteTokenV3 => {
+                        session::protocol::mailbox_v3::RegisterWriteTokenV3Response {}
+                            .encode_to_vec()
+                    }
+                    ProcedureV3::PushV3 => {
+                        session::protocol::mailbox_v3::PushV3Response { sequence: 1 }
+                            .encode_to_vec()
                     }
                     proc => panic!("unexpected inbox RPC {proc:?}"),
                 },
@@ -2343,9 +2440,14 @@ mod cert_rotation_recovery_tests {
             engine.take_initial_messages().await.unwrap();
             let g = engine.lock_inner().await;
             let live = g.as_ref().unwrap();
-            assert_eq!(live.contacts[0].state.history_len, 1);
-            assert_eq!(live.vault.entries.borrow().len(), 1);
             assert!(live.state.pending_inbox_acks.is_empty());
+            assert!(live.client.pending_inbound_challenges_to_send().is_empty());
+            assert!(matches!(
+                live.client
+                    .begin_accept_initial_v3(TEST_AUDIENCE, &messages[0])
+                    .unwrap(),
+                session::ProvisionalInitialOutcome::PendingChallenge { .. }
+            ));
         });
     }
 
@@ -2358,9 +2460,11 @@ mod cert_rotation_recovery_tests {
         now_ms: u64,
     ) -> GetManifestV3Response {
         let op_sk = OpSecretKey::try_generate().unwrap();
+        let ik_kem_sk = pq_identity::IkKemSecretKey::try_generate().unwrap();
         let cert = DelegationCert::sign(
             root_sk,
             &op_sk.public_key(),
+            &ik_kem_sk.public_key(),
             cert_seq,
             now_ms,
             now_ms + DEFAULT_CERT_TTL_MS,
@@ -3231,16 +3335,20 @@ mod cert_rotation_recovery_tests {
             }
         });
 
-        let relay_err =
-            futures::executor::block_on(alice_engine.fetch_ice_config(TEST_SERVER, true))
-                .expect_err("relay_only with relayAvailable=false must fail closed");
+        let relay_err = futures::executor::block_on(alice_engine.fetch_ice_config(
+            TEST_SERVER,
+            crate::call::manager::CallRelayPolicy::AlwaysRelay,
+        ))
+        .expect_err("AlwaysRelay with relayAvailable=false must fail closed");
         assert!(
             relay_err.contains("IP address") || relay_err.contains("TURN"),
             "expected clear IP-privacy notice, got: {relay_err}"
         );
-        let local_ice =
-            futures::executor::block_on(alice_engine.fetch_ice_config(TEST_SERVER, false))
-                .expect("non-relay_only must accept empty local /ice");
+        let local_ice = futures::executor::block_on(alice_engine.fetch_ice_config(
+            TEST_SERVER,
+            crate::call::manager::CallRelayPolicy::PreferRelay,
+        ))
+        .expect("PreferRelay must accept explicit relayAvailable=false");
         assert!(!local_ice.relay_available);
 
         // 3. `push_call_signal` sends an ephemeral `CallOffer` (intentionally stale by 60s) over
@@ -11147,12 +11255,18 @@ mod theme_tests {
                     Rc::new(RefCell::new(Vec::new()));
                 let pending_inbox_cb = Rc::clone(&pending_inbox);
 
+                let pending_mailbox: Rc<
+                    RefCell<Vec<session::protocol::mailbox_v3::EnvelopeV3>>,
+                > = Rc::new(RefCell::new(Vec::new()));
+                let pending_mailbox_cb = Rc::clone(&pending_mailbox);
+
                 let _mock = crate::transport::mock_fetch_async(move |_, path, body| {
                     let grant_pause_rx = Rc::clone(&grant_pause_rx);
                     let grant_hit_cb = Rc::clone(&grant_hit_cb);
                     let registered_hashes_cb = Rc::clone(&registered_hashes_cb);
                     let send_initial_calls_cb = Rc::clone(&send_initial_calls_cb);
                     let pending_inbox_cb = Rc::clone(&pending_inbox_cb);
+                    let pending_mailbox_cb = Rc::clone(&pending_mailbox_cb);
                     let bob_claim_resp = bob_claim_resp.clone();
                     let bob_manifest = bob_manifest.clone();
                     async move {
@@ -11209,6 +11323,22 @@ mod theme_tests {
                                     .encode_to_vec(),
                                 ))
                             }
+                            "/mailbox.v3.MailboxService/FetchSignedV3" => {
+                                let messages = pending_mailbox_cb.borrow_mut().drain(..).collect();
+                                Ok((
+                                    200,
+                                    session::protocol::mailbox_v3::FetchSignedV3Response {
+                                        messages,
+                                        has_more: false,
+                                    }
+                                    .encode_to_vec(),
+                                ))
+                            }
+                            "/mailbox.v3.MailboxService/AckMessagesV3" => Ok((
+                                200,
+                                session::protocol::mailbox_v3::AckMessagesV3Response { deleted: 1 }
+                                    .encode_to_vec(),
+                            )),
                             other => panic!("unexpected RPC {other}"),
                         }
                     }
@@ -11246,7 +11376,7 @@ mod theme_tests {
                 });
 
                 // Construct a real Bob crossed initial with the exact desired handshake_id ordering.
-                let (bob_wire, bob_session_id) = (0..1024)
+                let (bob_wire, bob_session_id, mut bob_sess) = (0..1024)
                     .find_map(|attempt| {
                         let claimed = futures::executor::block_on(session::claim_peer_bundle_v3(
                             &ConnectClient::new(MockPost(alice_claim_resp.clone())),
@@ -11271,20 +11401,57 @@ mod theme_tests {
                                 .clone()
                                 .unwrap()
                                 .delivered(100 + attempt, now_ms);
-                            Some((wire, prepared.handshake_id))
+                            Some((wire, prepared.handshake_id, prepared.session))
                         } else {
                             None
                         }
                     })
                     .expect("deterministic handshake_id ordering");
 
-                // Deliver Bob's crossed initial while Alice's contact is still `provisional == true`.
+                // Deliver Bob's crossed Flight 1 while Alice's contact is still `provisional == true`
+                // (note `grant_sync_lock` is held by `start_chat`, so Alice persists Flight 2 without
+                // deadlocking!). Then Bob processes Flight 2 and sends Flight 3 into Alice's mailbox
+                // while Alice's contact is STILL `provisional == true`.
                 pending_inbox.borrow_mut().push(bob_wire);
                 let took = futures::executor::block_on(engine.take_initial_messages())
-                    .expect("crossed initial accepted while provisional");
+                    .expect("crossed initial challenged while provisional");
                 assert!(took);
+                let f2 = futures::executor::block_on(async {
+                    let g = engine.lock_inner().await;
+                    g.as_ref()
+                        .unwrap()
+                        .client
+                        .pending_inbound_challenges_to_send()
+                        .into_iter()
+                        .next()
+                        .expect("flight 2 queued")
+                });
+                let f2_wt: [u8; 32] = f2.push_request.write_token.as_ref().try_into().unwrap();
+                let f2_env = session::protocol::mailbox_v3::EnvelopeV3 {
+                    sequence: 1,
+                    enqueued_at: now_ms,
+                    token_hash: bytes::Bytes::copy_from_slice(
+                        &session::protocol::mailbox_v3::hash_write_token(&f2_wt),
+                    ),
+                    message: f2.push_request.message.clone(),
+                    initial_message: None,
+                };
+                let bob_completed = bob
+                    .complete_handshake_challenge_v3(&mut bob_sess, &f2_env)
+                    .unwrap();
+                pending_mailbox.borrow_mut().push(
+                    session::protocol::mailbox_v3::EnvelopeV3 {
+                        sequence: 1,
+                        enqueued_at: now_ms,
+                        token_hash: bytes::Bytes::copy_from_slice(&f2.inbound_token_hash),
+                        message: Some(bob_completed.confirm_sealed.message.clone()),
+                        initial_message: None,
+                    },
+                );
+                let _ = futures::executor::block_on(engine.receive_mailbox())
+                    .expect("crossed flight 3 processed while provisional");
 
-                // Verify that `InitialAcceptance::plan` added Bob's session to Alice's contact
+                // Verify that Flight-3 confirmation added Bob's session to Alice's contact
                 // (yielding a second distinct inbound write-token hash on Alice's side) while
                 // skipping grant staging because `provisional == true`.
                 let crossed_inbound_token_hash = futures::executor::block_on(async {
@@ -12252,7 +12419,8 @@ mod round5b1_tests {
         let owner = leptos::prelude::Owner::new();
         owner.with(|| {
             let now_ms = crate::util::now();
-            let (mut alice, mut bob, _, bob_session_initial, _) = v3_handshake_pair(now_ms);
+            let (mut alice, mut bob, mut alice_session_initial, bob_session_initial, _) =
+                v3_handshake_pair(now_ms);
             let bob_sk = fixture_bob_root();
             let alice_peer = alice.account_id();
 
@@ -12268,8 +12436,7 @@ mod round5b1_tests {
             let receipt_alice = publish_view(&pub_alice.request).receipt.unwrap();
             alice.commit_publish_v3(pub_alice, &receipt_alice).unwrap();
 
-            // Bob publishes a fresh SPK so Alice creates a second (replacement) session with a
-            // carried initial + encrypted message that Bob cannot decrypt until joining it.
+            // Bob publishes a fresh SPK so Alice creates a second (replacement) carried initial.
             let pub_bob2 = bob.prepare_publish_v3(TEST_AUDIENCE, 2).unwrap();
             let install_bob2 = match pub_bob2.request.spk_update.as_ref().unwrap() {
                 SpkUpdate::Install(i) => i.clone(),
@@ -12296,14 +12463,13 @@ mod round5b1_tests {
             let prepared = alice
                 .finish_prepare_initiate_v3(claimed_bob, &hello2, Fetch::client(TEST_SERVER))
                 .unwrap();
-            let mut alice_new_session = prepared.session;
             let carried_wire = prepared
                 .request
                 .message
                 .clone()
                 .unwrap()
                 .delivered(0, now_ms);
-            let encrypted_followup = alice_new_session
+            let encrypted_followup = alice_session_initial
                 .encrypt(
                     &Content {
                         clock: 5,
@@ -12382,6 +12548,11 @@ mod round5b1_tests {
                     ProcedureV3::RegisterWriteTokenV3 => {
                         Ok((200, RegisterWriteTokenV3Response {}.encode_to_vec()))
                     }
+                    ProcedureV3::PushV3 => Ok((
+                        200,
+                        session::protocol::mailbox_v3::PushV3Response { sequence: 1 }
+                            .encode_to_vec(),
+                    )),
                     other => panic!("unexpected RPC in carried retry test: {other:?}"),
                 }
             });
@@ -12484,7 +12655,7 @@ mod round5b1_tests {
             // Generate crossed starts until Alice's handshake_id > Bob's handshake_id (the exact
             // failure ordering where mailbox-first decryption would flip known_by_peer=true and
             // make Bob's lower-ID initial wrongly take over Alice's active session!).
-            let (alice_prep, bob_prep) = loop {
+            let (mut alice_prep, bob_prep) = loop {
                 let claimed_b = futures::executor::block_on(session::claim_peer_bundle_v3(
                     &ConnectClient::new(MockPost(bob_claim.clone())),
                     alice.claim_ticket(TEST_AUDIENCE, &bob.root_pk()).unwrap(),
@@ -12516,30 +12687,22 @@ mod round5b1_tests {
                 }
             };
             let winning_id = *alice_prep.session.active_handshake_id().unwrap();
-            let alice_inbound_hash = alice_prep.inbound_token_hash;
 
-            // Bob accepts Alice's higher-ID initial -> Bob's active session is now Alice's session!
+            // Bob completes Alice's higher-ID 3-flight handshake -> Bob's active session is now
+            // Alice's session!
             let alice_wire = alice_prep
                 .request
                 .message
                 .clone()
                 .unwrap()
                 .delivered(1, now_ms);
-            let prov = match bob.begin_accept_initial_v3(TEST_AUDIENCE, &alice_wire).unwrap() {
-                session::ProvisionalInitialOutcome::Provisional(p) => p,
-                _ => panic!("expected provisional initial"),
-            };
-            let verified = session::verify_sender_cert_offline(
-                *prov,
-                alice.active_cert().clone(),
-                None,
-                0,
-                None,
-            )
-            .unwrap();
-            let bob_accepted = bob
-                .commit_accept_initial_v3(verified, Fetch::client(TEST_SERVER))
-                .unwrap();
+            let bob_accepted = complete_offline_handshake(
+                &mut alice,
+                &mut alice_prep.session,
+                &mut bob,
+                &alice_wire,
+            );
+            let alice_inbound_hash = alice_prep.session.active_inbound_token_hash().unwrap();
             let mut bob_session = bob_prep.session;
             assert!(bob_session.accept_replacement(bob_accepted.session).unwrap());
             assert_eq!(bob_session.active_handshake_id(), Some(&winning_id));
@@ -12654,6 +12817,11 @@ mod round5b1_tests {
                     ProcedureV3::AckMessagesV3 => {
                         Ok((200, AckMessagesV3Response { deleted: 1 }.encode_to_vec()))
                     }
+                    ProcedureV3::PushV3 => Ok((
+                        200,
+                        session::protocol::mailbox_v3::PushV3Response { sequence: 1 }
+                            .encode_to_vec(),
+                    )),
                     other => panic!("unexpected RPC in crossed-start mailbox-first test: {other:?}"),
                 }
             });
@@ -13432,7 +13600,7 @@ mod round5b1_tests {
             let receipt_bob = publish_view(&pub_bob.request).receipt.unwrap();
             bob.commit_publish_v3(pub_bob, &receipt_bob).unwrap();
 
-            let (alice_prep, bob_prep) = loop {
+            let (mut alice_prep, bob_prep) = loop {
                 let claimed_b = futures::executor::block_on(session::claim_peer_bundle_v3(
                     &ConnectClient::new(MockPost(bob_claim.clone())),
                     alice.claim_ticket(TEST_AUDIENCE, &bob.root_pk()).unwrap(),
@@ -13464,7 +13632,6 @@ mod round5b1_tests {
                 }
             };
             let winning_id = *alice_prep.session.active_handshake_id().unwrap();
-            let alice_inbound_hash = alice_prep.inbound_token_hash;
 
             let alice_wire = alice_prep
                 .request
@@ -13472,21 +13639,13 @@ mod round5b1_tests {
                 .clone()
                 .unwrap()
                 .delivered(1, now_ms);
-            let prov = match bob.begin_accept_initial_v3(TEST_AUDIENCE, &alice_wire).unwrap() {
-                session::ProvisionalInitialOutcome::Provisional(p) => p,
-                _ => panic!("expected provisional initial"),
-            };
-            let verified = session::verify_sender_cert_offline(
-                *prov,
-                alice.active_cert().clone(),
-                None,
-                0,
-                None,
-            )
-            .unwrap();
-            let bob_accepted = bob
-                .commit_accept_initial_v3(verified, Fetch::client(TEST_SERVER))
-                .unwrap();
+            let bob_accepted = complete_offline_handshake(
+                &mut alice,
+                &mut alice_prep.session,
+                &mut bob,
+                &alice_wire,
+            );
+            let alice_inbound_hash = alice_prep.session.active_inbound_token_hash().unwrap();
             let mut bob_session = bob_prep.session;
             assert!(bob_session.accept_replacement(bob_accepted.session).unwrap());
             let bob_reply = bob_session
@@ -13619,6 +13778,11 @@ mod round5b1_tests {
                     ProcedureV3::AckMessagesV3 => {
                         Ok((200, AckMessagesV3Response { deleted: 1 }.encode_to_vec()))
                     }
+                    ProcedureV3::PushV3 => Ok((
+                        200,
+                        session::protocol::mailbox_v3::PushV3Response { sequence: 1 }
+                            .encode_to_vec(),
+                    )),
                     other => panic!("unexpected RPC in DR-3 interleaved crossed-start test: {other:?}"),
                 }
             });
@@ -14366,7 +14530,8 @@ mod round5b1_tests {
         let owner = leptos::prelude::Owner::new();
         owner.with(|| {
             let now_ms = crate::util::now();
-            let (mut alice, mut bob, _, bob_session_initial, _) = v3_handshake_pair(now_ms);
+            let (mut alice, mut bob, mut alice_session_initial, bob_session_initial, _) =
+                v3_handshake_pair(now_ms);
             let bob_sk = fixture_bob_root();
             let alice_peer = alice.account_id();
             let bob_inbound_hash = bob_session_initial.active_inbound_token_hash().unwrap();
@@ -14397,7 +14562,7 @@ mod round5b1_tests {
                 alice.clock(),
             ))
             .unwrap();
-            let mut prepared = alice
+            let prepared = alice
                 .finish_prepare_initiate_v3(
                     claimed_bob,
                     &Kind::Hello(make_v3_hello("Alice".into(), 2)).to_bytes(),
@@ -14406,8 +14571,7 @@ mod round5b1_tests {
                 .unwrap();
             let carried_body = prepared.request.message.clone().unwrap();
             let carried_wire = carried_body.clone().delivered(0, now_ms);
-            let dup_msg = prepared
-                .session
+            let dup_msg = alice_session_initial
                 .encrypt(
                     &Content {
                         clock: 2,
@@ -14980,12 +15144,40 @@ mod round5b2_tests {
         let owner = leptos::prelude::Owner::new();
         owner.with(|| {
             let now_ms = crate::util::now();
-            let (alice, bob, alice_session, _, _) = v3_handshake_pair(now_ms);
-            assert!(
-                !alice_session.is_known_by_peer(),
-                "fresh initiator session must start unconfirmed"
-            );
             let alice_sk = fixture_alice_root();
+            let bob_sk = fixture_bob_root();
+            let (mut alice, _) = make_v3_client(&alice_sk, now_ms);
+            let (mut bob, _) = make_v3_client(&bob_sk, now_ms);
+            let pub_bob = bob.prepare_publish_v3(TEST_AUDIENCE, 2).unwrap();
+            let install_bob = match pub_bob.request.spk_update.as_ref().unwrap() {
+                session::protocol::handshake_v3::SpkUpdate::Install(i) => i.clone(),
+                _ => panic!("expected SpkInstallV3"),
+            };
+            let bob_claim = session::protocol::handshake_v3::ClaimBundleV3Response {
+                manifest: pub_bob.request.manifest.clone(),
+                cert_seq: 1,
+                revoked_before_seq: 0,
+                cert: pub_bob.request.cert.clone(),
+                spk: install_bob.spk,
+                opk: None,
+            };
+            let receipt_bob = publish_view(&pub_bob.request).receipt.unwrap();
+            bob.commit_publish_v3(pub_bob, &receipt_bob).unwrap();
+            let claimed = futures::executor::block_on(session::claim_peer_bundle_v3(
+                &ConnectClient::new(MockPost(bob_claim)),
+                alice.claim_ticket(TEST_AUDIENCE, &bob.root_pk()).unwrap(),
+                alice.clock(),
+            ))
+            .unwrap();
+            let hello = Kind::Hello(make_v3_hello("Alice".into(), 1)).to_bytes();
+            let alice_session = alice
+                .finish_prepare_initiate_v3(claimed, &hello, Fetch::client(TEST_SERVER))
+                .unwrap()
+                .session;
+            assert!(
+                !alice_session.is_known_by_peer() && alice_session.is_awaiting_challenge(),
+                "fresh pending initiator session must carry Flight-1 initial_message"
+            );
             let bob_peer = bob.account_id();
 
             let vault = Rc::new(MemoryVault::default());
@@ -15020,13 +15212,10 @@ mod round5b2_tests {
             );
             futures::executor::block_on(inner.add(&bob_peer, Kind::Text("hi".into()), false))
                 .unwrap();
-            futures::executor::block_on(inner.seal_head_on_active_session(&bob_peer)).unwrap();
             inner.contact(&bob_peer).unwrap().state.outbox[0].dispatched = true;
 
             let engine = Engine::with_inner(Ui::new(), inner, &alice_sk);
             let engine_for_mock = Rc::clone(&engine);
-            let push_calls = Rc::new(Cell::new(0usize));
-            let push_cb = Rc::clone(&push_calls);
             let init_calls = Rc::new(Cell::new(0usize));
             let init_cb = Rc::clone(&init_calls);
 
@@ -15034,13 +15223,6 @@ mod round5b2_tests {
             // the 28-day window before returning `StaleVersion` (`DR2-P2-4`).
             let _mock_stale = mock_fetch(move |_server, path, _body| {
                 match ProcedureV3::from_path(path).expect("known v3 path") {
-                    ProcedureV3::PushV3 => {
-                        push_cb.set(push_cb.get() + 1);
-                        Ok((
-                            409,
-                            br#"{"code":"aborted","message":"write token rejected"}"#.to_vec(),
-                        ))
-                    }
                     ProcedureV3::SendInitialV3 => {
                         init_cb.set(init_cb.get() + 1);
                         let mut guard = engine_for_mock
@@ -15059,8 +15241,7 @@ mod round5b2_tests {
                     other => panic!("unexpected RPC in B3-3 test: {other:?}"),
                 }
             });
-            let _ = futures::executor::block_on(engine.flush(&bob_peer));
-            assert_eq!(push_calls.get(), 1, "B3-3: PushV3 must have been attempted");
+            let _ = futures::executor::block_on(engine.retry_pending_greetings());
             assert_eq!(
                 init_calls.get(),
                 1,
@@ -15088,12 +15269,40 @@ mod round5b2_tests {
         let owner = leptos::prelude::Owner::new();
         owner.with(|| {
             let now_ms = crate::util::now();
-            let (alice, bob, alice_session, _, _) = v3_handshake_pair(now_ms);
             let alice_sk = fixture_alice_root();
+            let bob_sk = fixture_bob_root();
+            let (mut alice, _) = make_v3_client(&alice_sk, now_ms);
+            let (mut bob, _) = make_v3_client(&bob_sk, now_ms);
+            let pub_bob = bob.prepare_publish_v3(TEST_AUDIENCE, 2).unwrap();
+            let install_bob = match pub_bob.request.spk_update.as_ref().unwrap() {
+                session::protocol::handshake_v3::SpkUpdate::Install(i) => i.clone(),
+                _ => panic!("expected SpkInstallV3"),
+            };
+            let bob_claim = session::protocol::handshake_v3::ClaimBundleV3Response {
+                manifest: pub_bob.request.manifest.clone(),
+                cert_seq: 1,
+                revoked_before_seq: 0,
+                cert: pub_bob.request.cert.clone(),
+                spk: install_bob.spk,
+                opk: None,
+            };
+            let receipt_bob = publish_view(&pub_bob.request).receipt.unwrap();
+            bob.commit_publish_v3(pub_bob, &receipt_bob).unwrap();
+            let claimed = futures::executor::block_on(session::claim_peer_bundle_v3(
+                &ConnectClient::new(MockPost(bob_claim)),
+                alice.claim_ticket(TEST_AUDIENCE, &bob.root_pk()).unwrap(),
+                alice.clock(),
+            ))
+            .unwrap();
+            let hello = Kind::Hello(make_v3_hello("Alice".into(), 1)).to_bytes();
+            let alice_session = alice
+                .finish_prepare_initiate_v3(claimed, &hello, Fetch::client(TEST_SERVER))
+                .unwrap()
+                .session;
             let bob_peer = bob.account_id();
 
             let vault = Rc::new(MemoryVault::default());
-            let mut inner = Inner::new(
+            let inner = Inner::new(
                 Rc::clone(&vault),
                 TEST_SERVER.into(),
                 TEST_AUDIENCE.into(),
@@ -15122,27 +15331,14 @@ mod round5b2_tests {
                 }],
                 DeferredRecord::default(),
             );
-            futures::executor::block_on(inner.add(&bob_peer, Kind::Text("hi".into()), false))
-                .unwrap();
-            futures::executor::block_on(inner.seal_head_on_active_session(&bob_peer)).unwrap();
-            inner.contact(&bob_peer).unwrap().state.outbox[0].dispatched = true;
 
             let engine = Engine::with_inner(Ui::new(), inner, &alice_sk);
-            let push_calls = Rc::new(Cell::new(0usize));
-            let push_cb = Rc::clone(&push_calls);
             let init_calls = Rc::new(Cell::new(0usize));
             let init_cb = Rc::clone(&init_calls);
 
             let _mock_limit =
                 mock_fetch(move |_server, path, _body| {
                     match ProcedureV3::from_path(path).expect("known v3 path") {
-                        ProcedureV3::PushV3 => {
-                            push_cb.set(push_cb.get() + 1);
-                            Ok((
-                                409,
-                                br#"{"code":"aborted","message":"write token rejected"}"#.to_vec(),
-                            ))
-                        }
                         ProcedureV3::SendInitialV3 => {
                             init_cb.set(init_cb.get() + 1);
                             Ok((
@@ -15155,12 +15351,11 @@ mod round5b2_tests {
                     }
                 });
 
-            let err = futures::executor::block_on(engine.flush(&bob_peer));
+            let err = futures::executor::block_on(engine.retry_pending_greetings());
             assert!(
                 err.is_err(),
                 "B3-9: 429 from SendInitialV3 must surface error"
             );
-            assert_eq!(push_calls.get(), 1);
             assert_eq!(
                 init_calls.get(),
                 1,
@@ -15171,12 +15366,7 @@ mod round5b2_tests {
                 "B3-9: failed unconfirmed SendInitialV3 retry MUST record approval backoff"
             );
             // Immediate retry burst MUST be suppressed by approval backoff!
-            let _ = futures::executor::block_on(engine.flush_background(&bob_peer));
-            assert_eq!(
-                push_calls.get(),
-                1,
-                "B3-9: backoff must suppress immediate PushV3 retry"
-            );
+            let _ = futures::executor::block_on(engine.retry_pending_greetings());
             assert_eq!(
                 init_calls.get(),
                 1,
@@ -23241,6 +23431,927 @@ mod round5c2_tests {
             engine.uploads.mark_persisted_voice_source(resume_id, bob_peer);
             futures::executor::block_on(engine.resume_upload_attempt_inner(resume_id, None, true))
                 .expect("resuming voice upload after transient failure must succeed");
+        });
+    }
+
+    #[test]
+    fn deniable_three_flight_handshake_unblocks_queued_outbox_and_delivers() {
+        use bytes::Bytes;
+        use prost::Message as _;
+        use session::protocol::connect::ProcedureV3;
+        use session::protocol::handshake_v3::{
+            AckInitialMessagesV3Response, ClaimBundleV3Response, ClaimedOpkV3,
+            GetManifestV3Response, ListInitialMessagesV3Response, ListedInitialV3, SpkUpdate,
+        };
+        use session::protocol::mailbox_v3::{
+            AckMessagesV3Response, EnvelopeV3, FetchSignedV3Response, PushV3Request,
+            PushV3Response, RegisterWriteTokenV3Response, hash_write_token,
+        };
+
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let alice_sk = fixture_alice_root();
+            let bob_sk = fixture_bob_root();
+            let (mut alice_client, _) = make_v3_client(&alice_sk, now_ms);
+            let (mut bob_client, _) = make_v3_client(&bob_sk, now_ms);
+
+            // Publish both Alice and Bob (Bob with 1 OPK so we verify OPK is consumed ONLY on Flight 3).
+            let pub_alice = alice_client.prepare_publish_v3(TEST_AUDIENCE, 1).unwrap();
+            let alice_manifest = GetManifestV3Response {
+                manifest: pub_alice.request.manifest.clone(),
+                cert_seq: 1,
+                revoked_before_seq: 0,
+                cert: pub_alice.request.cert.clone(),
+                requested_cert: None,
+            };
+            let receipt_alice = publish_view(&pub_alice.request).receipt.unwrap();
+            alice_client
+                .commit_publish_v3(pub_alice, &receipt_alice)
+                .unwrap();
+
+            let pub_bob = bob_client.prepare_publish_v3(TEST_AUDIENCE, 1).unwrap();
+            let install_bob = match pub_bob.request.spk_update.as_ref().unwrap() {
+                SpkUpdate::Install(i) => i.clone(),
+                _ => panic!("expected SpkInstallV3"),
+            };
+            let batch_bob = install_bob.initial_opk_batch.as_ref().unwrap();
+            let leaf_bob = &batch_bob.leaves[0];
+            let bob_claim = ClaimBundleV3Response {
+                manifest: pub_bob.request.manifest.clone(),
+                cert_seq: 1,
+                revoked_before_seq: 0,
+                cert: pub_bob.request.cert.clone(),
+                spk: install_bob.spk.clone(),
+                opk: Some(ClaimedOpkV3 {
+                    batch_id: batch_bob.batch_id,
+                    generation: batch_bob.generation,
+                    leaf_count: 1,
+                    opk_id: leaf_bob.opk_id.clone(),
+                    opk_ek: leaf_bob.opk_ek.clone(),
+                    merkle_root: batch_bob.merkle_root.clone(),
+                    batch_sig: batch_bob.batch_sig.clone(),
+                    ..Default::default()
+                }),
+            };
+            let receipt_bob = publish_view(&pub_bob.request).receipt.unwrap();
+            bob_client.commit_publish_v3(pub_bob, &receipt_bob).unwrap();
+            assert_eq!(bob_client.current_opk_count(), 1);
+
+            // Flight 1: Alice initiates to Bob and queues a user message while awaiting Flight 2.
+            let claimed = futures::executor::block_on(session::claim_peer_bundle_v3(
+                &ConnectClient::new(MockPost(bob_claim)),
+                alice_client
+                    .claim_ticket(TEST_AUDIENCE, &bob_client.root_pk())
+                    .unwrap(),
+                alice_client.clock(),
+            ))
+            .unwrap();
+            let greeting = Kind::Hello(make_v3_hello("Alice".into(), 1)).to_bytes();
+            let prepared = alice_client
+                .finish_prepare_initiate_v3(claimed, &greeting, Fetch::client(TEST_SERVER))
+                .unwrap();
+            let flight1_wire: ListedInitialV3 = prepared
+                .request
+                .message
+                .clone()
+                .unwrap()
+                .delivered(1, now_ms);
+            let alice_peer = alice_client.account_id();
+            let bob_peer = bob_client.account_id();
+
+            let alice_vault = Rc::new(MemoryVault::default());
+            let mut alice_inner = Inner::new(
+                Rc::clone(&alice_vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    published_at: now_ms,
+                    ..Default::default()
+                },
+                alice_client,
+                vec![Contact {
+                    peer: bob_peer,
+                    root_pk: bob_client.root_pk(),
+                    session: prepared.session,
+                    deferred_carried: 0,
+                    state: ContactState {
+                        peer: bob_peer.as_bytes().to_vec(),
+                        root_pk: bob_client.root_pk().as_bytes().to_vec(),
+                        name: "Bob".into(),
+                        conversation_gen: 1,
+                        greeting_delivery: crate::vault::GREETING_DELIVERY_CONFIRMED,
+                        ..Default::default()
+                    },
+                }],
+                DeferredRecord::default(),
+            );
+            futures::executor::block_on(alice_inner.add(
+                &bob_peer,
+                Kind::Text("queued before flight 2".into()),
+                false,
+            ))
+            .unwrap();
+            let alice_engine = Engine::with_inner(Ui::new(), alice_inner, &alice_sk);
+
+            let bob_vault = Rc::new(MemoryVault::default());
+            let bob_engine = Engine::with_inner(
+                Ui::new(),
+                Inner::new(
+                    Rc::clone(&bob_vault),
+                    TEST_SERVER.into(),
+                    TEST_AUDIENCE.into(),
+                    AppState {
+                        name: "Bob".into(),
+                        server: TEST_SERVER.into(),
+                        published_at: now_ms,
+                        ..Default::default()
+                    },
+                    bob_client,
+                    Vec::new(),
+                    DeferredRecord::default(),
+                ),
+                &bob_sk,
+            );
+
+            // Shared in-memory relay queues + Bob's registered write-token hashes so the relay
+            // enforces human-approval gating between Flight 3 (`wt_confirm_a_to_b`) and Stage-2
+            // application traffic (`wt_a_to_b_auth`).
+            let bob_inbox: Rc<RefCell<Vec<ListedInitialV3>>> =
+                Rc::new(RefCell::new(vec![flight1_wire]));
+            let alice_mailbox: Rc<RefCell<Vec<EnvelopeV3>>> = Rc::new(RefCell::new(Vec::new()));
+            let bob_mailbox: Rc<RefCell<Vec<EnvelopeV3>>> = Rc::new(RefCell::new(Vec::new()));
+            let registered_bob_grants: Rc<RefCell<std::collections::BTreeSet<[u8; 64]>>> =
+                Rc::new(RefCell::new(std::collections::BTreeSet::new()));
+            let alice_seq = Rc::new(Cell::new(0u64));
+            let bob_seq = Rc::new(Cell::new(0u64));
+            let active_receiver: Rc<Cell<u8>> = Rc::new(Cell::new(0)); // 0 = Alice, 1 = Bob
+
+            let bob_inbox_cb = Rc::clone(&bob_inbox);
+            let alice_mb_cb = Rc::clone(&alice_mailbox);
+            let bob_mb_cb = Rc::clone(&bob_mailbox);
+            let bob_grants_cb = Rc::clone(&registered_bob_grants);
+            let alice_seq_cb = Rc::clone(&alice_seq);
+            let bob_seq_cb = Rc::clone(&bob_seq);
+            let recv_cb = Rc::clone(&active_receiver);
+            let alice_manifest_bytes = alice_manifest.encode_to_vec();
+
+            let _mock = mock_fetch(move |_server, path, body| {
+                match ProcedureV3::from_path(path).expect("known v3 path") {
+                    ProcedureV3::ListInitialMessagesV3 => {
+                        let messages = bob_inbox_cb.borrow().clone();
+                        Ok((
+                            200,
+                            ListInitialMessagesV3Response {
+                                messages,
+                                has_more: false,
+                                required_bytes: 0,
+                            }
+                            .encode_to_vec(),
+                        ))
+                    }
+                    ProcedureV3::AckInitialMessagesV3 => {
+                        bob_inbox_cb.borrow_mut().clear();
+                        Ok((
+                            200,
+                            AckInitialMessagesV3Response { deleted: 1 }.encode_to_vec(),
+                        ))
+                    }
+                    ProcedureV3::GetManifestV3 => Ok((200, alice_manifest_bytes.clone())),
+                    ProcedureV3::RegisterWriteTokenV3 => {
+                        let req =
+                            session::protocol::mailbox_v3::RegisterWriteTokenV3Request::decode(
+                                body.as_slice(),
+                            )
+                            .unwrap();
+                        if req.account_id.as_ref() == bob_peer.as_bytes() {
+                            let hash: [u8; 64] = req.token_hash.as_ref().try_into().unwrap();
+                            bob_grants_cb.borrow_mut().insert(hash);
+                        }
+                        Ok((200, RegisterWriteTokenV3Response {}.encode_to_vec()))
+                    }
+                    ProcedureV3::PushV3 => {
+                        let req = PushV3Request::decode(body.as_slice()).unwrap();
+                        let wt: [u8; 32] = req.write_token.as_ref().try_into().unwrap();
+                        let hash_arr = hash_write_token(&wt);
+                        let token_hash = Bytes::copy_from_slice(&hash_arr);
+                        let target_is_alice =
+                            req.recipient_account_id.as_ref() == alice_peer.as_bytes();
+                        if !target_is_alice && !bob_grants_cb.borrow().contains(&hash_arr) {
+                            return Ok((
+                                409,
+                                br#"{"code":"aborted","message":"write token rejected"}"#.to_vec(),
+                            ));
+                        }
+                        let seq = if target_is_alice {
+                            let s = alice_seq_cb.get() + 1;
+                            alice_seq_cb.set(s);
+                            alice_mb_cb.borrow_mut().push(EnvelopeV3 {
+                                sequence: s,
+                                enqueued_at: now_ms,
+                                token_hash,
+                                message: req.message.clone(),
+                                initial_message: req.initial_message.clone(),
+                            });
+                            s
+                        } else {
+                            let s = bob_seq_cb.get() + 1;
+                            bob_seq_cb.set(s);
+                            bob_mb_cb.borrow_mut().push(EnvelopeV3 {
+                                sequence: s,
+                                enqueued_at: now_ms,
+                                token_hash,
+                                message: req.message.clone(),
+                                initial_message: req.initial_message.clone(),
+                            });
+                            s
+                        };
+                        Ok((200, PushV3Response { sequence: seq }.encode_to_vec()))
+                    }
+                    ProcedureV3::FetchSignedV3 => {
+                        let msgs = if recv_cb.get() == 0 {
+                            alice_mb_cb.borrow_mut().drain(..).collect()
+                        } else {
+                            bob_mb_cb.borrow_mut().drain(..).collect()
+                        };
+                        Ok((
+                            200,
+                            FetchSignedV3Response {
+                                messages: msgs,
+                                has_more: false,
+                            }
+                            .encode_to_vec(),
+                        ))
+                    }
+                    ProcedureV3::AckMessagesV3 => {
+                        Ok((200, AckMessagesV3Response { deleted: 1 }.encode_to_vec()))
+                    }
+                    other => panic!("unexpected RPC in 3-flight test: {other:?}"),
+                }
+            });
+
+            // 1. Before Flight 2 arrives, Alice's flush holds queued message cleanly (NOT failed!).
+            let pushed_early = futures::executor::block_on(alice_engine.flush(&bob_peer)).unwrap();
+            assert!(!pushed_early);
+            assert!(bob_mailbox.borrow().is_empty());
+            futures::executor::block_on(async {
+                let g = alice_engine.lock_inner().await;
+                let c = &g.as_ref().unwrap().contacts[0];
+                assert!(c.session.is_awaiting_challenge());
+                assert_eq!(c.state.outbox.len(), 1);
+            });
+
+            // 2. Bob receives Flight 1 -> persists challenge, registers ONLY `confirm_token_hash`
+            //    (`wt_confirm_a_to_b`), pushes Flight 2, consumes ZERO OPKs yet, and has ZERO contacts!
+            let took = futures::executor::block_on(bob_engine.take_initial_messages()).unwrap();
+            assert!(took);
+            assert_eq!(alice_mailbox.borrow().len(), 1);
+            assert_eq!(registered_bob_grants.borrow().len(), 1);
+            futures::executor::block_on(async {
+                let g = bob_engine.lock_inner().await;
+                let inner = g.as_ref().unwrap();
+                assert_eq!(inner.client.current_opk_count(), 1);
+                assert!(inner.contacts.is_empty());
+                assert!(inner.client.pending_inbound_challenges_to_send().is_empty());
+            });
+
+            // 3. Alice receives Flight 2 -> promotes session, registers her authenticated grant,
+            //    pushes Flight 3 (`wt_confirm_a_to_b`), while her queued user message
+            //    (`wt_a_to_b_auth`) is REJECTED by Bob's relay until Bob clicks Accept!
+            active_receiver.set(0);
+            let affected_a = futures::executor::block_on(alice_engine.receive_mailbox()).unwrap();
+            assert_eq!(affected_a, vec![bob_peer]);
+            assert_eq!(
+                bob_mailbox.borrow().len(),
+                1,
+                "only Flight 3 must reach Bob before Bob clicks Accept"
+            );
+            futures::executor::block_on(async {
+                let g = alice_engine.lock_inner().await;
+                let c = &g.as_ref().unwrap().contacts[0];
+                assert!(!c.session.is_awaiting_challenge());
+                assert!(c.state.pending_handshake_confirm.is_none());
+                assert!(
+                    c.state.awaiting_peer_acceptance,
+                    "Flight 2 must NOT clear awaiting_peer_acceptance before human Accept"
+                );
+                assert_eq!(
+                    c.state.outbox.len(),
+                    1,
+                    "queued application message must stay queued until Bob accepts"
+                );
+            });
+
+            // 4. Bob fetches Flight 3 -> creates chat request (`request == true`, `history_len == 1`),
+            //    consumes 1 OPK strictly on Flight 3, and does NOT have Alice's private queued message yet!
+            active_receiver.set(1);
+            let affected_b = futures::executor::block_on(bob_engine.receive_mailbox()).unwrap();
+            assert_eq!(affected_b, vec![alice_peer]);
+            futures::executor::block_on(async {
+                let g = bob_engine.lock_inner().await;
+                let inner = g.as_ref().unwrap();
+                assert_eq!(inner.client.current_opk_count(), 0);
+                assert_eq!(inner.contacts.len(), 1);
+                assert!(inner.contacts[0].state.request);
+                assert_eq!(inner.contacts[0].state.history_len, 1);
+            });
+            assert!(!bob_vault.entries.borrow().values().any(|entry| matches!(
+                entry.content.as_ref().and_then(|c| c.kind.as_ref()),
+                Some(Kind::Text(t)) if t == "queued before flight 2"
+            )));
+
+            // 5. Bob clicks Accept -> registers `wt_a_to_b_auth` on Bob's relay and notifies Alice!
+            futures::executor::block_on(bob_engine.accept(alice_peer, "Alice".into())).unwrap();
+            assert_eq!(registered_bob_grants.borrow().len(), 2);
+
+            // 6. Alice receives Bob's acceptance event and flushes her queued user message ->
+            //    Bob decrypts `"queued before flight 2"` cleanly!
+            active_receiver.set(0);
+            let _ = futures::executor::block_on(alice_engine.receive_mailbox()).unwrap();
+            alice_engine.clear_approval_backoff(&bob_peer);
+            let delivered = futures::executor::block_on(alice_engine.flush(&bob_peer)).unwrap();
+            assert!(delivered);
+            futures::executor::block_on(async {
+                let g = alice_engine.lock_inner().await;
+                let c = &g.as_ref().unwrap().contacts[0];
+                assert!(c.state.outbox.is_empty());
+                assert!(!c.state.awaiting_peer_acceptance);
+            });
+
+            active_receiver.set(1);
+            let _ = futures::executor::block_on(bob_engine.receive_mailbox()).unwrap();
+            assert!(bob_vault.entries.borrow().values().any(|entry| matches!(
+                entry.content.as_ref().and_then(|c| c.kind.as_ref()),
+                Some(Kind::Text(t)) if t == "queued before flight 2"
+            )));
+        });
+    }
+
+    #[test]
+    fn prefer_relay_ice_fetch_fails_closed_on_outage_and_malformed_responses() {
+        use crate::call::manager::CallRelayPolicy;
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = 1_770_200_000_000u64;
+            let alice_sk = fixture_alice_root();
+            let (alice_client, _) = make_v3_client(&alice_sk, now_ms);
+            let engine = Engine::with_inner(
+                Ui::new(),
+                Inner::new(
+                    Rc::new(MemoryVault::default()),
+                    TEST_SERVER.into(),
+                    TEST_AUDIENCE.into(),
+                    AppState {
+                        name: "Alice".into(),
+                        server: TEST_SERVER.into(),
+                        ..Default::default()
+                    },
+                    alice_client,
+                    Vec::new(),
+                    DeferredRecord::default(),
+                ),
+                &alice_sk,
+            );
+
+            // 1. HTTP 502 (TURN provider outage): PreferRelay & AlwaysRelay MUST fail closed;
+            //    AllowDirect proceeds with empty ICE config.
+            {
+                let _mock = mock_fetch(|_server, path, _body| {
+                    assert_eq!(path, "/ice");
+                    Ok((502, br#"{"error":"turn upstream down"}"#.to_vec()))
+                });
+                assert!(
+                    futures::executor::block_on(
+                        engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::PreferRelay)
+                    )
+                    .is_err()
+                );
+                assert!(
+                    futures::executor::block_on(
+                        engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::AlwaysRelay)
+                    )
+                    .is_err()
+                );
+                let direct = futures::executor::block_on(
+                    engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::AllowDirect),
+                )
+                .expect("AllowDirect tolerates 502");
+                assert!(!direct.relay_available);
+            }
+
+            // 2. Network transport error: PreferRelay & AlwaysRelay MUST fail closed;
+            //    AllowDirect proceeds with empty ICE config.
+            {
+                let _mock = mock_fetch(|_server, _path, _body| {
+                    Err(session::protocol::Error::from(
+                        session::protocol::ErrorKind::Server,
+                    ))
+                });
+                assert!(
+                    futures::executor::block_on(
+                        engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::PreferRelay)
+                    )
+                    .is_err()
+                );
+                assert!(
+                    futures::executor::block_on(
+                        engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::AlwaysRelay)
+                    )
+                    .is_err()
+                );
+                assert!(
+                    futures::executor::block_on(
+                        engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::AllowDirect)
+                    )
+                    .is_ok()
+                );
+            }
+
+            // 3. HTTP 200 missing boolean `relayAvailable`: PreferRelay & AlwaysRelay fail closed;
+            //    AllowDirect falls back to empty ICE config.
+            {
+                let _mock = mock_fetch(|_server, _path, _body| {
+                    Ok((200, br#"{"iceServers":[],"ttl":600}"#.to_vec()))
+                });
+                assert!(
+                    futures::executor::block_on(
+                        engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::PreferRelay)
+                    )
+                    .is_err()
+                );
+                assert!(
+                    futures::executor::block_on(
+                        engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::AlwaysRelay)
+                    )
+                    .is_err()
+                );
+                assert!(
+                    futures::executor::block_on(
+                        engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::AllowDirect)
+                    )
+                    .is_ok()
+                );
+            }
+
+            // 4. HTTP 200 explicit `relayAvailable: false`: PreferRelay & AllowDirect succeed
+            //    (with direct fallback); AlwaysRelay fails closed.
+            {
+                let _mock = mock_fetch(|_server, _path, _body| {
+                    Ok((
+                        200,
+                        br#"{"iceServers":[],"relayAvailable":false,"ttl":3600}"#.to_vec(),
+                    ))
+                });
+                let pref = futures::executor::block_on(
+                    engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::PreferRelay),
+                )
+                .expect("PreferRelay allows explicit relayAvailable=false");
+                assert!(
+                    !CallRelayPolicy::PreferRelay
+                        .resolve_ice_relay_only(&pref)
+                        .unwrap()
+                );
+                assert!(
+                    futures::executor::block_on(
+                        engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::AlwaysRelay)
+                    )
+                    .is_err()
+                );
+            }
+
+            // 5. HTTP 403 (origin refusal) & 405 (wrong method) fail closed under PreferRelay &
+            //    AlwaysRelay; HTTP 404 (missing `/ice` endpoint) falls back under PreferRelay.
+            for status in [403u16, 405u16] {
+                let _mock = mock_fetch(move |_server, _path, _body| Ok((status, Vec::new())));
+                assert!(
+                    futures::executor::block_on(
+                        engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::PreferRelay)
+                    )
+                    .is_err(),
+                    "HTTP {status} must fail closed under PreferRelay"
+                );
+                assert!(
+                    futures::executor::block_on(
+                        engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::AlwaysRelay)
+                    )
+                    .is_err(),
+                    "HTTP {status} must fail closed under AlwaysRelay"
+                );
+                assert!(
+                    futures::executor::block_on(
+                        engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::AllowDirect)
+                    )
+                    .is_ok()
+                );
+            }
+            {
+                let _mock = mock_fetch(|_server, _path, _body| Ok((404, Vec::new())));
+                let not_found = futures::executor::block_on(
+                    engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::PreferRelay),
+                )
+                .expect("HTTP 404 indicates server has no /ice endpoint");
+                assert!(!not_found.relay_available);
+                assert!(
+                    futures::executor::block_on(
+                        engine.fetch_ice_config(TEST_SERVER, CallRelayPolicy::AlwaysRelay)
+                    )
+                    .is_err()
+                );
+            }
+
+            // 6. HTTP 401 and HTTP 429 fail cleanly across all policies.
+            {
+                let _mock = mock_fetch(|_server, _path, _body| Ok((401, Vec::new())));
+                for p in [
+                    CallRelayPolicy::PreferRelay,
+                    CallRelayPolicy::AlwaysRelay,
+                    CallRelayPolicy::AllowDirect,
+                ] {
+                    let err = futures::executor::block_on(engine.fetch_ice_config(TEST_SERVER, p))
+                        .unwrap_err();
+                    assert!(
+                        err.contains("Sign in"),
+                        "expected sign-in error, got: {err}"
+                    );
+                }
+            }
+            {
+                let _mock = mock_fetch(|_server, _path, _body| Ok((429, Vec::new())));
+                for p in [
+                    CallRelayPolicy::PreferRelay,
+                    CallRelayPolicy::AlwaysRelay,
+                    CallRelayPolicy::AllowDirect,
+                ] {
+                    let err = futures::executor::block_on(engine.fetch_ice_config(TEST_SERVER, p))
+                        .unwrap_err();
+                    assert!(
+                        err.contains("Too many call requests"),
+                        "expected rate-limit error, got: {err}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn flight3_quarantined_replacement_and_delete_and_rollback_and_compromise_recovery() {
+        use crate::vault::{GREETING_DELIVERY_CONFIRMED, GREETING_DELIVERY_UNSENT};
+        use bytes::Bytes;
+        use prost::Message as _;
+        use session::protocol::connect::ProcedureV3;
+        use session::protocol::handshake_v3::{
+            AckInitialMessagesV3Response, ClaimedOpkV3, ListInitialMessagesV3Response,
+        };
+        use session::protocol::mailbox_v3::{
+            AckMessagesV3Response, EnvelopeV3, FetchSignedV3Response, PushV3Request,
+            PushV3Response, RegisterWriteTokenV3Response, RevokeWriteTokenV3Response,
+            hash_write_token,
+        };
+        let owner = leptos::prelude::Owner::new();
+        owner.with(|| {
+            let now_ms = crate::util::now();
+            let alice_sk = fixture_alice_root();
+            let bob_sk = fixture_bob_root();
+            let (mut alice_client, _) = make_v3_client(&alice_sk, now_ms);
+            let (mut bob_client, _) = make_v3_client(&bob_sk, now_ms);
+            let alice_peer = alice_client.account_id();
+            let bob_peer = bob_client.account_id();
+
+            let pub_a = alice_client.prepare_publish_v3(TEST_AUDIENCE, 2).unwrap();
+            let alice_manifest = GetManifestV3Response {
+                manifest: pub_a.request.manifest.clone(),
+                cert_seq: 1,
+                revoked_before_seq: 0,
+                cert: pub_a.request.cert.clone(),
+                requested_cert: None,
+            };
+            let receipt_a = publish_view(&pub_a.request).receipt.unwrap();
+            alice_client.commit_publish_v3(pub_a, &receipt_a).unwrap();
+
+            let pub_b = bob_client.prepare_publish_v3(TEST_AUDIENCE, 1).unwrap();
+            let install_b = match pub_b.request.spk_update.clone().unwrap() {
+                SpkUpdate::Install(i) => i,
+                _ => panic!("expected install"),
+            };
+            let batch_b = install_b.initial_opk_batch.as_ref().unwrap().clone();
+            let leaf0 = batch_b.leaves[0].clone();
+            let bob_claim = ClaimBundleV3Response {
+                manifest: pub_b.request.manifest.clone(),
+                cert_seq: 1,
+                revoked_before_seq: 0,
+                cert: pub_b.request.cert.clone(),
+                spk: install_b.spk.clone(),
+                opk: Some(ClaimedOpkV3 {
+                    batch_id: batch_b.batch_id,
+                    generation: batch_b.generation,
+                    leaf_count: 1,
+                    opk_id: leaf0.opk_id,
+                    opk_ek: leaf0.opk_ek,
+                    merkle_root: batch_b.merkle_root,
+                    batch_sig: batch_b.batch_sig,
+                    ..Default::default()
+                }),
+            };
+            let bob_claim_spk_only = ClaimBundleV3Response {
+                opk: None,
+                ..bob_claim.clone()
+            };
+            let receipt_b = publish_view(&pub_b.request).receipt.unwrap();
+            bob_client.commit_publish_v3(pub_b, &receipt_b).unwrap();
+
+            // Helper to run Flight 1 -> Flight 2 -> Flight 3 and get Flight-3 envelope for Bob.
+            let claimed = futures::executor::block_on(session::claim_peer_bundle_v3(
+                &ConnectClient::new(MockPost(bob_claim.clone())),
+                alice_client
+                    .claim_ticket(TEST_AUDIENCE, &bob_client.root_pk())
+                    .unwrap(),
+                alice_client.clock(),
+            ))
+            .unwrap();
+            let hello = Kind::Hello(make_v3_hello("Alice".into(), 1)).to_bytes();
+            let mut prepared = alice_client
+                .finish_prepare_initiate_v3(claimed, &hello, Fetch::client(TEST_SERVER))
+                .unwrap();
+            let flight1_wire = prepared
+                .request
+                .message
+                .clone()
+                .unwrap()
+                .delivered(1, now_ms);
+
+            // Seed Bob with a QUARANTINED contact for Alice at gen 5 AND stale vault history!
+            let bob_vault = Rc::new(MemoryVault::default());
+            bob_vault.entries.borrow_mut().insert(
+                (alice_peer, 0),
+                HistoryEntry {
+                    place: 1,
+                    content: Some(Content {
+                        clock: 1,
+                        kind: Some(Kind::Text("stale quarantined message".into())),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            );
+            let mut bob_inner = Inner::new(
+                Rc::clone(&bob_vault),
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Bob".into(),
+                    server: TEST_SERVER.into(),
+                    published_at: now_ms,
+                    next_conversation_gen: 6,
+                    ..Default::default()
+                },
+                bob_client,
+                Vec::new(),
+                DeferredRecord::default(),
+            );
+            bob_inner.preserved_invalid_contacts.push(ContactState {
+                peer: alice_peer.as_bytes().to_vec(),
+                root_pk: alice_client.root_pk().as_bytes().to_vec(),
+                conversation_gen: 5,
+                ..Default::default()
+            });
+            let bob_engine = Engine::with_inner(Ui::new(), bob_inner, &bob_sk);
+
+            // Issue Flight 2 on Bob.
+            let alice_mb: Rc<RefCell<Vec<EnvelopeV3>>> = Rc::new(RefCell::new(Vec::new()));
+            let alice_mb_cb = Rc::clone(&alice_mb);
+            let flight1_clone = flight1_wire.clone();
+            let alice_manifest_bytes = alice_manifest.encode_to_vec();
+            let flight3_env: Rc<RefCell<Option<EnvelopeV3>>> = Rc::new(RefCell::new(None));
+            let flight3_cb = Rc::clone(&flight3_env);
+            let _mock = mock_fetch(move |_server, path, body| {
+                match ProcedureV3::from_path(path).expect("known v3 path") {
+                    ProcedureV3::ListInitialMessagesV3 => Ok((
+                        200,
+                        ListInitialMessagesV3Response {
+                            messages: vec![flight1_clone.clone()],
+                            has_more: false,
+                            required_bytes: 0,
+                        }
+                        .encode_to_vec(),
+                    )),
+                    ProcedureV3::AckInitialMessagesV3 => Ok((
+                        200,
+                        AckInitialMessagesV3Response { deleted: 1 }.encode_to_vec(),
+                    )),
+                    ProcedureV3::GetManifestV3 => Ok((200, alice_manifest_bytes.clone())),
+                    ProcedureV3::RegisterWriteTokenV3 => {
+                        Ok((200, RegisterWriteTokenV3Response {}.encode_to_vec()))
+                    }
+                    ProcedureV3::RevokeWriteTokenV3 => Ok((
+                        200,
+                        RevokeWriteTokenV3Response { revoked: 0 }.encode_to_vec(),
+                    )),
+                    ProcedureV3::PushV3 => {
+                        let req = PushV3Request::decode(body.as_slice()).unwrap();
+                        let wt: [u8; 32] = req.write_token.as_ref().try_into().unwrap();
+                        alice_mb_cb.borrow_mut().push(EnvelopeV3 {
+                            sequence: 1,
+                            enqueued_at: now_ms,
+                            token_hash: Bytes::copy_from_slice(&hash_write_token(&wt)),
+                            message: req.message.clone(),
+                            initial_message: None,
+                        });
+                        Ok((200, PushV3Response { sequence: 1 }.encode_to_vec()))
+                    }
+                    ProcedureV3::FetchSignedV3 => {
+                        let msgs: Vec<_> = flight3_cb.borrow_mut().take().into_iter().collect();
+                        Ok((
+                            200,
+                            FetchSignedV3Response {
+                                messages: msgs,
+                                has_more: false,
+                            }
+                            .encode_to_vec(),
+                        ))
+                    }
+                    ProcedureV3::AckMessagesV3 => {
+                        Ok((200, AckMessagesV3Response { deleted: 1 }.encode_to_vec()))
+                    }
+                    other => panic!("unexpected RPC: {other:?}"),
+                }
+            });
+
+            assert!(futures::executor::block_on(bob_engine.take_initial_messages()).unwrap());
+            let flight2_env = alice_mb.borrow_mut().pop().expect("flight 2");
+            let completed = alice_client
+                .complete_handshake_challenge_v3(&mut prepared.session, &flight2_env)
+                .unwrap();
+            let confirm_req = completed.confirm_sealed.push_v3_request(&bob_peer);
+            let confirm_wt: [u8; 32] = confirm_req.write_token.as_ref().try_into().unwrap();
+            let f3 = EnvelopeV3 {
+                sequence: 1,
+                enqueued_at: now_ms,
+                token_hash: Bytes::copy_from_slice(&hash_write_token(&confirm_wt)),
+                message: confirm_req.message.clone(),
+                initial_message: None,
+            };
+
+            // (A) #10: Inject Vault failure on Flight 3 -> ALL 5 OPK accounting fields roll back!
+            *flight3_env.borrow_mut() = Some(f3.clone());
+            bob_vault.fail_save.set(true);
+            let err = futures::executor::block_on(bob_engine.receive_mailbox());
+            assert!(err.is_err());
+            bob_vault.fail_save.set(false);
+            futures::executor::block_on(async {
+                let g = bob_engine.lock_inner().await;
+                let inner = g.as_ref().unwrap();
+                assert!(inner.contacts.is_empty());
+                assert_eq!(inner.state.used_one_time_prekeys, 0);
+                assert!(inner.accepted_opks_since_baseline.is_empty());
+                assert_eq!(inner.preserved_invalid_contacts.len(), 1);
+            });
+
+            // (B) #3: Retry Flight 3 with healthy Vault -> replaces quarantined contact atomically
+            //     via `MemoryVault::forget` (`forget_count == 1`), clears old quarantined history!
+            *flight3_env.borrow_mut() = Some(f3);
+            let affected = futures::executor::block_on(bob_engine.receive_mailbox()).unwrap();
+            assert_eq!(affected, vec![alice_peer]);
+            assert_eq!(bob_vault.forget_count.get(), 1);
+            futures::executor::block_on(async {
+                let g = bob_engine.lock_inner().await;
+                let inner = g.as_ref().unwrap();
+                assert!(inner.preserved_invalid_contacts.is_empty());
+                assert_eq!(inner.contacts.len(), 1);
+                assert_eq!(inner.contacts[0].state.conversation_gen, 6);
+            });
+            assert!(!bob_vault.entries.borrow().values().any(|e| matches!(
+                e.content.as_ref().and_then(|c| c.kind.as_ref()),
+                Some(Kind::Text(t)) if t == "stale quarantined message"
+            )));
+
+            // (C) #8: Deleting a conversation discards persisted pending inbound handshakes for
+            //     that peer atomically in BOTH Vault state and in-memory Client!
+            let claimed2 = futures::executor::block_on(session::claim_peer_bundle_v3(
+                &ConnectClient::new(MockPost(bob_claim_spk_only)),
+                alice_client
+                    .claim_ticket(TEST_AUDIENCE, &bob_sk.public_key())
+                    .unwrap(),
+                alice_client.clock(),
+            ))
+            .unwrap();
+            let prep2 = alice_client
+                .finish_prepare_initiate_v3(claimed2, &hello, Fetch::client(TEST_SERVER))
+                .unwrap();
+            let f1_2 = prep2.request.message.clone().unwrap().delivered(2, now_ms);
+            futures::executor::block_on(async {
+                let mut g = bob_engine.lock_inner().await;
+                let inner = g.as_mut().unwrap();
+                let session::ProvisionalInitialOutcome::Provisional(prov) = inner
+                    .client
+                    .begin_accept_initial_v3(TEST_AUDIENCE, &f1_2)
+                    .unwrap()
+                else {
+                    panic!("expected provisional");
+                };
+                let verified = session::verify_sender_cert_offline(
+                    *prov,
+                    alice_client.active_cert().clone(),
+                    None,
+                    0,
+                    None,
+                )
+                .unwrap();
+                inner.client.issue_handshake_challenge_v3(verified).unwrap();
+                assert!(!inner.client.pending_inbound_challenges_to_send().is_empty());
+            });
+            futures::executor::block_on(bob_engine.delete(alice_peer)).unwrap();
+            futures::executor::block_on(async {
+                let g = bob_engine.lock_inner().await;
+                let inner = g.as_ref().unwrap();
+                assert!(inner.client.pending_inbound_challenges_to_send().is_empty());
+                assert!(
+                    bob_vault
+                        .state
+                        .borrow()
+                        .client
+                        .as_ref()
+                        .unwrap()
+                        .pending_inbound_handshakes
+                        .is_empty(),
+                    "Vault snapshot must discard pending inbound handshakes on delete_chat"
+                );
+            });
+
+            // (D) #5 + #14: Compromise rotation retires awaiting-challenge sessions AND call
+            //     signaling refuses while `pending_handshake_confirm.is_some()`!
+            let alice_vault = Rc::new(MemoryVault::default());
+            let mut alice_contact = Contact {
+                peer: bob_peer,
+                root_pk: bob_sk.public_key(),
+                session: prepared.session,
+                deferred_carried: 0,
+                state: ContactState {
+                    peer: bob_peer.as_bytes().to_vec(),
+                    root_pk: bob_sk.public_key().as_bytes().to_vec(),
+                    conversation_gen: 1,
+                    greeting_delivery: GREETING_DELIVERY_CONFIRMED,
+                    pending_handshake_confirm: Some(OutgoingRecord::sealed(
+                        completed.confirm_sealed,
+                        &completed.handshake_id,
+                    )),
+                    ..Default::default()
+                },
+            };
+            assert!(alice_contact.is_handshake_in_progress());
+            alice_contact.state.pending_handshake_confirm = None;
+            assert!(!alice_contact.is_handshake_in_progress());
+
+            // Now test `retire_uncompletable_outbound_handshakes`:
+            let mut alice_inner = Inner::new(
+                alice_vault,
+                TEST_SERVER.into(),
+                TEST_AUDIENCE.into(),
+                AppState {
+                    name: "Alice".into(),
+                    server: TEST_SERVER.into(),
+                    ..Default::default()
+                },
+                alice_client,
+                vec![Contact {
+                    peer: bob_peer,
+                    root_pk: bob_sk.public_key(),
+                    session: prep2.session,
+                    deferred_carried: 0,
+                    state: ContactState {
+                        peer: bob_peer.as_bytes().to_vec(),
+                        root_pk: bob_sk.public_key().as_bytes().to_vec(),
+                        conversation_gen: 2,
+                        greeting_delivery: GREETING_DELIVERY_CONFIRMED,
+                        ..Default::default()
+                    },
+                }],
+                DeferredRecord::default(),
+            );
+            // Compromise rotate Alice's cert from #1 to #2 -> wipes cert #1 IK-KEM key!
+            let rot = alice_inner
+                .client
+                .prepare_cert_rotation(None)
+                .unwrap()
+                .sign_with_root(&alice_sk)
+                .unwrap();
+            let staged_rot = alice_inner
+                .client
+                .stage_pending_cert(TEST_AUDIENCE, rot, true)
+                .unwrap();
+            let rot_receipt = publish_view(&staged_rot.request).receipt.unwrap();
+            alice_inner
+                .client
+                .commit_pending_cert(staged_rot, &rot_receipt)
+                .unwrap();
+            let retired = alice_inner.retire_uncompletable_outbound_handshakes();
+            assert_eq!(retired, vec![bob_peer]);
+            assert!(alice_inner.contacts[0].session.needs_new_session());
+            assert_eq!(
+                alice_inner.contacts[0].state.greeting_delivery,
+                GREETING_DELIVERY_UNSENT
+            );
         });
     }
 }

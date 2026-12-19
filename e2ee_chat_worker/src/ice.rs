@@ -272,9 +272,19 @@ pub async fn handle(mut request: Request, env: &Env) -> Result<Response> {
                             relay_available = true;
                             response_ttl = ttl;
                         }
-                        Ok(None) => {}
+                        Ok(None) => {
+                            return with_no_cache(Response::error(
+                                "TURN credential provider returned no relay servers",
+                                502,
+                            )?);
+                        }
                         Err(msg) => return with_no_cache(Response::error(msg, 500)?),
                     }
+                } else {
+                    return with_no_cache(Response::error(
+                        "TURN credential provider returned no relay servers",
+                        502,
+                    )?);
                 }
             }
             Err(reason) => {
@@ -315,7 +325,12 @@ pub async fn handle(mut request: Request, env: &Env) -> Result<Response> {
                 ice_servers.push(server);
                 relay_available = true;
             }
-            Ok(None) => {}
+            Ok(None) => {
+                return with_no_cache(Response::error(
+                    "TURN_URLS has no valid turn/turns URLs",
+                    500,
+                )?);
+            }
             Err(msg) => return with_no_cache(Response::error(msg, 500)?),
         }
     }

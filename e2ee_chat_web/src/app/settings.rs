@@ -843,7 +843,8 @@ pub(super) fn Settings() -> impl IntoView {
                                 <strong>"NIST Category-5 pure post-quantum encryption"</strong>
                                 <small>
                                     "Root identity: SLH-DSA-SHA2-256f · Operational signing: ML-DSA-87 · \
-                                     Key agreement & continuous ratchet: ML-KEM-1024 (zero elliptic-curve fallback)."
+                                     Deniable KEM identity, key agreement & continuous ratchet: ML-KEM-1024 \
+                                     (zero elliptic-curve fallback)."
                                 </small>
                             </div>
                         </div>
@@ -869,7 +870,7 @@ pub(super) fn Settings() -> impl IntoView {
                                     {move || {
                                         ui.me.with(|m| match m.as_ref() {
                                             Some(m) => format!(
-                                                "Active certificate #{} (ML-DSA-87)",
+                                                "Active certificate #{} (ML-DSA-87 + ML-KEM-1024)",
                                                 m.cert_seq
                                             ),
                                             None => String::new(),

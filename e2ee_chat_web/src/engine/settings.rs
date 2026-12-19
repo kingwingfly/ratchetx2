@@ -496,6 +496,12 @@ impl<V: VaultStore> Engine<V> {
                     Some(published_at),
                 );
                 inner.state.needs_publish = false;
+                if compromise_revoke {
+                    let retired = inner.retire_uncompletable_outbound_handshakes();
+                    if !retired.is_empty() {
+                        self.refresh_contacts(inner);
+                    }
+                }
                 if refill_after_recovery {
                     inner
                         .client

@@ -4,15 +4,16 @@
 #[cfg(feature = "serde")]
 use pq_identity::OpkMerkleProof;
 use pq_identity::{
-    DEFAULT_CERT_TTL_MS, DelegationCert, MAX_OPK_BATCH_SIZE, MAX_SAFE_INTEGER, OpSecretKey,
-    OpkMerkleTree, RootSecretKey, opk_id,
+    DEFAULT_CERT_TTL_MS, DelegationCert, IkKemSecretKey, MAX_OPK_BATCH_SIZE, MAX_SAFE_INTEGER,
+    OpSecretKey, OpkMerkleTree, RootSecretKey, opk_id,
 };
 #[cfg(feature = "serde")]
 use x3dh::HANDSHAKE_VERSION;
 #[cfg(feature = "serde")]
 use x3dh::InitialMessage;
 use x3dh::{
-    ClaimedOpk, ErrorKind, INITIAL_INNER_HEADER_LENGTH, InitialInnerPayload, KEPT_GENERATIONS,
+    CHALLENGE_ENCODED_LENGTH, CONFIRM_ENCODED_LENGTH, ClaimedOpk, ErrorKind, HandshakeChallenge,
+    HandshakeConfirm, INITIAL_INNER_HEADER_LENGTH, InitialInnerPayload, KEPT_GENERATIONS,
     LocalPrekeys, MAX_AUDIENCE_LENGTH, MAX_OPK_BATCHES_PER_GENERATION, MAX_STORED_GENERATIONS,
     MAX_USER_PAYLOAD_LEN, PublishedOpkBatch, RawPrekeyBundle,
 };
@@ -20,6 +21,7 @@ use x3dh::{
 struct PeerIdentity {
     root_sk: RootSecretKey,
     op_sk: OpSecretKey,
+    ik_kem_sk: IkKemSecretKey,
     cert: DelegationCert,
 }
 
@@ -31,10 +33,12 @@ impl PeerIdentity {
             &[tag.wrapping_add(2); 32],
         );
         let op_sk = OpSecretKey::from_seed(&[tag.wrapping_add(3); 32]);
+        let ik_kem_sk = IkKemSecretKey::from_seed(&[tag.wrapping_add(5); 64]);
         let issued_at = 1_760_000_000_000u64;
         let cert = DelegationCert::sign_with_opt_rand(
             &root_sk,
             &op_sk.public_key(),
+            &ik_kem_sk.public_key(),
             1,
             issued_at,
             issued_at + DEFAULT_CERT_TTL_MS,
@@ -44,6 +48,7 @@ impl PeerIdentity {
         Self {
             root_sk,
             op_sk,
+            ik_kem_sk,
             cert,
         }
     }
@@ -52,9 +57,11 @@ impl PeerIdentity {
         let next_seq = self.cert.cert_seq() + 1;
         let issued_at = self.cert.issued_at() + 50 * 86_400_000;
         let new_op_sk = OpSecretKey::from_seed(&[next_seed_tag; 32]);
+        let new_ik_kem_sk = IkKemSecretKey::from_seed(&[next_seed_tag.wrapping_add(2); 64]);
         let new_cert = DelegationCert::sign_with_opt_rand(
             &self.root_sk,
             &new_op_sk.public_key(),
+            &new_ik_kem_sk.public_key(),
             next_seq,
             issued_at,
             issued_at + DEFAULT_CERT_TTL_MS,
@@ -62,8 +69,36 @@ impl PeerIdentity {
         )
         .unwrap();
         self.op_sk = new_op_sk;
+        self.ik_kem_sk = new_ik_kem_sk;
         self.cert = new_cert;
     }
+}
+
+fn finish_3flight(
+    alice: &PeerIdentity,
+    init: &x3dh::InitiationOutput,
+    provisional: x3dh::ProvisionalAccept,
+    inner: InitialInnerPayload,
+) -> x3dh::Result<(x3dh::AuthenticatedAgreement, x3dh::AuthenticatedAccept)> {
+    let bob_ch = provisional.issue_challenge(inner, &at_enqueue(&alice.cert))?;
+    let wire_ch = bob_ch.challenge.encode();
+    assert_eq!(wire_ch.len(), CHALLENGE_ENCODED_LENGTH);
+    let decoded_ch = HandshakeChallenge::decode(&wire_ch)?;
+    let alice_done = init
+        .pending
+        .complete_challenge(&alice.ik_kem_sk, &decoded_ch)?;
+    assert_eq!(*alice_done.agreement.rk_0, *bob_ch.agreement.rk_0);
+    assert_eq!(*alice_done.agreement.wt_a_to_b, *bob_ch.agreement.wt_a_to_b);
+    assert_eq!(*alice_done.agreement.wt_b_to_a, *bob_ch.agreement.wt_b_to_a);
+    assert_eq!(
+        alice_done.agreement.associated_data,
+        bob_ch.agreement.associated_data
+    );
+    let wire_cf = alice_done.confirm.encode();
+    assert_eq!(wire_cf.len(), CONFIRM_ENCODED_LENGTH);
+    let decoded_cf = HandshakeConfirm::decode(&wire_cf)?;
+    let accepted = bob_ch.pending.verify_confirm(&decoded_cf)?;
+    Ok((bob_ch.agreement, accepted))
 }
 
 fn verify_claim(
@@ -178,7 +213,6 @@ fn end_to_end_handshake_with_n1_n5_n64_merkle_batches_and_spk_only() {
                 .unwrap()
                 .initiate(
                     &alice.cert,
-                    &alice.op_sk,
                     &bob_root_pk,
                     audience,
                     b"first message payload",
@@ -212,9 +246,8 @@ fn end_to_end_handshake_with_n1_n5_n64_merkle_batches_and_spk_only() {
 
             let inner_bytes = init.inner_payload.encode().unwrap();
             let decoded = InitialInnerPayload::decode(&inner_bytes).unwrap();
-            let accepted = provisional
-                .authenticate(decoded.clone(), &at_enqueue(&alice.cert))
-                .expect("Stage-2 sender auth verifies");
+            let (_auth_agr, accepted) = finish_3flight(&alice, &init, provisional, decoded)
+                .expect("3-flight deniable implicit-KEM handshake succeeds");
 
             // Confirm consumes the OPK and does NOT populate SPK-only replay cache.
             bob_prekeys.confirm(accepted).unwrap();
@@ -263,16 +296,15 @@ fn end_to_end_handshake_with_n1_n5_n64_merkle_batches_and_spk_only() {
     };
     let init = verify_claim(&bob, audience, spk_only_bundle.clone())
         .unwrap()
-        .initiate(&alice.cert, &alice.op_sk, &bob_root_pk, audience, b"")
+        .initiate(&alice.cert, &bob_root_pk, audience, b"")
         .unwrap();
     assert!(!init.message.uses_opk());
     let provisional = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init.message)
         .unwrap();
     assert_eq!(*init.agreement.rk_0, *provisional.agreement().rk_0);
-    let accepted = provisional
-        .authenticate(init.inner_payload.clone(), &at_enqueue(&alice.cert))
-        .unwrap();
+    let (_auth_agr, accepted) =
+        finish_3flight(&alice, &init, provisional, init.inner_payload.clone()).unwrap();
     bob_prekeys.confirm(accepted).unwrap();
     assert_eq!(bob_prekeys.spk_only_replay_count(1), Some(1));
     assert_eq!(
@@ -417,15 +449,13 @@ fn tampered_merkle_proofs_and_bundle_fields_are_rejected() {
         ErrorKind::UnexpectedIdentity
     );
 
-    // 9. Mismatched Alice cert vs Alice op_sk fails initiate.
-    let wrong_alice_op = OpSecretKey::from_seed(&[0xEE; 32]);
+    // 9. Wrong expected Bob root_pk fails initiate.
     assert_eq!(
         verify_claim(&bob, "relay.example", make_bundle(good_claimed))
             .unwrap()
             .initiate(
                 &alice.cert,
-                &wrong_alice_op,
-                &bob_root_pk,
+                &wrong.root_sk.public_key(),
                 "relay.example",
                 b"hi",
             )
@@ -460,29 +490,34 @@ fn provisional_failure_leaves_opk_unconsumed_and_replay_cache_untouched() {
     };
     let init_opk = verify_claim(&bob, audience, bundle_opk.clone())
         .unwrap()
-        .initiate(&alice.cert, &alice.op_sk, &bob_root_pk, audience, b"hello")
+        .initiate(&alice.cert, &bob_root_pk, audience, b"hello")
         .unwrap();
 
     let provisional = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init_opk.message)
         .unwrap();
-    // Tampered user_payload fails Stage-2 auth.
+    // Tampered user_payload diverges TH_auth so Flight-2 confirm_tag_b fails on Alice.
     let mut tampered_inner = init_opk.inner_payload.clone();
     tampered_inner.user_payload[0] ^= 0x01;
+    let tampered_ch = provisional
+        .issue_challenge(tampered_inner, &at_enqueue(&alice.cert))
+        .unwrap();
     assert_eq!(
-        provisional
-            .authenticate(tampered_inner.clone(), &at_enqueue(&alice.cert))
+        init_opk
+            .pending
+            .complete_challenge(&alice.ik_kem_sk, &tampered_ch.challenge)
             .unwrap_err()
             .kind(),
-        ErrorKind::InvalidSignature
+        ErrorKind::AuthenticationFailed
     );
+
     let provisional = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init_opk.message)
         .unwrap();
-    // Wrong sender cert (Mallory) fails Stage-2 auth.
+    // Wrong sender cert (Mallory) fails Stage-2 issue_challenge immediately.
     assert_eq!(
         provisional
-            .authenticate(init_opk.inner_payload.clone(), &at_enqueue(&mallory.cert))
+            .issue_challenge(init_opk.inner_payload.clone(), &at_enqueue(&mallory.cert))
             .unwrap_err()
             .kind(),
         ErrorKind::UnexpectedIdentity
@@ -491,7 +526,7 @@ fn provisional_failure_leaves_opk_unconsumed_and_replay_cache_untouched() {
     assert_eq!(bob_prekeys.current_opk_count(), 2);
     assert_eq!(bob_prekeys.spk_only_replay_count(1), Some(0));
 
-    // Stripping OPK to attempt SPK-only downgrade changes TH_pre so Stage-2 auth fails.
+    // Stripping OPK to attempt SPK-only downgrade changes TH_pre so Flight-2 confirm_tag_b fails.
     let mut stripped = init_opk.message.clone();
     stripped.opk_id = None;
     stripped.ct_opk = None;
@@ -502,27 +537,67 @@ fn provisional_failure_leaves_opk_unconsumed_and_replay_cache_untouched() {
         stripped_prov.agreement().transcript_hash_pre,
         init_opk.agreement.transcript_hash_pre
     );
+    let stripped_ch = stripped_prov
+        .issue_challenge(init_opk.inner_payload.clone(), &at_enqueue(&alice.cert))
+        .unwrap();
     assert_eq!(
-        stripped_prov
-            .authenticate(init_opk.inner_payload.clone(), &at_enqueue(&alice.cert))
+        init_opk
+            .pending
+            .complete_challenge(&alice.ik_kem_sk, &stripped_ch.challenge)
             .unwrap_err()
             .kind(),
-        ErrorKind::InvalidSignature
+        ErrorKind::AuthenticationFailed
     );
     assert_eq!(bob_prekeys.spk_only_replay_count(1), Some(0));
 
+    // Cross-session inner payload fails Flight-2 confirm_tag_b (bound to TH_pre & handshake_id).
     let other = verify_claim(&bob, audience, bundle_opk)
         .unwrap()
-        .initiate(&alice.cert, &alice.op_sk, &bob_root_pk, audience, b"hello")
+        .initiate(&alice.cert, &bob_root_pk, audience, b"hello")
         .unwrap();
     let p = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &other.message)
         .unwrap();
+    let cross_ch = p
+        .issue_challenge(init_opk.inner_payload.clone(), &at_enqueue(&alice.cert))
+        .unwrap();
     assert_eq!(
-        p.authenticate(init_opk.inner_payload.clone(), &at_enqueue(&alice.cert))
+        init_opk
+            .pending
+            .complete_challenge(&alice.ik_kem_sk, &cross_ch.challenge)
             .unwrap_err()
             .kind(),
-        ErrorKind::InvalidSignature
+        ErrorKind::AuthenticationFailed
+    );
+    assert_eq!(bob_prekeys.current_opk_count(), 2);
+
+    // Wrong ik_kem_sk (attacker impersonating Alice) fails Flight-2 confirm_tag_b AND cannot
+    // forge Flight-3 confirm_tag_a.
+    let provisional = bob_prekeys
+        .accept_provisional(&bob_root_pk, audience, &init_opk.message)
+        .unwrap();
+    let bob_ch = provisional
+        .issue_challenge(init_opk.inner_payload.clone(), &at_enqueue(&alice.cert))
+        .unwrap();
+    assert_eq!(
+        init_opk
+            .pending
+            .complete_challenge(&mallory.ik_kem_sk, &bob_ch.challenge)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AuthenticationFailed
+    );
+    let forged_confirm = HandshakeConfirm {
+        handshake_id: init_opk.agreement.handshake_id,
+        confirm_tag_a: [0xAA; 32],
+    };
+    assert_eq!(
+        bob_ch
+            .pending
+            .verify_confirm(&forged_confirm)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AuthenticationFailed
     );
     assert_eq!(bob_prekeys.current_opk_count(), 2);
 
@@ -530,9 +605,13 @@ fn provisional_failure_leaves_opk_unconsumed_and_replay_cache_untouched() {
     let provisional = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init_opk.message)
         .unwrap();
-    let accepted = provisional
-        .authenticate(init_opk.inner_payload.clone(), &at_enqueue(&alice.cert))
-        .unwrap();
+    let (_auth, accepted) = finish_3flight(
+        &alice,
+        &init_opk,
+        provisional,
+        init_opk.inner_payload.clone(),
+    )
+    .unwrap();
     bob_prekeys.confirm(accepted).unwrap();
     assert_eq!(bob_prekeys.current_opk_count(), 1);
 
@@ -547,18 +626,22 @@ fn provisional_failure_leaves_opk_unconsumed_and_replay_cache_untouched() {
     };
     let init_spk = verify_claim(&bob, audience, bundle_spk.clone())
         .unwrap()
-        .initiate(&alice.cert, &alice.op_sk, &bob_root_pk, audience, b"spk")
+        .initiate(&alice.cert, &bob_root_pk, audience, b"spk")
         .unwrap();
-    // Wrong audience changes TH_pre and fails Stage-2 verification.
+    // Wrong audience changes TH_pre and fails Flight-2 confirmation on Alice.
     let bad_aud_prov = bob_prekeys
         .accept_provisional(&bob_root_pk, "other.example", &init_spk.message)
         .unwrap();
+    let bad_aud_ch = bad_aud_prov
+        .issue_challenge(init_spk.inner_payload.clone(), &at_enqueue(&alice.cert))
+        .unwrap();
     assert_eq!(
-        bad_aud_prov
-            .authenticate(init_spk.inner_payload.clone(), &at_enqueue(&alice.cert))
+        init_spk
+            .pending
+            .complete_challenge(&alice.ik_kem_sk, &bad_aud_ch.challenge)
             .unwrap_err()
             .kind(),
-        ErrorKind::InvalidSignature
+        ErrorKind::AuthenticationFailed
     );
     assert_eq!(bob_prekeys.spk_only_replay_count(1), Some(0));
 
@@ -566,9 +649,13 @@ fn provisional_failure_leaves_opk_unconsumed_and_replay_cache_untouched() {
     let good_spk_prov = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init_spk.message)
         .unwrap();
-    let accepted = good_spk_prov
-        .authenticate(init_spk.inner_payload.clone(), &at_enqueue(&alice.cert))
-        .unwrap();
+    let (_auth, accepted) = finish_3flight(
+        &alice,
+        &init_spk,
+        good_spk_prov,
+        init_spk.inner_payload.clone(),
+    )
+    .unwrap();
     bob_prekeys.confirm(accepted).unwrap();
     assert_eq!(bob_prekeys.spk_only_replay_count(1), Some(1));
 }
@@ -595,14 +682,13 @@ fn spk_only_replay_cache_enforces_max_confirmed_per_generation() {
 
     let init = verify_claim(&bob, audience, bundle)
         .unwrap()
-        .initiate(&alice.cert, &alice.op_sk, &bob_root_pk, audience, b"x")
+        .initiate(&alice.cert, &bob_root_pk, audience, b"x")
         .unwrap();
     let prov = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init.message)
         .unwrap();
-    let accepted = prov
-        .authenticate(init.inner_payload, &at_enqueue(&alice.cert))
-        .unwrap();
+    let (_auth, accepted) =
+        finish_3flight(&alice, &init, prov, init.inner_payload.clone()).unwrap();
     // Restore a full replay cache to exercise the race between authentication and confirmation.
     let mut wire = x3dh::proto::LocalPrekeys::from(&bob_prekeys);
     wire.generations[0].spk_only_replay_digests = (0..x3dh::MAX_CONFIRMED_PER_GENERATION)
@@ -682,18 +768,14 @@ fn delegation_cert_rotation_resigns_spk_and_outstanding_batches_without_evicting
     };
     let init_0 = verify_claim(&bob, audience, bundle_pre_0.clone())
         .unwrap()
-        .initiate(&alice.cert, &alice.op_sk, &bob_root_pk, audience, b"pre-0")
+        .initiate(&alice.cert, &bob_root_pk, audience, b"pre-0")
         .unwrap();
     let prov_0 = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init_0.message)
         .unwrap();
-    bob_prekeys
-        .confirm(
-            prov_0
-                .authenticate(init_0.inner_payload, &at_enqueue(&alice.cert))
-                .unwrap(),
-        )
-        .unwrap();
+    let (_auth, accepted_0) =
+        finish_3flight(&alice, &init_0, prov_0, init_0.inner_payload.clone()).unwrap();
+    bob_prekeys.confirm(accepted_0).unwrap();
     assert_eq!(bob_prekeys.current_opk_count(), 11);
 
     let bundle_inflight = RawPrekeyBundle {
@@ -706,13 +788,7 @@ fn delegation_cert_rotation_resigns_spk_and_outstanding_batches_without_evicting
     };
     let init_inflight = verify_claim(&bob, audience, bundle_inflight.clone())
         .unwrap()
-        .initiate(
-            &alice.cert,
-            &alice.op_sk,
-            &bob_root_pk,
-            audience,
-            b"inflight",
-        )
+        .initiate(&alice.cert, &bob_root_pk, audience, b"inflight")
         .unwrap();
 
     // Rotate Bob's operational signing key (`cert_seq` 1 -> 2).
@@ -763,12 +839,13 @@ fn delegation_cert_rotation_resigns_spk_and_outstanding_batches_without_evicting
     let prov_inflight = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init_inflight.message)
         .expect("in-flight initial still decapsulates after rotation");
-    let accepted = prov_inflight
-        .authenticate(
-            init_inflight.inner_payload.clone(),
-            &at_enqueue(&alice.cert),
-        )
-        .unwrap();
+    let (_auth, accepted) = finish_3flight(
+        &alice,
+        &init_inflight,
+        prov_inflight,
+        init_inflight.inner_payload.clone(),
+    )
+    .unwrap();
     bob_prekeys.confirm(accepted).unwrap();
 
     // 2. New claim from partially-consumed batch 1 (leaf 4) using original Merkle proof + NEW
@@ -785,21 +862,19 @@ fn delegation_cert_rotation_resigns_spk_and_outstanding_batches_without_evicting
     };
     let init_post = verify_claim(&bob, audience, bundle_post.clone())
         .unwrap()
-        .initiate(
-            &alice.cert,
-            &alice.op_sk,
-            &bob_root_pk,
-            audience,
-            b"post-rot",
-        )
+        .initiate(&alice.cert, &bob_root_pk, audience, b"post-rot")
         .unwrap();
     let prov_post = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init_post.message)
         .unwrap();
     assert_eq!(*init_post.agreement.rk_0, *prov_post.agreement().rk_0);
-    let accepted = prov_post
-        .authenticate(init_post.inner_payload.clone(), &at_enqueue(&alice.cert))
-        .unwrap();
+    let (_auth, accepted) = finish_3flight(
+        &alice,
+        &init_post,
+        prov_post,
+        init_post.inner_payload.clone(),
+    )
+    .unwrap();
     bob_prekeys.confirm(accepted).unwrap();
     assert_eq!(bob_prekeys.current_opk_count(), 9);
 }
@@ -887,47 +962,34 @@ fn generation_lifecycle_rollback_prune_retract_and_limits() {
 #[test]
 fn inner_payload_encoding_bounds_and_audience_validation() {
     let alice = PeerIdentity::deterministic(0x80);
-    let th_pre = [0x42u8; 64];
 
     // Empty and exact 8,192-byte user_payload succeed.
     for len in [0usize, 13, MAX_USER_PAYLOAD_LEN] {
         let payload = vec![0x5Au8; len];
-        let inner = InitialInnerPayload::sign(
-            &alice.op_sk,
-            &th_pre,
-            alice.cert.cert_seq(),
-            alice.cert.cert_digest(),
-            &payload,
-        )
-        .unwrap();
+        let inner =
+            InitialInnerPayload::new(alice.cert.cert_seq(), alice.cert.cert_digest(), &payload)
+                .unwrap();
         let encoded = inner.encode().unwrap();
         assert_eq!(encoded.len(), INITIAL_INNER_HEADER_LENGTH + len);
         let decoded = InitialInnerPayload::decode(&encoded).unwrap();
         assert_eq!(decoded, inner);
-        decoded.verify(&th_pre, &alice.cert).unwrap();
+        decoded.matches_cert(&alice.cert).unwrap();
     }
 
     // 8,193-byte payload MUST fail.
     let oversized = vec![0u8; MAX_USER_PAYLOAD_LEN + 1];
     assert_eq!(
-        InitialInnerPayload::sign(
-            &alice.op_sk,
-            &th_pre,
-            1,
-            alice.cert.cert_digest(),
-            &oversized,
-        )
-        .unwrap_err()
-        .kind(),
+        InitialInnerPayload::new(1, alice.cert.cert_digest(), &oversized)
+            .unwrap_err()
+            .kind(),
         ErrorKind::InvalidPayload
     );
 
     // Truncated, trailing garbage, cert_seq == 0, cert_seq > MAX_SAFE_INTEGER all fail decode.
-    let mut good =
-        InitialInnerPayload::sign(&alice.op_sk, &th_pre, 1, alice.cert.cert_digest(), b"abc")
-            .unwrap()
-            .encode()
-            .unwrap();
+    let mut good = InitialInnerPayload::new(1, alice.cert.cert_digest(), b"abc")
+        .unwrap()
+        .encode()
+        .unwrap();
     assert_eq!(
         InitialInnerPayload::decode(&good[..INITIAL_INNER_HEADER_LENGTH - 1])
             .unwrap_err()
@@ -996,23 +1058,14 @@ fn serde_roundtrips_and_malformed_rejection() {
     };
     let init = verify_claim(&bob, "relay.example", bundle.clone())
         .unwrap()
-        .initiate(
-            &alice.cert,
-            &alice.op_sk,
-            &bob_root_pk,
-            "relay.example",
-            b"hi",
-        )
+        .initiate(&alice.cert, &bob_root_pk, "relay.example", b"hi")
         .unwrap();
     let prov = prekeys
         .accept_provisional(&bob_root_pk, "relay.example", &init.message)
         .unwrap();
-    prekeys
-        .confirm(
-            prov.authenticate(init.inner_payload.clone(), &at_enqueue(&alice.cert))
-                .unwrap(),
-        )
-        .unwrap();
+    let (_auth, accepted) =
+        finish_3flight(&alice, &init, prov, init.inner_payload.clone()).unwrap();
+    prekeys.confirm(accepted).unwrap();
     // Also record one SPK-only replay digest.
     let spk_bundle = RawPrekeyBundle {
         opk: None,
@@ -1020,23 +1073,14 @@ fn serde_roundtrips_and_malformed_rejection() {
     };
     let spk_init = verify_claim(&bob, "relay.example", spk_bundle)
         .unwrap()
-        .initiate(
-            &alice.cert,
-            &alice.op_sk,
-            &bob_root_pk,
-            "relay.example",
-            b"spk",
-        )
+        .initiate(&alice.cert, &bob_root_pk, "relay.example", b"spk")
         .unwrap();
     let p = prekeys
         .accept_provisional(&bob_root_pk, "relay.example", &spk_init.message)
         .unwrap();
-    prekeys
-        .confirm(
-            p.authenticate(spk_init.inner_payload, &at_enqueue(&alice.cert))
-                .unwrap(),
-        )
-        .unwrap();
+    let (_auth, spk_accepted) =
+        finish_3flight(&alice, &spk_init, p, spk_init.inner_payload.clone()).unwrap();
+    prekeys.confirm(spk_accepted).unwrap();
 
     // Postcard binary roundtrips.
     let restored: LocalPrekeys =
@@ -1046,14 +1090,13 @@ fn serde_roundtrips_and_malformed_rejection() {
     assert_eq!(restored.spk_only_replay_count(1), Some(1));
     assert_eq!(restored.next_batch_id(), prekeys.next_batch_id());
 
-    // Exact maximum-length `InitialInnerPayload` (8,192-byte user payload -> 12,895-byte encoded
+    // Exact maximum-length `InitialInnerPayload` (8,192-byte user payload -> 8,268-byte encoded
     // inner payload) round-trips cleanly while 8,193 bytes is rejected.
     let max_user_payload = vec![0x5Au8; x3dh::MAX_USER_PAYLOAD_LEN];
     let max_init = verify_claim(&bob, "relay.example", bundle.clone())
         .unwrap()
         .initiate(
             &alice.cert,
-            &alice.op_sk,
             &bob_root_pk,
             "relay.example",
             &max_user_payload,
@@ -1071,7 +1114,6 @@ fn serde_roundtrips_and_malformed_rejection() {
             .unwrap()
             .initiate(
                 &alice.cert,
-                &alice.op_sk,
                 &bob_root_pk,
                 "relay.example",
                 &oversized_user_payload,
@@ -1209,46 +1251,28 @@ fn prost_roundtrip_validation_and_secret_redaction() {
     };
     let init = verify_claim(&bob, "relay.example", bundle.clone())
         .unwrap()
-        .initiate(
-            &alice.cert,
-            &alice.op_sk,
-            &bob_root_pk,
-            "relay.example",
-            b"p",
-        )
+        .initiate(&alice.cert, &bob_root_pk, "relay.example", b"p")
         .unwrap();
     let prov = prekeys
         .accept_provisional(&bob_root_pk, "relay.example", &init.message)
         .unwrap();
-    prekeys
-        .confirm(
-            prov.authenticate(init.inner_payload.clone(), &at_enqueue(&alice.cert))
-                .unwrap(),
-        )
-        .unwrap();
+    let (_auth, accepted) =
+        finish_3flight(&alice, &init, prov, init.inner_payload.clone()).unwrap();
+    prekeys.confirm(accepted).unwrap();
     let spk_bundle = RawPrekeyBundle {
         opk: None,
         ..bundle.clone()
     };
     let spk_init = verify_claim(&bob, "relay.example", spk_bundle)
         .unwrap()
-        .initiate(
-            &alice.cert,
-            &alice.op_sk,
-            &bob_root_pk,
-            "relay.example",
-            b"spk",
-        )
+        .initiate(&alice.cert, &bob_root_pk, "relay.example", b"spk")
         .unwrap();
     let p = prekeys
         .accept_provisional(&bob_root_pk, "relay.example", &spk_init.message)
         .unwrap();
-    prekeys
-        .confirm(
-            p.authenticate(spk_init.inner_payload, &at_enqueue(&alice.cert))
-                .unwrap(),
-        )
-        .unwrap();
+    let (_auth, spk_accepted) =
+        finish_3flight(&alice, &spk_init, p, spk_init.inner_payload.clone()).unwrap();
+    prekeys.confirm(spk_accepted).unwrap();
 
     // Encode -> decode -> convert back to LocalPrekeys.
     let proto_msg = x3dh::proto::LocalPrekeys::from(&prekeys);
@@ -1266,13 +1290,7 @@ fn prost_roundtrip_validation_and_secret_redaction() {
     };
     let init_0 = verify_claim(&bob, "relay.example", bundle_leaf0.clone())
         .unwrap()
-        .initiate(
-            &alice.cert,
-            &alice.op_sk,
-            &bob_root_pk,
-            "relay.example",
-            b"ok",
-        )
+        .initiate(&alice.cert, &bob_root_pk, "relay.example", b"ok")
         .unwrap();
     let prov_0 = restored
         .accept_provisional(&bob_root_pk, "relay.example", &init_0.message)
@@ -1570,4 +1588,156 @@ fn rollback_generation_atomically_rejects_incompatible_evictions() {
         .unwrap();
     empty_unset.restore_unconfirmed_latest(batch_ev2);
     assert_eq!(empty_unset.generation_count(), 0);
+}
+
+#[test]
+fn deniability_offline_simulation_and_flight2_flight3_tampering() {
+    let alice = PeerIdentity::deterministic(0xB1);
+    let bob = PeerIdentity::deterministic(0xB2);
+    let mallory = PeerIdentity::deterministic(0xB3);
+    let bob_aid = bob.root_sk.account_id();
+    let bob_root_pk = bob.root_sk.public_key();
+    let audience = "relay.example";
+
+    let mut bob_prekeys = LocalPrekeys::new();
+    let published = bob_prekeys.generate(&bob_aid, &bob.op_sk, 2).unwrap();
+    let batch = published.opk_batch.unwrap();
+    let bundle = RawPrekeyBundle {
+        root_pk: bob_root_pk,
+        generation: 1,
+        manifest_digest: [0x66; 64],
+        spk: published.spk.clone(),
+        opk: Some(claim_from_published(&batch, 0)),
+    };
+
+    // 1. Offline deniability (Bob simulating a complete Alice<->Bob transcript WITHOUT ANY of
+    //    Alice's secret keys — using ONLY Alice's public `cert`!):
+    let bob_sim_init = verify_claim(&bob, audience, bundle.clone())
+        .unwrap()
+        .initiate(&alice.cert, &bob_root_pk, audience, b"forged by bob")
+        .unwrap();
+    let bob_sim_prov = bob_prekeys
+        .accept_provisional(&bob_root_pk, audience, &bob_sim_init.message)
+        .unwrap();
+    let bob_sim_ch = bob_sim_prov
+        .issue_challenge(bob_sim_init.inner_payload.clone(), &at_enqueue(&alice.cert))
+        .unwrap();
+    // Notice Bob's pending state ALREADY holds the exact `confirm_tag_a` Alice would send!
+    let bob_forged_confirm = HandshakeConfirm {
+        handshake_id: *bob_sim_ch.pending.handshake_id(),
+        confirm_tag_a: *bob_sim_ch.pending.expected_confirm_tag_a(),
+    };
+    let bob_sim_accepted = bob_sim_ch
+        .pending
+        .verify_confirm(&bob_forged_confirm)
+        .expect("Bob alone can simulate an identical 3-flight transcript without Alice's secrets");
+    assert_eq!(bob_sim_accepted.transcript_hash_auth().len(), 64);
+
+    // 2. Tampering every single field of Flight 2 (`HandshakeChallenge`) fails Alice's verification.
+    let init = verify_claim(&bob, audience, bundle)
+        .unwrap()
+        .initiate(&alice.cert, &bob_root_pk, audience, b"real hello")
+        .unwrap();
+    let prov = bob_prekeys
+        .accept_provisional(&bob_root_pk, audience, &init.message)
+        .unwrap();
+    let ch = prov
+        .issue_challenge(init.inner_payload.clone(), &at_enqueue(&alice.cert))
+        .unwrap();
+
+    // Tampered ct_ik_a -> implicit rejection changes ss_ik_a -> confirm_tag_b fails!
+    let mut bad = ch.challenge.clone();
+    bad.ct_ik_a[0] ^= 0x01;
+    assert_eq!(
+        init.pending
+            .complete_challenge(&alice.ik_kem_sk, &bad)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AuthenticationFailed
+    );
+
+    // Tampered ct_eph -> implicit rejection changes ss_eph -> confirm_tag_b fails!
+    let mut bad = ch.challenge.clone();
+    bad.ct_eph[0] ^= 0x01;
+    assert_eq!(
+        init.pending
+            .complete_challenge(&alice.ik_kem_sk, &bad)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AuthenticationFailed
+    );
+
+    // Tampered ek_b2 (still valid modulus) -> changes TH_auth -> confirm_tag_b fails!
+    let mut bad = ch.challenge.clone();
+    bad.ek_b2[1567] ^= 0x01;
+    assert_eq!(
+        init.pending
+            .complete_challenge(&alice.ik_kem_sk, &bad)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AuthenticationFailed
+    );
+
+    // Tampered confirm_tag_b -> confirm_tag_b fails!
+    let mut bad = ch.challenge.clone();
+    bad.confirm_tag_b[0] ^= 0x80;
+    assert_eq!(
+        init.pending
+            .complete_challenge(&alice.ik_kem_sk, &bad)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AuthenticationFailed
+    );
+
+    // Wrong handshake_id -> fails!
+    let mut bad = ch.challenge.clone();
+    bad.handshake_id[0] ^= 0x01;
+    assert_eq!(
+        init.pending
+            .complete_challenge(&alice.ik_kem_sk, &bad)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AuthenticationFailed
+    );
+
+    // Wrong ik_kem_sk (Mallory) -> fails!
+    assert_eq!(
+        init.pending
+            .complete_challenge(&mallory.ik_kem_sk, &ch.challenge)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AuthenticationFailed
+    );
+
+    // Roundtrip InitiatorPending & PendingResponderChallenge through from_parts (persistence check).
+    let restored_init_pending = x3dh::InitiatorPending::from_parts(
+        init.pending.account_id_a(),
+        init.pending.account_id_b(),
+        *init.pending.handshake_id(),
+        init.pending.cert_seq_a(),
+        *init.pending.cert_digest_a(),
+        *init.pending.user_payload_hash(),
+        *init.pending.th_pre(),
+        zeroize::Zeroizing::new(*init.pending.pre_master_secret()),
+        zeroize::Zeroizing::new(*init.pending.dk_a1_seed()),
+    )
+    .unwrap();
+    let alice_done = restored_init_pending
+        .complete_challenge(&alice.ik_kem_sk, &ch.challenge)
+        .unwrap();
+
+    let restored_resp_pending = x3dh::PendingResponderChallenge::from_parts(
+        *ch.pending.handshake_id(),
+        ch.pending.sender_account_id(),
+        *ch.pending.transcript_hash_auth(),
+        zeroize::Zeroizing::new(*ch.pending.expected_confirm_tag_a()),
+        ch.pending.user_payload().to_vec(),
+        ch.pending.prekey_record().clone(),
+    )
+    .unwrap();
+    let accepted = restored_resp_pending
+        .verify_confirm(&alice_done.confirm)
+        .unwrap();
+    let confirmed = bob_prekeys.confirm(accepted).unwrap();
+    assert_eq!(confirmed.into_user_payload(), b"real hello");
 }

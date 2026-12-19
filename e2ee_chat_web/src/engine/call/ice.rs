@@ -51,21 +51,36 @@ impl<V: VaultStore> Engine<V> {
     }
 
     /// Fetch ephemeral STUN/TURN server configuration from stateless `POST <server>/ice`,
-    /// strictly enforcing `relay_only` fail-closed so IP addresses are never leaked.
+    /// enforcing `policy` fail-closed on server/TURN outages, transport errors, and malformed
+    /// responses under both `AlwaysRelay` and `PreferRelay` so a transient TURN failure never
+    /// silently downgrades a relayed call to direct P2P.
     pub(in crate::engine) async fn fetch_ice_config(
         &self,
         server: &str,
-        relay_only: bool,
+        policy: CallRelayPolicy,
     ) -> Result<IceConfig, String> {
         let vgen = self.vault_gen();
         let res = transport::call(server, "POST", "/ice", None).await;
         if !self.is_live(vgen) {
             return Err("locked".into());
         }
+        let fail_closed_on_outage = !matches!(policy, CallRelayPolicy::AllowDirect);
         match res {
             Ok(resp) if resp.status == 200 => {
-                let cfg = parse_ice_response_json(&resp.body)?;
-                enforce_relay_policy(relay_only, &cfg)?;
+                let cfg = match parse_ice_response_json(&resp.body) {
+                    Ok(cfg) => cfg,
+                    Err(err) if !fail_closed_on_outage => {
+                        self.log_if_live(
+                            vgen,
+                            format!(
+                                "POST /ice returned malformed response ({err}); continuing direct"
+                            ),
+                        );
+                        return Ok(IceConfig::empty());
+                    }
+                    Err(err) => return Err(err),
+                };
+                let _ = policy.resolve_ice_relay_only(&cfg)?;
                 Ok(cfg)
             }
             Ok(resp) if resp.status == 401 => {
@@ -84,14 +99,16 @@ impl<V: VaultStore> Engine<V> {
                     Err("Too many call requests. Please wait a moment and try again.".to_string())
                 }
             }
-            Ok(resp) if (403..=405).contains(&resp.status) => {
+            Ok(resp) if resp.status == 404 => {
+                // Only HTTP 404 indicates a server that does not expose `/ice`; 403 (origin
+                // refusal) and 405 (method rejected) fail closed under `PreferRelay`/`AlwaysRelay`.
                 let empty = IceConfig::empty();
-                enforce_relay_policy(relay_only, &empty)?;
+                let _ = policy.resolve_ice_relay_only(&empty)?;
                 Ok(empty)
             }
             Ok(resp) => {
                 let status = resp.status;
-                if relay_only {
+                if fail_closed_on_outage {
                     Err(format!(
                         "Could not obtain a TURN relay from the server (HTTP {status}). \
                          Call cancelled to protect your IP address."
@@ -105,7 +122,7 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
             Err(err) => {
-                if relay_only {
+                if fail_closed_on_outage {
                     Err(format!(
                         "Could not reach /ice to verify TURN relay ({err}). \
                          Call cancelled to protect your IP address."
@@ -311,7 +328,7 @@ impl<V: VaultStore> Engine<V> {
             return IceRefreshOutcome::Aborted;
         };
         let strict_relay = policy.is_strict();
-        match self.fetch_ice_config(&server, strict_relay).await {
+        match self.fetch_ice_config(&server, policy).await {
             Ok(ice) => {
                 if !still_valid() {
                     return IceRefreshOutcome::Aborted;
@@ -358,7 +375,7 @@ impl<V: VaultStore> Engine<V> {
                     return IceRefreshOutcome::Aborted;
                 }
                 self.log_if_live(vgen, format!("failed to refresh TURN credentials: {err}"));
-                if strict_relay {
+                if strict_relay || call_relay_only {
                     IceRefreshOutcome::RelayFailed
                 } else {
                     IceRefreshOutcome::FreshOrNotNeeded

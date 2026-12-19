@@ -10,7 +10,7 @@
 //!   `Uint8Array` buffers transferred from the caller.
 //!   - Immediately copies both views into `Zeroizing<Vec<u8>>` and zeroes the transferred JS views
 //!     (scanning up to 16 top-level frame slots on cleanup).
-//!   - Strictly validates exact v3 `cert_body_bytes` structure (`2,684 B`, `version == 3`,
+//!   - Strictly validates exact v3 `cert_body_bytes` structure (`4,252 B`, `version == 3`,
 //!     `MAX_SAFE_INTEGER` & `<= 95`-day TTL bounds, and `root_pk` matching `root_sk`) before signing
 //!     with hedged FIPS 205 `SLH-DSA-SHA2-256f` (`ctx = b"ratchetx2.delegation.v3"`).
 //!   - Success: `[id, true, sig_u8]` transferring `sig_u8.buffer()` (49,856 B).

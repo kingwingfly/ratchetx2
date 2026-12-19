@@ -10,7 +10,7 @@ use bytes::Bytes;
 use party::{EncryptedMessage, Party};
 use pq_identity::{
     AccountId, CERT_DIGEST_LENGTH, DEFAULT_CERT_TTL_MS, DelegationCert as IdentityCert,
-    OpSecretKey, RootSecretKey, SUPERSEDED_CERT_RETENTION_MS,
+    IkKemSecretKey, OpSecretKey, RootSecretKey, SUPERSEDED_CERT_RETENTION_MS,
 };
 use prost::Message as _;
 use protocol::{
@@ -290,6 +290,7 @@ struct TestAccount {
     root_sk: RootSecretKey,
     account_id: AccountId,
     op1: OpSecretKey,
+    ik1: IkKemSecretKey,
     cert1: IdentityCert,
     op2: OpSecretKey,
     cert2: IdentityCert,
@@ -304,9 +305,13 @@ fn build_account(seed: u8) -> TestAccount {
     let op1 = OpSecretKey::from_seed(&[seed.wrapping_add(1); 32]);
     let op2 = OpSecretKey::from_seed(&[seed.wrapping_add(2); 32]);
     let op3 = OpSecretKey::from_seed(&[seed.wrapping_add(3); 32]);
+    let ik1 = IkKemSecretKey::from_seed(&[seed.wrapping_add(11); 64]);
+    let ik2 = IkKemSecretKey::from_seed(&[seed.wrapping_add(12); 64]);
+    let ik3 = IkKemSecretKey::from_seed(&[seed.wrapping_add(13); 64]);
     let cert1 = IdentityCert::sign_with_opt_rand(
         &root_sk,
         &op1.public_key(),
+        &ik1.public_key(),
         1,
         BASE_TIME,
         BASE_TIME + DEFAULT_CERT_TTL_MS,
@@ -316,6 +321,7 @@ fn build_account(seed: u8) -> TestAccount {
     let cert2 = IdentityCert::sign_with_opt_rand(
         &root_sk,
         &op2.public_key(),
+        &ik2.public_key(),
         2,
         BASE_TIME,
         BASE_TIME + DEFAULT_CERT_TTL_MS,
@@ -326,6 +332,7 @@ fn build_account(seed: u8) -> TestAccount {
     let cert2_equivocation = IdentityCert::sign_with_opt_rand(
         &root_sk,
         &op2.public_key(),
+        &ik2.public_key(),
         2,
         BASE_TIME,
         BASE_TIME + DEFAULT_CERT_TTL_MS - 1_000,
@@ -335,6 +342,7 @@ fn build_account(seed: u8) -> TestAccount {
     let cert3 = IdentityCert::sign_with_opt_rand(
         &root_sk,
         &op3.public_key(),
+        &ik3.public_key(),
         3,
         BASE_TIME,
         BASE_TIME + DEFAULT_CERT_TTL_MS,
@@ -345,6 +353,7 @@ fn build_account(seed: u8) -> TestAccount {
         root_sk,
         account_id,
         op1,
+        ik1,
         cert1,
         op2,
         cert2,
@@ -1152,6 +1161,7 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
     // Alice claims Bob's bundle and sends 3 real x3dh v3 initial messages (~11 KB each).
     let mut sent_ids = Vec::new();
     let mut first_entry_len = 0usize;
+    let mut alice_boot0 = None;
     for i in 0..3u8 {
         let claimed = rig
             .client
@@ -1166,13 +1176,7 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
             .unwrap();
         let payload = vec![0x40 + i; 512];
         let init = bundle
-            .initiate(
-                &alice.cert1,
-                &alice.op1,
-                &bob.root_sk.public_key(),
-                SERVER_ID,
-                &payload,
-            )
+            .initiate(&alice.cert1, &bob.root_sk.public_key(), SERVER_ID, &payload)
             .unwrap();
         let mut alice_party = Party::init_initiator(
             (*init.agreement.rk_0).into(),
@@ -1186,6 +1190,9 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
         let first_msg = alice_party
             .encrypt(&init.inner_payload.encode().unwrap())
             .unwrap();
+        if i == 0 {
+            alice_boot0 = Some((alice_party, init.pending));
+        }
         let wire_initial = InitialBodyV3::new(&init.message, first_msg);
         // Verify zero 50 KB cert inline: fits comfortably inside 24 KiB MAX_INITIAL_MESSAGE_SIZE!
         assert!(wire_initial.encoded_len() < 15_000);
@@ -1310,9 +1317,39 @@ async fn real_x3dh_initial_delivery_byte_budgeted_listing_and_cert_by_reference(
         sup_at,
     )
     .unwrap();
-    bob_prekeys
-        .confirm(prov.authenticate(inner, &evidence).unwrap())
+    let bob_ch = prov.issue_challenge(inner, &evidence).unwrap();
+    let flight2_wire = bob_party.encrypt(&bob_ch.challenge.encode()).unwrap();
+    let mut bob_auth_party = Party::init_initiator(
+        (*bob_ch.agreement.rk_0).into(),
+        (*bob_ch.agreement.ck_b1).into(),
+        (*bob_ch.agreement.hk_b1).into(),
+        (*bob_ch.agreement.nhk_a2).into(),
+        (*bob_ch.local_dk_b2_seed).into(),
+        bob_ch.agreement.associated_data,
+    )
+    .unwrap();
+    let (mut alice_boot_party, alice_pending) = alice_boot0.unwrap();
+    let ch_bytes = alice_boot_party.decrypt(&flight2_wire).unwrap();
+    let decoded_ch = x3dh::HandshakeChallenge::decode(&ch_bytes).unwrap();
+    let alice_done = alice_pending
+        .complete_challenge(&alice.ik1, &decoded_ch)
         .unwrap();
+    let mut alice_auth_party = Party::init_responder(
+        (*alice_done.agreement.rk_0).into(),
+        (*alice_done.agreement.ck_b1).into(),
+        (*alice_done.agreement.hk_b1).into(),
+        (*alice_done.agreement.nhk_a2).into(),
+        alice_done.peer_ek_b2.as_slice(),
+        alice_done.agreement.associated_data,
+    )
+    .unwrap();
+    let flight3_wire = alice_auth_party
+        .encrypt(&alice_done.confirm.encode())
+        .unwrap();
+    let cf_bytes = bob_auth_party.decrypt(&flight3_wire).unwrap();
+    let decoded_cf = x3dh::HandshakeConfirm::decode(&cf_bytes).unwrap();
+    let accepted = bob_ch.pending.verify_confirm(&decoded_cf).unwrap();
+    bob_prekeys.confirm(accepted).unwrap();
 
     // Ack all 3 initial messages.
     let acked = rig
@@ -1761,6 +1798,7 @@ async fn publish_runs_cheap_and_mldsa_checks_before_slh_dsa_and_push_enforces_ex
         PROTOCOL_VERSION,
         bob.root_sk.public_key().as_bytes(),
         bob.op1.public_key().as_bytes(),
+        bob.cert1.ik_kem_pk_bytes(),
         1,
         BASE_TIME - DEFAULT_CERT_TTL_MS - MAX_CLOCK_SKEW - 1_000,
         BASE_TIME - MAX_CLOCK_SKEW - 1_000,
@@ -1802,6 +1840,7 @@ async fn publish_runs_cheap_and_mldsa_checks_before_slh_dsa_and_push_enforces_ex
         PROTOCOL_VERSION,
         bob.root_sk.public_key().as_bytes(),
         bob.op1.public_key().as_bytes(),
+        bob.cert1.ik_kem_pk_bytes(),
         1,
         BASE_TIME,
         BASE_TIME + DEFAULT_CERT_TTL_MS,

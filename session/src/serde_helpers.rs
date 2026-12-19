@@ -4,7 +4,9 @@
 use core::fmt;
 use core::marker::PhantomData;
 
-use pq_identity::{OP_SECRET_KEY_SEED_LENGTH, OpSecretKey};
+use pq_identity::{
+    IK_KEM_SECRET_KEY_SEED_LENGTH, IkKemSecretKey, OP_SECRET_KEY_SEED_LENGTH, OpSecretKey,
+};
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{self, SeqAccess, Visitor},
@@ -207,6 +209,42 @@ pub(crate) mod op_secret_key {
     }
 }
 
+pub(crate) mod ik_kem_secret_key {
+    use super::*;
+
+    pub(crate) fn serialize<S: Serializer>(
+        key: &IkKemSecretKey,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let seed = key.to_seed();
+        serialize_fixed_bytes(seed.as_slice(), serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<IkKemSecretKey, D::Error> {
+        let seed = deserialize_zeroizing_exact::<D, IK_KEM_SECRET_KEY_SEED_LENGTH>(deserializer)?;
+        Ok(IkKemSecretKey::from_seed(&seed))
+    }
+}
+
+pub(crate) mod zeroizing_64 {
+    use super::*;
+
+    pub(crate) fn serialize<S: Serializer>(
+        bytes: &Zeroizing<[u8; 64]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serialize_fixed_bytes(bytes.as_slice(), serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Zeroizing<[u8; 64]>, D::Error> {
+        deserialize_zeroizing_exact::<D, 64>(deserializer)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Bytes64Wrap(#[serde(with = "bytes_64")] pub(crate) [u8; 64]);
 
@@ -301,6 +339,82 @@ pub(crate) mod bounded_zeroizing_bytes {
         }
 
         deserializer.deserialize_bytes(BoundedZeroizingBytesVisitor::<MAX>)
+    }
+}
+
+/// Serde adapter storing a bounded `Zeroizing<Vec<u8>>` so secret variable-length buffers are
+/// bounded on deserialization and wiped on drop.
+pub(crate) mod bounded_zeroizing_vec {
+    use serde::ser::SerializeSeq as _;
+
+    use super::*;
+
+    pub(crate) fn serialize<S: Serializer>(
+        bytes: &Zeroizing<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(bytes.len()))?;
+        for &b in bytes.as_slice() {
+            seq.serialize_element(&b)?;
+        }
+        seq.end()
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>, const MAX: usize>(
+        deserializer: D,
+    ) -> Result<Zeroizing<Vec<u8>>, D::Error> {
+        struct BoundedZeroizingVecVisitor<const MAX: usize>;
+
+        impl<'de, const MAX: usize> Visitor<'de> for BoundedZeroizingVecVisitor<MAX> {
+            type Value = Zeroizing<Vec<u8>>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "at most {MAX} secret bytes")
+            }
+
+            fn visit_bytes<E: de::Error>(self, v: &[u8]) -> Result<Self::Value, E> {
+                if v.len() > MAX {
+                    return Err(E::invalid_length(v.len(), &self));
+                }
+                Ok(Zeroizing::new(v.to_vec()))
+            }
+
+            fn visit_byte_buf<E: de::Error>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+                let v = Zeroizing::new(v);
+                if v.len() > MAX {
+                    return Err(E::invalid_length(v.len(), &self));
+                }
+                Ok(v)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                if let Some(hint) = seq.size_hint()
+                    && hint > MAX
+                {
+                    return Err(de::Error::invalid_length(hint, &self));
+                }
+                let Some(first) = seq.next_element::<u8>()? else {
+                    return Ok(Zeroizing::new(Vec::new()));
+                };
+                if MAX == 0 {
+                    return Err(de::Error::invalid_length(1, &self));
+                }
+                let mut out = Zeroizing::new(Vec::with_capacity(MAX));
+                out.push(first);
+                while out.len() < MAX {
+                    let Some(b) = seq.next_element::<u8>()? else {
+                        return Ok(out);
+                    };
+                    out.push(b);
+                }
+                if seq.next_element_seed(RejectExcess::<MAX>)?.is_some() {
+                    return Err(de::Error::invalid_length(MAX + 1, &self));
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_bytes(BoundedZeroizingVecVisitor::<MAX>)
     }
 }
 

@@ -47,6 +47,7 @@ impl<V: VaultStore> Engine<V> {
                 || contact.state.provisional
                 || !contact.state.outbox.is_empty()
                 || contact.session.needs_new_session()
+                || contact.is_handshake_in_progress()
             {
                 return Ok(false);
             }

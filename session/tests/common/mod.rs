@@ -528,26 +528,117 @@ impl TestEnv {
             .expect("register_write_token_v3");
     }
 
+    /// Execute Flights 2 & 3 on an already-prepared Bob `PreparedChallengeV3` and Alice's pending
+    /// initiator `Session`: Bob registers `inbound_token_hash` & pushes Flight 2 -> Alice fetches
+    /// Flight 2, completes challenge, registers `wt_b_to_a_auth` & pushes Flight 3 -> Bob fetches
+    /// Flight 3 and completes confirm -> returns Bob's `AcceptedInitial`.
+    pub async fn finish_challenge_and_confirm(
+        &self,
+        alice: &mut TestClient,
+        alice_session: &mut TestSession,
+        bob: &mut TestClient,
+        challenge: session::PreparedChallengeV3,
+    ) -> session::AcceptedInitial<TestMailbox> {
+        use protocol::mailbox_v3::LocalMailboxV3 as _;
+        bob.register_write_token_v3(
+            &self.mailbox,
+            AUDIENCE,
+            &challenge.sender_account_id,
+            &challenge.inbound_token_hash,
+            challenge.grant_version,
+            false,
+        )
+        .await
+        .expect("bob register flight-3 grant");
+        self.mailbox
+            .push_v3(challenge.push_request.clone())
+            .await
+            .expect("bob push flight 2");
+        bob.mark_inbound_challenge_sent(&challenge.handshake_id);
+
+        // Alice fetches Flight 2, completes challenge, registers authenticated grant, pushes Flight 3.
+        let alice_envelopes = self.fetch_all_and_ack(alice).await;
+        let flight2 = alice_envelopes
+            .iter()
+            .find(|e| {
+                alice_session
+                    .pending_outbound_token_hash()
+                    .is_some_and(|h| h.as_slice() == e.token_hash.as_ref())
+            })
+            .expect("alice received flight 2");
+        let completed = alice
+            .complete_handshake_challenge_v3(alice_session, flight2)
+            .expect("alice complete_handshake_challenge_v3");
+        alice
+            .register_write_token_v3(
+                &self.mailbox,
+                AUDIENCE,
+                &bob.account_id(),
+                &completed.new_inbound_token_hash,
+                completed.grant_version,
+                true,
+            )
+            .await
+            .expect("alice register authenticated grant");
+        alice_session
+            .remove_pending_grant(&completed.new_inbound_token_hash, completed.grant_version);
+        alice_session
+            .push_v3(&completed.confirm_sealed)
+            .await
+            .expect("alice push flight 3");
+
+        // Bob fetches Flight 3 and commits the authenticated session + OPK consumption!
+        let bob_envelopes = self.fetch_all_and_ack(bob).await;
+        let flight3 = bob_envelopes
+            .iter()
+            .find(|e| bob.matches_pending_inbound_token_hash(&e.token_hash))
+            .expect("bob received flight 3");
+        let outcome = bob
+            .complete_inbound_confirm_v3(flight3, self.mailbox.clone())
+            .expect("bob complete_inbound_confirm_v3")
+            .expect("matched pending inbound");
+        let accepted = match outcome {
+            session::AcceptInitialOutcome::Accepted(acc) => *acc,
+            session::AcceptInitialOutcome::Duplicate { .. } => panic!("unexpected duplicate"),
+        };
+        for grant in accepted.session.pending_register_grants().to_vec() {
+            bob.register_write_token_v3(
+                &self.mailbox,
+                AUDIENCE,
+                &alice.account_id(),
+                &grant.token_hash,
+                grant.grant_version,
+                grant.pin_active,
+            )
+            .await
+            .expect("bob pin authenticated grant");
+        }
+        accepted
+    }
+
     pub async fn establish_session(
         &self,
         alice: &mut TestClient,
         bob: &mut TestClient,
         first_msg: &[u8],
     ) -> (TestSession, TestSession, Vec<u8>) {
-        let alice_session = alice
-            .initiate_v3(AUDIENCE, &bob.root_pk(), first_msg, self.mailbox.clone())
+        let prepared = alice
+            .prepare_initiate_v3(AUDIENCE, &bob.root_pk(), first_msg, self.mailbox.clone())
             .await
-            .expect("initiate_v3");
+            .expect("prepare_initiate_v3");
+        let mut alice_session = prepared.session;
         self.register_session_grant(alice, &bob.account_id(), &alice_session)
             .await;
+        alice
+            .send_prepared_initiate_v3(&prepared.request)
+            .await
+            .expect("send_prepared_initiate_v3");
 
         let listed = bob
             .list_initial_messages_v3(AUDIENCE, 0, 0)
             .await
             .expect("list_initial_messages_v3");
-        let batch = bob
-            .accept_listed_v3(AUDIENCE, &listed, self.mailbox.clone())
-            .await;
+        let batch = bob.challenge_listed_v3(AUDIENCE, &listed).await;
         assert!(
             batch.transient_errors.is_empty(),
             "unexpected transient errors: {:?}",
@@ -562,17 +653,17 @@ impl TestEnv {
             .await
             .expect("ack_initial_messages_v3");
 
-        let accepted = batch
-            .accepted
+        let (_, challenge) = batch
+            .challenges
             .into_iter()
             .next()
-            .expect("one accepted initial");
-        let bob_session = accepted.session;
-        let first = accepted.first_message;
-        self.register_session_grant(bob, &alice.account_id(), &bob_session)
+            .expect("one challenged initial");
+        let mut accepted = self
+            .finish_challenge_and_confirm(alice, &mut alice_session, bob, challenge)
             .await;
+        accepted.session.clear_pending_grants();
 
-        (alice_session, bob_session, first)
+        (alice_session, accepted.session, accepted.first_message)
     }
 
     pub async fn fetch_all_and_ack(&self, client: &mut TestClient) -> Vec<EnvelopeV3> {

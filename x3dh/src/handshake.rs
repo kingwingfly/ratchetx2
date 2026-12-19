@@ -1,14 +1,15 @@
-//! Pure post-quantum v3 handshake wire types, key schedule (`TH_pre`, `HKDF-SHA512`, `AD`),
-//! encrypted sender authentication (`TH_full`, [`InitialInnerPayload`]), and prekey bundle
-//! verification.
+//! Pure post-quantum v3 deniable implicit-KEM handshake wire types, key schedule (`TH_pre`,
+//! `TH_auth`, `HKDF-SHA512`, `HMAC-SHA512`, `AD`), unsigned [`InitialInnerPayload`],
+//! [`HandshakeChallenge`], [`HandshakeConfirm`], and prekey bundle verification.
 
 use core::fmt;
 
 use hkdf::Hkdf;
+use hmac::{Hmac, KeyInit, Mac};
 use pq_identity::{
-    AccountId, CERT_DIGEST_LENGTH, DelegationCert, MAX_OPK_BATCH_SIZE, MAX_SAFE_INTEGER,
-    MERKLE_HASH_LENGTH, OP_SIGNATURE_LENGTH, OPK_BATCH_SIGN_CONTEXT, OpPublicKey, OpSecretKey,
-    OpSignature, OpkMerkleProof, OpkMerkleTree, PREKEY_ID_LENGTH, RootPublicKey, SPK_SIGN_CONTEXT,
+    AccountId, CERT_DIGEST_LENGTH, DelegationCert, IkKemSecretKey, MAX_OPK_BATCH_SIZE,
+    MAX_SAFE_INTEGER, MERKLE_HASH_LENGTH, OPK_BATCH_SIGN_CONTEXT, OpPublicKey, OpSignature,
+    OpkMerkleProof, OpkMerkleTree, PREKEY_ID_LENGTH, RootPublicKey, SPK_SIGN_CONTEXT,
     opk_batch_signing_bytes, opk_id, opk_leaf_hash_from_ek, spk_id, spk_signing_bytes,
     verify_opk_batch_claim,
 };
@@ -17,13 +18,16 @@ use subtle::ConstantTimeEq;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{
-    ASSOCIATED_DATA_LENGTH, ErrorKind, HANDSHAKE_ID_DOMAIN, HANDSHAKE_ID_LENGTH, HANDSHAKE_VERSION,
-    HKDF_INFO_CK_A1, HKDF_INFO_HK_A1, HKDF_INFO_NHK_B1, HKDF_INFO_RK0, HKDF_INFO_WT_INIT,
-    HKDF_INFO_WT_RESP, INITIAL_INNER_HEADER_LENGTH, INITIATOR_AUTH_CONTEXT, KEY_LENGTH,
-    MANIFEST_DIGEST_LENGTH, MAX_AUDIENCE_LENGTH, MAX_INITIAL_INNER_ENCODED_LEN,
-    MAX_USER_PAYLOAD_LEN, ML_KEM_1024_CT_LENGTH, ML_KEM_1024_EK_LENGTH, ML_KEM_1024_SEED_LENGTH,
-    ML_KEM_1024_SS_LENGTH, PrekeyId, REPLAY_DIGEST_LENGTH, Result, TH_FULL_DOMAIN, TH_PRE_DOMAIN,
-    TRANSCRIPT_HASH_LENGTH, kem,
+    ASSOCIATED_DATA_LENGTH, CHALLENGE_ENCODED_LENGTH, CONFIRM_ENCODED_LENGTH, CONFIRM_TAG_A_DOMAIN,
+    CONFIRM_TAG_B_DOMAIN, CONFIRM_TAG_LENGTH, ErrorKind, HANDSHAKE_ID_DOMAIN, HANDSHAKE_ID_LENGTH,
+    HANDSHAKE_VERSION, HKDF_INFO_AUTH_CK, HKDF_INFO_AUTH_HK, HKDF_INFO_AUTH_NHK,
+    HKDF_INFO_AUTH_RK0, HKDF_INFO_AUTH_WT_CONFIRM, HKDF_INFO_AUTH_WT_INIT, HKDF_INFO_AUTH_WT_RESP,
+    HKDF_INFO_CK_A1, HKDF_INFO_CONFIRM_KEY_A, HKDF_INFO_CONFIRM_KEY_B, HKDF_INFO_HK_A1,
+    HKDF_INFO_NHK_B1, HKDF_INFO_PMS, HKDF_INFO_RK0, HKDF_INFO_WT_INIT, HKDF_INFO_WT_RESP,
+    INITIAL_INNER_HEADER_LENGTH, KEY_LENGTH, MANIFEST_DIGEST_LENGTH, MAX_AUDIENCE_LENGTH,
+    MAX_INITIAL_INNER_ENCODED_LEN, MAX_USER_PAYLOAD_LEN, ML_KEM_1024_CT_LENGTH,
+    ML_KEM_1024_EK_LENGTH, ML_KEM_1024_SEED_LENGTH, ML_KEM_1024_SS_LENGTH, PrekeyId,
+    REPLAY_DIGEST_LENGTH, Result, TH_AUTH_DOMAIN, TH_PRE_DOMAIN, TRANSCRIPT_HASH_LENGTH, kem,
 };
 
 pub(crate) fn validate_audience(audience: &str) -> Result<()> {
@@ -149,38 +153,66 @@ pub fn compute_associated_data(
     ad
 }
 
-/// Compute Stage-2 full sender authentication transcript hash (`TH_full`, 64 bytes):
+/// Compute Stage-2 deniable implicit-KEM authenticated transcript hash (`TH_auth`, 64 bytes):
 ///
 /// ```text
-/// TH_full = SHA-512(
-///   b"pqake.v3/th-full\0"
+/// TH_auth = SHA-512(
+///   b"pqake.v3/th-auth\0"
 ///   || TH_pre[64]
 ///   || u64be(cert_seq_A)
 ///   || cert_digest_A[64]
-///   || SHA-512(user_payload)[64]
+///   || user_payload_hash[64]   // SHA-512(user_payload)
+///   || ct_ik_a[1568]
+///   || ct_eph[1568]
+///   || ek_b2[1568]
 /// )
 /// ```
-pub fn compute_th_full(
+#[allow(clippy::too_many_arguments)]
+pub fn compute_th_auth(
     th_pre: &[u8; TRANSCRIPT_HASH_LENGTH],
     cert_seq_a: u64,
     cert_digest_a: &[u8; CERT_DIGEST_LENGTH],
-    user_payload: &[u8],
+    user_payload_hash: &[u8; TRANSCRIPT_HASH_LENGTH],
+    ct_ik_a: &[u8; ML_KEM_1024_CT_LENGTH],
+    ct_eph: &[u8; ML_KEM_1024_CT_LENGTH],
+    ek_b2: &[u8; ML_KEM_1024_EK_LENGTH],
 ) -> Result<[u8; TRANSCRIPT_HASH_LENGTH]> {
     validate_seq(cert_seq_a)?;
-    if user_payload.len() > MAX_USER_PAYLOAD_LEN {
-        return Err(ErrorKind::InvalidPayload.into());
-    }
-    let payload_digest = Sha512::digest(user_payload);
     let mut h = Sha512::new();
-    h.update(TH_FULL_DOMAIN);
+    h.update(TH_AUTH_DOMAIN);
     h.update(th_pre.as_slice());
     h.update(cert_seq_a.to_be_bytes());
     h.update(cert_digest_a.as_slice());
-    h.update(payload_digest.as_slice());
+    h.update(user_payload_hash.as_slice());
+    h.update(ct_ik_a.as_slice());
+    h.update(ct_eph.as_slice());
+    h.update(ek_b2.as_slice());
     let digest = h.finalize();
     let mut out = [0u8; TRANSCRIPT_HASH_LENGTH];
     out.copy_from_slice(digest.as_slice());
     Ok(out)
+}
+
+fn sha512_bytes(data: &[u8]) -> [u8; TRANSCRIPT_HASH_LENGTH] {
+    let digest = Sha512::digest(data);
+    let mut out = [0u8; TRANSCRIPT_HASH_LENGTH];
+    out.copy_from_slice(digest.as_slice());
+    out
+}
+
+fn compute_confirm_tag(
+    key: &[u8; KEY_LENGTH],
+    domain: &[u8],
+    th_auth: &[u8; TRANSCRIPT_HASH_LENGTH],
+) -> [u8; CONFIRM_TAG_LENGTH] {
+    let mut mac = <Hmac<Sha512> as KeyInit>::new_from_slice(key)
+        .expect("HMAC-SHA512 accepts any 32-byte key");
+    mac.update(domain);
+    mac.update(th_auth.as_slice());
+    let result = mac.finalize().into_bytes();
+    let mut out = [0u8; CONFIRM_TAG_LENGTH];
+    out.copy_from_slice(&result[..CONFIRM_TAG_LENGTH]);
+    out
 }
 
 /// Derive all Stage-1 session bootstrap keys via `HKDF-SHA512(salt = TH_pre, ikm = ss_spk || ss_opk)`.
@@ -214,6 +246,7 @@ pub(crate) fn derive_agreement(
     let nhk_b1 = expand(HKDF_INFO_NHK_B1);
     let wt_a_to_b = expand(HKDF_INFO_WT_INIT);
     let wt_b_to_a = expand(HKDF_INFO_WT_RESP);
+    let pre_master_secret = expand(HKDF_INFO_PMS);
     let associated_data = compute_associated_data(account_id_a, account_id_b, &th_pre);
 
     Agreement {
@@ -223,31 +256,96 @@ pub(crate) fn derive_agreement(
         nhk_b1,
         wt_a_to_b,
         wt_b_to_a,
+        pre_master_secret,
         associated_data,
         transcript_hash_pre: th_pre,
         handshake_id,
     }
 }
 
-/// Output of the Stage-1 pure-PQC handshake key schedule, identical for Alice and Bob.
+/// Derive Stage-2 mutually authenticated session keys and key-confirmation tags via
+/// `HKDF-SHA512(salt = TH_auth, ikm = pre_master_secret || ss_eph || ss_ik_a)`.
+fn derive_authenticated_agreement(
+    account_id_a: &AccountId,
+    account_id_b: &AccountId,
+    handshake_id: [u8; HANDSHAKE_ID_LENGTH],
+    th_auth: [u8; TRANSCRIPT_HASH_LENGTH],
+    pre_master_secret: &[u8; KEY_LENGTH],
+    ss_eph: &[u8; ML_KEM_1024_SS_LENGTH],
+    ss_ik_a: &[u8; ML_KEM_1024_SS_LENGTH],
+) -> (
+    AuthenticatedAgreement,
+    [u8; CONFIRM_TAG_LENGTH],
+    Zeroizing<[u8; CONFIRM_TAG_LENGTH]>,
+) {
+    let mut ikm = Zeroizing::new([0u8; KEY_LENGTH + ML_KEM_1024_SS_LENGTH * 2]);
+    ikm[0..KEY_LENGTH].copy_from_slice(pre_master_secret);
+    ikm[KEY_LENGTH..KEY_LENGTH + ML_KEM_1024_SS_LENGTH].copy_from_slice(ss_eph);
+    ikm[KEY_LENGTH + ML_KEM_1024_SS_LENGTH..].copy_from_slice(ss_ik_a);
+
+    let hk = Hkdf::<Sha512>::new(Some(&th_auth), ikm.as_slice());
+    let expand = |info: &[u8]| -> Zeroizing<[u8; KEY_LENGTH]> {
+        let mut out = Zeroizing::new([0u8; KEY_LENGTH]);
+        hk.expand(info, out.as_mut_slice())
+            .expect("32-byte HKDF-SHA512 output is within bounds");
+        out
+    };
+
+    let rk_0 = expand(HKDF_INFO_AUTH_RK0);
+    let ck_b1 = expand(HKDF_INFO_AUTH_CK);
+    let hk_b1 = expand(HKDF_INFO_AUTH_HK);
+    let nhk_a2 = expand(HKDF_INFO_AUTH_NHK);
+    let wt_a_to_b = expand(HKDF_INFO_AUTH_WT_INIT);
+    let wt_confirm_a_to_b = expand(HKDF_INFO_AUTH_WT_CONFIRM);
+    let wt_b_to_a = expand(HKDF_INFO_AUTH_WT_RESP);
+    let confirm_key_b = expand(HKDF_INFO_CONFIRM_KEY_B);
+    let confirm_key_a = expand(HKDF_INFO_CONFIRM_KEY_A);
+
+    let confirm_tag_b = compute_confirm_tag(&confirm_key_b, CONFIRM_TAG_B_DOMAIN, &th_auth);
+    let confirm_tag_a = Zeroizing::new(compute_confirm_tag(
+        &confirm_key_a,
+        CONFIRM_TAG_A_DOMAIN,
+        &th_auth,
+    ));
+    let associated_data = compute_associated_data(account_id_a, account_id_b, &th_auth);
+
+    let agreement = AuthenticatedAgreement {
+        rk_0,
+        ck_b1,
+        hk_b1,
+        nhk_a2,
+        wt_a_to_b,
+        wt_confirm_a_to_b,
+        wt_b_to_a,
+        associated_data,
+        transcript_hash_auth: th_auth,
+        handshake_id,
+    };
+    (agreement, confirm_tag_b, confirm_tag_a)
+}
+
+/// Output of the Stage-1 pure-PQC bootstrap key schedule, identical for Alice and Bob.
 ///
-/// Every secret symmetric key is wrapped in [`Zeroizing`] (zeroized on drop); implementing
-/// [`ZeroizeOnDrop`] without a custom `Drop` allows callers to destructure fields by move without
-/// cloning secrets while preserving guaranteed zeroization on drop. [`Debug`] redacts all secrets.
+/// Used to encrypt Flight 1 (`InitialInnerPayload`) and Flight 2 (`HandshakeChallenge`), and to
+/// carry `pre_master_secret` into Stage 2 (`AuthenticatedAgreement`).
 pub struct Agreement {
-    /// Initial root key `RK_0` (`HKDF-Expand(PRK, b"pqake.v3/rk0\0", 32)`).
+    /// Initial bootstrap root key `RK_0` (`HKDF-Expand(PRK, b"pqake.v3/rk0\0", 32)`).
     pub rk_0: Zeroizing<[u8; KEY_LENGTH]>,
-    /// Alice's Turn-1 sending chain key `CK_A1` (`HKDF-Expand(PRK, b"pqake.v3/ck-a1\0", 32)`).
+    /// Alice's Stage-1 sending chain key `CK_A1` (`HKDF-Expand(PRK, b"pqake.v3/ck-a1\0", 32)`).
     pub ck_a1: Zeroizing<[u8; KEY_LENGTH]>,
-    /// Alice's Turn-1 header key `HK_A1` (`HKDF-Expand(PRK, b"pqake.v3/hk-a1\0", 32)`).
+    /// Alice's Stage-1 header key `HK_A1` (`HKDF-Expand(PRK, b"pqake.v3/hk-a1\0", 32)`).
     pub hk_a1: Zeroizing<[u8; KEY_LENGTH]>,
-    /// Bob's first next-header key `NHK_B1` (`HKDF-Expand(PRK, b"pqake.v3/nhk-b1\0", 32)`).
+    /// Bob's Stage-1 Turn-2 next-header key `NHK_B1` (`HKDF-Expand(PRK, b"pqake.v3/nhk-b1\0", 32)`).
     pub nhk_b1: Zeroizing<[u8; KEY_LENGTH]>,
-    /// Directional write token Alice -> Bob (`HKDF-Expand(PRK, b"pqake.v3/wt-init\0", 32)`).
+    /// Stage-1 directional write token Alice -> Bob (`HKDF-Expand(PRK, b"pqake.v3/wt-init\0", 32)`).
     pub wt_a_to_b: Zeroizing<[u8; KEY_LENGTH]>,
-    /// Directional write token Bob -> Alice (`HKDF-Expand(PRK, b"pqake.v3/wt-resp\0", 32)`).
+    /// Stage-1 directional write token Bob -> Alice (`HKDF-Expand(PRK, b"pqake.v3/wt-resp\0", 32)`),
+    /// used by Bob to deliver Flight 2 (`HandshakeChallenge`) to Alice's mailbox.
     pub wt_b_to_a: Zeroizing<[u8; KEY_LENGTH]>,
-    /// Role-ordered 128-byte session associated data: `account_id_A || account_id_B || TH_pre`.
+    /// Stage-1 32-byte pre-master secret (`HKDF-Expand(PRK, b"pqake.v3/pms\0", 32)`) combined with
+    /// `ss_eph` and `ss_ik_a` in Stage 2.
+    pub pre_master_secret: Zeroizing<[u8; KEY_LENGTH]>,
+    /// Role-ordered 128-byte Stage-1 associated data: `account_id_A || account_id_B || TH_pre`.
     pub associated_data: [u8; ASSOCIATED_DATA_LENGTH],
     /// Stage-1 outer bootstrap transcript hash (`TH_pre`, 64 bytes).
     pub transcript_hash_pre: [u8; TRANSCRIPT_HASH_LENGTH],
@@ -260,6 +358,50 @@ impl ZeroizeOnDrop for Agreement {}
 impl fmt::Debug for Agreement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Agreement")
+            .field("handshake_id", &self.handshake_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Output of the Stage-2 mutually authenticated deniable implicit-KEM key schedule, identical for
+/// Alice and Bob.
+///
+/// Combines all 3 or 4 `ML-KEM-1024` shared secrets (`SPK_B`, optional `OPK_B`, ephemeral `ek_A1`,
+/// and Alice's certified `ik_kem_pk_A`) bound to `TH_auth`. Bob initializes the authenticated
+/// `Party` via `Party::init_initiator(rk_0, ck_b1, hk_b1, nhk_a2, local_dk_b2_seed, associated_data)`
+/// and Alice initializes via `Party::init_responder(rk_0, ck_b1, hk_b1, nhk_a2, peer_ek_b2, associated_data)`
+/// so Alice's Flight 3 (`HandshakeConfirm`) immediately performs a fresh causal `ML-KEM-1024`
+/// ratchet step to `ek_b2`.
+pub struct AuthenticatedAgreement {
+    /// Authenticated root key `RK_auth`.
+    pub rk_0: Zeroizing<[u8; KEY_LENGTH]>,
+    /// Authenticated initial chain key `CK_auth` (for `Party` initialization symmetry).
+    pub ck_b1: Zeroizing<[u8; KEY_LENGTH]>,
+    /// Authenticated initial header key `HK_auth` (for `Party` initialization symmetry).
+    pub hk_b1: Zeroizing<[u8; KEY_LENGTH]>,
+    /// Authenticated Turn-2 next-header key `NHK_auth`, opened by Bob on Alice's Flight 3.
+    pub nhk_a2: Zeroizing<[u8; KEY_LENGTH]>,
+    /// Authenticated directional write token Alice -> Bob for post-acceptance Stage-2
+    /// application messages (requires `ss_ik_a`; registered by Bob only once the chat is accepted).
+    pub wt_a_to_b: Zeroizing<[u8; KEY_LENGTH]>,
+    /// Dedicated authenticated directional write token Alice -> Bob strictly for delivering
+    /// Flight-3 [`HandshakeConfirm`] before human acceptance (`HKDF-Expand(..., b"pqake.v3/auth-wt-confirm\0", 32)`).
+    pub wt_confirm_a_to_b: Zeroizing<[u8; KEY_LENGTH]>,
+    /// Authenticated directional write token Bob -> Alice.
+    pub wt_b_to_a: Zeroizing<[u8; KEY_LENGTH]>,
+    /// Role-ordered 128-byte authenticated associated data: `account_id_A || account_id_B || TH_auth`.
+    pub associated_data: [u8; ASSOCIATED_DATA_LENGTH],
+    /// Stage-2 authenticated transcript hash (`TH_auth`, 64 bytes).
+    pub transcript_hash_auth: [u8; TRANSCRIPT_HASH_LENGTH],
+    /// Deterministic 32-byte handshake identifier.
+    pub handshake_id: [u8; HANDSHAKE_ID_LENGTH],
+}
+
+impl ZeroizeOnDrop for AuthenticatedAgreement {}
+
+impl fmt::Debug for AuthenticatedAgreement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthenticatedAgreement")
             .field("handshake_id", &self.handshake_id)
             .finish_non_exhaustive()
     }
@@ -616,16 +758,19 @@ impl VerifiedBundle {
         self.opk_root.as_ref()
     }
 
-    /// Alice's side: execute Stage 1 (`ML-KEM-1024` encapsulation + Turn-1
-    /// `ek_a1` keygen + `TH_pre` + `HKDF-SHA512`) and Stage 2 (`TH_full` + hedged `ML-DSA-87`
-    /// sender auth signature), returning [`InitiationOutput`].
+    /// Alice's side: execute Stage 1 (`ML-KEM-1024` encapsulation to `SPK_B`/optional `OPK_B` +
+    /// Turn-1 ephemeral `(dk_A1, ek_A1)` keygen + `TH_pre` + `HKDF-SHA512`) and build an
+    /// **unsigned** [`InitialInnerPayload`] for full deniability, returning [`InitiationOutput`].
+    ///
+    /// Notice Alice produces **zero** digital signatures over any handshake field or payload;
+    /// Alice authenticates implicitly in Flight 3 by decapsulating Bob's Flight-2 challenge to her
+    /// certified `ik_kem_pk_A`.
     ///
     /// Callers MUST ensure `alice_cert` has at least 31 days of remaining runway before calling
-    /// `initiate` (per §3.3 / §5.2).
+    /// `initiate`.
     pub fn initiate(
         &self,
         alice_cert: &DelegationCert,
-        alice_op_sk: &OpSecretKey,
         expected_bob_root_pk: &RootPublicKey,
         audience: &str,
         user_payload: &[u8],
@@ -644,43 +789,37 @@ impl VerifiedBundle {
 
         self.initiate_inner(
             alice_cert,
-            alice_op_sk,
             expected_bob_root_pk,
             audience,
             user_payload,
             &m_spk,
             m_opk.as_deref(),
             &dk_a1_seed,
-            SigningMode::Hedged,
         )
     }
 
-    /// Deterministic initiation variant for FIPS 203/204/205 KAT testing only; production callers
-    /// MUST use [`initiate`](Self::initiate).
+    /// Deterministic initiation variant for FIPS 203 KAT testing only; production callers MUST use
+    /// [`initiate`](Self::initiate).
     #[allow(clippy::too_many_arguments)]
     #[cfg(feature = "kat")]
     pub fn initiate_deterministic_for_kat(
         &self,
         alice_cert: &DelegationCert,
-        alice_op_sk: &OpSecretKey,
         expected_bob_root_pk: &RootPublicKey,
         audience: &str,
         user_payload: &[u8],
         m_spk: &[u8; 32],
         m_opk: Option<&[u8; 32]>,
         dk_a1_seed: &[u8; ML_KEM_1024_SEED_LENGTH],
-        sig_randomizer: Option<&[u8; 32]>,
     ) -> Result<InitiationOutput> {
         self.initiate_inner(
             alice_cert,
-            alice_op_sk,
             expected_bob_root_pk,
             audience,
             user_payload,
             m_spk,
             m_opk,
             dk_a1_seed,
-            SigningMode::Explicit(sig_randomizer.copied()),
         )
     }
 
@@ -688,23 +827,18 @@ impl VerifiedBundle {
     fn initiate_inner(
         &self,
         alice_cert: &DelegationCert,
-        alice_op_sk: &OpSecretKey,
         expected_bob_root_pk: &RootPublicKey,
         audience: &str,
         user_payload: &[u8],
         m_spk: &[u8; 32],
         m_opk: Option<&[u8; 32]>,
         dk_a1_seed: &[u8; ML_KEM_1024_SEED_LENGTH],
-        signing_mode: SigningMode,
     ) -> Result<InitiationOutput> {
         validate_audience(audience)?;
         if user_payload.len() > MAX_USER_PAYLOAD_LEN {
             return Err(ErrorKind::InvalidPayload.into());
         }
         alice_cert.validate_cheap(None, None)?;
-        if alice_cert.op_pk_bytes() != alice_op_sk.public_key().as_bytes() {
-            return Err(ErrorKind::UnexpectedIdentity.into());
-        }
         if self.raw.root_pk != *expected_bob_root_pk || self.audience != audience {
             return Err(ErrorKind::UnexpectedIdentity.into());
         }
@@ -751,23 +885,19 @@ impl VerifiedBundle {
 
         let cert_seq_a = alice_cert.cert_seq();
         let cert_digest_a = alice_cert.cert_digest();
-        let inner_payload = match signing_mode {
-            SigningMode::Hedged => InitialInnerPayload::sign(
-                alice_op_sk,
-                &th_pre,
-                cert_seq_a,
-                cert_digest_a,
-                user_payload,
-            )?,
-            #[cfg(feature = "kat")]
-            SigningMode::Explicit(rnd) => InitialInnerPayload::sign_with_randomizer(
-                alice_op_sk,
-                &th_pre,
-                cert_seq_a,
-                cert_digest_a,
-                user_payload,
-                rnd.as_ref(),
-            )?,
+        let inner_payload = InitialInnerPayload::new(cert_seq_a, cert_digest_a, user_payload)?;
+        let user_payload_hash = sha512_bytes(user_payload);
+
+        let pending = InitiatorPending {
+            account_id_a: alice_account_id,
+            account_id_b: bob_account_id,
+            handshake_id,
+            cert_seq_a,
+            cert_digest_a,
+            user_payload_hash,
+            th_pre,
+            pre_master_secret: Zeroizing::new(*agreement.pre_master_secret),
+            dk_a1_seed: Zeroizing::new(*dk_a1_seed),
         };
 
         let message = InitialMessage {
@@ -786,6 +916,7 @@ impl VerifiedBundle {
             inner_payload,
             agreement,
             local_dk_a1_seed: Zeroizing::new(*dk_a1_seed),
+            pending,
         })
     }
 }
@@ -798,12 +929,6 @@ impl fmt::Debug for RawPrekeyBundle {
             .field("has_opk", &self.opk.is_some())
             .finish_non_exhaustive()
     }
-}
-
-enum SigningMode {
-    Hedged,
-    #[cfg(feature = "kat")]
-    Explicit(Option<[u8; 32]>),
 }
 
 /// Clear outer fields of Alice's `InitialMessageV3` (carried alongside the `party`-encrypted
@@ -873,64 +998,39 @@ impl fmt::Debug for InitialMessage {
     }
 }
 
-/// Encrypted inner payload carried inside Turn-1 message `#0` (`first_message`), binding Alice's
-/// `DelegationCert` (`cert_seq_a`, `cert_digest_a`) and `user_payload` (`<= 8 KiB`) via an
-/// `ML-DSA-87` signature over `TH_full`.
+/// Encrypted unsigned inner payload carried inside Flight-1 Turn-1 message `#0`
+/// (`first_message`), referencing Alice's `DelegationCert` (`cert_seq_a`, `cert_digest_a`) and
+/// `user_payload` (`<= 8 KiB`) without any digital signature (for full offline deniability).
 #[derive(Clone, PartialEq, Eq)]
 pub struct InitialInnerPayload {
     /// Alice's active delegation certificate sequence number (`1..=MAX_SAFE_INTEGER`).
     pub cert_seq_a: u64,
-    /// Canonical 64-byte `DelegationCert::cert_digest` of Alice's signing certificate.
+    /// Canonical 64-byte `DelegationCert::cert_digest` of Alice's certified identity key.
     pub cert_digest_a: [u8; CERT_DIGEST_LENGTH],
-    /// `ML-DSA-87` signature (`ctx = b"pqake.v3/initiator-auth"`) over `TH_full`.
-    pub sig_a: OpSignature,
     /// First application payload (`<= 8,192` bytes).
     pub user_payload: Vec<u8>,
 }
 
 impl InitialInnerPayload {
-    /// Sign `TH_full` with hedged `ML-DSA-87` (`ctx = b"pqake.v3/initiator-auth"`) and build an
-    /// [`InitialInnerPayload`].
-    pub fn sign(
-        alice_op_sk: &OpSecretKey,
-        th_pre: &[u8; TRANSCRIPT_HASH_LENGTH],
+    /// Construct a validated unsigned [`InitialInnerPayload`].
+    pub fn new(
         cert_seq_a: u64,
         cert_digest_a: [u8; CERT_DIGEST_LENGTH],
         user_payload: &[u8],
     ) -> Result<Self> {
-        let th_full = compute_th_full(th_pre, cert_seq_a, &cert_digest_a, user_payload)?;
-        let sig_a = alice_op_sk.try_sign(INITIATOR_AUTH_CONTEXT, &th_full)?;
+        validate_seq(cert_seq_a)?;
+        if user_payload.len() > MAX_USER_PAYLOAD_LEN {
+            return Err(ErrorKind::InvalidPayload.into());
+        }
         Ok(Self {
             cert_seq_a,
             cert_digest_a,
-            sig_a,
-            user_payload: user_payload.to_vec(),
-        })
-    }
-
-    /// Sign `TH_full` with an explicit optional 32-byte FIPS 204 randomizer (for deterministic KATs
-    /// only; production callers MUST use [`sign`](Self::sign)).
-    #[cfg(feature = "kat")]
-    pub fn sign_with_randomizer(
-        alice_op_sk: &OpSecretKey,
-        th_pre: &[u8; TRANSCRIPT_HASH_LENGTH],
-        cert_seq_a: u64,
-        cert_digest_a: [u8; CERT_DIGEST_LENGTH],
-        user_payload: &[u8],
-        rnd: Option<&[u8; 32]>,
-    ) -> Result<Self> {
-        let th_full = compute_th_full(th_pre, cert_seq_a, &cert_digest_a, user_payload)?;
-        let sig_a = alice_op_sk.sign_with_randomizer(INITIATOR_AUTH_CONTEXT, &th_full, rnd)?;
-        Ok(Self {
-            cert_seq_a,
-            cert_digest_a,
-            sig_a,
             user_payload: user_payload.to_vec(),
         })
     }
 
     /// Encode canonically as:
-    /// `u64be(cert_seq_a) || cert_digest_a[64] || sig_a[4627] || u32be(user_payload.len()) || user_payload`.
+    /// `u64be(cert_seq_a) || cert_digest_a[64] || u32be(user_payload.len()) || user_payload`.
     pub fn encode(&self) -> Result<Vec<u8>> {
         validate_seq(self.cert_seq_a)?;
         if self.user_payload.len() > MAX_USER_PAYLOAD_LEN {
@@ -941,7 +1041,6 @@ impl InitialInnerPayload {
         let mut out = Vec::with_capacity(INITIAL_INNER_HEADER_LENGTH + self.user_payload.len());
         out.extend_from_slice(&self.cert_seq_a.to_be_bytes());
         out.extend_from_slice(&self.cert_digest_a);
-        out.extend_from_slice(self.sig_a.as_slice());
         out.extend_from_slice(&payload_len.to_be_bytes());
         out.extend_from_slice(&self.user_payload);
         Ok(out)
@@ -960,13 +1059,10 @@ impl InitialInnerPayload {
         }
         let mut cert_digest_a = [0u8; CERT_DIGEST_LENGTH];
         cert_digest_a.copy_from_slice(&bytes[8..8 + CERT_DIGEST_LENGTH]);
-        let sig_start = 8 + CERT_DIGEST_LENGTH;
-        let sig_end = sig_start + OP_SIGNATURE_LENGTH;
-        let sig_a = OpSignature::from_slice(&bytes[sig_start..sig_end])
-            .map_err(|_| ErrorKind::InvalidPayload)?;
-        let len_end = sig_end + 4;
+        let len_start = 8 + CERT_DIGEST_LENGTH;
+        let len_end = len_start + 4;
         let payload_len =
-            u32::from_be_bytes(bytes[sig_end..len_end].try_into().expect("4-byte len")) as usize;
+            u32::from_be_bytes(bytes[len_start..len_end].try_into().expect("4-byte len")) as usize;
         if payload_len > MAX_USER_PAYLOAD_LEN
             || INITIAL_INNER_HEADER_LENGTH.checked_add(payload_len) != Some(bytes.len())
         {
@@ -976,23 +1072,12 @@ impl InitialInnerPayload {
         Ok(Self {
             cert_seq_a,
             cert_digest_a,
-            sig_a,
             user_payload,
         })
     }
 
-    /// Verify Stage-2 sender authentication against `th_pre` and Alice's already-verified
-    /// [`DelegationCert`]:
-    ///
-    /// 1. `self.cert_seq_a == sender_cert.cert_seq()`
-    /// 2. `self.cert_digest_a == sender_cert.cert_digest()` (constant-time)
-    /// 3. `self.user_payload.len() <= MAX_USER_PAYLOAD_LEN`
-    /// 4. `ML-DSA-87::Verify(sender_cert.op_public_key(), ctx = b"pqake.v3/initiator-auth", TH_full, sig_a)`
-    pub fn verify(
-        &self,
-        th_pre: &[u8; TRANSCRIPT_HASH_LENGTH],
-        sender_cert: &DelegationCert,
-    ) -> Result<[u8; TRANSCRIPT_HASH_LENGTH]> {
+    /// Verify that `(cert_seq_a, cert_digest_a)` matches `sender_cert` in constant time.
+    pub fn matches_cert(&self, sender_cert: &DelegationCert) -> Result<()> {
         if self.cert_seq_a != sender_cert.cert_seq() {
             return Err(ErrorKind::UnexpectedIdentity.into());
         }
@@ -1004,18 +1089,7 @@ impl InitialInnerPayload {
         ) {
             return Err(ErrorKind::UnexpectedIdentity.into());
         }
-        let th_full = compute_th_full(
-            th_pre,
-            self.cert_seq_a,
-            &self.cert_digest_a,
-            &self.user_payload,
-        )?;
-        sender_cert.op_public_key().verify(
-            INITIATOR_AUTH_CONTEXT,
-            &th_full,
-            self.sig_a.as_slice(),
-        )?;
-        Ok(th_full)
+        Ok(())
     }
 }
 
@@ -1028,19 +1102,335 @@ impl fmt::Debug for InitialInnerPayload {
     }
 }
 
+/// Flight-2 implicit-KEM challenge sent by Bob to Alice (encrypted inside the Stage-1 bootstrap
+/// `Party` and pushed via `WT_B_to_A`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct HandshakeChallenge {
+    /// Deterministic 32-byte handshake identifier.
+    pub handshake_id: [u8; HANDSHAKE_ID_LENGTH],
+    /// `ML-KEM-1024` ciphertext encapsulated to Alice's certified `ik_kem_pk_A` (1,568 bytes).
+    pub ct_ik_a: Box<[u8; ML_KEM_1024_CT_LENGTH]>,
+    /// `ML-KEM-1024` ciphertext encapsulated to Alice's ephemeral `ek_a1` (1,568 bytes).
+    pub ct_eph: Box<[u8; ML_KEM_1024_CT_LENGTH]>,
+    /// Bob's fresh Turn-2 receiving `ML-KEM-1024` encapsulation key for the authenticated `Party`
+    /// (1,568 bytes).
+    pub ek_b2: Box<[u8; ML_KEM_1024_EK_LENGTH]>,
+    /// Bob's 32-byte key-confirmation MAC (`HMAC-SHA512(confirm_key_B, b"pqake.v3/confirm-b\0" || TH_auth)[..32]`).
+    pub confirm_tag_b: [u8; CONFIRM_TAG_LENGTH],
+}
+
+impl HandshakeChallenge {
+    /// Encode canonically into exact [`CHALLENGE_ENCODED_LENGTH`] (`4,768`) bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(CHALLENGE_ENCODED_LENGTH);
+        out.extend_from_slice(&self.handshake_id);
+        out.extend_from_slice(self.ct_ik_a.as_slice());
+        out.extend_from_slice(self.ct_eph.as_slice());
+        out.extend_from_slice(self.ek_b2.as_slice());
+        out.extend_from_slice(&self.confirm_tag_b);
+        debug_assert_eq!(out.len(), CHALLENGE_ENCODED_LENGTH);
+        out
+    }
+
+    /// Decode and strictly validate exact `4,768`-byte [`HandshakeChallenge`] (including FIPS 203
+    /// coefficient modulus validation on `ek_b2`).
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != CHALLENGE_ENCODED_LENGTH {
+            return Err(ErrorKind::InvalidPayload.into());
+        }
+        let mut off = 0usize;
+        let mut handshake_id = [0u8; HANDSHAKE_ID_LENGTH];
+        handshake_id.copy_from_slice(&bytes[off..off + HANDSHAKE_ID_LENGTH]);
+        off += HANDSHAKE_ID_LENGTH;
+
+        let ct_ik_a: Box<[u8; ML_KEM_1024_CT_LENGTH]> = bytes[off..off + ML_KEM_1024_CT_LENGTH]
+            .to_vec()
+            .into_boxed_slice()
+            .try_into()
+            .expect("exact 1,568-byte ct_ik_a");
+        off += ML_KEM_1024_CT_LENGTH;
+
+        let ct_eph: Box<[u8; ML_KEM_1024_CT_LENGTH]> = bytes[off..off + ML_KEM_1024_CT_LENGTH]
+            .to_vec()
+            .into_boxed_slice()
+            .try_into()
+            .expect("exact 1,568-byte ct_eph");
+        off += ML_KEM_1024_CT_LENGTH;
+
+        let ek_b2_slice = &bytes[off..off + ML_KEM_1024_EK_LENGTH];
+        kem::validate_ek(ek_b2_slice)?;
+        let ek_b2: Box<[u8; ML_KEM_1024_EK_LENGTH]> = ek_b2_slice
+            .to_vec()
+            .into_boxed_slice()
+            .try_into()
+            .expect("exact 1,568-byte ek_b2");
+        off += ML_KEM_1024_EK_LENGTH;
+
+        let mut confirm_tag_b = [0u8; CONFIRM_TAG_LENGTH];
+        confirm_tag_b.copy_from_slice(&bytes[off..off + CONFIRM_TAG_LENGTH]);
+
+        Ok(Self {
+            handshake_id,
+            ct_ik_a,
+            ct_eph,
+            ek_b2,
+            confirm_tag_b,
+        })
+    }
+}
+
+impl fmt::Debug for HandshakeChallenge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HandshakeChallenge")
+            .field("handshake_id", &self.handshake_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Flight-3 key confirmation sent by Alice to Bob (encrypted inside the Stage-2 mutually
+/// authenticated `Party` and pushed via `wt_a_to_b_auth`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct HandshakeConfirm {
+    /// Deterministic 32-byte handshake identifier.
+    pub handshake_id: [u8; HANDSHAKE_ID_LENGTH],
+    /// Alice's 32-byte key-confirmation MAC (`HMAC-SHA512(confirm_key_A, b"pqake.v3/confirm-a\0" || TH_auth)[..32]`).
+    pub confirm_tag_a: [u8; CONFIRM_TAG_LENGTH],
+}
+
+impl HandshakeConfirm {
+    /// Encode canonically into exact [`CONFIRM_ENCODED_LENGTH`] (`64`) bytes.
+    #[must_use]
+    pub fn encode(&self) -> [u8; CONFIRM_ENCODED_LENGTH] {
+        let mut out = [0u8; CONFIRM_ENCODED_LENGTH];
+        out[..HANDSHAKE_ID_LENGTH].copy_from_slice(&self.handshake_id);
+        out[HANDSHAKE_ID_LENGTH..].copy_from_slice(&self.confirm_tag_a);
+        out
+    }
+
+    /// Decode exact `64`-byte [`HandshakeConfirm`].
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != CONFIRM_ENCODED_LENGTH {
+            return Err(ErrorKind::InvalidPayload.into());
+        }
+        let mut handshake_id = [0u8; HANDSHAKE_ID_LENGTH];
+        handshake_id.copy_from_slice(&bytes[..HANDSHAKE_ID_LENGTH]);
+        let mut confirm_tag_a = [0u8; CONFIRM_TAG_LENGTH];
+        confirm_tag_a.copy_from_slice(&bytes[HANDSHAKE_ID_LENGTH..]);
+        Ok(Self {
+            handshake_id,
+            confirm_tag_a,
+        })
+    }
+}
+
+impl fmt::Debug for HandshakeConfirm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HandshakeConfirm")
+            .field("handshake_id", &self.handshake_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Compact initiator-side pending state held between Flight 1 (`SendInitialV3`) and Flight 2
+/// ([`HandshakeChallenge`]), zeroized on drop.
+///
+/// Destroyed immediately once [`complete_challenge`](Self::complete_challenge) succeeds so the
+/// ephemeral `dk_a1_seed` cannot compromise forward secrecy.
+pub struct InitiatorPending {
+    account_id_a: AccountId,
+    account_id_b: AccountId,
+    handshake_id: [u8; HANDSHAKE_ID_LENGTH],
+    cert_seq_a: u64,
+    cert_digest_a: [u8; CERT_DIGEST_LENGTH],
+    user_payload_hash: [u8; TRANSCRIPT_HASH_LENGTH],
+    th_pre: [u8; TRANSCRIPT_HASH_LENGTH],
+    pre_master_secret: Zeroizing<[u8; KEY_LENGTH]>,
+    dk_a1_seed: Zeroizing<[u8; ML_KEM_1024_SEED_LENGTH]>,
+}
+
+impl ZeroizeOnDrop for InitiatorPending {}
+
+impl fmt::Debug for InitiatorPending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InitiatorPending")
+            .field("handshake_id", &self.handshake_id)
+            .field("cert_seq_a", &self.cert_seq_a)
+            .finish_non_exhaustive()
+    }
+}
+
+impl InitiatorPending {
+    /// Reconstruct from persisted state fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        account_id_a: AccountId,
+        account_id_b: AccountId,
+        handshake_id: [u8; HANDSHAKE_ID_LENGTH],
+        cert_seq_a: u64,
+        cert_digest_a: [u8; CERT_DIGEST_LENGTH],
+        user_payload_hash: [u8; TRANSCRIPT_HASH_LENGTH],
+        th_pre: [u8; TRANSCRIPT_HASH_LENGTH],
+        pre_master_secret: Zeroizing<[u8; KEY_LENGTH]>,
+        dk_a1_seed: Zeroizing<[u8; ML_KEM_1024_SEED_LENGTH]>,
+    ) -> Result<Self> {
+        validate_seq(cert_seq_a)?;
+        Ok(Self {
+            account_id_a,
+            account_id_b,
+            handshake_id,
+            cert_seq_a,
+            cert_digest_a,
+            user_payload_hash,
+            th_pre,
+            pre_master_secret,
+            dk_a1_seed,
+        })
+    }
+
+    /// Initiator account ID (`A`).
+    #[must_use]
+    pub const fn account_id_a(&self) -> AccountId {
+        self.account_id_a
+    }
+    /// Responder account ID (`B`).
+    #[must_use]
+    pub const fn account_id_b(&self) -> AccountId {
+        self.account_id_b
+    }
+    /// Deterministic 32-byte handshake identifier.
+    #[must_use]
+    pub const fn handshake_id(&self) -> &[u8; HANDSHAKE_ID_LENGTH] {
+        &self.handshake_id
+    }
+    /// Alice's `cert_seq_a` referenced in Flight 1 (used to look up the matching `IkKemSecretKey`).
+    #[must_use]
+    pub const fn cert_seq_a(&self) -> u64 {
+        self.cert_seq_a
+    }
+    /// Alice's `cert_digest_a` referenced in Flight 1.
+    #[must_use]
+    pub const fn cert_digest_a(&self) -> &[u8; CERT_DIGEST_LENGTH] {
+        &self.cert_digest_a
+    }
+    /// `SHA-512(user_payload)` bound into `TH_auth`.
+    #[must_use]
+    pub const fn user_payload_hash(&self) -> &[u8; TRANSCRIPT_HASH_LENGTH] {
+        &self.user_payload_hash
+    }
+    /// Stage-1 `TH_pre` bound into `TH_auth`.
+    #[must_use]
+    pub const fn th_pre(&self) -> &[u8; TRANSCRIPT_HASH_LENGTH] {
+        &self.th_pre
+    }
+    /// Stage-1 32-byte `pre_master_secret` (for encrypted persistence only).
+    #[must_use]
+    pub fn pre_master_secret(&self) -> &[u8; KEY_LENGTH] {
+        &self.pre_master_secret
+    }
+    /// Ephemeral Turn-1 `dk_a1_seed` (for encrypted persistence only).
+    #[must_use]
+    pub fn dk_a1_seed(&self) -> &[u8; ML_KEM_1024_SEED_LENGTH] {
+        &self.dk_a1_seed
+    }
+
+    /// Alice's Stage 3: decapsulate `ct_ik_a` (with Alice's certified `ik_kem_sk_a`) and `ct_eph`
+    /// (with Alice's ephemeral `dk_a1_seed`), verify Bob's `confirm_tag_b` in constant time, and
+    /// produce the Stage-2 [`AuthenticatedAgreement`] + Flight-3 [`HandshakeConfirm`].
+    pub fn complete_challenge(
+        &self,
+        ik_kem_sk_a: &IkKemSecretKey,
+        challenge: &HandshakeChallenge,
+    ) -> Result<CompletedInitiatorHandshake> {
+        if !bool::from(
+            challenge
+                .handshake_id
+                .as_slice()
+                .ct_eq(self.handshake_id.as_slice()),
+        ) {
+            return Err(ErrorKind::AuthenticationFailed.into());
+        }
+        kem::validate_ek(challenge.ek_b2.as_slice())?;
+
+        let ss_ik_a = ik_kem_sk_a
+            .decapsulate(challenge.ct_ik_a.as_slice())
+            .map_err(|_| ErrorKind::InvalidCiphertext)?;
+        let ss_eph = kem::decapsulate(&self.dk_a1_seed, challenge.ct_eph.as_slice())?;
+
+        let th_auth = compute_th_auth(
+            &self.th_pre,
+            self.cert_seq_a,
+            &self.cert_digest_a,
+            &self.user_payload_hash,
+            &challenge.ct_ik_a,
+            &challenge.ct_eph,
+            &challenge.ek_b2,
+        )?;
+        let (agreement, expected_tag_b, confirm_tag_a) = derive_authenticated_agreement(
+            &self.account_id_a,
+            &self.account_id_b,
+            self.handshake_id,
+            th_auth,
+            &self.pre_master_secret,
+            &ss_eph,
+            &ss_ik_a,
+        );
+        if !bool::from(
+            challenge
+                .confirm_tag_b
+                .as_slice()
+                .ct_eq(expected_tag_b.as_slice()),
+        ) {
+            return Err(ErrorKind::AuthenticationFailed.into());
+        }
+
+        let confirm = HandshakeConfirm {
+            handshake_id: self.handshake_id,
+            confirm_tag_a: *confirm_tag_a,
+        };
+        Ok(CompletedInitiatorHandshake {
+            agreement,
+            peer_ek_b2: challenge.ek_b2.clone(),
+            confirm,
+        })
+    }
+}
+
+/// Output of Alice completing Flight 2 ([`InitiatorPending::complete_challenge`]).
+pub struct CompletedInitiatorHandshake {
+    /// Stage-2 mutually authenticated session keys (`AD_auth`, `RK_auth`, `WT_auth`, ...).
+    pub agreement: AuthenticatedAgreement,
+    /// Bob's Turn-2 receiving `ML-KEM-1024` encapsulation key (`ek_b2`) for `Party::init_responder`.
+    pub peer_ek_b2: Box<[u8; ML_KEM_1024_EK_LENGTH]>,
+    /// Flight-3 confirmation payload to encrypt as Turn-2 `#0` on the authenticated `Party`.
+    pub confirm: HandshakeConfirm,
+}
+
+impl ZeroizeOnDrop for CompletedInitiatorHandshake {}
+
+impl fmt::Debug for CompletedInitiatorHandshake {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompletedInitiatorHandshake")
+            .field("agreement", &self.agreement)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Complete output returned to Alice from [`VerifiedBundle::initiate`].
 ///
-/// All secret fields (`agreement` and `local_dk_a1_seed`) are [`ZeroizeOnDrop`].
+/// All secret fields (`agreement`, `local_dk_a1_seed`, `pending`) are [`ZeroizeOnDrop`].
 pub struct InitiationOutput {
     /// Outer clear initial message fields (`InitialMessageV3` header).
     pub message: InitialMessage,
-    /// Stage-2 signed inner payload to encode and encrypt as Turn-1 message `#0`.
+    /// Unsigned inner payload to encode and encrypt as Flight-1 Turn-1 message `#0`.
     pub inner_payload: InitialInnerPayload,
-    /// Derived Stage-1 bootstrap keys (`RK_0`, `CK_A1`, `HK_A1`, `NHK_B1`, `WT_*`) and `AD`.
+    /// Derived Stage-1 bootstrap keys (`RK_0`, `CK_A1`, `HK_A1`, `NHK_B1`, `WT_*`) and `AD_pre`.
     pub agreement: Agreement,
-    /// Alice's Turn-1 receiving `ML-KEM-1024` FIPS 203 seed (`dk_A1`), passed into
-    /// `ratchetx2` / `party::Party::init_initiator`.
+    /// Alice's Turn-1 receiving `ML-KEM-1024` FIPS 203 seed (`dk_A1`), passed into the Stage-1
+    /// bootstrap `Party::init_initiator`.
     pub local_dk_a1_seed: Zeroizing<[u8; ML_KEM_1024_SEED_LENGTH]>,
+    /// Pending initiator state retained until Bob's Flight-2 [`HandshakeChallenge`] arrives.
+    pub pending: InitiatorPending,
 }
 
 impl ZeroizeOnDrop for InitiationOutput {}
@@ -1054,19 +1444,42 @@ impl fmt::Debug for InitiationOutput {
     }
 }
 
+/// Prekey consumption / SPK-only replay metadata carried from provisional Stage-1 accept through
+/// Flight 2 -> Flight 3 confirmation, then committed atomically in [`crate::LocalPrekeys::confirm`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct PrekeyConfirmRecord {
+    /// Responder account ID owning this prekey generation.
+    pub recipient: AccountId,
+    /// Prekey generation number (`1..=MAX_SAFE_INTEGER`).
+    pub generation: u64,
+    /// 64-byte `spk_id` used in Flight 1.
+    pub spk_id: PrekeyId,
+    /// Optional 64-byte `opk_id` to consume on Flight-3 confirmation.
+    pub opk_id: Option<PrekeyId>,
+    /// Optional 64-byte `SHA-512(ct_spk)` replay digest to record when SPK-only.
+    pub spk_only_replay_digest: Option<[u8; REPLAY_DIGEST_LENGTH]>,
+}
+
+impl fmt::Debug for PrekeyConfirmRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PrekeyConfirmRecord")
+            .field("recipient", &self.recipient)
+            .field("generation", &self.generation)
+            .field("uses_opk", &self.opk_id.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// Provisional responder-side handshake state returned by
 /// [`LocalPrekeys::accept_provisional`](crate::LocalPrekeys::accept_provisional) **before** any
 /// OPK consumption or replay-cache mutation.
 ///
-/// Authenticate the decrypted inner payload before confirming this transcript.
+/// After decrypting `first_message` and verifying Alice's [`DelegationCert`] (`CertAtEnqueue`),
+/// call [`issue_challenge`](Self::issue_challenge) to produce Flight 2.
 pub struct ProvisionalAccept {
     pub(crate) agreement: Agreement,
     pub(crate) sender_account_id: AccountId,
-    pub(crate) recipient: AccountId,
-    pub(crate) generation: u64,
-    pub(crate) spk_id: PrekeyId,
-    pub(crate) opk_id: Option<PrekeyId>,
-    pub(crate) spk_only_replay_digest: Option<[u8; REPLAY_DIGEST_LENGTH]>,
+    pub(crate) prekey_record: PrekeyConfirmRecord,
     pub(crate) peer_ek_a1: Box<[u8; ML_KEM_1024_EK_LENGTH]>,
 }
 
@@ -1095,28 +1508,177 @@ impl<'a> CertAtEnqueue<'a> {
         )?;
         Ok(Self(cert))
     }
+
+    /// Borrow the verified [`DelegationCert`].
+    #[must_use]
+    pub const fn cert(&self) -> &'a DelegationCert {
+        self.0
+    }
 }
 
-/// Sender-authenticated transcript and the exact prekey transition it authorizes.
+/// Output returned to Bob from [`ProvisionalAccept::issue_challenge`].
+pub struct ResponderChallengeOutput {
+    /// Flight-2 challenge to encode, encrypt under the Stage-1 bootstrap `Party`, and push via
+    /// `WT_B_to_A`.
+    pub challenge: HandshakeChallenge,
+    /// Stage-2 mutually authenticated session keys (`AD_auth`, `RK_auth`, `WT_auth`, ...).
+    pub agreement: AuthenticatedAgreement,
+    /// Bob's fresh Turn-2 receiving `ML-KEM-1024` FIPS 203 seed (`dk_B2`), passed into
+    /// `Party::init_initiator` for the authenticated `Party`.
+    pub local_dk_b2_seed: Zeroizing<[u8; ML_KEM_1024_SEED_LENGTH]>,
+    /// Responder pending state awaiting Alice's Flight-3 [`HandshakeConfirm`].
+    pub pending: PendingResponderChallenge,
+}
+
+impl ZeroizeOnDrop for ResponderChallengeOutput {}
+
+impl fmt::Debug for ResponderChallengeOutput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResponderChallengeOutput")
+            .field("agreement", &self.agreement)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Responder-side pending state held between Flight 2 ([`HandshakeChallenge`]) and Flight 3
+/// ([`HandshakeConfirm`]), zeroized on drop.
+pub struct PendingResponderChallenge {
+    handshake_id: [u8; HANDSHAKE_ID_LENGTH],
+    sender_account_id: AccountId,
+    transcript_hash_auth: [u8; TRANSCRIPT_HASH_LENGTH],
+    expected_confirm_tag_a: Zeroizing<[u8; CONFIRM_TAG_LENGTH]>,
+    user_payload: Vec<u8>,
+    prekey_record: PrekeyConfirmRecord,
+}
+
+impl ZeroizeOnDrop for PendingResponderChallenge {}
+
+impl fmt::Debug for PendingResponderChallenge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingResponderChallenge")
+            .field("handshake_id", &self.handshake_id)
+            .field("sender", &self.sender_account_id)
+            .field("user_payload_len", &self.user_payload.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingResponderChallenge {
+    /// Reconstruct from persisted state fields.
+    pub fn from_parts(
+        handshake_id: [u8; HANDSHAKE_ID_LENGTH],
+        sender_account_id: AccountId,
+        transcript_hash_auth: [u8; TRANSCRIPT_HASH_LENGTH],
+        expected_confirm_tag_a: Zeroizing<[u8; CONFIRM_TAG_LENGTH]>,
+        user_payload: Vec<u8>,
+        prekey_record: PrekeyConfirmRecord,
+    ) -> Result<Self> {
+        validate_seq(prekey_record.generation)?;
+        if user_payload.len() > MAX_USER_PAYLOAD_LEN {
+            return Err(ErrorKind::InvalidPayload.into());
+        }
+        if prekey_record.opk_id.is_some() == prekey_record.spk_only_replay_digest.is_some() {
+            return Err(ErrorKind::MalformedState.into());
+        }
+        Ok(Self {
+            handshake_id,
+            sender_account_id,
+            transcript_hash_auth,
+            expected_confirm_tag_a,
+            user_payload,
+            prekey_record,
+        })
+    }
+
+    /// Deterministic 32-byte handshake identifier.
+    #[must_use]
+    pub const fn handshake_id(&self) -> &[u8; HANDSHAKE_ID_LENGTH] {
+        &self.handshake_id
+    }
+    /// Sender account ID (`A`).
+    #[must_use]
+    pub const fn sender_account_id(&self) -> AccountId {
+        self.sender_account_id
+    }
+    /// Stage-2 authenticated transcript hash (`TH_auth`, 64 bytes).
+    #[must_use]
+    pub const fn transcript_hash_auth(&self) -> &[u8; TRANSCRIPT_HASH_LENGTH] {
+        &self.transcript_hash_auth
+    }
+    /// Expected 32-byte Flight-3 confirmation MAC (for encrypted persistence only).
+    #[must_use]
+    pub fn expected_confirm_tag_a(&self) -> &[u8; CONFIRM_TAG_LENGTH] {
+        &self.expected_confirm_tag_a
+    }
+    /// Application payload carried in Flight 1 (released only after Flight 3 confirms).
+    #[must_use]
+    pub fn user_payload(&self) -> &[u8] {
+        &self.user_payload
+    }
+    /// Prekey consumption / SPK-only replay metadata.
+    #[must_use]
+    pub const fn prekey_record(&self) -> &PrekeyConfirmRecord {
+        &self.prekey_record
+    }
+
+    /// Bob's Stage 4: verify Alice's Flight-3 [`HandshakeConfirm`] in constant time and authorize
+    /// [`LocalPrekeys::confirm`](crate::LocalPrekeys::confirm).
+    pub fn verify_confirm(self, confirm: &HandshakeConfirm) -> Result<AuthenticatedAccept> {
+        let id_ok = confirm
+            .handshake_id
+            .as_slice()
+            .ct_eq(self.handshake_id.as_slice());
+        let tag_ok = confirm
+            .confirm_tag_a
+            .as_slice()
+            .ct_eq(self.expected_confirm_tag_a.as_slice());
+        if !bool::from(id_ok & tag_ok) {
+            return Err(ErrorKind::AuthenticationFailed.into());
+        }
+        Ok(AuthenticatedAccept {
+            prekey_record: self.prekey_record,
+            user_payload: self.user_payload,
+            th_auth: self.transcript_hash_auth,
+        })
+    }
+}
+
+/// Flight-3 authenticated transcript and the exact prekey transition it authorizes.
 #[derive(Debug)]
 pub struct AuthenticatedAccept {
-    pub(crate) provisional: ProvisionalAccept,
-    inner: InitialInnerPayload,
-    th_full: [u8; TRANSCRIPT_HASH_LENGTH],
+    pub(crate) prekey_record: PrekeyConfirmRecord,
+    user_payload: Vec<u8>,
+    th_auth: [u8; TRANSCRIPT_HASH_LENGTH],
 }
 
-/// Result of committing the authenticated prekey transition.
+impl AuthenticatedAccept {
+    /// The Stage-2 mutually authenticated transcript commitment (`TH_auth`).
+    #[must_use]
+    pub const fn transcript_hash_auth(&self) -> &[u8; TRANSCRIPT_HASH_LENGTH] {
+        &self.th_auth
+    }
+}
+
+/// Result of committing the authenticated prekey transition via [`crate::LocalPrekeys::confirm`].
 pub struct ConfirmedAccept(pub(crate) AuthenticatedAccept);
 
 impl ConfirmedAccept {
-    /// The full authenticated transcript commitment.
-    pub fn transcript_hash_full(&self) -> &[u8; TRANSCRIPT_HASH_LENGTH] {
-        &self.0.th_full
+    /// The Stage-2 mutually authenticated transcript commitment (`TH_auth`).
+    #[must_use]
+    pub fn transcript_hash_auth(&self) -> &[u8; TRANSCRIPT_HASH_LENGTH] {
+        &self.0.th_auth
     }
 
-    /// Release the bootstrap agreement and authenticated application payload.
-    pub fn into_parts(self) -> (Agreement, Vec<u8>) {
-        (self.0.provisional.agreement, self.0.inner.user_payload)
+    /// Borrow the authenticated Flight-1 application payload.
+    #[must_use]
+    pub fn user_payload(&self) -> &[u8] {
+        &self.0.user_payload
+    }
+
+    /// Release the authenticated Flight-1 application payload.
+    #[must_use]
+    pub fn into_user_payload(self) -> Vec<u8> {
+        self.0.user_payload
     }
 }
 
@@ -1127,12 +1689,17 @@ const _: () = {
     assert_zeroize_on_drop::<Zeroizing<[u8; KEY_LENGTH]>>();
     assert_zeroize_on_drop::<Zeroizing<[u8; ML_KEM_1024_SEED_LENGTH]>>();
     assert_zeroize_on_drop::<Agreement>();
+    assert_zeroize_on_drop::<AuthenticatedAgreement>();
+    assert_zeroize_on_drop::<InitiatorPending>();
+    assert_zeroize_on_drop::<CompletedInitiatorHandshake>();
     assert_zeroize_on_drop::<InitiationOutput>();
     assert_zeroize_on_drop::<ProvisionalAccept>();
+    assert_zeroize_on_drop::<ResponderChallengeOutput>();
+    assert_zeroize_on_drop::<PendingResponderChallenge>();
 };
 
 impl ProvisionalAccept {
-    /// Borrow the provisional bootstrap keys to decrypt the first message.
+    /// Borrow the provisional Stage-1 bootstrap keys to decrypt Flight 1 and encrypt Flight 2.
     pub const fn agreement(&self) -> &Agreement {
         &self.agreement
     }
@@ -1146,23 +1713,104 @@ impl ProvisionalAccept {
     }
     /// Whether this transcript used an OPK.
     pub const fn uses_opk(&self) -> bool {
-        self.opk_id.is_some()
+        self.prekey_record.opk_id.is_some()
+    }
+    /// Borrow the prekey consumption / SPK-only replay metadata.
+    pub const fn prekey_record(&self) -> &PrekeyConfirmRecord {
+        &self.prekey_record
     }
 
-    /// Consume this transcript and verify the inner signature with the enqueue-time certificate.
-    pub fn authenticate(
+    /// Bob's Stage 2: consume this provisional accept, verify `inner` matches Alice's verified
+    /// [`CertAtEnqueue`], encapsulate to Alice's certified `ik_kem_pk_A` and ephemeral `ek_a1`,
+    /// mint Bob's fresh Turn-2 `(dk_b2, ek_b2)`, and emit Flight 2 ([`HandshakeChallenge`]) plus
+    /// the Stage-2 [`AuthenticatedAgreement`] and [`PendingResponderChallenge`].
+    pub fn issue_challenge(
         self,
         inner: InitialInnerPayload,
         cert: &CertAtEnqueue<'_>,
-    ) -> Result<AuthenticatedAccept> {
+    ) -> Result<ResponderChallengeOutput> {
+        let mut m_ik_a = Zeroizing::new([0u8; 32]);
+        getrandom::fill(m_ik_a.as_mut_slice()).map_err(|_| ErrorKind::Rng)?;
+        let mut m_eph = Zeroizing::new([0u8; 32]);
+        getrandom::fill(m_eph.as_mut_slice()).map_err(|_| ErrorKind::Rng)?;
+        let mut dk_b2_seed = Zeroizing::new([0u8; ML_KEM_1024_SEED_LENGTH]);
+        getrandom::fill(dk_b2_seed.as_mut_slice()).map_err(|_| ErrorKind::Rng)?;
+        self.issue_challenge_inner(inner, cert, &m_ik_a, &m_eph, &dk_b2_seed)
+    }
+
+    /// Deterministic Flight-2 challenge generation for FIPS 203 KATs only; production callers MUST
+    /// use [`issue_challenge`](Self::issue_challenge).
+    #[cfg(feature = "kat")]
+    pub fn issue_challenge_deterministic_for_kat(
+        self,
+        inner: InitialInnerPayload,
+        cert: &CertAtEnqueue<'_>,
+        m_ik_a: &[u8; 32],
+        m_eph: &[u8; 32],
+        dk_b2_seed: &[u8; ML_KEM_1024_SEED_LENGTH],
+    ) -> Result<ResponderChallengeOutput> {
+        self.issue_challenge_inner(inner, cert, m_ik_a, m_eph, dk_b2_seed)
+    }
+
+    fn issue_challenge_inner(
+        self,
+        inner: InitialInnerPayload,
+        cert: &CertAtEnqueue<'_>,
+        m_ik_a: &[u8; 32],
+        m_eph: &[u8; 32],
+        dk_b2_seed: &[u8; ML_KEM_1024_SEED_LENGTH],
+    ) -> Result<ResponderChallengeOutput> {
         if cert.0.account_id() != self.sender_account_id {
             return Err(ErrorKind::UnexpectedIdentity.into());
         }
-        let th_full = inner.verify(&self.agreement.transcript_hash_pre, cert.0)?;
-        Ok(AuthenticatedAccept {
-            provisional: self,
-            inner,
-            th_full,
+        inner.matches_cert(cert.0)?;
+        let ik_kem_pk_a = cert.0.ik_kem_public_key()?;
+
+        let (ct_ik_a, ss_ik_a) = kem::encapsulate_deterministic(ik_kem_pk_a.as_slice(), m_ik_a)?;
+        let (ct_eph, ss_eph) = kem::encapsulate_deterministic(self.peer_ek_a1.as_slice(), m_eph)?;
+        let ek_b2 = kem::derive_ek(dk_b2_seed);
+        let user_payload_hash = sha512_bytes(&inner.user_payload);
+
+        let th_auth = compute_th_auth(
+            &self.agreement.transcript_hash_pre,
+            inner.cert_seq_a,
+            &inner.cert_digest_a,
+            &user_payload_hash,
+            &ct_ik_a,
+            &ct_eph,
+            &ek_b2,
+        )?;
+        let handshake_id = self.agreement.handshake_id;
+        let (agreement, confirm_tag_b, expected_confirm_tag_a) = derive_authenticated_agreement(
+            &self.sender_account_id,
+            &self.prekey_record.recipient,
+            handshake_id,
+            th_auth,
+            &self.agreement.pre_master_secret,
+            &ss_eph,
+            &ss_ik_a,
+        );
+
+        let challenge = HandshakeChallenge {
+            handshake_id,
+            ct_ik_a,
+            ct_eph,
+            ek_b2,
+            confirm_tag_b,
+        };
+        let pending = PendingResponderChallenge {
+            handshake_id,
+            sender_account_id: self.sender_account_id,
+            transcript_hash_auth: th_auth,
+            expected_confirm_tag_a,
+            user_payload: inner.user_payload,
+            prekey_record: self.prekey_record,
+        };
+        Ok(ResponderChallengeOutput {
+            challenge,
+            agreement,
+            local_dk_b2_seed: Zeroizing::new(*dk_b2_seed),
+            pending,
         })
     }
 }
@@ -1185,7 +1833,7 @@ impl fmt::Debug for ProvisionalAccept {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProvisionalAccept")
             .field("sender", &self.sender_account_id)
-            .field("generation", &self.generation)
+            .field("generation", &self.prekey_record.generation)
             .field("uses_opk", &self.uses_opk())
             .finish_non_exhaustive()
     }

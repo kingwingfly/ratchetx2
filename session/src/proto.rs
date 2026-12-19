@@ -15,6 +15,7 @@ impl fmt::Debug for DelegationCert {
             .field("version", &self.version)
             .field("root_pk_len", &self.root_pk.len())
             .field("op_pk_len", &self.op_pk.len())
+            .field("ik_kem_pk_len", &self.ik_kem_pk.len())
             .field("cert_seq", &self.cert_seq)
             .field("issued_at", &self.issued_at)
             .field("expires_at", &self.expires_at)
@@ -70,6 +71,11 @@ impl fmt::Debug for ClientState {
                 "processed_initial_digests",
                 &self.processed_initial_digests.len(),
             )
+            .field("retained_ik_kem_keys", &self.retained_ik_kem_keys.len())
+            .field(
+                "pending_inbound_handshakes",
+                &self.pending_inbound_handshakes.len(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -106,6 +112,10 @@ impl fmt::Debug for SessionState {
                 "pending_register_grants",
                 &self.pending_register_grants.len(),
             )
+            .field(
+                "has_pending_outbound_handshake",
+                &self.pending_outbound_handshake.is_some(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -125,6 +135,38 @@ impl fmt::Debug for PendingMutation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PendingMutation")
             .field("operation", &self.operation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for RetainedIkKemKey {
+    /// Shows metadata only; redacts the 64-byte ML-KEM-1024 seed.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RetainedIkKemKey")
+            .field("cert_seq", &self.cert_seq)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for PendingInboundHandshake {
+    /// Shows metadata only; redacts party keys, confirm tag, payload, and write tokens.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingInboundHandshake")
+            .field("handshake_id_len", &self.handshake_id.len())
+            .field("sender_cert_seq", &self.sender_cert_seq)
+            .field("flight2_sent", &self.flight2_sent)
+            .field("created_at", &self.created_at)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for PendingOutboundHandshake {
+    /// Shows metadata only; redacts `pre_master_secret` and `dk_a1_seed`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingOutboundHandshake")
+            .field("handshake_id_len", &self.handshake_id.len())
+            .field("cert_seq_a", &self.cert_seq_a)
             .finish_non_exhaustive()
     }
 }

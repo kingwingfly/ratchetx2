@@ -31,11 +31,13 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 pub use error::{Error, ErrorKind, Result};
 pub use handshake::{
-    Agreement, AuthenticatedAccept, CertAtEnqueue, ClaimedOpk, ConfirmedAccept,
-    InitialInnerPayload, InitialMessage, InitiationOutput, ProvisionalAccept, PublishedGeneration,
+    Agreement, AuthenticatedAccept, AuthenticatedAgreement, CertAtEnqueue, ClaimedOpk,
+    CompletedInitiatorHandshake, ConfirmedAccept, HandshakeChallenge, HandshakeConfirm,
+    InitialInnerPayload, InitialMessage, InitiationOutput, InitiatorPending,
+    PendingResponderChallenge, PrekeyConfirmRecord, ProvisionalAccept, PublishedGeneration,
     PublishedOpkBatch, PublishedOpkLeaf, PublishedSpk, RawPrekeyBundle, ResignedOpkBatch,
-    RotationResignature, VerifiedBundle, compute_associated_data, compute_handshake_id,
-    compute_spk_replay_digest, compute_th_full, compute_th_pre,
+    ResponderChallengeOutput, RotationResignature, VerifiedBundle, compute_associated_data,
+    compute_handshake_id, compute_spk_replay_digest, compute_th_auth, compute_th_pre,
 };
 
 /// Wire protocol version for Pure-PQC v3 handshake messages.
@@ -57,48 +59,83 @@ pub const ML_KEM_1024_SS_LENGTH: usize = 32;
 pub const KEY_LENGTH: usize = 32;
 /// Length in bytes of the deterministic `handshake_id`.
 pub const HANDSHAKE_ID_LENGTH: usize = 32;
-/// Length in bytes of `TH_pre` and `TH_full` (`SHA-512`).
+/// Length in bytes of `TH_pre` and `TH_auth` (`SHA-512`).
 pub const TRANSCRIPT_HASH_LENGTH: usize = 64;
 /// Length in bytes of a `CapabilityManifestV3` `SHA-512` commitment.
 pub const MANIFEST_DIGEST_LENGTH: usize = 64;
 /// Length in bytes of an SPK-only replay digest (`SHA-512(ct_spk)`).
 pub const REPLAY_DIGEST_LENGTH: usize = 64;
+/// Length in bytes of key-confirmation MAC tags (`confirm_tag_B`, `confirm_tag_A`).
+pub const CONFIRM_TAG_LENGTH: usize = 32;
 /// Length in bytes of role-ordered session associated data:
-/// `account_id_A[32] || account_id_B[32] || TH_pre[64]`.
+/// `account_id_A[32] || account_id_B[32] || TH[64]`.
 pub const ASSOCIATED_DATA_LENGTH: usize = 128;
 
 /// Maximum relay audience string length in bytes (matches `protocol::MAX_AUDIENCE_LENGTH`).
 pub const MAX_AUDIENCE_LENGTH: usize = 1_024;
 /// Maximum `InitialInnerPayload::user_payload` size in bytes (`8 KiB`).
 pub const MAX_USER_PAYLOAD_LEN: usize = 8_192;
-/// Fixed header size of canonical [`InitialInnerPayload`] encoding:
-/// `u64be(cert_seq_a) || cert_digest_a[64] || sig_a[4627] || u32be(payload_len)`.
-pub const INITIAL_INNER_HEADER_LENGTH: usize =
-    8 + pq_identity::CERT_DIGEST_LENGTH + pq_identity::OP_SIGNATURE_LENGTH + 4;
+/// Fixed header size of canonical unsigned [`InitialInnerPayload`] encoding:
+/// `u64be(cert_seq_a) || cert_digest_a[64] || u32be(payload_len)`.
+pub const INITIAL_INNER_HEADER_LENGTH: usize = 8 + pq_identity::CERT_DIGEST_LENGTH + 4;
 /// Maximum encoded byte length of [`InitialInnerPayload`].
 pub const MAX_INITIAL_INNER_ENCODED_LEN: usize = INITIAL_INNER_HEADER_LENGTH + MAX_USER_PAYLOAD_LEN;
+/// Exact encoded byte length of Flight-2 [`HandshakeChallenge`]:
+/// `handshake_id[32] || ct_ik_a[1568] || ct_eph[1568] || ek_b2[1568] || confirm_tag_b[32]`.
+pub const CHALLENGE_ENCODED_LENGTH: usize = HANDSHAKE_ID_LENGTH
+    + ML_KEM_1024_CT_LENGTH
+    + ML_KEM_1024_CT_LENGTH
+    + ML_KEM_1024_EK_LENGTH
+    + CONFIRM_TAG_LENGTH;
+/// Exact encoded byte length of Flight-3 [`HandshakeConfirm`]:
+/// `handshake_id[32] || confirm_tag_a[32]`.
+pub const CONFIRM_ENCODED_LENGTH: usize = HANDSHAKE_ID_LENGTH + CONFIRM_TAG_LENGTH;
 
 /// Domain separator for `handshake_id = SHA-512(b"pqake.v3/hid\0" || ct_spk || has_opk || ct_opk)[..32]`.
 pub const HANDSHAKE_ID_DOMAIN: &[u8] = b"pqake.v3/hid\0";
 /// Domain separator for Stage-1 outer bootstrap transcript hash `TH_pre`.
 pub const TH_PRE_DOMAIN: &[u8] = b"pqake.v3/th-pre\0";
-/// Domain separator for Stage-2 full sender auth transcript hash `TH_full`.
-pub const TH_FULL_DOMAIN: &[u8] = b"pqake.v3/th-full\0";
-/// FIPS 204 `ML-DSA-87` context string for Stage-2 initiator authentication (`sig_A`).
-pub const INITIATOR_AUTH_CONTEXT: &[u8] = b"pqake.v3/initiator-auth";
+/// Domain separator for Stage-2 deniable implicit-KEM authenticated transcript hash `TH_auth`.
+pub const TH_AUTH_DOMAIN: &[u8] = b"pqake.v3/th-auth\0";
+/// Domain separator for Bob's Flight-2 key-confirmation MAC (`HMAC-SHA512`).
+pub const CONFIRM_TAG_B_DOMAIN: &[u8] = b"pqake.v3/confirm-b\0";
+/// Domain separator for Alice's Flight-3 key-confirmation MAC (`HMAC-SHA512`).
+pub const CONFIRM_TAG_A_DOMAIN: &[u8] = b"pqake.v3/confirm-a\0";
 
-/// HKDF-SHA512 info string for initial root key `RK_0`.
+/// HKDF-SHA512 info string for Stage-1 bootstrap root key `RK_0`.
 pub const HKDF_INFO_RK0: &[u8] = b"pqake.v3/rk0\0";
-/// HKDF-SHA512 info string for Alice's Turn-1 sending chain key `CK_A1`.
+/// HKDF-SHA512 info string for Alice's Stage-1 bootstrap sending chain key `CK_A1`.
 pub const HKDF_INFO_CK_A1: &[u8] = b"pqake.v3/ck-a1\0";
-/// HKDF-SHA512 info string for Alice's Turn-1 header key `HK_A1`.
+/// HKDF-SHA512 info string for Alice's Stage-1 bootstrap header key `HK_A1`.
 pub const HKDF_INFO_HK_A1: &[u8] = b"pqake.v3/hk-a1\0";
-/// HKDF-SHA512 info string for Bob's Turn-2 next-header key `NHK_B1`.
+/// HKDF-SHA512 info string for Bob's Stage-1 bootstrap next-header key `NHK_B1`.
 pub const HKDF_INFO_NHK_B1: &[u8] = b"pqake.v3/nhk-b1\0";
-/// HKDF-SHA512 info string for initiator -> responder write token `WT_A_to_B`.
+/// HKDF-SHA512 info string for Stage-1 initiator -> responder write token `WT_A_to_B`.
 pub const HKDF_INFO_WT_INIT: &[u8] = b"pqake.v3/wt-init\0";
-/// HKDF-SHA512 info string for responder -> initiator write token `WT_B_to_A`.
+/// HKDF-SHA512 info string for Stage-1 responder -> initiator write token `WT_B_to_A`.
 pub const HKDF_INFO_WT_RESP: &[u8] = b"pqake.v3/wt-resp\0";
+/// HKDF-SHA512 info string for Stage-1 pre-master secret carried into Stage-2 authenticated KDF.
+pub const HKDF_INFO_PMS: &[u8] = b"pqake.v3/pms\0";
+
+/// HKDF-SHA512 info string for Stage-2 mutually authenticated root key `RK_auth`.
+pub const HKDF_INFO_AUTH_RK0: &[u8] = b"pqake.v3/auth-rk0\0";
+/// HKDF-SHA512 info string for Stage-2 mutually authenticated initial chain key `CK_auth`.
+pub const HKDF_INFO_AUTH_CK: &[u8] = b"pqake.v3/auth-ck\0";
+/// HKDF-SHA512 info string for Stage-2 mutually authenticated initial header key `HK_auth`.
+pub const HKDF_INFO_AUTH_HK: &[u8] = b"pqake.v3/auth-hk\0";
+/// HKDF-SHA512 info string for Stage-2 mutually authenticated Turn-2 next-header key `NHK_auth`.
+pub const HKDF_INFO_AUTH_NHK: &[u8] = b"pqake.v3/auth-nhk\0";
+/// HKDF-SHA512 info string for Stage-2 authenticated initiator -> responder write token (application traffic).
+pub const HKDF_INFO_AUTH_WT_INIT: &[u8] = b"pqake.v3/auth-wt-init\0";
+/// HKDF-SHA512 info string for Stage-2 authenticated Flight-3 confirmation write token
+/// (`HandshakeConfirm` only, isolated from post-acceptance application traffic).
+pub const HKDF_INFO_AUTH_WT_CONFIRM: &[u8] = b"pqake.v3/auth-wt-confirm\0";
+/// HKDF-SHA512 info string for Stage-2 authenticated responder -> initiator write token.
+pub const HKDF_INFO_AUTH_WT_RESP: &[u8] = b"pqake.v3/auth-wt-resp\0";
+/// HKDF-SHA512 info string for Bob's Flight-2 key-confirmation MAC key.
+pub const HKDF_INFO_CONFIRM_KEY_B: &[u8] = b"pqake.v3/confirm-key-b\0";
+/// HKDF-SHA512 info string for Alice's Flight-3 key-confirmation MAC key.
+pub const HKDF_INFO_CONFIRM_KEY_A: &[u8] = b"pqake.v3/confirm-key-a\0";
 
 /// How many prekey generations [`LocalPrekeys`] retains in steady state: the active generation
 /// plus the previous one for in-flight initial messages.
@@ -113,8 +150,10 @@ pub const MAX_OPK_BATCHES_PER_GENERATION: usize = MAX_ONE_TIME_PER_GENERATION / 
 pub const MAX_CONFIRMED_PER_GENERATION: usize = 4_096;
 
 const _: () = {
-    assert!(INITIAL_INNER_HEADER_LENGTH == 4_703);
-    assert!(MAX_INITIAL_INNER_ENCODED_LEN == 12_895);
+    assert!(INITIAL_INNER_HEADER_LENGTH == 76);
+    assert!(MAX_INITIAL_INNER_ENCODED_LEN == 8_268);
+    assert!(CHALLENGE_ENCODED_LENGTH == 4_768);
+    assert!(CONFIRM_ENCODED_LENGTH == 64);
     assert!(MAX_OPK_BATCHES_PER_GENERATION == 16);
 };
 
@@ -263,8 +302,9 @@ impl fmt::Debug for EvictedGeneration {
 /// Accepting an initial message is strictly two-phase:
 /// 1. [`accept_provisional`](Self::accept_provisional) validates bounds, checks the SPK-only
 ///    replay cache, and decapsulates **without** consuming the OPK or mutating replay state.
-/// 2. Only after `first_message` decrypts, `cert_A` verifies, and Stage-2 sender auth passes
-///    ([`ProvisionalAccept::authenticate`]) does the caller invoke
+/// 2. Only after `first_message` decrypts, `cert_A` verifies, Bob issues a deniable implicit-KEM
+///    challenge ([`ProvisionalAccept::issue_challenge`]), and Alice returns Flight-3 key
+///    confirmation ([`PendingResponderChallenge::verify_confirm`]) does the caller invoke
 ///    [`confirm`](Self::confirm) to consume the OPK (if used) or record `SHA-512(ct_spk)` (if
 ///    SPK-only).
 ///
@@ -1134,29 +1174,30 @@ impl LocalPrekeys {
 
         Ok(ProvisionalAccept {
             agreement,
-            recipient: bob_account_id,
             sender_account_id: message.sender_account_id,
-            generation: generation.generation,
-            spk_id: message.spk_id,
-            opk_id: message.opk_id,
-            spk_only_replay_digest,
+            prekey_record: PrekeyConfirmRecord {
+                recipient: bob_account_id,
+                generation: generation.generation,
+                spk_id: message.spk_id,
+                opk_id: message.opk_id,
+                spk_only_replay_digest,
+            },
             peer_ek_a1: message.ek_a1.clone(),
         })
     }
 
-    /// If confirming `accepted` uses an OPK in a retained batch, returns
+    /// If confirming `record` uses an OPK in a retained batch, returns
     /// `Some((generation, batch_id, opk_id, remaining_count))`.
     #[must_use]
-    pub fn opk_batch_usage(
+    pub fn opk_batch_usage_for_record(
         &self,
-        accepted: &AuthenticatedAccept,
+        record: &PrekeyConfirmRecord,
     ) -> Option<(u64, u64, PrekeyId, usize)> {
-        let provisional = &accepted.provisional;
-        let opk_id = provisional.opk_id.as_ref()?;
+        let opk_id = record.opk_id.as_ref()?;
         let generation = self.generations.iter().find(|g| {
-            g.signed_prekey.id == provisional.spk_id
-                && g.generation == provisional.generation
-                && g.account_id == provisional.recipient
+            g.signed_prekey.id == record.spk_id
+                && g.generation == record.generation
+                && g.account_id == record.recipient
         })?;
         generation
             .opk_batches
@@ -1172,13 +1213,33 @@ impl LocalPrekeys {
             })
     }
 
+    /// If confirming `accepted` uses an OPK in a retained batch, returns
+    /// `Some((generation, batch_id, opk_id, remaining_count))`.
+    #[must_use]
+    pub fn opk_batch_usage(
+        &self,
+        accepted: &AuthenticatedAccept,
+    ) -> Option<(u64, u64, PrekeyId, usize)> {
+        self.opk_batch_usage_for_record(&accepted.prekey_record)
+    }
+
+    /// If confirming `record` would consume the final remaining OPK of an outstanding batch
+    /// (causing that batch to be pruned), returns `Some((generation, batch_id))`.
+    #[must_use]
+    pub fn would_exhaust_opk_batch_for_record(
+        &self,
+        record: &PrekeyConfirmRecord,
+    ) -> Option<(u64, u64)> {
+        self.opk_batch_usage_for_record(record)
+            .filter(|&(_, _, _, remaining)| remaining == 1)
+            .map(|(generation, batch_id, _, _)| (generation, batch_id))
+    }
+
     /// If confirming `accepted` would consume the final remaining OPK of an outstanding batch
     /// (causing that batch to be pruned), returns `Some((generation, batch_id))`.
     #[must_use]
     pub fn would_exhaust_opk_batch(&self, accepted: &AuthenticatedAccept) -> Option<(u64, u64)> {
-        self.opk_batch_usage(accepted)
-            .filter(|&(_, _, _, remaining)| remaining == 1)
-            .map(|(generation, batch_id, _, _)| (generation, batch_id))
+        self.would_exhaust_opk_batch_for_record(&accepted.prekey_record)
     }
 
     /// If `provisional` is SPK-only (no OPK), returns
@@ -1188,11 +1249,12 @@ impl LocalPrekeys {
         &self,
         provisional: &ProvisionalAccept,
     ) -> Option<(u64, [u8; 64], usize)> {
-        let digest = provisional.spk_only_replay_digest?;
+        let record = &provisional.prekey_record;
+        let digest = record.spk_only_replay_digest?;
         let generation = self.generations.iter().find(|g| {
-            g.signed_prekey.id == provisional.spk_id
-                && g.generation == provisional.generation
-                && g.account_id == provisional.recipient
+            g.signed_prekey.id == record.spk_id
+                && g.generation == record.generation
+                && g.account_id == record.recipient
         })?;
         Some((
             generation.generation,
@@ -1201,8 +1263,39 @@ impl LocalPrekeys {
         ))
     }
 
-    /// Commit a previously accepted [`ProvisionalAccept`] strictly AFTER `first_message` decrypted
-    /// and Alice's `DelegationCert` + Stage-2 `ML-DSA-87` signature verified:
+    /// Read-only preflight verifying that [`confirm`](Self::confirm) will succeed for `record`
+    /// (generation still retained, OPK still unused or SPK-only replay digest not yet seen and
+    /// replay cache below [`MAX_CONFIRMED_PER_GENERATION`]).
+    pub fn check_confirmable(&self, record: &PrekeyConfirmRecord) -> Result<()> {
+        let generation = self
+            .generations
+            .iter()
+            .find(|g| {
+                g.signed_prekey.id == record.spk_id
+                    && g.generation == record.generation
+                    && g.account_id == record.recipient
+            })
+            .ok_or(ErrorKind::PrekeyNotFound)?;
+        if let Some(opk_id) = &record.opk_id {
+            if generation.find_opk(opk_id).is_none() {
+                return Err(ErrorKind::OneTimePrekeyNotFound.into());
+            }
+        } else {
+            let digest = record
+                .spk_only_replay_digest
+                .ok_or(ErrorKind::MalformedState)?;
+            if generation.spk_only_replay.contains(&digest) {
+                return Err(ErrorKind::Replayed.into());
+            }
+            if generation.spk_only_replay.len() >= MAX_CONFIRMED_PER_GENERATION {
+                return Err(ErrorKind::ReplayCacheFull.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit a previously accepted [`AuthenticatedAccept`] strictly AFTER Flight 3 key
+    /// confirmation verified:
     ///
     /// - If OPK-based: deletes the OPK seed from its batch (pruning the batch if exhausted); does
     ///   not add to `spk_only_replay`.
@@ -1210,22 +1303,22 @@ impl LocalPrekeys {
     ///   (failing with [`ErrorKind::Replayed`] if already present or [`ErrorKind::ReplayCacheFull`]
     ///   if at [`MAX_CONFIRMED_PER_GENERATION`]).
     pub fn confirm(&mut self, accepted: AuthenticatedAccept) -> Result<ConfirmedAccept> {
-        let provisional = &accepted.provisional;
+        let record = &accepted.prekey_record;
         let generation = self
             .generations
             .iter_mut()
             .find(|g| {
-                g.signed_prekey.id == provisional.spk_id
-                    && g.generation == provisional.generation
-                    && g.account_id == provisional.recipient
+                g.signed_prekey.id == record.spk_id
+                    && g.generation == record.generation
+                    && g.account_id == record.recipient
             })
             .ok_or(ErrorKind::PrekeyNotFound)?;
-        if let Some(opk_id) = &provisional.opk_id {
+        if let Some(opk_id) = &record.opk_id {
             if !generation.remove_opk(opk_id) {
                 return Err(ErrorKind::OneTimePrekeyNotFound.into());
             }
         } else {
-            let digest = provisional
+            let digest = record
                 .spk_only_replay_digest
                 .ok_or(ErrorKind::MalformedState)?;
             if generation.spk_only_replay.contains(&digest) {

@@ -197,6 +197,7 @@ impl PendingMutation {
                 let cert = candidate.map_or(&state.active_cert, |c| &c.cert);
                 if let Some(c) = candidate {
                     if c.cert.op_pk_bytes() != c.op_key.public_key().as_bytes()
+                        || c.cert.ik_kem_pk_bytes() != c.ik_kem_key.public_key().as_bytes()
                         || c.cert.cert_seq() <= state.active_cert.cert_seq()
                         || c.cert.root_pk() != state.root_pk
                     {
@@ -598,11 +599,24 @@ impl<H> Client<H> {
         }
         self.state.prekeys.advance_batch_id_floor(r.max_batch_id)?;
         if let Some(PendingMutation {
-            operation: OwnerMutation::Rotate { candidate, .. },
+            operation: OwnerMutation::Rotate {
+                mode, candidate, ..
+            },
             ..
         }) = self.state.pending_mutation.take()
         {
-            let (key, cert) = candidate.into_parts();
+            let (key, ik_kem_key, cert) = candidate.into_parts();
+            let old_cert_seq = self.state.active_cert.cert_seq();
+            let old_expires_at = self.state.active_cert.expires_at();
+            let old_ik_kem = core::mem::replace(&mut self.state.active_ik_kem_key, ik_kem_key);
+            if mode == RotationMode::CompromiseRevoke {
+                self.state.retained_ik_kem_keys.clear();
+            } else {
+                self.state
+                    .retain_superseded_ik_kem_key(old_cert_seq, old_ik_kem, old_expires_at);
+                let now_ms = self.clock.now().min(MAX_SAFE_INTEGER);
+                let _ = self.prune_expired_retained_ik_kem_keys(now_ms);
+            }
             self.state.active_op_key = key;
             self.state.active_cert = cert;
         }
@@ -1094,9 +1108,12 @@ const _: () = {
 impl From<&PendingMutation> for crate::proto::PendingMutation {
     fn from(p: &PendingMutation) -> Self {
         use crate::proto::pending_mutation::Operation;
-        let (operation, request, candidate_op_key_seed) = match &p.operation {
-            OwnerMutation::PublishSpk(r) => (Operation::PublishSpk, r.encode_to_vec(), vec![]),
-            OwnerMutation::Refill(r) => (Operation::Refill, r.encode_to_vec(), vec![]),
+        let (operation, request, candidate_op_key_seed, candidate_ik_kem_seed) = match &p.operation
+        {
+            OwnerMutation::PublishSpk(r) => {
+                (Operation::PublishSpk, r.encode_to_vec(), vec![], vec![])
+            }
+            OwnerMutation::Refill(r) => (Operation::Refill, r.encode_to_vec(), vec![], vec![]),
             OwnerMutation::Rotate {
                 mode,
                 candidate,
@@ -1109,6 +1126,7 @@ impl From<&PendingMutation> for crate::proto::PendingMutation {
                 },
                 update.encode_to_vec(),
                 candidate.op_key.to_seed().to_vec(),
+                candidate.ik_kem_key.to_seed().to_vec(),
             ),
         };
         Self {
@@ -1120,6 +1138,7 @@ impl From<&PendingMutation> for crate::proto::PendingMutation {
             operation: operation as i32,
             request,
             candidate_op_key_seed,
+            candidate_ik_kem_seed,
         }
     }
 }
@@ -1133,19 +1152,27 @@ impl TryFrom<&crate::proto::PendingMutation> for PendingMutation {
             return Err(bad.into());
         }
         let operation = match Operation::try_from(p.operation).map_err(|_| bad)? {
-            Operation::PublishSpk if p.candidate_op_key_seed.is_empty() => {
+            Operation::PublishSpk
+                if p.candidate_op_key_seed.is_empty() && p.candidate_ik_kem_seed.is_empty() =>
+            {
                 OwnerMutation::PublishSpk(Box::new(
                     PublishV3Request::decode(p.request.as_slice()).map_err(|_| bad)?,
                 ))
             }
-            Operation::Refill if p.candidate_op_key_seed.is_empty() => OwnerMutation::Refill(
-                Box::new(RefillPrekeysV3Request::decode(p.request.as_slice()).map_err(|_| bad)?),
-            ),
+            Operation::Refill
+                if p.candidate_op_key_seed.is_empty() && p.candidate_ik_kem_seed.is_empty() =>
+            {
+                OwnerMutation::Refill(Box::new(
+                    RefillPrekeysV3Request::decode(p.request.as_slice()).map_err(|_| bad)?,
+                ))
+            }
             mode @ (Operation::RotateGraceful | Operation::RotateCompromiseRevoke) => {
                 let update =
                     Box::new(PublishV3Request::decode(p.request.as_slice()).map_err(|_| bad)?);
                 let cert = DelegationCert::try_from(update.cert.as_ref().ok_or(bad)?)?;
                 let op_key = crate::OpSecretKey::from_seed_slice(&p.candidate_op_key_seed)
+                    .map_err(|_| bad)?;
+                let ik_kem_key = crate::IkKemSecretKey::from_seed_slice(&p.candidate_ik_kem_seed)
                     .map_err(|_| bad)?;
                 OwnerMutation::Rotate {
                     mode: if mode == Operation::RotateCompromiseRevoke {
@@ -1153,7 +1180,11 @@ impl TryFrom<&crate::proto::PendingMutation> for PendingMutation {
                     } else {
                         RotationMode::Graceful
                     },
-                    candidate: Box::new(SignedCertRotation { cert, op_key }),
+                    candidate: Box::new(SignedCertRotation {
+                        cert,
+                        op_key,
+                        ik_kem_key,
+                    }),
                     update,
                 }
             }

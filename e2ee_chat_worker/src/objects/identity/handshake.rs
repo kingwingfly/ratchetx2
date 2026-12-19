@@ -1580,11 +1580,15 @@ mod tests {
         let mut op_pk = vec![op_tag; OP_PUBLIC_KEY_LENGTH];
         op_pk[0] = op_tag;
         op_pk[1] = (cert_seq & 0xFF) as u8;
+        let mut ik_kem_pk = vec![op_tag & 0x0F; pq_identity::IK_KEM_PUBLIC_KEY_LENGTH];
+        ik_kem_pk[0] = op_tag & 0x0F;
+        ik_kem_pk[1] = (cert_seq & 0x0F) as u8;
         let sig = vec![op_tag.wrapping_add(0x40); ROOT_SIGNATURE_LENGTH];
         DelegationCert::from_raw_parts(
             V3_PROTOCOL_VERSION,
             root_pk.as_bytes(),
             &op_pk,
+            &ik_kem_pk,
             cert_seq,
             issued_at,
             expires_at,

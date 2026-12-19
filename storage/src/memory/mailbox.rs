@@ -492,6 +492,7 @@ mod tests {
             V3_PROTOCOL_VERSION,
             root.as_bytes(),
             &vec![0x11; OP_PUBLIC_KEY_LENGTH],
+            &vec![0x01; pq_identity::IK_KEM_PUBLIC_KEY_LENGTH],
             1,
             now,
             now + DEFAULT_CERT_TTL_MS,

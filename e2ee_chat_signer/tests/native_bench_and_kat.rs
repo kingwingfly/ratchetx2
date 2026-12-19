@@ -6,8 +6,8 @@
 use std::time::Instant;
 
 use pq_identity::{
-    DELEGATION_CERT_CONTEXT, DelegationCert, DelegationCertBody, MAX_CLOCK_SKEW_MS, OpSecretKey,
-    OpkMerkleTree, RootSecretKey, SPK_SIGN_CONTEXT,
+    DELEGATION_CERT_CONTEXT, DelegationCert, DelegationCertBody, IkKemSecretKey, MAX_CLOCK_SKEW_MS,
+    OpSecretKey, OpkMerkleTree, RootSecretKey, SPK_SIGN_CONTEXT,
 };
 use sha2::{Digest, Sha512};
 
@@ -15,6 +15,7 @@ const KAT_SK_SEED: [u8; 32] = [0x11; 32];
 const KAT_SK_PRF: [u8; 32] = [0x22; 32];
 const KAT_PK_SEED: [u8; 32] = [0x33; 32];
 const KAT_OP_SEED: [u8; 32] = [0x44; 32];
+const KAT_IK_KEM_SEED: [u8; 64] = [0x77; 64];
 const KAT_SLH_RAND: [u8; 32] = [0x55; 32];
 const KAT_MLDSA_RAND: [u8; 32] = [0x66; 32];
 const KAT_ISSUED_AT: u64 = 1_760_000_000_000;
@@ -23,7 +24,7 @@ const EXPECTED_ROOT_PK: &str = "333333333333333333333333333333333333333333333333
 const EXPECTED_ACCOUNT_ID: &str =
     "b88d3248c7a0561feb119a4b870abf1d46922b5423514e633dd8ef97d6ea74ca";
 const EXPECTED_OP_PK_SHA512: &str = "3f3e284d6ad02de7b5b61192bb6a6cc6edab1b9bed1041500722fc2ca4c42955b9e1c7e2fef5c653a1db6fc06d815c8468f4a0d5374e2c99ebaf272e9075132c";
-const EXPECTED_CERT_DIGEST: &str = "535c7d94115268398afcf51e590f4ccdb6878e79b02f6a91867f7b1dd9412b7808d7dfe870e87f666f0114f38d779b9e0cac6f4d6ee83cf4f095e7fbc4c33bc0";
+const EXPECTED_CERT_DIGEST: &str = "04898cf6e14bd66ccb5eca0b261c54cd533e6b25ee9b61a19e5b661309e774e4ae4a6c2a4ed38ed860ca1eec8b953439804782541c97d13e4c8c660624a210e9";
 const EXPECTED_OP_SIG_SHA512: &str = "e093a090a36f26b72838608e2c8ef6cf73283f442df443960ac5c48ce3a394271435cba5993e83749993c9c651047d0c0b50e97f26cce882da1bee81716b9c58";
 const EXPECTED_MERKLE_ROOT_5: &str = "c13ab2227db3a275fd89555af95119360277a452e30ff4e93d1e047e4b98b0ded6ff9c342cfae181f6fddb76521903f98d381ae8174939449e04ffae31dfa18b";
 
@@ -33,10 +34,13 @@ fn deterministic_kat_vectors_match_golden_hashes() {
     let root_pk = root_sk.public_key();
     let op_sk = OpSecretKey::from_seed(&KAT_OP_SEED);
     let op_pk = op_sk.public_key();
+    let ik_kem_sk = IkKemSecretKey::from_seed(&KAT_IK_KEM_SEED);
+    let ik_kem_pk = ik_kem_sk.public_key();
 
     let cert = DelegationCert::sign_with_opt_rand(
         &root_sk,
         &op_pk,
+        &ik_kem_pk,
         1,
         KAT_ISSUED_AT,
         KAT_ISSUED_AT + pq_identity::DEFAULT_CERT_TTL_MS,
@@ -104,9 +108,13 @@ fn native_pqc_timing_benchmark() {
     let mldsa_keygen_ms = t0.elapsed().as_secs_f64() * 1_000.0 / f64::from(iters);
     let op_sk = last_op_sk.expect("generated op key");
     let op_pk = op_sk.public_key();
+    let ik_kem_pk = IkKemSecretKey::try_generate()
+        .expect("ik kem keygen")
+        .public_key();
 
-    let body = DelegationCertBody::new_with_default_ttl(root_pk, &op_pk, 1, KAT_ISSUED_AT)
-        .expect("cert body");
+    let body =
+        DelegationCertBody::new_with_default_ttl(root_pk, &op_pk, &ik_kem_pk, 1, KAT_ISSUED_AT)
+            .expect("cert body");
     let body_bytes = body.to_body_bytes();
 
     let t0 = Instant::now();

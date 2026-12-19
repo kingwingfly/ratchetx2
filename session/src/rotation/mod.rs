@@ -5,8 +5,9 @@
 //! # Browser `slh_signer` Web Worker Flow (Zero Engine Locks Across Signing/RPCs)
 //!
 //! 1. **Prepare** ([`Client::prepare_cert_rotation`]): read-only; generates a fresh `ML-DSA-87`
-//!    operational secret key `op_sk_pending` and builds the canonical 2,684-byte
-//!    `cert_body_bytes` for `next_cert_seq = max(local_cert_seq, relay_cert_seq, server_cert_seq) + 1`.
+//!    operational secret key `op_sk_pending` and `ML-KEM-1024` deniable identity key
+//!    `ik_kem_sk_pending`, and builds the canonical 4,252-byte `cert_body_bytes` for
+//!    `next_cert_seq = max(local_cert_seq, relay_cert_seq, server_cert_seq) + 1`.
 //! 2. **Sign** (outside all locks): pass `cert_body_bytes` to the ephemeral `slh_signer` Web
 //!    Worker (`slh_sign_cert`) and assemble with [`PreparedCertRotation::finish_with_signature`],
 //!    or in native/tests call [`PreparedCertRotation::sign_with_root`].

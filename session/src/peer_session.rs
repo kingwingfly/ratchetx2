@@ -6,18 +6,20 @@ use core::mem;
 
 use bytes::Bytes;
 use party::{EncryptedMessage, Party};
-use pq_identity::{AccountId, RootPublicKey};
+use pq_identity::{AccountId, IkKemSecretKey, RootPublicKey};
 use prost::Message as _;
 use protocol::{
     MAX_SAFE_INTEGER,
     content::Hello,
     handshake_v3::{InitialBodyV3, SendInitialV3Request},
     limits::{MAX_HEADER_SIZE, MAX_INITIAL_MESSAGE_SIZE, MAX_INLINE_MESSAGE_SIZE},
-    mailbox_v3::{WRITE_TOKEN_HASH_LENGTH, decode_carried_initial_bytes},
+    mailbox_v3::{
+        EnvelopeV3, WRITE_TOKEN_HASH_LENGTH, decode_carried_initial_bytes, hash_write_token,
+    },
 };
 use subtle::ConstantTimeEq;
-use x3dh::HANDSHAKE_ID_LENGTH;
-use zeroize::ZeroizeOnDrop;
+use x3dh::{HANDSHAKE_ID_LENGTH, HandshakeChallenge, InitiatorPending};
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::envelope::{WriteToken, predict_next_encrypted_header_len};
 use crate::grants::merge_pending_grants;
@@ -109,6 +111,121 @@ impl TryFrom<i32> for Role {
     }
 }
 
+/// Result of completing Bob's Flight-2 [`HandshakeChallenge`] on Alice's initiator [`Session`].
+///
+/// Persist [`Session::state`] and [`Client::state`](crate::Client::state), flush the staged
+/// `new_inbound_token_hash` grant on Alice's mailbox relay, push `confirm_sealed` (Flight 3) to
+/// Bob's mailbox, and then flush any queued application messages.
+#[derive(Debug)]
+pub struct CompletedChallengeV3 {
+    /// Flight-3 [`HandshakeConfirm`](x3dh::HandshakeConfirm) sealed under the Stage-2 mutually
+    /// authenticated `Party` (`wt_a_to_b_auth`), ready for `Session::push_v3`.
+    pub confirm_sealed: Sealed,
+    /// Authenticated `SHA-512("mailbox.v3/write-token\0" || wt_b_to_a_auth)` staged in
+    /// `Session::pending_register_grants` with `pin_active: true`.
+    pub new_inbound_token_hash: [u8; WRITE_TOKEN_HASH_LENGTH],
+    /// Monotonic grant version assigned to `new_inbound_token_hash`.
+    pub grant_version: u64,
+    /// Deterministic 32-byte handshake identifier.
+    pub handshake_id: [u8; HANDSHAKE_ID_LENGTH],
+}
+
+#[cfg(feature = "serde")]
+mod pending_outbound_serde {
+    use pq_identity::{AccountId, CERT_DIGEST_LENGTH};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+    use x3dh::{
+        HANDSHAKE_ID_LENGTH, InitiatorPending, KEY_LENGTH, ML_KEM_1024_SEED_LENGTH,
+        TRANSCRIPT_HASH_LENGTH,
+    };
+    use zeroize::Zeroizing;
+
+    use crate::serde_helpers;
+
+    #[derive(Serialize)]
+    struct WireRef<'a> {
+        account_id_a: AccountId,
+        account_id_b: AccountId,
+        #[serde(with = "serde_helpers::bytes_32")]
+        handshake_id: [u8; HANDSHAKE_ID_LENGTH],
+        cert_seq_a: u64,
+        #[serde(with = "serde_helpers::bytes_64")]
+        cert_digest_a: [u8; CERT_DIGEST_LENGTH],
+        #[serde(with = "serde_helpers::bytes_64")]
+        user_payload_hash: [u8; TRANSCRIPT_HASH_LENGTH],
+        #[serde(with = "serde_helpers::bytes_64")]
+        th_pre: [u8; TRANSCRIPT_HASH_LENGTH],
+        #[serde(with = "serde_helpers::zeroizing_32")]
+        pre_master_secret: &'a Zeroizing<[u8; KEY_LENGTH]>,
+        #[serde(with = "serde_helpers::zeroizing_64")]
+        dk_a1_seed: &'a Zeroizing<[u8; ML_KEM_1024_SEED_LENGTH]>,
+    }
+
+    #[derive(Deserialize)]
+    struct Wire {
+        account_id_a: AccountId,
+        account_id_b: AccountId,
+        #[serde(with = "serde_helpers::bytes_32")]
+        handshake_id: [u8; HANDSHAKE_ID_LENGTH],
+        cert_seq_a: u64,
+        #[serde(with = "serde_helpers::bytes_64")]
+        cert_digest_a: [u8; CERT_DIGEST_LENGTH],
+        #[serde(with = "serde_helpers::bytes_64")]
+        user_payload_hash: [u8; TRANSCRIPT_HASH_LENGTH],
+        #[serde(with = "serde_helpers::bytes_64")]
+        th_pre: [u8; TRANSCRIPT_HASH_LENGTH],
+        #[serde(with = "serde_helpers::zeroizing_32")]
+        pre_master_secret: Zeroizing<[u8; KEY_LENGTH]>,
+        #[serde(with = "serde_helpers::zeroizing_64")]
+        dk_a1_seed: Zeroizing<[u8; ML_KEM_1024_SEED_LENGTH]>,
+    }
+
+    pub(crate) fn serialize<S: Serializer>(
+        value: &Option<InitiatorPending>,
+        serializer: S,
+    ) -> core::result::Result<S::Ok, S::Error> {
+        match value {
+            None => serializer.serialize_none(),
+            Some(p) => {
+                let pms = Zeroizing::new(*p.pre_master_secret());
+                let dk = Zeroizing::new(*p.dk_a1_seed());
+                serializer.serialize_some(&WireRef {
+                    account_id_a: p.account_id_a(),
+                    account_id_b: p.account_id_b(),
+                    handshake_id: *p.handshake_id(),
+                    cert_seq_a: p.cert_seq_a(),
+                    cert_digest_a: *p.cert_digest_a(),
+                    user_payload_hash: *p.user_payload_hash(),
+                    th_pre: *p.th_pre(),
+                    pre_master_secret: &pms,
+                    dk_a1_seed: &dk,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> core::result::Result<Option<InitiatorPending>, D::Error> {
+        let opt = Option::<Wire>::deserialize(deserializer)?;
+        opt.map(|w| {
+            InitiatorPending::from_parts(
+                w.account_id_a,
+                w.account_id_b,
+                w.handshake_id,
+                w.cert_seq_a,
+                w.cert_digest_a,
+                w.user_payload_hash,
+                w.th_pre,
+                w.pre_master_secret,
+                w.dk_a1_seed,
+            )
+            .map_err(de::Error::custom)
+        })
+        .transpose()
+    }
+}
+
 /// Active sending/receiving session inside [`SessionState`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Active {
@@ -120,7 +237,8 @@ pub(crate) struct Active {
     pub(crate) known_by_peer: bool,
     /// Whether `me` initiated this session (enforces strict role-ordered 128-byte AD validation).
     pub(crate) role: Role,
-    /// Encoded `InitialBodyV3` carried until `known_by_peer` (`<= 24 KiB`; empty once known).
+    /// Encoded `InitialBodyV3` retained while `pending_outbound.is_some()` for Flight-1 retries
+    /// (`<= 24 KiB`; cleared once Flight 2 completes).
     #[cfg_attr(
         feature = "serde",
         serde(
@@ -129,14 +247,18 @@ pub(crate) struct Active {
         )
     )]
     pub(crate) initial_message: Bytes,
-    /// Directional 32-byte outgoing write token (`WT_A_to_B` if initiator, `WT_B_to_A` if responder).
+    /// Directional 32-byte outgoing write token (`WT_A_to_B_auth` if initiator, `WT_B_to_A_auth`
+    /// if responder).
     pub(crate) send_write_token: WriteToken,
-    /// 64-byte `SHA-512` hash of the peer's directional write token (`hash(WT_B_to_A)` if
-    /// initiator, `hash(WT_A_to_B)` if responder) for O(1) mailbox dispatch.
+    /// 64-byte `SHA-512` hash of the peer's directional write token for O(1) mailbox dispatch.
     #[cfg_attr(feature = "serde", serde(with = "serde_helpers::bytes_64"))]
     pub(crate) inbound_token_hash: [u8; WRITE_TOKEN_HASH_LENGTH],
     /// Peer's `Hello.session_seq` that created this session (`0` if locally initiated or unset).
     pub(crate) peer_session_seq: u64,
+    /// Initiator-side pending deniable handshake state awaiting Bob's Flight-2 challenge.
+    /// `None` for responders and for initiators after Flight 2 has completed.
+    #[cfg_attr(feature = "serde", serde(default, with = "pending_outbound_serde"))]
+    pub(crate) pending_outbound: Option<InitiatorPending>,
 }
 
 impl ZeroizeOnDrop for Active {}
@@ -150,6 +272,7 @@ impl fmt::Debug for Active {
             .field("role", &self.role)
             .field("initial_message_len", &self.initial_message.len())
             .field("peer_session_seq", &self.peer_session_seq)
+            .field("awaiting_challenge", &self.pending_outbound.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -323,17 +446,27 @@ impl SessionState {
             if active.role == Role::Responder
                 && (!active.known_by_peer
                     || !active.initial_message.is_empty()
+                    || active.pending_outbound.is_some()
                     || active.peer_session_seq > self.peer_session_seq)
             {
                 return Err(ErrorKind::MalformedState.into());
             }
-            if active.known_by_peer && !active.initial_message.is_empty() {
+            if active.known_by_peer
+                && (!active.initial_message.is_empty() || active.pending_outbound.is_some())
+            {
                 return Err(ErrorKind::MalformedState.into());
             }
-            if active.role == Role::Initiator
-                && !active.known_by_peer
-                && active.initial_message.is_empty()
-            {
+            if let Some(pending) = &active.pending_outbound {
+                if active.role != Role::Initiator
+                    || active.known_by_peer
+                    || active.initial_message.is_empty()
+                    || pending.handshake_id() != &active.id
+                    || pending.account_id_a() != me_id
+                    || pending.account_id_b() != peer_id
+                {
+                    return Err(ErrorKind::MalformedState.into());
+                }
+            } else if !active.initial_message.is_empty() {
                 return Err(ErrorKind::MalformedState.into());
             }
             check_v3_party_ad(
@@ -390,7 +523,9 @@ impl SessionState {
     }
 
     fn retire_active(&mut self) {
-        if let Some(active) = self.active.take() {
+        if let Some(active) = self.active.take()
+            && active.pending_outbound.is_none()
+        {
             self.archive(active.into());
         }
         self.last = LastAction::None;
@@ -404,7 +539,9 @@ impl SessionState {
         }
         self.last = LastAction::ReceivedEarlier;
         if self.direction_changes > MAX_DIRECTION_CHANGES {
-            if let Some(active) = self.active.take() {
+            if let Some(active) = self.active.take()
+                && active.pending_outbound.is_none()
+            {
                 self.archive(active.into());
             }
             self.direction_changes = 0;
@@ -513,6 +650,19 @@ impl From<&SessionState> for proto::SessionState {
                 .iter()
                 .map(proto::PendingGrant::from)
                 .collect(),
+            pending_outbound_handshake: state
+                .active
+                .as_ref()
+                .and_then(|active| active.pending_outbound.as_ref())
+                .map(|p| proto::PendingOutboundHandshake {
+                    handshake_id: p.handshake_id().to_vec(),
+                    cert_seq_a: p.cert_seq_a(),
+                    cert_digest_a: p.cert_digest_a().to_vec(),
+                    user_payload_hash: p.user_payload_hash().to_vec(),
+                    th_pre: p.th_pre().to_vec(),
+                    pre_master_secret: p.pre_master_secret().to_vec(),
+                    dk_a1_seed: p.dk_a1_seed().to_vec(),
+                }),
         }
     }
 }
@@ -557,6 +707,24 @@ impl TryFrom<&proto::SessionState> for SessionState {
                 } else {
                     protocol::zeroizing_bytes(state.initial_message.clone())
                 };
+                let pending_outbound = state
+                    .pending_outbound_handshake
+                    .as_ref()
+                    .map(|p| {
+                        InitiatorPending::from_parts(
+                            me_id,
+                            peer_id,
+                            fixed_arr(&p.handshake_id)?,
+                            p.cert_seq_a,
+                            fixed_arr(&p.cert_digest_a)?,
+                            fixed_arr(&p.user_payload_hash)?,
+                            fixed_arr(&p.th_pre)?,
+                            Zeroizing::new(fixed_arr(&p.pre_master_secret)?),
+                            Zeroizing::new(fixed_arr(&p.dk_a1_seed)?),
+                        )
+                        .map_err(|_| Error::from(ErrorKind::MalformedState))
+                    })
+                    .transpose()?;
                 Some(Active {
                     party: Party::try_from(proto_party)?,
                     id: fixed_arr(&state.handshake_id)?,
@@ -566,6 +734,7 @@ impl TryFrom<&proto::SessionState> for SessionState {
                     send_write_token: WriteToken(fixed_arr(&state.send_write_token)?),
                     inbound_token_hash: fixed_arr(&state.inbound_token_hash)?,
                     peer_session_seq: state.active_peer_session_seq,
+                    pending_outbound,
                 })
             }
             None => {
@@ -576,6 +745,7 @@ impl TryFrom<&proto::SessionState> for SessionState {
                     || state.role != 0
                     || !state.initial_message.is_empty()
                     || state.active_peer_session_seq != 0
+                    || state.pending_outbound_handshake.is_some()
                 {
                     return Err(ErrorKind::MalformedState.into());
                 }
@@ -752,6 +922,133 @@ impl<M> Session<M> {
             .active
             .as_ref()
             .is_some_and(|active| active.known_by_peer)
+    }
+
+    /// Whether the active initiator session is still awaiting Bob's Flight-2
+    /// [`HandshakeChallenge`] before application messages can be encrypted.
+    #[must_use]
+    pub fn is_awaiting_challenge(&self) -> bool {
+        self.state
+            .active
+            .as_ref()
+            .is_some_and(|active| active.pending_outbound.is_some())
+    }
+
+    /// The `cert_seq_a` referenced by the active pending outbound handshake, if awaiting Flight 2.
+    #[must_use]
+    pub fn pending_outbound_cert_seq(&self) -> Option<u64> {
+        self.state
+            .active
+            .as_ref()?
+            .pending_outbound
+            .as_ref()
+            .map(InitiatorPending::cert_seq_a)
+    }
+
+    /// The Stage-1 `inbound_token_hash` (`hash(wt_b_to_a)`) expecting Bob's Flight-2 challenge,
+    /// if awaiting Flight 2.
+    #[must_use]
+    pub fn pending_outbound_token_hash(&self) -> Option<[u8; WRITE_TOKEN_HASH_LENGTH]> {
+        let active = self.state.active.as_ref()?;
+        active
+            .pending_outbound
+            .as_ref()
+            .map(|_| active.inbound_token_hash)
+    }
+
+    /// Alice's Stage 3: decrypt and verify Bob's Flight-2 [`HandshakeChallenge`] from `envelope`,
+    /// promote the active session onto the Stage-2 mutually authenticated `Party`, destroy the
+    /// ephemeral `dk_a1_seed`, stage the authenticated inbound write-token grant
+    /// `hash(wt_b_to_a_auth)`, and return [`CompletedChallengeV3`] carrying Flight 3
+    /// (`HandshakeConfirm`) sealed for `Session::push_v3`.
+    pub fn complete_handshake_challenge_v3(
+        &mut self,
+        envelope: &EnvelopeV3,
+        ik_kem_sk: &IkKemSecretKey,
+        next_grant_version: u64,
+    ) -> Result<CompletedChallengeV3> {
+        if next_grant_version == 0 || next_grant_version > MAX_SAFE_INTEGER {
+            return Err(ErrorKind::InvalidArgument.into());
+        }
+        let active = self.state.active.as_mut().ok_or(ErrorKind::NoSession)?;
+        if active.pending_outbound.is_none() {
+            return Err(ErrorKind::InvalidMessage.into());
+        }
+        if !bool::from(
+            envelope
+                .token_hash
+                .as_ref()
+                .ct_eq(active.inbound_token_hash.as_slice()),
+        ) {
+            return Err(ErrorKind::Undecryptable.into());
+        }
+        let inline = envelope.message.as_ref().ok_or(ErrorKind::InvalidMessage)?;
+        // Decrypt on a scratch copy (when `prost` is enabled) so any downstream failure in
+        // `HandshakeChallenge::decode`, `complete_challenge`, `Party::init_responder`, or
+        // `auth_party.encrypt` leaves `active.party` completely untouched.
+        #[cfg(feature = "prost")]
+        let challenge_bytes = {
+            let mut scratch = Party::try_from(&party::proto::Party::from(&active.party))?;
+            Zeroizing::new(scratch.decrypt(inline)?)
+        };
+        #[cfg(not(feature = "prost"))]
+        let challenge_bytes = Zeroizing::new(active.party.decrypt(inline)?);
+        let challenge = HandshakeChallenge::decode(&challenge_bytes)
+            .map_err(|e| Error::new(ErrorKind::InvalidMessage, e))?;
+        let pending = active
+            .pending_outbound
+            .as_ref()
+            .expect("checked pending_outbound is Some");
+        let completed = pending
+            .complete_challenge(ik_kem_sk, &challenge)
+            .map_err(|e| Error::new(ErrorKind::InvalidMessage, e))?;
+
+        let mut auth_party = Party::init_responder(
+            (*completed.agreement.rk_0).into(),
+            (*completed.agreement.ck_b1).into(),
+            (*completed.agreement.hk_b1).into(),
+            (*completed.agreement.nhk_a2).into(),
+            completed.peer_ek_b2.as_slice(),
+            completed.agreement.associated_data,
+        )?;
+        let confirm_bytes = Zeroizing::new(completed.confirm.encode());
+        let confirm_msg = auth_party.encrypt(confirm_bytes.as_slice())?;
+
+        let new_send_token = WriteToken(*completed.agreement.wt_a_to_b);
+        let confirm_write_token = Zeroizing::new(*completed.agreement.wt_confirm_a_to_b);
+        let new_inbound_token_hash = hash_write_token(&completed.agreement.wt_b_to_a);
+        let handshake_id = active.id;
+
+        // Commit atomically: replace Stage-1 bootstrap Party with Stage-2 authenticated Party,
+        // erase `pending_outbound` (zeroizing `dk_a1_seed`), and clear Flight-1 `initial_message`.
+        active.party = auth_party;
+        active.pending_outbound = None;
+        active.initial_message = Bytes::new();
+        active.send_write_token = new_send_token;
+        active.inbound_token_hash = new_inbound_token_hash;
+        self.state.last = LastAction::Sent;
+        self.allow_initial_hello_id = None;
+
+        self.queue_pending_grant(PendingGrant {
+            token_hash: new_inbound_token_hash,
+            grant_version: next_grant_version,
+            pin_active: true,
+        })?;
+        self.state.reconcile_pending_grants();
+
+        // Flight 3 uses the dedicated confirmation write token `wt_confirm_a_to_b` so Bob can
+        // complete the handshake without opening `wt_a_to_b` (application traffic) before Accept.
+        let confirm_sealed = Sealed {
+            message: confirm_msg,
+            write_token: confirm_write_token,
+            initial_message: None,
+        };
+        Ok(CompletedChallengeV3 {
+            confirm_sealed,
+            new_inbound_token_hash,
+            grant_version: next_grant_version,
+            handshake_id,
+        })
     }
 
     /// Maximum plaintext byte length that can be sealed by the next [`Session::encrypt`] call
@@ -1110,7 +1407,9 @@ impl<M> Session<M> {
                     .is_none_or(|current| current.known_by_peer || active.id > current.id);
             if takes_over {
                 let new_active_id = active.id;
-                if let Some(current) = state.active.replace(active) {
+                if let Some(current) = state.active.replace(active)
+                    && current.pending_outbound.is_none()
+                {
                     state.archive(current.into());
                 }
                 state.last = if started_here {
@@ -1156,7 +1455,9 @@ impl<M> Session<M> {
         let mut error = None;
         let mut duplicate = None;
         let mut evicted = None;
-        if let Some(active) = &mut state.active {
+        if let Some(active) = &mut state.active
+            && active.pending_outbound.is_none()
+        {
             match active.party.decrypt(message) {
                 Ok(content) => {
                     active.known_by_peer = true;
@@ -1213,12 +1514,12 @@ impl<M> Session<M> {
         }
     }
 
-    /// Encrypt `content` on the active session, enforcing `MAX_INLINE_MESSAGE_SIZE` (64 KiB) and
-    /// `<= 24 KiB` carried initial limits **strictly BEFORE** advancing the Double Ratchet state.
+    /// Encrypt `content` on the active Stage-2 authenticated session, enforcing
+    /// `MAX_INLINE_MESSAGE_SIZE` (64 KiB) **strictly BEFORE** advancing the Double Ratchet state.
     ///
-    /// Captures the sealing session's directional `send_write_token` and optional carried
-    /// `initial_message` (shared zero-copy via [`Bytes`]) onto [`Sealed`] so subsequent pushes
-    /// stay bound to the sealing session.
+    /// Returns [`ErrorKind::HandshakePending`] if the active initiator session is still awaiting
+    /// Bob's Flight-2 challenge. Captures the sealing session's directional `send_write_token`
+    /// onto [`Sealed`] so subsequent pushes stay bound to the sealing session.
     ///
     /// **Crash-safe persistence**: callers MUST atomically persist the updated [`SessionState`]
     /// together with the returned [`Sealed`] outbox record BEFORE transmitting `PushV3`, because
@@ -1226,11 +1527,11 @@ impl<M> Session<M> {
     pub fn encrypt(&mut self, content: &[u8]) -> Result<Sealed> {
         let state = &mut self.state;
         let active = state.active.as_mut().ok_or(ErrorKind::NoSession)?;
-
-        // Enforce carried initial and inline message size budgets BEFORE mutating `active.party`!
-        if active.initial_message.len() > MAX_INITIAL_MESSAGE_SIZE {
-            return Err(ErrorKind::LimitExceeded.into());
+        if active.pending_outbound.is_some() {
+            return Err(ErrorKind::HandshakePending.into());
         }
+
+        // Enforce inline message size budgets BEFORE mutating `active.party`!
         let predicted_header_len = predict_next_encrypted_header_len(&active.party);
         let predicted_content_len = content
             .len()
@@ -1247,8 +1548,6 @@ impl<M> Session<M> {
         debug_assert_eq!(message.content.len(), predicted_content_len);
 
         let write_token = active.send_write_token.as_zeroizing();
-        let initial_message =
-            (!active.initial_message.is_empty()).then(|| active.initial_message.clone());
         if state.last == LastAction::ReceivedEarlier {
             state.direction_changes = state.direction_changes.saturating_add(1);
         }
@@ -1257,7 +1556,7 @@ impl<M> Session<M> {
         Ok(Sealed {
             message,
             write_token,
-            initial_message,
+            initial_message: None,
         })
     }
 }

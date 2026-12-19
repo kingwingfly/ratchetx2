@@ -5,8 +5,8 @@ use std::sync::OnceLock;
 use bytes::Bytes;
 use party::EncryptedMessage;
 use pq_identity::{
-    AccountId, DEFAULT_CERT_TTL_MS, DelegationCert as IdentityCert, OpPublicKey, OpSecretKey,
-    RootSecretKey,
+    AccountId, DEFAULT_CERT_TTL_MS, DelegationCert as IdentityCert, IkKemSecretKey, OpPublicKey,
+    OpSecretKey, RootSecretKey,
 };
 use x3dh::LocalPrekeys;
 
@@ -37,9 +37,11 @@ fn fixture() -> &'static Fixture {
         let root_sk = RootSecretKey::from_seeds(&[0x11; 32], &[0x22; 32], &[0x33; 32]);
         let op_sk = OpSecretKey::from_seed(&[0x44; 32]);
         let op_pk = op_sk.public_key();
+        let ik_kem_pk = IkKemSecretKey::from_seed(&[0x55; 64]).public_key();
         let cert = IdentityCert::sign_with_opt_rand(
             &root_sk,
             &op_pk,
+            &ik_kem_pk,
             1,
             NOW,
             NOW + DEFAULT_CERT_TTL_MS,
@@ -98,7 +100,6 @@ fn every_rpc_and_prekey_context_string_is_distinct_and_valid() {
         pq_identity::DELEGATION_CERT_CONTEXT,
         pq_identity::SPK_SIGN_CONTEXT,
         pq_identity::OPK_BATCH_SIGN_CONTEXT,
-        x3dh::INITIATOR_AUTH_CONTEXT,
         MANIFEST_CONTEXT,
         LIST_INITIAL_MESSAGES_CONTEXT,
         ACK_INITIAL_MESSAGES_CONTEXT,
@@ -627,11 +628,11 @@ fn initial_message_validation_and_carried_digest_invariants() {
         stamped.checked_body().unwrap().carried_digest()
     );
 
-    // Maximum application bytes plus the authenticated inner header fit in the independent outer cap.
+    // Maximum application bytes plus the unsigned inner header fit in the independent outer cap.
     assert_eq!(x3dh::MAX_USER_PAYLOAD_LEN, 8192);
     assert_eq!(
         x3dh::INITIAL_INNER_HEADER_LENGTH + x3dh::MAX_USER_PAYLOAD_LEN,
-        12_895
+        8_268
     );
     let mut boundary = base.clone();
     let content_len = |b: &InitialBodyV3| b.first_message.as_ref().unwrap().content.len();

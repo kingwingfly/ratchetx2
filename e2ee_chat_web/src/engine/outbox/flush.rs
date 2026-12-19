@@ -54,6 +54,7 @@ enum NextPush {
     Done,
     FlushPendingGrant,
     NeedsNewSession,
+    PushHandshakeConfirm(Box<(u64, Vec<u8>, String, PushV3Request)>),
     Push(Box<PreparedPush>),
 }
 
@@ -296,7 +297,52 @@ impl<V: VaultStore> Engine<V> {
 
                 // Loop locally while sealing/recovering without network RPCs.
                 let mut step = NextPush::Done;
-                while let Some(contact) = inner.contact(peer)
+                let mut skip_outbox_loop = false;
+                if let Some(contact) = inner.contact(peer)
+                    && let Some(confirm_rec) = contact.state.pending_handshake_confirm.clone()
+                {
+                    let active_id = contact
+                        .session
+                        .active_handshake_id()
+                        .map(|id| id.to_vec())
+                        .unwrap_or_default();
+                    let matches_active = !contact.session.needs_new_session()
+                        && !confirm_rec.session_id.is_empty()
+                        && confirm_rec.session_id == active_id;
+                    if !matches_active {
+                        contact.state.pending_handshake_confirm = None;
+                        let _ = inner.save_state().await;
+                        if !self.is_live(vgen) {
+                            return Ok(false);
+                        }
+                    } else if contact.session.has_pending_active_grant() {
+                        step = if !tried_grant_flush {
+                            NextPush::FlushPendingGrant
+                        } else {
+                            NextPush::Done
+                        };
+                        skip_outbox_loop = true;
+                    } else if let Some(req) = confirm_rec
+                        .to_sealed()
+                        .and_then(|s| s.try_push_v3_request(peer).ok())
+                    {
+                        step = NextPush::PushHandshakeConfirm(Box::new((
+                            contact.state.conversation_gen,
+                            confirm_rec.session_id.clone(),
+                            inner.server.clone(),
+                            req,
+                        )));
+                        skip_outbox_loop = true;
+                    } else {
+                        contact.state.pending_handshake_confirm = None;
+                        let _ = inner.save_state().await;
+                        if !self.is_live(vgen) {
+                            return Ok(false);
+                        }
+                    }
+                }
+                while !skip_outbox_loop
+                    && let Some(contact) = inner.contact(peer)
                     && let Some(mut outgoing) = contact.state.outbox.first().cloned()
                 {
                     if !self.is_live(vgen) {
@@ -312,7 +358,10 @@ impl<V: VaultStore> Engine<V> {
                         step = NextPush::Done;
                         break;
                     }
-                    if contact.state.request || contact.state.provisional {
+                    if contact.state.request
+                        || contact.state.provisional
+                        || contact.session.is_awaiting_challenge()
+                    {
                         step = NextPush::Done;
                         break;
                     }
@@ -1848,6 +1897,51 @@ impl<V: VaultStore> Engine<V> {
                         }
                         Err(e) => {
                             result = Err(e);
+                            break;
+                        }
+                    }
+                }
+                NextPush::PushHandshakeConfirm(boxed) => {
+                    let (conv_gen, confirm_session_id, server, push_req) = *boxed;
+                    let push_res = Fetch::client(&server)
+                        .push_v3(push_req)
+                        .await
+                        .map(|_| ())
+                        .map_err(session::Error::from);
+                    if !self.is_live(vgen) {
+                        return Ok(false);
+                    }
+                    match push_res {
+                        Ok(()) => {
+                            let mut guard = self.lock_inner().await;
+                            if !self.is_live(vgen) {
+                                return Ok(false);
+                            }
+                            if let Some(inner) = guard.as_mut()
+                                && let Some(contact) = inner.contact(peer)
+                                && contact.state.conversation_gen == conv_gen
+                                && contact
+                                    .state
+                                    .pending_handshake_confirm
+                                    .as_ref()
+                                    .is_some_and(|r| r.session_id == confirm_session_id)
+                            {
+                                contact.state.pending_handshake_confirm = None;
+                                if let Err(e) = inner.save_state().await {
+                                    result = Err(describe(&e));
+                                    break;
+                                }
+                                changed = true;
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            if e.kind() == ErrorKind::WriteTokenRejected {
+                                self.queue.record_approval_backoff(peer);
+                            } else {
+                                self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
+                                result = Err(describe(&e));
+                            }
                             break;
                         }
                     }

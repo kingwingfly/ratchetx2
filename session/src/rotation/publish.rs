@@ -313,6 +313,25 @@ impl<H> Client<H> {
             .cert
             .check_freshness_live(timestamp, MAX_CLOCK_SKEW)?;
 
+        // Preflight retained generation capacity BEFORE mutating `prekeys`: ensure installing a
+        // fresh SPK generation during cert rotation cannot evict a generation still referenced by
+        // an unexpired pending inbound handshake (`MAX_STORED_GENERATIONS`).
+        let effective_preserve = self.effective_preserve_spk_ids_at(timestamp, &[]);
+        let retained_after_prune = self
+            .state
+            .prekeys
+            .retained_spk_ids_after_prune(&effective_preserve);
+        let evict_count = retained_after_prune
+            .len()
+            .saturating_sub(x3dh::MAX_STORED_GENERATIONS.saturating_sub(1));
+        if retained_after_prune
+            .iter()
+            .take(evict_count)
+            .any(|id| effective_preserve.contains(id))
+        {
+            return Err(ErrorKind::LimitExceeded.into());
+        }
+
         let manifest_seq = self
             .state
             .manifest_seq
@@ -431,7 +450,8 @@ impl<H> Client<H> {
         }
         if self.apply_mutation_receipt(response)? {
             self.displaced_protected_batches = None;
-            self.state.prekeys.prune_to_kept(&[]);
+            let preserve_spk_ids = self.effective_preserve_spk_ids(&[]);
+            self.state.prekeys.prune_to_kept(&preserve_spk_ids);
             self.state.prune_manifest_digests_preserving(&[]);
         }
         Ok(())
@@ -532,28 +552,29 @@ impl<H> Client<H> {
         {
             return Err(ErrorKind::LimitExceeded.into());
         }
-        // Preflight retained generation capacity BEFORE mutating `prekeys`: if pruning cannot
-        // free a slot because the oldest generation(s) that would be evicted are explicitly
-        // preserved, fail with `LimitExceeded` rather than silently dropping preserved keys.
+        let timestamp = self.trusted_timestamp()?;
+        self.state
+            .active_cert
+            .check_freshness_live(timestamp, MAX_CLOCK_SKEW)?;
+
+        // Preflight retained generation capacity BEFORE mutating `prekeys`: merge caller-supplied
+        // preservation IDs with every unexpired pending inbound handshake's SPK ID using the
+        // validated `timestamp` so a failed clock check never mutates pending handshakes.
+        let effective_preserve = self.effective_preserve_spk_ids_at(timestamp, preserve_spk_ids);
         let retained_after_prune = self
             .state
             .prekeys
-            .retained_spk_ids_after_prune(preserve_spk_ids);
+            .retained_spk_ids_after_prune(&effective_preserve);
         let evict_count = retained_after_prune
             .len()
             .saturating_sub(x3dh::MAX_STORED_GENERATIONS.saturating_sub(1));
         if retained_after_prune
             .iter()
             .take(evict_count)
-            .any(|id| preserve_spk_ids.contains(id))
+            .any(|id| effective_preserve.contains(id))
         {
             return Err(ErrorKind::LimitExceeded.into());
         }
-
-        let timestamp = self.trusted_timestamp()?;
-        self.state
-            .active_cert
-            .check_freshness_live(timestamp, MAX_CLOCK_SKEW)?;
 
         let prev_manifest_seq = self.state.manifest_seq;
         let prev_prekey_generation = self.state.prekey_generation;
@@ -639,7 +660,10 @@ impl<H> Client<H> {
             return Err(ErrorKind::InvalidResponse.into());
         }
         if self.apply_mutation_receipt(response)? {
-            self.state.prekeys.prune_to_kept(&prepared.preserve_spk_ids);
+            // Recompute preservation at commit time so any pending inbound challenges issued while
+            // `PublishV3` was in flight keep their SPK generation intact.
+            let preserve_spk_ids = self.effective_preserve_spk_ids(&prepared.preserve_spk_ids);
+            self.state.prekeys.prune_to_kept(&preserve_spk_ids);
             self.state
                 .prune_manifest_digests_preserving(&prepared.preserve_manifest_digests);
         }

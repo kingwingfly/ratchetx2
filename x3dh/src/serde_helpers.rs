@@ -713,7 +713,6 @@ struct InitialInnerPayloadWireRef<'a> {
     cert_seq_a: u64,
     #[serde(serialize_with = "serialize_64")]
     cert_digest_a: &'a [u8; CERT_DIGEST_LENGTH],
-    sig_a: &'a OpSignature,
     #[serde(serialize_with = "serialize_user_payload")]
     user_payload: &'a [u8],
 }
@@ -724,7 +723,6 @@ struct InitialInnerPayloadWire {
     cert_seq_a: u64,
     #[serde(deserialize_with = "deserialize_64")]
     cert_digest_a: [u8; CERT_DIGEST_LENGTH],
-    sig_a: OpSignature,
     #[serde(deserialize_with = "deserialize_user_payload")]
     user_payload: Vec<u8>,
 }
@@ -734,7 +732,6 @@ impl Serialize for InitialInnerPayload {
         InitialInnerPayloadWireRef {
             cert_seq_a: self.cert_seq_a,
             cert_digest_a: &self.cert_digest_a,
-            sig_a: &self.sig_a,
             user_payload: &self.user_payload,
         }
         .serialize(serializer)
@@ -751,7 +748,6 @@ impl<'de> Deserialize<'de> for InitialInnerPayload {
         Ok(Self {
             cert_seq_a: w.cert_seq_a,
             cert_digest_a: w.cert_digest_a,
-            sig_a: w.sig_a,
             user_payload: w.user_payload,
         })
     }

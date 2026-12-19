@@ -37,7 +37,8 @@ message ErrorDetail {
 }
 
 // A v3 delegation certificate: the account's root SLH-DSA-SHA2-256f key certifying a rotating
-// ML-DSA-87 operational key (ctx "ratchetx2.delegation.v3").
+// ML-DSA-87 operational key and a rotating ML-KEM-1024 deniable identity key
+// (ctx "ratchetx2.delegation.v3").
 message DelegationCert {
   // Certificate format version (3).
   uint32 version = 1;
@@ -51,8 +52,10 @@ message DelegationCert {
   uint64 issued_at = 5;
   // Expiration time in milliseconds since the Unix epoch (issued_at + <= 95 days).
   uint64 expires_at = 6;
-  // Hedged SLH-DSA-SHA2-256f signature over the canonical 2,684-byte body (49,856 bytes).
+  // Hedged SLH-DSA-SHA2-256f signature over the canonical 4,252-byte body (49,856 bytes).
   bytes signature = 7;
+  // Certified ML-KEM-1024 deniable identity encapsulation key (1,568 bytes).
+  bytes ik_kem_pk = 8;
 }
 
 // An ML-DSA-87 signed statement of an account's active signed prekey generation, bound to the

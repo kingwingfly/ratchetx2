@@ -37,8 +37,7 @@ use crate::vault::{
 use crate::{glue, transport};
 use attachments::{ChunkSource, upload::VoiceNoteMeta};
 use contact::{
-    Contact, DisplayedEntry, FarewellMode, restore_contacts, stored_contacts,
-    stored_contacts_with_preserved,
+    Contact, DisplayedEntry, FarewellMode, restore_contacts, stored_contacts_with_preserved,
 };
 use futures_util::future::{Either, select};
 use futures_util::lock::Mutex;
@@ -1924,13 +1923,14 @@ impl Engine<Vault> {
         let signed = prepared_cert
             .finish_with_signature(sig)
             .map_err(|e| VaultOpenError::Failed(describe(&e)))?;
-        let (active_op_key, active_cert) = signed.into_parts();
+        let (active_op_key, active_ik_kem_key, active_cert) = signed.into_parts();
         let mut peer_slot_key = Zeroizing::new([0u8; pq_identity::PEER_SLOT_KEY_LENGTH]);
         getrandom::fill(peer_slot_key.as_mut_slice())
             .map_err(|e| VaultOpenError::Failed(format!("random number generator failed: {e}")))?;
         let client = Client::from_initial_cert(
             Fetch::client(&address),
             active_op_key,
+            active_ik_kem_key,
             active_cert,
             peer_slot_key,
             clock,
@@ -3320,6 +3320,11 @@ impl<V: VaultStore> Engine<V> {
                     client.next_grant_version = client
                         .next_grant_version
                         .max(min_grant_version.saturating_add(1));
+                    // Discard any persisted pending inbound handshakes for `peer` atomically in
+                    // the deletion transaction so a late Flight 3 cannot resurrect a chat request.
+                    client
+                        .pending_inbound_handshakes
+                        .retain(|p| p.sender_account_id.as_slice() != peer.as_bytes());
                 }
                 if let Some(existing) = state
                     .pending_revokes
@@ -3376,6 +3381,7 @@ impl<V: VaultStore> Engine<V> {
                     return Err(describe(&e));
                 }
                 let _ = inner.client.allocate_grant_version();
+                let _ = inner.client.discard_inbound_challenges_for_peer(&peer);
                 if !self.is_live(vgen) {
                     return Err("locked".into());
                 }
@@ -4155,6 +4161,25 @@ impl<V: VaultStore> Inner<V> {
                 });
             }
         }
+    }
+
+    /// Retire any awaiting-challenge outbound handshake whose `cert_seq_a` no longer has a local
+    /// `ML-KEM-1024` identity key (e.g. after compromise revocation or retained-key expiry) so
+    /// the existing greeting/outbox recovery flow re-initiates cleanly under the active cert while
+    /// preserving all queued messages.
+    pub(super) fn retire_uncompletable_outbound_handshakes(&mut self) -> Vec<AccountId> {
+        let mut retired = Vec::new();
+        for contact in &mut self.contacts {
+            if let Some(cert_seq_a) = contact.session.pending_outbound_cert_seq()
+                && self.client.ik_kem_key_for_cert_seq(cert_seq_a).is_none()
+            {
+                contact.session.discard_active();
+                contact.state.pending_handshake_confirm = None;
+                contact.state.greeting_delivery = crate::vault::GREETING_DELIVERY_UNSENT;
+                retired.push(contact.peer);
+            }
+        }
+        retired
     }
 
     pub(super) fn stage_write_token_grant(

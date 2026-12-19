@@ -7,7 +7,7 @@
 //! - [`OP_SLH_KEYGEN`] (`"slh_keygen"`): generate a fresh `SLH-DSA-SHA2-256f` root keypair.
 //! - [`OP_SLH_VALIDATE_ROOT`] recovers the public key after full seed-to-root validation.
 //! - [`OP_SLH_SIGN_CERT`] (`"slh_sign_cert"`): validate exact v3 `DelegationCert` `cert_body_bytes`
-//!   (`2,684 B`, `version == 3`, `MAX_SAFE_INTEGER` & `<= 95`-day TTL bounds, and `root_pk`
+//!   (`4,252 B`, `version == 3`, `MAX_SAFE_INTEGER` & `<= 95`-day TTL bounds, and `root_pk`
 //!   matching the supplied `root_sk`) before running hedged FIPS 205 `SLH-DSA-SHA2-256f` signing
 //!   with `ctx = b"ratchetx2.delegation.v3"`.
 //!
@@ -64,7 +64,7 @@ pub fn slh_keygen() -> Result<
 
 /// Strictly validate an `slh_sign_cert` request BEFORE running `SLH-DSA-SHA2-256f` signing:
 ///
-/// 1. Validates exact `cert_body_bytes` length (`2,684 B`), `version == 3`, `1 <= cert_seq <= 2^53 - 1`,
+/// 1. Validates exact `cert_body_bytes` length (`4,252 B`), `version == 3`, `1 <= cert_seq <= 2^53 - 1`,
 ///    `1 <= issued_at < expires_at <= 2^53 - 1`, and `expires_at - issued_at <= 95 days`.
 /// 2. Validates `root_sk_bytes` length (`128 B`) and constant-time `pk_root` consistency.
 /// 3. Asserts the `root_pk` embedded in `cert_body_bytes` matches `root_sk.public_key()`.
@@ -363,7 +363,7 @@ pub mod wire {
     ///
     /// Supported request frames:
     /// - `[id, "slh_keygen"]` -> `[id, true, root_sk[128], root_pk[64]]`
-    /// - `[id, "slh_sign_cert", root_sk[128], cert_body_bytes[2684]]` -> `[id, true, sig[49856]]`
+    /// - `[id, "slh_sign_cert", root_sk[128], cert_body_bytes[4252]]` -> `[id, true, sig[49856]]`
     pub fn process_request(data: JsValue) -> WireReply {
         let frame = match Frame::parse(data) {
             Ok(frame) => frame,
@@ -457,7 +457,7 @@ pub mod wire {
 #[cfg(test)]
 mod tests {
     use pq_identity::{
-        DEFAULT_CERT_TTL_MS, DelegationCert, DelegationCertBody, MAX_CERT_TTL_MS,
+        DEFAULT_CERT_TTL_MS, DelegationCert, DelegationCertBody, IkKemSecretKey, MAX_CERT_TTL_MS,
         MAX_CLOCK_SKEW_MS, MAX_SAFE_INTEGER, OpSecretKey, RootPublicKey, RootSecretKey,
     };
 
@@ -468,9 +468,13 @@ mod tests {
         let (root_sk_bytes, root_pk_bytes) = slh_keygen().expect("slh_keygen");
         let root_pk = RootPublicKey::from_bytes(root_pk_bytes);
         let op_pk = OpSecretKey::try_generate().expect("op keygen").public_key();
+        let ik_kem_pk = IkKemSecretKey::try_generate()
+            .expect("ik kem keygen")
+            .public_key();
         let issued_at: u64 = 1_760_000_000_000;
-        let body = DelegationCertBody::new_with_default_ttl(root_pk, &op_pk, 1, issued_at)
-            .expect("valid body");
+        let body =
+            DelegationCertBody::new_with_default_ttl(root_pk, &op_pk, &ik_kem_pk, 1, issued_at)
+                .expect("valid body");
         let body_bytes = body.to_body_bytes();
 
         let sig =
@@ -492,9 +496,11 @@ mod tests {
         let root_sk_bytes = root_sk.to_bytes();
         let root_pk = root_sk.public_key();
         let op_pk = OpSecretKey::from_seed(&[0x44; 32]).public_key();
+        let ik_kem_pk = IkKemSecretKey::from_seed(&[0x77; 64]).public_key();
         let issued_at = 1_760_000_000_000u64;
         let valid_body =
-            DelegationCertBody::new_with_default_ttl(root_pk, &op_pk, 1, issued_at).unwrap();
+            DelegationCertBody::new_with_default_ttl(root_pk, &op_pk, &ik_kem_pk, 1, issued_at)
+                .unwrap();
         let valid_bytes = valid_body.to_body_bytes();
 
         // Arbitrary short message (oracle rejection).
@@ -507,21 +513,26 @@ mod tests {
 
         // `cert_seq == 0` and `cert_seq > MAX_SAFE_INTEGER`.
         let mut bad_seq = *valid_bytes;
-        bad_seq[2660..2668].copy_from_slice(&0u64.to_be_bytes());
+        bad_seq[4228..4236].copy_from_slice(&0u64.to_be_bytes());
         assert!(validate_sign_cert_request(root_sk_bytes.as_slice(), &bad_seq).is_err());
-        bad_seq[2660..2668].copy_from_slice(&(MAX_SAFE_INTEGER + 1).to_be_bytes());
+        bad_seq[4228..4236].copy_from_slice(&(MAX_SAFE_INTEGER + 1).to_be_bytes());
         assert!(validate_sign_cert_request(root_sk_bytes.as_slice(), &bad_seq).is_err());
 
         // TTL > 95 days.
         let mut bad_ttl = *valid_bytes;
-        bad_ttl[2676..2684].copy_from_slice(&(issued_at + MAX_CERT_TTL_MS + 1).to_be_bytes());
+        bad_ttl[4244..4252].copy_from_slice(&(issued_at + MAX_CERT_TTL_MS + 1).to_be_bytes());
         assert!(validate_sign_cert_request(root_sk_bytes.as_slice(), &bad_ttl).is_err());
 
         // Mismatched `root_pk` embedded in body vs `root_sk`.
         let other_root = RootSecretKey::from_seeds(&[0x99; 32], &[0x88; 32], &[0x77; 32]);
-        let other_body =
-            DelegationCertBody::new_with_default_ttl(other_root.public_key(), &op_pk, 1, issued_at)
-                .unwrap();
+        let other_body = DelegationCertBody::new_with_default_ttl(
+            other_root.public_key(),
+            &op_pk,
+            &ik_kem_pk,
+            1,
+            issued_at,
+        )
+        .unwrap();
         assert!(
             validate_sign_cert_request(
                 root_sk_bytes.as_slice(),

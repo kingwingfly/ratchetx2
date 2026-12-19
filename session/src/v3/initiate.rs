@@ -18,7 +18,8 @@ use x3dh::{HANDSHAKE_ID_LENGTH, MAX_USER_PAYLOAD_LEN, VerifiedBundle};
 use zeroize::Zeroizing;
 
 use crate::{
-    Active, Client, MAX_PEER_PINS, PeerCertPin, ServerClock, Session, WriteToken,
+    Active, Client, CompletedChallengeV3, MAX_PEER_PINS, PeerCertPin, ServerClock, Session,
+    WriteToken,
     error::{Error, ErrorKind, Result},
     extract_hello,
 };
@@ -305,7 +306,6 @@ impl<H> Client<H> {
 
         let init = claimed.bundle.initiate(
             &self.state.active_cert,
-            &self.state.active_op_key,
             &claimed.bundle.raw().root_pk,
             &claimed.audience,
             user_payload,
@@ -330,9 +330,11 @@ impl<H> Client<H> {
         // Persist Bob's updated cert/manifest pin monotonically.
         self.state.upsert_peer_pin(claimed.updated_pin)?;
 
-        // Directional write tokens:
-        // - Alice sends with WT_A_to_B (`wt_a_to_b`)
-        // - Bob sends with WT_B_to_A (`wt_b_to_a`), so Alice registers `hash(wt_b_to_a)`
+        // Stage-1 directional write tokens:
+        // - Bob delivers Flight 2 (`HandshakeChallenge`) using WT_B_to_A (`wt_b_to_a`), so Alice
+        //   registers `hash(wt_b_to_a)` before transmitting Flight 1.
+        // - Application messages cannot be encrypted until Flight 2 completes and replaces
+        //   `send_write_token` / `inbound_token_hash` with the Stage-2 authenticated tokens.
         let send_write_token = WriteToken(*init.agreement.wt_a_to_b);
         let inbound_token_hash = hash_write_token(&init.agreement.wt_b_to_a);
         let handshake_id = init.agreement.handshake_id;
@@ -350,6 +352,7 @@ impl<H> Client<H> {
                 send_write_token,
                 inbound_token_hash,
                 peer_session_seq: 0,
+                pending_outbound: Some(init.pending),
             },
             self.root_pk,
             peer_root_pk,
@@ -393,6 +396,29 @@ impl<H> Client<H> {
         session.accept_replacement(prepared.session)?;
         Ok(prepared.request)
     }
+
+    /// Convenience Stage-3 initiator completion: look up Alice's `IkKemSecretKey` matching
+    /// `session.pending_outbound_cert_seq()` (active or retained unexpired superseded cert),
+    /// allocate the next monotonic grant version, and complete Bob's Flight-2 challenge on
+    /// `session`.
+    pub fn complete_handshake_challenge_v3<M>(
+        &mut self,
+        session: &mut Session<M>,
+        envelope: &protocol::mailbox_v3::EnvelopeV3,
+    ) -> Result<CompletedChallengeV3> {
+        let cert_seq = session
+            .pending_outbound_cert_seq()
+            .ok_or(ErrorKind::InvalidMessage)?;
+        let ik_kem_sk = self
+            .ik_kem_key_for_cert_seq(cert_seq)
+            .ok_or(ErrorKind::CertRevoked)?
+            .clone();
+        let next_grant_version = self.peek_grant_version()?;
+        let completed =
+            session.complete_handshake_challenge_v3(envelope, &ik_kem_sk, next_grant_version)?;
+        self.commit_grant_version(next_grant_version);
+        Ok(completed)
+    }
 }
 
 impl<H: LocalHandshakeV3> Client<H> {
@@ -433,6 +459,9 @@ impl<H: LocalHandshakeV3> Client<H> {
     /// [`Client::state`] and [`Session::state`], register `inbound_token_hash`, call
     /// [`Client::send_prepared_initiate_v3`], and retry after restart via
     /// [`Session::pending_initial_request`].
+    #[deprecated(
+        note = "transmits Flight 1 before reply-grant registration; use prepare_initiate_v3, register inbound_token_hash, then call send_prepared_initiate_v3"
+    )]
     pub async fn initiate_v3<M>(
         &mut self,
         audience: &str,
@@ -475,6 +504,9 @@ impl<H: LocalHandshakeV3> Client<H> {
     /// persist [`Session::state`] and [`Client::state`], register the new write token, transmit
     /// via [`Client::send_prepared_initiate_v3`], and retry unconfirmed greetings using
     /// [`Session::pending_initial_request`].
+    #[deprecated(
+        note = "transmits Flight 1 before reply-grant registration; use prepare_start_again_v3, register inbound_token_hash, then call send_prepared_initiate_v3"
+    )]
     pub async fn start_again_v3<M: Clone>(
         &mut self,
         audience: &str,

@@ -1,9 +1,13 @@
+#![allow(deprecated)]
+
 mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::{AUDIENCE, DAY_MS, MINUTE_MS, TestEnv, alice_root, bob_root, carol_root, dave_root};
-use pq_identity::{DELEGATION_CERT_CONTEXT, DelegationCert, DelegationCertBody, OpSecretKey};
+use pq_identity::{
+    DELEGATION_CERT_CONTEXT, DelegationCert, DelegationCertBody, IkKemSecretKey, OpSecretKey,
+};
 use protocol::{
     MAX_CLOCK_SKEW,
     handshake_v3::{
@@ -15,7 +19,7 @@ use protocol::{
     },
 };
 use session::{
-    AcceptInitialOutcome, Client, ErrorKind, PeerCertPin, ProvisionalInitialOutcome,
+    ChallengeInitialOutcome, Client, ErrorKind, PeerCertPin, ProvisionalInitialOutcome,
     ReconcileOutcome, check_server_info_v3_with, get_peer_manifest_v3_with,
     transmit_publish_v3_with, verify_sender_cert_offline,
 };
@@ -120,13 +124,11 @@ async fn provisional_receive_consumes_nothing_on_every_failure_mode() {
     assert_eq!(listed.messages.len(), 1);
     let wire = listed.messages[0].clone();
 
-    // 1. Transient relay failure during `accept_listed_v3` puts item in `transient_errors`,
+    // 1. Transient relay failure during `challenge_listed_v3` puts item in `transient_errors`,
     // EXCLUDES it from `ack_ids`, and consumes ZERO OPKs!
     fail_manifest.store(true, Ordering::SeqCst);
-    let transient_batch = bob
-        .accept_listed_v3(AUDIENCE, &listed, env.mailbox.clone())
-        .await;
-    assert!(transient_batch.accepted.is_empty());
+    let transient_batch = bob.challenge_listed_v3(AUDIENCE, &listed).await;
+    assert!(transient_batch.challenges.is_empty());
     assert!(transient_batch.rejected.is_empty());
     assert!(transient_batch.ack_ids.is_empty());
     assert_eq!(transient_batch.transient_errors.len(), 1);
@@ -160,9 +162,11 @@ async fn provisional_receive_consumes_nothing_on_every_failure_mode() {
 
     // 2b. Check 2 failure: equivocating cert at same cert_seq=1 with a DIFFERENT op_pk!
     let alt_op = OpSecretKey::try_generate().unwrap();
+    let alt_ik_kem = IkKemSecretKey::try_generate().unwrap();
     let alt_body = DelegationCertBody::new_with_default_ttl(
         alice.root_pk(),
         &alt_op.public_key(),
+        &alt_ik_kem.public_key(),
         1,
         env.clock.now(),
     )
@@ -210,14 +214,11 @@ async fn provisional_receive_consumes_nothing_on_every_failure_mode() {
     assert!(!err.needs_cert_renewal());
     assert_eq!(bob.current_opk_count(), 4);
 
-    // 3. After ALL those failed provisional attempts, the genuine initial STILL commits cleanly
-    // because the OPK was NEVER consumed before all 6 checks passed!
-    let retry_batch = bob
-        .accept_listed_v3(AUDIENCE, &listed, env.mailbox.clone())
-        .await;
-    assert_eq!(retry_batch.accepted.len(), 1);
-    assert_eq!(retry_batch.accepted[0].first_message, b"real-initial");
-    assert_eq!(bob.current_opk_count(), 3);
+    // 3. After ALL those failed provisional attempts, the genuine initial STILL challenges cleanly
+    // because the OPK was NEVER consumed before all checks (and Flight 3) passed!
+    let retry_batch = bob.challenge_listed_v3(AUDIENCE, &listed).await;
+    assert_eq!(retry_batch.challenges.len(), 1);
+    assert_eq!(bob.current_opk_count(), 4);
 }
 
 #[tokio::test]
@@ -235,7 +236,7 @@ async fn graceful_cert_rotation_split_worker_preserves_in_flight_initials_and_re
     // - #1 is enqueued now (BEFORE rotation -> valid pre-superseded in-flight initial).
     // - #2 is prepared under `cert_seq = 1` now, but delayed until AFTER `superseded_at + skew`
     //   to simulate a post-cutoff stale-cert initial!
-    let _alice_to_bob = alice
+    let mut alice_to_bob = alice
         .initiate_v3(
             AUDIENCE,
             &bob.root_pk(),
@@ -244,6 +245,8 @@ async fn graceful_cert_rotation_split_worker_preserves_in_flight_initials_and_re
         )
         .await
         .unwrap();
+    env.register_session_grant(&mut alice, &bob.account_id(), &alice_to_bob)
+        .await;
     let delayed_old_cert_prep = alice
         .prepare_initiate_v3(
             AUDIENCE,
@@ -325,18 +328,23 @@ async fn graceful_cert_rotation_split_worker_preserves_in_flight_initials_and_re
         2
     );
 
-    // Now Bob accepts Alice's pre-`superseded_at` in-flight initial (`cert_seq = 1`)!
+    // Now Bob challenges Alice's pre-`superseded_at` in-flight initial (`cert_seq = 1`) and Alice
+    // completes Flight 2 using her RETAINED `ik_kem_sk` for `cert_seq = 1`!
     // Must SUCCEED AND must NOT downgrade Bob's pin below `highest_cert_seq = 2`!
+    assert!(alice.ik_kem_key_for_cert_seq(1).is_some());
     let listed = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
     assert_eq!(listed.messages.len(), 1);
     let in_flight_wire = listed.messages[0].clone();
     let outcome = bob
-        .accept_initial_v3(AUDIENCE, &in_flight_wire, env.mailbox.clone())
+        .challenge_initial_v3(AUDIENCE, &in_flight_wire)
         .await
-        .expect("pre-superseded in-flight initial must be accepted");
-    let AcceptInitialOutcome::Accepted(acc) = outcome else {
-        panic!("expected Accepted");
+        .expect("pre-superseded in-flight initial must be challenged");
+    let ChallengeInitialOutcome::Challenged(ch) = outcome else {
+        panic!("expected Challenged");
     };
+    let acc = env
+        .finish_challenge_and_confirm(&mut alice, &mut alice_to_bob, &mut bob, *ch)
+        .await;
     assert_eq!(acc.cert_seq, 1);
     assert_eq!(acc.first_message, b"in-flight-before-rotation");
     assert_eq!(
@@ -360,7 +368,7 @@ async fn graceful_cert_rotation_split_worker_preserves_in_flight_initials_and_re
         .unwrap();
     assert_eq!(late_listed.messages.len(), 1);
     let sup_err = bob
-        .accept_initial_v3(AUDIENCE, &late_listed.messages[0], env.mailbox.clone())
+        .challenge_initial_v3(AUDIENCE, &late_listed.messages[0])
         .await
         .expect_err("post-superseded cutoff initial must fail");
     assert_eq!(sup_err.kind(), ErrorKind::CertSuperseded);
@@ -432,21 +440,23 @@ async fn compromise_revocation_immediately_rejects_in_flight_initials_even_when_
         .await
         .expect("compromise revoke rotation");
     assert_eq!(alice.active_cert_seq(), 2);
+    assert!(
+        alice.ik_kem_key_for_cert_seq(1).is_none(),
+        "compromise revocation must wipe retained ik_kem_sk for revoked cert_seq"
+    );
 
     // Bob (who cached `cert_seq = 1`!) lists and attempts to accept -> REJECTED with `CertRevoked`
     // and ZERO OPKs consumed!
     let bob_listed = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
     assert_eq!(bob_listed.messages.len(), 1);
     let bob_err = bob
-        .accept_initial_v3(AUDIENCE, &bob_listed.messages[0], env.mailbox.clone())
+        .challenge_initial_v3(AUDIENCE, &bob_listed.messages[0])
         .await
         .expect_err("compromised in-flight initial must be rejected even with cached cert");
     assert_eq!(bob_err.kind(), ErrorKind::CertRevoked);
     assert_eq!(bob.current_opk_count(), 8);
-    // Also verify `accept_listed_v3` classifies `CertRevoked` as permanent rejection and adds it to `ack_ids`.
-    let bob_batch = bob
-        .accept_listed_v3(AUDIENCE, &bob_listed, env.mailbox.clone())
-        .await;
+    // Also verify `challenge_listed_v3` classifies `CertRevoked` as permanent rejection and adds it to `ack_ids`.
+    let bob_batch = bob.challenge_listed_v3(AUDIENCE, &bob_listed).await;
     assert_eq!(bob_batch.rejected.len(), 1);
     assert_eq!(bob_batch.rejected[0].2.kind(), ErrorKind::CertRevoked);
     assert_eq!(bob_batch.ack_ids.len(), 1);
@@ -462,7 +472,7 @@ async fn compromise_revocation_immediately_rejects_in_flight_initials_even_when_
         .unwrap();
     assert_eq!(carol_listed.messages.len(), 1);
     let carol_err = carol
-        .accept_initial_v3(AUDIENCE, &carol_listed.messages[0], env.mailbox.clone())
+        .challenge_initial_v3(AUDIENCE, &carol_listed.messages[0])
         .await
         .expect_err("compromised in-flight initial rejected for uncached peer");
     assert_eq!(carol_err.kind(), ErrorKind::CertRevoked);
@@ -751,9 +761,11 @@ async fn reconcile_rejects_rollback_and_equivocation_without_mutating_manifest_d
     // 1. Rolled-back server response (`cert_seq = 1 < active_cert_seq = 2`) carrying a freshly
     //    signed manifest referencing Alice's retained `spk_id`.
     let old_op = OpSecretKey::try_generate().unwrap();
+    let old_ik_kem = IkKemSecretKey::try_generate().unwrap();
     let old_body = DelegationCertBody::new_with_default_ttl(
         alice.root_pk(),
         &old_op.public_key(),
+        &old_ik_kem.public_key(),
         1,
         env.clock.now(),
     )
@@ -796,9 +808,11 @@ async fn reconcile_rejects_rollback_and_equivocation_without_mutating_manifest_d
     // 2. Equivocating server response at `cert_seq = 2` (same seq as active_cert, different op_pk)
     //    carrying a freshly signed manifest referencing Alice's retained `spk_id`.
     let equiv_op = OpSecretKey::try_generate().unwrap();
+    let equiv_ik_kem = IkKemSecretKey::try_generate().unwrap();
     let equiv_body = DelegationCertBody::new_with_default_ttl(
         alice.root_pk(),
         &equiv_op.public_key(),
+        &equiv_ik_kem.public_key(),
         2,
         env.clock.now(),
     )
@@ -1003,9 +1017,11 @@ async fn fetch_and_verify_sender_cert_runs_cheap_checks_before_slh_dsa_and_propa
     let alice_cert_2 = alice.active_cert().clone();
 
     let alt_op = OpSecretKey::try_generate().unwrap();
+    let alt_ik_kem = IkKemSecretKey::try_generate().unwrap();
     let alt_body = DelegationCertBody::new_with_default_ttl(
         alice.root_pk(),
         &alt_op.public_key(),
+        &alt_ik_kem.public_key(),
         1,
         env.clock.now(),
     )
@@ -1151,11 +1167,13 @@ async fn begin_accept_initial_rejects_manifest_digest_spk_id_mismatch() {
         session::ClientState::try_from(&stored).unwrap(),
     );
 
-    // Sign with a fresh Alice client's active key via `x3dh` directly.
+    // Initiate with a fresh Alice cert via `x3dh` directly.
     let op_sk = OpSecretKey::try_generate().unwrap();
+    let ik_kem_sk = IkKemSecretKey::try_generate().unwrap();
     let body = DelegationCertBody::new_with_default_ttl(
         alice.root_pk(),
         &op_sk.public_key(),
+        &ik_kem_sk.public_key(),
         1,
         env.clock.now(),
     )
@@ -1166,7 +1184,7 @@ async fn begin_accept_initial_rejects_manifest_digest_spk_id_mismatch() {
     let cert_a = DelegationCert::from_body_and_signature(body, sig);
 
     let init = cross_bundle
-        .initiate(&cert_a, &op_sk, &bob.root_pk(), AUDIENCE, b"cross-spk")
+        .initiate(&cert_a, &bob.root_pk(), AUDIENCE, b"cross-spk")
         .unwrap();
     let mut party = Party::init_initiator(
         (*init.agreement.rk_0).into(),
@@ -1248,11 +1266,9 @@ async fn pin_limit_preserves_opk_and_spk_replay_and_keeps_greetings_unacknowledg
     let page = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
     assert_eq!(page.messages.len(), 2);
     for _ in 0..2 {
-        let batch = bob
-            .accept_listed_v3(AUDIENCE, &page, env.mailbox.clone())
-            .await;
+        let batch = bob.challenge_listed_v3(AUDIENCE, &page).await;
         assert!(batch.ack_ids.is_empty());
-        assert!(batch.accepted.is_empty());
+        assert!(batch.challenges.is_empty());
         assert_eq!(batch.transient_errors.len(), 2);
         assert!(
             batch
@@ -2349,19 +2365,17 @@ async fn round3b3_receive_and_pin_hardening() {
         2
     );
     // Step 3 detects the graceful rotation race -> transient StaleVersion, OPK preserved!
-    let race_err = bob5
-        .commit_accept_initial_v3(verified5, env5.mailbox.clone())
-        .unwrap_err();
+    let race_err = bob5.issue_handshake_challenge_v3(verified5).unwrap_err();
     assert_eq!(race_err.kind(), ErrorKind::StaleVersion);
     assert!(race_err.is_transient_inbox_error());
     assert_eq!(bob5.current_opk_count(), 4);
-    // Retrying with latest pin fetches `superseded_at` and commits cleanly!
+    // Retrying with latest pin fetches `superseded_at` and issues challenge cleanly!
     let retry_ok = bob5
-        .accept_initial_v3(AUDIENCE, &listed5.messages[0], env5.mailbox.clone())
+        .challenge_initial_v3(AUDIENCE, &listed5.messages[0])
         .await
         .unwrap();
-    assert!(matches!(retry_ok, AcceptInitialOutcome::Accepted(_)));
-    assert_eq!(bob5.current_opk_count(), 3);
+    assert!(matches!(retry_ok, ChallengeInitialOutcome::Challenged(_)));
+    assert_eq!(bob5.current_opk_count(), 4);
 
     // Compromise revocation during the same window MUST stay terminal CertRevoked!
     alice5
@@ -2395,12 +2409,10 @@ async fn round3b3_receive_and_pin_hardening() {
     bob5.get_peer_manifest_v3(AUDIENCE, &alice5.root_pk())
         .await
         .unwrap();
-    let rev_err = bob5
-        .commit_accept_initial_v3(verified5b, env5.mailbox.clone())
-        .unwrap_err();
+    let rev_err = bob5.issue_handshake_challenge_v3(verified5b).unwrap_err();
     assert_eq!(rev_err.kind(), ErrorKind::CertRevoked);
     assert!(!rev_err.is_transient_inbox_error());
-    assert_eq!(bob5.current_opk_count(), 3);
+    assert_eq!(bob5.current_opk_count(), 4);
 
     // -----------------------------------------------------------------------------------------
     // Finding #10: Sender cert reconciliation adopts newest cert_seq = 3 returned on follow-up
@@ -2577,22 +2589,19 @@ async fn round3b3_receive_and_pin_hardening() {
     )
     .with_clock(env12.clock.server_clock());
 
-    let batch_transient = bob12_fault
-        .accept_listed_v3(AUDIENCE, &listed12, env12.mailbox.clone())
-        .await;
-    assert!(batch_transient.accepted.is_empty());
+    let batch_transient = bob12_fault.challenge_listed_v3(AUDIENCE, &listed12).await;
+    assert!(batch_transient.challenges.is_empty());
     assert!(batch_transient.replayed_ids.is_empty());
     assert!(batch_transient.ack_ids.is_empty());
     assert_eq!(batch_transient.transient_errors.len(), 2);
 
-    // Once the relay recovers, the first row accepts and the second row is classified as replayed!
+    // Once the relay recovers, the first row issues a challenge and the second row is classified
+    // as replayed!
     fault_hs12
         .fail_manifest_transient
         .store(false, Ordering::SeqCst);
-    let batch_ok = bob12_fault
-        .accept_listed_v3(AUDIENCE, &listed12, env12.mailbox.clone())
-        .await;
-    assert_eq!(batch_ok.accepted.len(), 1);
+    let batch_ok = bob12_fault.challenge_listed_v3(AUDIENCE, &listed12).await;
+    assert_eq!(batch_ok.challenges.len(), 1);
     assert_eq!(batch_ok.replayed_ids.len(), 1);
     assert_eq!(batch_ok.ack_ids.len(), 2);
     assert!(batch_ok.transient_errors.is_empty());
@@ -2670,7 +2679,7 @@ async fn round7c2_transport_errors_push_v3_resume_mailbox_pagination_and_zero_co
 
     // P3-2: A second cached-cert initial (`cert_skipped_from_cache == true`) MUST reuse the exact
     // same backing signature and operational public key heap allocations on `PeerCertPin`.
-    alice1
+    let mut a1_s2 = alice1
         .initiate_v3(
             AUDIENCE,
             &bob1.root_pk(),
@@ -2679,13 +2688,21 @@ async fn round7c2_transport_errors_push_v3_resume_mailbox_pagination_and_zero_co
         )
         .await
         .unwrap();
+    env1.register_session_grant(&mut alice1, &bob1.account_id(), &a1_s2)
+        .await;
     let listed_cached = bob1.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
     assert_eq!(listed_cached.messages.len(), 1);
-    let batch_cached = bob1
-        .accept_listed_v3(AUDIENCE, &listed_cached, env1.mailbox.clone())
+    let mut batch_cached = bob1.challenge_listed_v3(AUDIENCE, &listed_cached).await;
+    assert_eq!(batch_cached.challenges.len(), 1);
+    let (_, ch_cached) = batch_cached.challenges.remove(0);
+    assert!(ch_cached.cert_skipped_from_cache);
+    bob1.ack_initial_messages_v3(AUDIENCE, batch_cached.ack_ids)
+        .await
+        .unwrap();
+    let acc_cached = env1
+        .finish_challenge_and_confirm(&mut alice1, &mut a1_s2, &mut bob1, ch_cached)
         .await;
-    assert_eq!(batch_cached.accepted.len(), 1);
-    assert!(batch_cached.accepted[0].cert_skipped_from_cache);
+    assert!(acc_cached.cert_skipped_from_cache);
     let cached_after = bob1
         .peer_pin(&alice1.account_id())
         .unwrap()
@@ -2700,9 +2717,6 @@ async fn round7c2_transport_errors_push_v3_resume_mailbox_pagination_and_zero_co
         cached_op_ptr,
         cached_after.op_pk_bytes().as_ptr(),
     ));
-    bob1.ack_initial_messages_v3(AUDIENCE, batch_cached.ack_ids)
-        .await
-        .unwrap();
 
     // Now Alice sends an initial under cert_seq=1, then gracefully rotates to cert_seq=2 so
     // Bob (who has cert_seq=1 cached!) triggers the follow-up `GetManifestV3` lookup path.
@@ -2840,9 +2854,7 @@ async fn round7c2_transport_errors_push_v3_resume_mailbox_pagination_and_zero_co
                 .unwrap();
         let mut bob_conn =
             Client::restore(connect_hs, cloned_state).with_clock(env1.clock.server_clock());
-        let res = bob_conn
-            .accept_listed_v3(AUDIENCE, &listed_p1, env1.mailbox.clone())
-            .await;
+        let res = bob_conn.challenge_listed_v3(AUDIENCE, &listed_p1).await;
         if expect_transient {
             assert!(res.ack_ids.is_empty(), "{label} must NOT ack inbox item");
             assert!(
@@ -2943,8 +2955,9 @@ async fn round7c2_transport_errors_push_v3_resume_mailbox_pagination_and_zero_co
         }),
         initial_message: None,
     };
+    let base_seq = bob1.mailbox_cursor() + 1;
     let exact_page = FetchSignedV3Response {
-        messages: vec![make_env(1)],
+        messages: vec![make_env(base_seq)],
         has_more: false,
     };
     let exact_len = exact_page.encoded_len() as u32;
@@ -2964,8 +2977,8 @@ async fn round7c2_transport_errors_push_v3_resume_mailbox_pagination_and_zero_co
         ErrorKind::InvalidResponse
     );
     let mut over_mib_msgs = Vec::new();
-    for seq in 1..=20u64 {
-        let mut e = make_env(seq);
+    for offset in 0..20u64 {
+        let mut e = make_env(base_seq + offset);
         e.message.as_mut().unwrap().content =
             Bytes::from(vec![0x44; protocol::limits::MAX_INLINE_MESSAGE_SIZE - 1]);
         over_mib_msgs.push(e);
@@ -2981,7 +2994,7 @@ async fn round7c2_transport_errors_push_v3_resume_mailbox_pagination_and_zero_co
             .kind(),
         ErrorKind::InvalidResponse
     );
-    let mut bad_initial_env = make_env(1);
+    let mut bad_initial_env = make_env(base_seq);
     bad_initial_env.initial_message = Some(protocol::handshake_v3::InitialBodyV3::default());
     *counting_mb.next_fetch.lock().unwrap() = Some(FetchSignedV3Response {
         messages: vec![bad_initial_env],
@@ -3150,10 +3163,8 @@ async fn round8c2_session_invariants_and_cancellation_safety() {
         let listed1 = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
         assert_eq!(listed1.messages.len(), 1);
 
-        let batch1 = bob
-            .accept_listed_v3(AUDIENCE, &listed1, env.mailbox.clone())
-            .await;
-        assert!(batch1.accepted.is_empty());
+        let batch1 = bob.challenge_listed_v3(AUDIENCE, &listed1).await;
+        assert!(batch1.challenges.is_empty());
         assert!(batch1.ack_ids.is_empty());
         assert_eq!(batch1.transient_errors.len(), 1);
         assert_eq!(batch1.transient_errors[0].2.kind(), ErrorKind::StaleVersion);
@@ -3171,21 +3182,18 @@ async fn round8c2_session_invariants_and_cancellation_safety() {
         }
         assert!(bob.pending_mutation().is_some());
 
-        // Reconcile/resume pending refill -> clears journal -> retry accepts Alice's initial once!
+        // Reconcile/resume pending refill -> clears journal -> retry challenges Alice's initial once!
         let _ = bob.resume_mutation().await.unwrap();
         assert!(bob.pending_mutation().is_none());
-        let retry1 = bob
-            .accept_listed_v3(AUDIENCE, &listed1, env.mailbox.clone())
-            .await;
-        assert_eq!(retry1.accepted.len(), 1);
-        assert_eq!(retry1.accepted[0].first_message, b"pending-1leaf");
+        let retry1 = bob.challenge_listed_v3(AUDIENCE, &listed1).await;
+        assert_eq!(retry1.challenges.len(), 1);
         assert_eq!(retry1.ack_ids, vec![listed1.messages[0].id]);
         assert!(retry1.transient_errors.is_empty());
         bob.ack_initial_messages_v3(AUDIENCE, retry1.ack_ids)
             .await
             .unwrap();
 
-        // 2-leaf pending refill: 2 initials in the SAME page -> 1st accepted, 2nd deferred!
+        // 2-leaf pending refill: 2 initials in the SAME page -> 1st challenged, 2nd deferred!
         let prepared2 = bob.prepare_refill_v3(AUDIENCE, 2).unwrap();
         let _lost_receipt2 = env
             .handshake
@@ -3213,11 +3221,8 @@ async fn round8c2_session_invariants_and_cancellation_safety() {
         let listed2 = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
         assert_eq!(listed2.messages.len(), 2);
 
-        let batch2 = bob
-            .accept_listed_v3(AUDIENCE, &listed2, env.mailbox.clone())
-            .await;
-        assert_eq!(batch2.accepted.len(), 1);
-        assert_eq!(batch2.accepted[0].first_message, b"two-leaf-first");
+        let batch2 = bob.challenge_listed_v3(AUDIENCE, &listed2).await;
+        assert_eq!(batch2.challenges.len(), 1);
         assert_eq!(batch2.ack_ids, vec![listed2.messages[0].id]);
         assert_eq!(batch2.transient_errors.len(), 1);
         assert_eq!(batch2.transient_errors[0].0, listed2.messages[1].id);
@@ -3237,12 +3242,8 @@ async fn round8c2_session_invariants_and_cancellation_safety() {
 
         let _ = bob.resume_mutation().await.unwrap();
         assert!(bob.pending_mutation().is_none());
-        let retry2 = bob
-            .accept_listed_v3(AUDIENCE, &listed2, env.mailbox.clone())
-            .await;
-        assert_eq!(retry2.accepted.len(), 1);
-        assert_eq!(retry2.accepted[0].first_message, b"two-leaf-second");
-        assert_eq!(retry2.replayed_ids, vec![listed2.messages[0].id]);
+        let retry2 = bob.challenge_listed_v3(AUDIENCE, &listed2).await;
+        assert_eq!(retry2.challenges.len(), 2);
         assert!(retry2.transient_errors.is_empty());
     }
 
@@ -3356,9 +3357,9 @@ async fn round8c2_session_invariants_and_cancellation_safety() {
         #[cfg(feature = "serde")]
         let before_state = serde_json::to_vec(bob.state()).unwrap();
 
-        // Start `accept_listed_v3`, let 1st sender's `GetManifestV3` finish and 2nd suspend, then cancel!
+        // Start `challenge_listed_v3`, let 1st sender's `GetManifestV3` finish and 2nd suspend, then cancel!
         {
-            let fut = bob.accept_listed_v3(AUDIENCE, &listed, env.mailbox.clone());
+            let fut = bob.challenge_listed_v3(AUDIENCE, &listed);
             tokio::pin!(fut);
             let waker = Waker::noop();
             let mut cx = Context::from_waker(waker);
@@ -3371,49 +3372,10 @@ async fn round8c2_session_invariants_and_cancellation_safety() {
         #[cfg(feature = "serde")]
         assert_eq!(serde_json::to_vec(bob.state()).unwrap(), before_state);
 
-        // Diff-review #4: panic during `M::clone()` in Phase 2 leaves `bob` completely untouched.
-        struct PanicOnSecondCloneMailbox {
-            clones: Arc<AtomicUsize>,
-            fail_on: usize,
-        }
-        impl Clone for PanicOnSecondCloneMailbox {
-            fn clone(&self) -> Self {
-                let n = self.clones.fetch_add(1, AtomicOrd::SeqCst);
-                if n == self.fail_on {
-                    panic!("simulated mailbox clone panic on second item");
-                }
-                Self {
-                    clones: Arc::clone(&self.clones),
-                    fail_on: self.fail_on,
-                }
-            }
-        }
         pause_second.store(false, AtomicOrd::SeqCst);
-        let panicking_mb = PanicOnSecondCloneMailbox {
-            clones: Arc::new(AtomicUsize::new(0)),
-            fail_on: 1,
-        };
-        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let fut = bob.accept_listed_v3(AUDIENCE, &listed, panicking_mb);
-            tokio::pin!(fut);
-            let waker = Waker::noop();
-            let mut cx = Context::from_waker(waker);
-            let _ = fut.as_mut().poll(&mut cx);
-        }));
-        assert!(panic_res.is_err(), "expected panic on second mailbox clone");
-        assert_eq!(bob.current_opk_count(), before_opks);
-        assert!(bob.peer_pin(&alice.account_id()).is_none());
-        assert!(bob.peer_pin(&carol.account_id()).is_none());
-        #[cfg(feature = "serde")]
-        assert_eq!(serde_json::to_vec(bob.state()).unwrap(), before_state);
-
-        // Retry with healthy mailbox: BOTH sessions and BOTH initial messages are returned!
-        let batch = bob
-            .accept_listed_v3(AUDIENCE, &listed, env.mailbox.clone())
-            .await;
-        assert_eq!(batch.accepted.len(), 2);
-        assert_eq!(batch.accepted[0].first_message, b"cancel-alice");
-        assert_eq!(batch.accepted[1].first_message, b"cancel-carol");
+        // Retry with healthy transport: BOTH challenges are issued cleanly!
+        let batch = bob.challenge_listed_v3(AUDIENCE, &listed).await;
+        assert_eq!(batch.challenges.len(), 2);
         assert_eq!(batch.ack_ids.len(), 2);
         assert!(batch.transient_errors.is_empty());
     }
@@ -3718,49 +3680,16 @@ async fn round8c2_session_invariants_and_cancellation_safety() {
         let mut alice = env.published_client(alice_root(), 4).await;
         let mut bob = env.published_client(bob_root(), 4).await;
 
-        let mut alice_s1 = alice
-            .initiate_v3(AUDIENCE, &bob.root_pk(), b"sess-1", env.mailbox.clone())
-            .await
-            .unwrap();
-        let listed1 = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
-        let mut batch1 = bob
-            .accept_listed_v3(AUDIENCE, &listed1, env.mailbox.clone())
-            .await;
-        bob.ack_initial_messages_v3(AUDIENCE, batch1.ack_ids)
-            .await
-            .unwrap();
-        let mut bob_sess = batch1.accepted.remove(0).session;
+        let (mut alice_s1, mut bob_sess, _) =
+            env.establish_session(&mut alice, &mut bob, b"sess-1").await;
 
         // Replace twice so `bob_sess` has 1 active session + 2 archived earlier sessions.
-        let mut alice_s2 = alice
-            .initiate_v3(AUDIENCE, &bob.root_pk(), b"sess-2", env.mailbox.clone())
-            .await
-            .unwrap();
-        let listed2 = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
-        let mut batch2 = bob
-            .accept_listed_v3(AUDIENCE, &listed2, env.mailbox.clone())
-            .await;
-        bob.ack_initial_messages_v3(AUDIENCE, batch2.ack_ids)
-            .await
-            .unwrap();
-        bob_sess
-            .accept_replacement(batch2.accepted.remove(0).session)
-            .unwrap();
+        let (mut alice_s2, bob_s2, _) =
+            env.establish_session(&mut alice, &mut bob, b"sess-2").await;
+        bob_sess.accept_replacement(bob_s2).unwrap();
 
-        let _alice_s3 = alice
-            .initiate_v3(AUDIENCE, &bob.root_pk(), b"sess-3", env.mailbox.clone())
-            .await
-            .unwrap();
-        let listed3 = bob.list_initial_messages_v3(AUDIENCE, 0, 0).await.unwrap();
-        let mut batch3 = bob
-            .accept_listed_v3(AUDIENCE, &listed3, env.mailbox.clone())
-            .await;
-        bob.ack_initial_messages_v3(AUDIENCE, batch3.ack_ids)
-            .await
-            .unwrap();
-        bob_sess
-            .accept_replacement(batch3.accepted.remove(0).session)
-            .unwrap();
+        let (_alice_s3, bob_s3, _) = env.establish_session(&mut alice, &mut bob, b"sess-3").await;
+        bob_sess.accept_replacement(bob_s3).unwrap();
 
         // Round 8c #10: prost duplicate active/other and other/other inbound_token_hash rejected.
         #[cfg(feature = "prost")]
@@ -3966,9 +3895,7 @@ async fn round8c2_session_invariants_and_cancellation_safety() {
             has_more: false,
         };
         fail_manifest.store(true, AtomicOrd::SeqCst);
-        let batch = bob
-            .accept_listed_v3(AUDIENCE, &manual, env.mailbox.clone())
-            .await;
+        let batch = bob.challenge_listed_v3(AUDIENCE, &manual).await;
         assert_eq!(batch.transient_errors.len(), 1);
         assert_eq!(batch.transient_errors[0].0, 42);
         assert_eq!(batch.ack_ids, vec![7]);
@@ -4138,10 +4065,10 @@ async fn round8c2_diff_review_recovery_replay_and_clock_invariants() {
             .stage_pending_cert_with_new_generation(AUDIENCE, cand3, 0, false)
             .unwrap();
 
-        // While recovery is uncommitted, committing the verified initial against the displaced
-        // 1-leaf batch MUST return transient `StaleVersion` instead of exhausting the batch!
+        // While recovery is uncommitted, issuing a challenge against the displaced 1-leaf batch
+        // MUST return transient `StaleVersion` instead of exhausting the batch!
         assert_eq!(
-            bob.commit_accept_initial_v3(verified, env.mailbox.clone())
+            bob.issue_handshake_challenge_v3(verified)
                 .unwrap_err()
                 .kind(),
             ErrorKind::StaleVersion
@@ -4302,25 +4229,17 @@ async fn round8c2_diff_review_recovery_replay_and_clock_invariants() {
             session::MAX_PEER_PINS - 2
         );
 
-        let batch = bob_near_full
-            .accept_listed_v3(AUDIENCE, &page, env.mailbox.clone())
-            .await;
-        // Alice (SPK-only, fills 4096th replay slot) and Dave (OPK) BOTH commit;
+        let batch = bob_near_full.challenge_listed_v3(AUDIENCE, &page).await;
+        // Alice (SPK-only, fills 4096th replay slot) and Dave (OPK) BOTH issue challenges;
         // Carol + Carol's duplicate are rejected BEFORE `GetManifestV3` (only 2 manifest RPCs!)
         // and Carol's duplicate is rejected (NOT misclassified as `Replayed`).
         assert_eq!(manifest_calls.load(AtomicOrd::SeqCst), 2);
-        assert_eq!(batch.accepted.len(), 2);
-        assert_eq!(batch.accepted[0].first_message, b"spk-alice");
-        assert_eq!(batch.accepted[1].first_message, b"opk-dave");
+        assert_eq!(batch.challenges.len(), 2);
         assert!(batch.replayed_ids.is_empty());
         assert!(batch.transient_errors.is_empty());
         assert_eq!(batch.rejected.len(), 2);
         assert_eq!(batch.rejected[0].0, real_listed.messages[1].id);
         assert_eq!(batch.rejected[1].0, carol_dup.id);
-        assert_eq!(
-            bob_near_full.state().peer_pins().len(),
-            session::MAX_PEER_PINS
-        );
     }
 
     // -----------------------------------------------------------------------------------------

@@ -437,7 +437,9 @@ pub fn parse_ice_response_json(json: &str) -> Result<IceConfig, String> {
     let relay_available = obj
         .get("relayAvailable")
         .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
+        .ok_or_else(|| {
+            "invalid /ice response: missing or non-boolean relayAvailable".to_string()
+        })?;
     let ttl = obj
         .get("ttl")
         .and_then(serde_json::Value::as_u64)
@@ -3102,6 +3104,8 @@ mod tests {
 
         assert!(parse_ice_response_json("{bad").is_err());
         assert!(parse_ice_response_json(r#"{"iceServers":"not-an-array"}"#).is_err());
+        assert!(parse_ice_response_json(r#"{"iceServers":[]}"#).is_err());
+        assert!(parse_ice_response_json(r#"{"iceServers":[],"relayAvailable":"true"}"#).is_err());
     }
 
     #[test]

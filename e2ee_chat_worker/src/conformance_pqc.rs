@@ -114,7 +114,11 @@ fn signed_cert(
     }
     let root = root_key(root_seed);
     let op_pk = op_key(op_seed).public_key();
-    let cert = DelegationCert::sign(&root, &op_pk, cert_seq, issued_at, expires_at)
+    let mut ik_seed = [0u8; pq_identity::IK_KEM_SECRET_KEY_SEED_LENGTH];
+    ik_seed[..4].copy_from_slice(&op_seed.to_be_bytes());
+    ik_seed[4..12].copy_from_slice(&cert_seq.to_be_bytes());
+    let ik_kem_pk = pq_identity::IkKemSecretKey::from_seed(&ik_seed).public_key();
+    let cert = DelegationCert::sign(&root, &op_pk, &ik_kem_pk, cert_seq, issued_at, expires_at)
         .map_err(|e| format!("DelegationCert::sign failed: {e}"))?;
     CERTS.with(|cache| {
         let mut map = cache.borrow_mut();

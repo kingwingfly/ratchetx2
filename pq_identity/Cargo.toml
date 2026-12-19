@@ -12,6 +12,7 @@ description = "Pure post-quantum two-tier identity (SLH-DSA-SHA2-256f + ML-DSA-8
 getrandom = { workspace = true, features = ["sys_rng"] }
 hkdf.workspace = true
 ml-dsa = { workspace = true, features = ["alloc"] }
+ml-kem.workspace = true
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true, features = ["raw_value"] }
 sha2.workspace = true

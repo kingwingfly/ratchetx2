@@ -8,6 +8,10 @@ use std::sync::Arc;
 use getrandom::rand_core::{TryCryptoRng, TryRng};
 use hkdf::Hkdf;
 use ml_dsa::{KeyInit as _, MlDsa87};
+use ml_kem::{
+    DecapsulationKey1024, EncapsulationKey1024,
+    kem::{Decapsulate, KeyExport, TryKeyInit},
+};
 use sha2::{Digest, Sha512};
 use slh_dsa::Sha2_256f;
 use subtle::ConstantTimeEq;
@@ -30,6 +34,15 @@ pub const OP_PUBLIC_KEY_LENGTH: usize = 2_592;
 pub const OP_SECRET_KEY_SEED_LENGTH: usize = 32;
 /// Length in bytes of an `ML-DSA-87` (FIPS 204) signature.
 pub const OP_SIGNATURE_LENGTH: usize = 4_627;
+
+/// Length in bytes of a certified `ML-KEM-1024` (FIPS 203) identity encapsulation (public) key.
+pub const IK_KEM_PUBLIC_KEY_LENGTH: usize = 1_568;
+/// Length in bytes of a certified `ML-KEM-1024` (FIPS 203) identity decapsulation seed (`d || z`).
+pub const IK_KEM_SECRET_KEY_SEED_LENGTH: usize = 64;
+/// Length in bytes of an `ML-KEM-1024` (FIPS 203) identity authentication ciphertext.
+pub const IK_KEM_CIPHERTEXT_LENGTH: usize = 1_568;
+/// Length in bytes of an `ML-KEM-1024` (FIPS 203) shared secret.
+pub const IK_KEM_SHARED_SECRET_LENGTH: usize = 32;
 
 /// Length in bytes of an [`AccountId`] routing handle.
 pub const ACCOUNT_ID_LENGTH: usize = 32;
@@ -903,6 +916,229 @@ pub fn derive_peer_slot_key(
     hk.expand(PEER_SLOT_KEY_INFO, out.as_mut_slice())
         .expect("32-byte HKDF-SHA512 output is within bounds");
     Ok(out)
+}
+
+/// Heap-boxed 1,568-byte `ML-KEM-1024` ciphertext paired with its zeroizing 32-byte shared secret.
+pub type IkKemEncapsulation = (
+    Box<[u8; IK_KEM_CIPHERTEXT_LENGTH]>,
+    Zeroizing<[u8; IK_KEM_SHARED_SECRET_LENGTH]>,
+);
+
+/// Certified FIPS 203 `ML-KEM-1024` identity encapsulation (public) key (`1,568` bytes) embedded
+/// inside a v3 [`DelegationCert`](crate::DelegationCert) for deniable implicit-KEM initiator
+/// authentication.
+#[derive(Clone, PartialEq, Eq)]
+pub struct IkKemPublicKey(Arc<[u8; IK_KEM_PUBLIC_KEY_LENGTH]>);
+
+impl IkKemPublicKey {
+    /// Validate and construct an [`IkKemPublicKey`] from an exact 1,568-byte array, enforcing
+    /// FIPS 203 coefficient modulus bounds (`< 3329`).
+    pub fn from_bytes(bytes: &[u8; IK_KEM_PUBLIC_KEY_LENGTH]) -> Result<Self> {
+        Self::from_slice(bytes.as_slice())
+    }
+
+    /// Validate and construct an [`IkKemPublicKey`] from a byte slice.
+    pub fn from_slice(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() != IK_KEM_PUBLIC_KEY_LENGTH {
+            return Err(Error::InvalidKemPublicKey);
+        }
+        EncapsulationKey1024::new_from_slice(bytes).map_err(|_| Error::InvalidKemPublicKey)?;
+        let arr: Arc<[u8; IK_KEM_PUBLIC_KEY_LENGTH]> = Arc::<[u8]>::from(bytes)
+            .try_into()
+            .map_err(|_| Error::InvalidKemPublicKey)?;
+        Ok(Self(arr))
+    }
+
+    /// Construct an [`IkKemPublicKey`] from already-validated owned bytes.
+    pub fn from_vec(bytes: Vec<u8>) -> Result<Self> {
+        Self::from_slice(&bytes)
+    }
+
+    /// Borrow the raw 1,568-byte FIPS 203 encapsulation key.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8; IK_KEM_PUBLIC_KEY_LENGTH] {
+        &self.0
+    }
+
+    /// Borrow the raw encapsulation key as a slice.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    /// Copy the raw 1,568-byte encapsulation key into a boxed array.
+    #[must_use]
+    pub fn to_boxed_bytes(&self) -> Box<[u8; IK_KEM_PUBLIC_KEY_LENGTH]> {
+        Box::new(*self.0)
+    }
+
+    /// Encapsulate a fresh 32-byte shared secret to this identity KEM key using OS CSPRNG.
+    pub fn encapsulate(&self) -> Result<IkKemEncapsulation> {
+        let mut m = Zeroizing::new([0u8; 32]);
+        getrandom::fill(m.as_mut_slice()).map_err(|_| Error::Rng)?;
+        self.encapsulate_with_m(&m)
+    }
+
+    /// Deterministic `ML-KEM-1024` encapsulation for FIPS 203 KATs (production callers MUST use
+    /// [`encapsulate`](Self::encapsulate)).
+    #[cfg(feature = "kat")]
+    pub fn encapsulate_deterministic(&self, m: &[u8; 32]) -> Result<IkKemEncapsulation> {
+        self.encapsulate_with_m(m)
+    }
+
+    fn encapsulate_with_m(&self, m: &[u8; 32]) -> Result<IkKemEncapsulation> {
+        let ek = EncapsulationKey1024::new_from_slice(self.0.as_slice())
+            .map_err(|_| Error::InvalidKemPublicKey)?;
+        let m_arr = Zeroizing::new(ml_kem::B32::from(*m));
+        let (ct, mut ss) = ek.encapsulate_deterministic(&m_arr);
+        let mut out = Zeroizing::new([0u8; IK_KEM_SHARED_SECRET_LENGTH]);
+        out.copy_from_slice(ss.as_slice());
+        ss.zeroize();
+        let ct_box: Box<[u8; IK_KEM_CIPHERTEXT_LENGTH]> = ct
+            .as_slice()
+            .to_vec()
+            .into_boxed_slice()
+            .try_into()
+            .expect("ML-KEM-1024 ciphertext is 1,568 bytes");
+        Ok((ct_box, out))
+    }
+}
+
+impl AsRef<[u8]> for IkKemPublicKey {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl TryFrom<&[u8]> for IkKemPublicKey {
+    type Error = Error;
+
+    fn try_from(bytes: &[u8]) -> Result<Self> {
+        Self::from_slice(bytes)
+    }
+}
+
+impl fmt::Debug for IkKemPublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IkKemPublicKey([{} bytes])", IK_KEM_PUBLIC_KEY_LENGTH)
+    }
+}
+
+/// 64-byte FIPS 203 `(d || z)` seed-backed `ML-KEM-1024` identity decapsulation (secret) key with
+/// [`ZeroizeOnDrop`], certified alongside [`OpSecretKey`] in a v3
+/// [`DelegationCert`](crate::DelegationCert).
+pub struct IkKemSecretKey {
+    seed: Zeroizing<[u8; IK_KEM_SECRET_KEY_SEED_LENGTH]>,
+    ek: Arc<[u8; IK_KEM_PUBLIC_KEY_LENGTH]>,
+}
+
+const _: () = {
+    const fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<DecapsulationKey1024>();
+};
+
+impl ZeroizeOnDrop for IkKemSecretKey {}
+
+impl Clone for IkKemSecretKey {
+    fn clone(&self) -> Self {
+        Self {
+            seed: self.seed.clone(),
+            ek: Arc::clone(&self.ek),
+        }
+    }
+}
+
+impl PartialEq for IkKemSecretKey {
+    fn eq(&self, other: &Self) -> bool {
+        bool::from(self.seed.as_slice().ct_eq(other.seed.as_slice()))
+    }
+}
+
+impl Eq for IkKemSecretKey {}
+
+impl fmt::Debug for IkKemSecretKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("IkKemSecretKey([REDACTED])")
+    }
+}
+
+impl IkKemSecretKey {
+    /// Generate a fresh `ML-KEM-1024` identity keypair from the system CSPRNG.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the system CSPRNG fails. Prefer [`try_generate`](Self::try_generate).
+    #[must_use]
+    pub fn generate() -> Self {
+        Self::try_generate().expect("system CSPRNG failed")
+    }
+
+    /// Generate a fresh `ML-KEM-1024` identity keypair from the system CSPRNG, returning
+    /// [`Error::Rng`] if the OS/WASM RNG fails.
+    pub fn try_generate() -> Result<Self> {
+        let mut seed = Zeroizing::new([0u8; IK_KEM_SECRET_KEY_SEED_LENGTH]);
+        getrandom::fill(seed.as_mut_slice()).map_err(|_| Error::Rng)?;
+        Ok(Self::from_seed(&seed))
+    }
+
+    /// Deterministically derive an `ML-KEM-1024` identity keypair from a 64-byte FIPS 203 seed.
+    #[must_use]
+    pub fn from_seed(seed: &[u8; IK_KEM_SECRET_KEY_SEED_LENGTH]) -> Self {
+        let seed_arr = Zeroizing::new(ml_kem::Seed::from(*seed));
+        let dk = DecapsulationKey1024::from_seed(*seed_arr);
+        let ek_bytes = dk.encapsulation_key().to_bytes();
+        let ek: Arc<[u8; IK_KEM_PUBLIC_KEY_LENGTH]> = Arc::<[u8]>::from(ek_bytes.as_slice())
+            .try_into()
+            .expect("ML-KEM-1024 encapsulation key is 1,568 bytes");
+        Self {
+            seed: Zeroizing::new(*seed),
+            ek,
+        }
+    }
+
+    /// Construct an [`IkKemSecretKey`] from a 64-byte seed slice.
+    pub fn from_seed_slice(bytes: &[u8]) -> Result<Self> {
+        let arr: [u8; IK_KEM_SECRET_KEY_SEED_LENGTH] =
+            bytes.try_into().map_err(|_| Error::InvalidIkKemSecretKey)?;
+        Ok(Self::from_seed(&arr))
+    }
+
+    /// Export the 64-byte FIPS 203 `(d || z)` seed wrapped in [`Zeroizing`].
+    #[must_use]
+    pub fn to_seed(&self) -> Zeroizing<[u8; IK_KEM_SECRET_KEY_SEED_LENGTH]> {
+        self.seed.clone()
+    }
+
+    /// Return the corresponding certified [`IkKemPublicKey`].
+    #[must_use]
+    pub fn public_key(&self) -> IkKemPublicKey {
+        IkKemPublicKey(Arc::clone(&self.ek))
+    }
+
+    /// Borrow the raw 1,568-byte encapsulation key bytes.
+    #[must_use]
+    pub fn public_key_bytes(&self) -> &[u8; IK_KEM_PUBLIC_KEY_LENGTH] {
+        &self.ek
+    }
+
+    /// Decapsulate a 1,568-byte `ML-KEM-1024` ciphertext using this secret key.
+    pub fn decapsulate(
+        &self,
+        ct_bytes: &[u8],
+    ) -> Result<Zeroizing<[u8; IK_KEM_SHARED_SECRET_LENGTH]>> {
+        if ct_bytes.len() != IK_KEM_CIPHERTEXT_LENGTH {
+            return Err(Error::InvalidKemCiphertext);
+        }
+        let seed_arr = Zeroizing::new(ml_kem::Seed::from(*self.seed));
+        let dk = DecapsulationKey1024::from_seed(*seed_arr);
+        let mut ss = dk
+            .decapsulate_slice(ct_bytes)
+            .map_err(|_| Error::InvalidKemCiphertext)?;
+        let mut out = Zeroizing::new([0u8; IK_KEM_SHARED_SECRET_LENGTH]);
+        out.copy_from_slice(ss.as_slice());
+        ss.zeroize();
+        Ok(out)
+    }
 }
 
 #[cfg(test)]

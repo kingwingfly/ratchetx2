@@ -14,9 +14,9 @@ use serde::{
 
 use crate::{
     ACCOUNT_ID_LENGTH, AccountId, CERT_BODY_DIGEST_LENGTH, CertPin, DelegationCert,
-    MAX_OPK_MERKLE_DEPTH, MERKLE_HASH_LENGTH, OP_PUBLIC_KEY_LENGTH, OP_SIGNATURE_LENGTH,
-    OpPublicKey, OpSignature, OpkMerkleProof, ROOT_PUBLIC_KEY_LENGTH, ROOT_SIGNATURE_LENGTH,
-    RootPublicKey, RootSignature,
+    IK_KEM_PUBLIC_KEY_LENGTH, IkKemPublicKey, MAX_OPK_MERKLE_DEPTH, MERKLE_HASH_LENGTH,
+    OP_PUBLIC_KEY_LENGTH, OP_SIGNATURE_LENGTH, OpPublicKey, OpSignature, OpkMerkleProof,
+    ROOT_PUBLIC_KEY_LENGTH, ROOT_SIGNATURE_LENGTH, RootPublicKey, RootSignature,
 };
 
 fn serialize_fixed_bytes<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
@@ -142,6 +142,19 @@ impl<'de> Deserialize<'de> for OpSignature {
     }
 }
 
+impl Serialize for IkKemPublicKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serialize_fixed_bytes(self.as_slice(), serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for IkKemPublicKey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let vec = deserialize_vec_exact(deserializer, IK_KEM_PUBLIC_KEY_LENGTH)?;
+        Self::from_vec(vec).map_err(de::Error::custom)
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename = "CertWire")]
 struct CertWireRef<'a> {
@@ -149,6 +162,8 @@ struct CertWireRef<'a> {
     root_pk: RootPublicKey,
     #[serde(serialize_with = "serialize_op_pk_bytes")]
     op_pk: &'a [u8],
+    #[serde(serialize_with = "serialize_op_pk_bytes")]
+    ik_kem_pk: &'a [u8],
     cert_seq: u64,
     issued_at: u64,
     expires_at: u64,
@@ -162,6 +177,8 @@ struct CertWire {
     root_pk: RootPublicKey,
     #[serde(deserialize_with = "deserialize_op_pk_bytes")]
     op_pk: Box<[u8; OP_PUBLIC_KEY_LENGTH]>,
+    #[serde(deserialize_with = "deserialize_ik_kem_pk_bytes")]
+    ik_kem_pk: Box<[u8; IK_KEM_PUBLIC_KEY_LENGTH]>,
     cert_seq: u64,
     issued_at: u64,
     expires_at: u64,
@@ -181,12 +198,22 @@ fn deserialize_op_pk_bytes<'de, D: Deserializer<'de>>(
         .map_err(|_| de::Error::custom("invalid ML-DSA-87 operational public key length"))
 }
 
+fn deserialize_ik_kem_pk_bytes<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Box<[u8; IK_KEM_PUBLIC_KEY_LENGTH]>, D::Error> {
+    let vec = deserialize_vec_exact(deserializer, IK_KEM_PUBLIC_KEY_LENGTH)?;
+    vec.into_boxed_slice()
+        .try_into()
+        .map_err(|_| de::Error::custom("invalid ML-KEM-1024 identity public key length"))
+}
+
 impl Serialize for DelegationCert {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         CertWireRef {
             version: self.version(),
             root_pk: self.root_pk(),
             op_pk: self.op_pk_bytes().as_slice(),
+            ik_kem_pk: self.ik_kem_pk_bytes().as_slice(),
             cert_seq: self.cert_seq(),
             issued_at: self.issued_at(),
             expires_at: self.expires_at(),
@@ -203,6 +230,7 @@ impl<'de> Deserialize<'de> for DelegationCert {
             wire.version,
             wire.root_pk,
             wire.op_pk,
+            wire.ik_kem_pk,
             wire.cert_seq,
             wire.issued_at,
             wire.expires_at,

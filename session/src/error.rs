@@ -294,6 +294,10 @@ pub enum ErrorKind {
     /// start a new one, see [`Session::needs_new_session`](crate::Session::needs_new_session).
     #[error("no session to send on, start a new one")]
     NoSession,
+    /// The initiator's deniable 1.5-RTT handshake is awaiting the peer's Flight-2 challenge
+    /// before application messages can be encrypted on the mutually authenticated ratchet.
+    #[error("handshake awaiting peer challenge")]
+    HandshakePending,
     /// A received message cannot be decrypted.
     #[error("cannot decrypt the message")]
     Undecryptable,

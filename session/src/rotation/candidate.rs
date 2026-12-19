@@ -4,8 +4,8 @@
 use core::fmt;
 
 use pq_identity::{
-    CERT_BODY_LENGTH, DELEGATION_CERT_CONTEXT, DelegationCert, DelegationCertBody, OpSecretKey,
-    RootPublicKey, RootSecretKey, RootSignature,
+    CERT_BODY_LENGTH, DELEGATION_CERT_CONTEXT, DelegationCert, DelegationCertBody, IkKemSecretKey,
+    OpSecretKey, RootPublicKey, RootSecretKey, RootSignature,
 };
 use protocol::MAX_SAFE_INTEGER;
 use zeroize::ZeroizeOnDrop;
@@ -15,9 +15,9 @@ use crate::{
     error::{ErrorKind, Result},
 };
 
-/// Generate a fresh `ML-DSA-87` operational secret key and canonical 2,684-byte
-/// `DelegationCertBody` (`cert_seq = 1`, 90-day TTL) for initial account creation (e.g. before
-/// passing `cert_body_bytes` to the browser `slh_signer` Web Worker).
+/// Generate fresh `ML-DSA-87` operational and `ML-KEM-1024` deniable identity secret keys and a
+/// canonical 4,252-byte `DelegationCertBody` (`cert_seq = 1`, 90-day TTL) for initial account
+/// creation (e.g. before passing `cert_body_bytes` to the browser `slh_signer` Web Worker).
 pub fn prepare_initial_cert(
     root_pk: RootPublicKey,
     issued_at: u64,
@@ -25,36 +25,41 @@ pub fn prepare_initial_cert(
     prepare_cert_rotation_for_root(root_pk, 1, issued_at)
 }
 
-/// Generate a fresh `ML-DSA-87` operational secret key and canonical 2,684-byte
-/// `DelegationCertBody` for `(root_pk, cert_seq, issued_at)` with the default 90-day TTL.
+/// Generate fresh `ML-DSA-87` operational and `ML-KEM-1024` deniable identity secret keys and a
+/// canonical 4,252-byte `DelegationCertBody` for `(root_pk, cert_seq, issued_at)` with the default
+/// 90-day TTL.
 pub fn prepare_cert_rotation_for_root(
     root_pk: RootPublicKey,
     cert_seq: u64,
     issued_at: u64,
 ) -> Result<PreparedCertRotation> {
     let op_key = OpSecretKey::try_generate()?;
+    let ik_kem_key = IkKemSecretKey::try_generate()?;
     let body = DelegationCertBody::new_with_default_ttl(
         root_pk,
         &op_key.public_key(),
+        &ik_kem_key.public_key(),
         cert_seq,
         issued_at,
     )?;
     let cert_body_bytes = body.to_body_bytes();
     Ok(PreparedCertRotation {
         op_key,
+        ik_kem_key,
         body,
         cert_body_bytes,
     })
 }
 
-/// Unsigned candidate operational keypair and canonical 2,684-byte `cert_body_bytes` produced by
-/// [`Client::prepare_cert_rotation`] or [`prepare_initial_cert`], ready for off-thread
-/// `SLH-DSA-SHA2-256f` signing in the browser `slh_signer` Web Worker or synchronous signing via
-/// [`PreparedCertRotation::sign_with_root`].
+/// Unsigned candidate operational + deniable identity keypairs and canonical 4,252-byte
+/// `cert_body_bytes` produced by [`Client::prepare_cert_rotation`] or [`prepare_initial_cert`],
+/// ready for off-thread `SLH-DSA-SHA2-256f` signing in the browser `slh_signer` Web Worker or
+/// synchronous signing via [`PreparedCertRotation::sign_with_root`].
 ///
-/// Zeroizes the candidate `ML-DSA-87` secret seed on drop; its [`Debug`] redacts all key material.
+/// Zeroizes both candidate secret seeds on drop; its [`Debug`] redacts all key material.
 pub struct PreparedCertRotation {
     op_key: OpSecretKey,
+    ik_kem_key: IkKemSecretKey,
     body: DelegationCertBody,
     cert_body_bytes: Box<[u8; CERT_BODY_LENGTH]>,
 }
@@ -70,7 +75,7 @@ impl fmt::Debug for PreparedCertRotation {
 }
 
 impl PreparedCertRotation {
-    /// Canonical 2,684-byte `cert_body_bytes` to pass to the ephemeral `slh_signer` Web Worker
+    /// Canonical 4,252-byte `cert_body_bytes` to pass to the ephemeral `slh_signer` Web Worker
     /// (`"slh_sign_cert"`).
     #[must_use]
     pub fn cert_body_bytes(&self) -> &[u8; CERT_BODY_LENGTH] {
@@ -108,6 +113,7 @@ impl PreparedCertRotation {
         cert.verify_signature()?;
         Ok(SignedCertRotation {
             op_key: self.op_key,
+            ik_kem_key: self.ik_kem_key,
             cert,
         })
     }
@@ -123,19 +129,25 @@ impl PreparedCertRotation {
         let cert = DelegationCert::from_body_and_signature(self.body, signature);
         Ok(SignedCertRotation {
             op_key: self.op_key,
+            ik_kem_key: self.ik_kem_key,
             cert,
         })
     }
 }
 
-/// Verified candidate operational keypair `(op_key, cert)` ready to pass into
+/// Verified candidate `(op_key, ik_kem_key, cert)` tuple ready to pass into
 /// [`Client::stage_pending_cert`] or [`Client::from_initial_cert`].
 ///
-/// Zeroizes `op_key` on drop; [`Debug`] redacts key material.
+/// Zeroizes `op_key` and `ik_kem_key` on drop; [`Debug`] redacts key material.
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SignedCertRotation {
     #[cfg_attr(feature = "serde", serde(with = "crate::serde_helpers::op_secret_key"))]
     pub(crate) op_key: OpSecretKey,
+    #[cfg_attr(
+        feature = "serde",
+        serde(with = "crate::serde_helpers::ik_kem_secret_key")
+    )]
+    pub(crate) ik_kem_key: IkKemSecretKey,
     pub(crate) cert: DelegationCert,
 }
 
@@ -162,10 +174,10 @@ impl SignedCertRotation {
         self.cert.cert_seq()
     }
 
-    /// Consume and return `(op_key, cert)` (e.g. for [`Client::from_initial_cert`]).
+    /// Consume and return `(op_key, ik_kem_key, cert)` (e.g. for [`Client::from_initial_cert`]).
     #[must_use]
-    pub fn into_parts(self) -> (OpSecretKey, DelegationCert) {
-        (self.op_key, self.cert)
+    pub fn into_parts(self) -> (OpSecretKey, IkKemSecretKey, DelegationCert) {
+        (self.op_key, self.ik_kem_key, self.cert)
     }
 }
 
@@ -230,9 +242,10 @@ impl<H> Client<H> {
     }
 
     /// Phase 1 of non-blocking `DelegationCert` rotation (read-only, safe outside engine locks):
-    /// generates a fresh `ML-DSA-87` `op_sk_pending` and builds canonical 2,684-byte
-    /// `cert_body_bytes` with `cert_seq = max(local_cert_seq, relay_cert_seq, server_cert_seq) + 1`
-    /// and 90-day TTL stamped from the client's trusted clock.
+    /// generates fresh `ML-DSA-87` `op_sk_pending` and `ML-KEM-1024` `ik_kem_sk_pending` keys and
+    /// builds canonical 4,252-byte `cert_body_bytes` with
+    /// `cert_seq = max(local_cert_seq, relay_cert_seq, server_cert_seq) + 1` and 90-day TTL
+    /// stamped from the client's trusted clock.
     pub fn prepare_cert_rotation(
         &self,
         server_cert_seq: Option<u64>,
@@ -259,7 +272,9 @@ impl<H> Client<H> {
         signed
             .cert
             .validate_cheap(Some(&self.account_id), Some(&self.root_pk))?;
-        if signed.cert.op_pk_bytes() != signed.op_key.public_key().as_bytes() {
+        if signed.cert.op_pk_bytes() != signed.op_key.public_key().as_bytes()
+            || signed.cert.ik_kem_pk_bytes() != signed.ik_kem_key.public_key().as_bytes()
+        {
             return Err(ErrorKind::InvalidKeys.into());
         }
         let min_existing_seq = self

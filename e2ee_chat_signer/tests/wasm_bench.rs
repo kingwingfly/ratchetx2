@@ -13,8 +13,8 @@ use e2ee_chat_signer::{
 };
 use js_sys::{Array, ArrayBuffer, DataView, Date, Uint8Array};
 use pq_identity::{
-    DELEGATION_CERT_CONTEXT, DelegationCert, DelegationCertBody, MAX_CLOCK_SKEW_MS, OpSecretKey,
-    OpkMerkleTree, RootPublicKey, RootSecretKey, RootSignature, SPK_SIGN_CONTEXT,
+    DELEGATION_CERT_CONTEXT, DelegationCert, DelegationCertBody, IkKemSecretKey, MAX_CLOCK_SKEW_MS,
+    OpSecretKey, OpkMerkleTree, RootPublicKey, RootSecretKey, RootSignature, SPK_SIGN_CONTEXT,
 };
 use sha2::{Digest, Sha512};
 use wasm_bindgen::{JsCast, JsValue};
@@ -83,8 +83,11 @@ fn wire_keygen_sign_cert_and_buffer_zeroing_hygiene() {
     }
 
     let op_pk = OpSecretKey::try_generate().expect("op keygen").public_key();
+    let ik_kem_pk = IkKemSecretKey::try_generate()
+        .expect("ik kem keygen")
+        .public_key();
     let issued_at: u64 = 1_760_000_000_000;
-    let body = DelegationCertBody::new_with_default_ttl(root_pk, &op_pk, 1, issued_at)
+    let body = DelegationCertBody::new_with_default_ttl(root_pk, &op_pk, &ik_kem_pk, 1, issued_at)
         .expect("valid cert body");
     let body_bytes = body.to_body_bytes();
     let body_u8 = Uint8Array::new_with_length(CERT_BODY_LENGTH as u32);
@@ -304,9 +307,13 @@ fn wasm_pqc_stack_safety_and_timing_benchmark() {
     let op_sk = OpSecretKey::try_generate().expect("wasm mldsa keygen");
     let mldsa_keygen_ms = now_ms() - t0;
     let op_pk = op_sk.public_key();
+    let ik_kem_pk = IkKemSecretKey::try_generate()
+        .expect("wasm ik kem keygen")
+        .public_key();
 
-    let body = DelegationCertBody::new_with_default_ttl(root_pk, &op_pk, 1, 1_760_000_000_000)
-        .expect("cert body");
+    let body =
+        DelegationCertBody::new_with_default_ttl(root_pk, &op_pk, &ik_kem_pk, 1, 1_760_000_000_000)
+            .expect("cert body");
     let body_bytes = body.to_body_bytes();
 
     let t0 = now_ms();
@@ -357,11 +364,14 @@ fn wasm_deterministic_kat_matches_native() {
     let root_pk = root_sk.public_key();
     let op_sk = OpSecretKey::from_seed(&[0x44; 32]);
     let op_pk = op_sk.public_key();
+    let ik_kem_sk = IkKemSecretKey::from_seed(&[0x77; 64]);
+    let ik_kem_pk = ik_kem_sk.public_key();
 
     let issued_at: u64 = 1_760_000_000_000;
     let cert = DelegationCert::sign_with_opt_rand(
         &root_sk,
         &op_pk,
+        &ik_kem_pk,
         1,
         issued_at,
         issued_at + pq_identity::DEFAULT_CERT_TTL_MS,
@@ -401,7 +411,7 @@ fn wasm_deterministic_kat_matches_native() {
     );
     assert_eq!(
         const_hex::encode(cert.cert_digest()),
-        "535c7d94115268398afcf51e590f4ccdb6878e79b02f6a91867f7b1dd9412b7808d7dfe870e87f666f0114f38d779b9e0cac6f4d6ee83cf4f095e7fbc4c33bc0"
+        "04898cf6e14bd66ccb5eca0b261c54cd533e6b25ee9b61a19e5b661309e774e4ae4a6c2a4ed38ed860ca1eec8b953439804782541c97d13e4c8c660624a210e9"
     );
     assert_eq!(
         const_hex::encode(Sha512::digest(op_sig.as_slice())),

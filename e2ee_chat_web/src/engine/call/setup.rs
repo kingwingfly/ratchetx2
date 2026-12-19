@@ -58,6 +58,11 @@ impl<V: VaultStore> Engine<V> {
                         .to_string(),
                 );
             }
+            if contact.is_handshake_in_progress() {
+                return Err(
+                    "Waiting for peer handshake confirmation; try again in a moment.".to_string(),
+                );
+            }
             if view.has_critical_alert() {
                 return Err(
                     "Calls are disabled while a critical security alert is active for this chat."
@@ -197,11 +202,8 @@ impl<V: VaultStore> Engine<V> {
         self.call.sync_active_ui(&self.ui);
 
         let setup_res: Result<(), String> = async {
-            let Some(ice) = race_cancel(
-                &cancel,
-                self.fetch_ice_config(&server, relay_policy.is_strict()),
-            )
-            .await
+            let Some(ice) =
+                race_cancel(&cancel, self.fetch_ice_config(&server, relay_policy)).await
             else {
                 return Ok(());
             };
@@ -619,6 +621,12 @@ impl<V: VaultStore> Engine<V> {
                 if contact.session.needs_new_session() {
                     return Err("No active encrypted session with this contact.".to_string());
                 }
+                if contact.is_handshake_in_progress() {
+                    return Err(
+                        "Waiting for peer handshake confirmation; try again in a moment."
+                            .to_string(),
+                    );
+                }
                 if view.has_critical_alert() {
                     return Err(
                         "Calls are disabled while a critical security alert is active for this chat."
@@ -669,11 +677,8 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
 
-            let Some(ice_res) = race_cancel(
-                &cancel,
-                self.fetch_ice_config(&server, relay_policy.is_strict()),
-            )
-            .await
+            let Some(ice_res) =
+                race_cancel(&cancel, self.fetch_ice_config(&server, relay_policy)).await
             else {
                 return Ok(());
             };

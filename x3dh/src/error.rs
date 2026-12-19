@@ -70,9 +70,12 @@ pub enum ErrorKind {
     /// A peer's root key, operational key, or `ML-KEM-1024` encapsulation key is invalid.
     #[error("invalid public key")]
     InvalidPublicKey,
-    /// An `ML-DSA-87` signature on a prekey, OPK batch, or Stage-2 initiator auth failed.
+    /// An `ML-DSA-87` signature on a prekey or OPK batch failed.
     #[error("invalid signature")]
     InvalidSignature,
+    /// Deniable implicit-KEM key confirmation failed (`confirm_tag_B` or `confirm_tag_A` mismatch).
+    #[error("handshake key confirmation failed")]
+    AuthenticationFailed,
     /// An RFC 9162 OPK Merkle inclusion proof failed structural or root verification.
     #[error("invalid OPK Merkle inclusion proof")]
     InvalidMerkleProof,
@@ -103,10 +106,9 @@ pub enum ErrorKind {
     /// An `ML-KEM-1024` ciphertext has an invalid length or inconsistent OPK pairing.
     #[error("invalid ML-KEM-1024 ciphertext")]
     InvalidCiphertext,
-    /// `InitialInnerPayload` is malformed, truncated, has trailing bytes, has a `user_payload`
-    /// exceeding [`crate::MAX_USER_PAYLOAD_LEN`] (`8 KiB`), or exceeds
-    /// [`crate::MAX_INITIAL_INNER_ENCODED_LEN`] (`12,895` bytes).
-    #[error("invalid initial inner payload")]
+    /// `InitialInnerPayload`, `HandshakeChallenge`, or `HandshakeConfirm` is malformed,
+    /// truncated, has trailing bytes, or exceeds bounds (`user_payload <= 8 KiB`).
+    #[error("invalid handshake payload")]
     InvalidPayload,
     /// The handshake message carries an unsupported protocol version (expected `3`).
     #[error("unsupported handshake version")]

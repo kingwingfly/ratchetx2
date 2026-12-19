@@ -176,6 +176,12 @@ impl<V: VaultStore> Engine<V> {
                     if contact.session.needs_new_session() {
                         return Err("No active encrypted session with this contact.".to_string());
                     }
+                    if contact.is_handshake_in_progress() {
+                        return Err(
+                            "Waiting for peer handshake confirmation; try again in a moment."
+                                .to_string(),
+                        );
+                    }
                     if contact.session.has_pending_active_grant() {
                         return Err(
                             "Waiting for session write-token registration; try again in a moment."

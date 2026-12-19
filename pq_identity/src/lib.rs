@@ -10,9 +10,10 @@
 //! - **Account Routing Handle**: [`AccountId`] (`32 B`) derived as
 //!   `SHA-512(b"ratchetx2.account.v3\0" || root_pk[64])[..32]`.
 //! - **Delegation Certificate**: [`DelegationCert`] (version `3`), binding `root_pk` to a rotating
-//!   `op_pk` with strictly monotonic `cert_seq`, bounded validity (`<= 95` days, default `90` days),
-//!   canonical `cert_body_bytes` (`2,684 B`), full-field anti-equivocation pinning ([`CertPin`]),
-//!   and cheap structural/freshness checks executed strictly before `SLH-DSA` verification.
+//!   `op_pk` and certified `ML-KEM-1024` deniable identity key (`ik_kem_pk`) with strictly
+//!   monotonic `cert_seq`, bounded validity (`<= 95` days, default `90` days), canonical
+//!   `cert_body_bytes` (`4,252 B`), full-field anti-equivocation pinning ([`CertPin`]), and cheap
+//!   structural/freshness checks executed strictly before `SLH-DSA` verification.
 //! - **OPK Batch Merkle Tree**: Exact RFC 9162 Merkle Tree Hash (`SHA-512`, unbalanced, zero
 //!   padding, `0x00` leaf prefix, `0x01` internal node prefix) in [`OpkMerkleTree`] and
 //!   [`OpkMerkleProof`], plus canonical `spk_id` / `opk_id` and signing-input helpers.
@@ -45,7 +46,9 @@ pub use cert::{
     SUPERSEDED_CERT_RETENTION_MS, validate_cert_body_bytes, validate_cert_body_bytes_for_root,
 };
 pub use keys::{
-    ACCOUNT_ID_DOMAIN, ACCOUNT_ID_LENGTH, AccountId, MAX_CONTEXT_LENGTH, OP_PUBLIC_KEY_LENGTH,
+    ACCOUNT_ID_DOMAIN, ACCOUNT_ID_LENGTH, AccountId, IK_KEM_CIPHERTEXT_LENGTH,
+    IK_KEM_PUBLIC_KEY_LENGTH, IK_KEM_SECRET_KEY_SEED_LENGTH, IK_KEM_SHARED_SECRET_LENGTH,
+    IkKemPublicKey, IkKemSecretKey, MAX_CONTEXT_LENGTH, OP_PUBLIC_KEY_LENGTH,
     OP_SECRET_KEY_SEED_LENGTH, OP_SIGNATURE_LENGTH, OpPublicKey, OpSecretKey, OpSignature,
     PEER_SLOT_KEY_INFO, PEER_SLOT_KEY_LENGTH, ROOT_PUBLIC_KEY_LENGTH, ROOT_SECRET_KEY_LENGTH,
     ROOT_SIGNATURE_LENGTH, RootPublicKey, RootSecretKey, RootSignature, SLH_RANDOMIZER_LENGTH,
@@ -78,6 +81,13 @@ pub enum Error {
     /// [`OP_SECRET_KEY_SEED_LENGTH`].
     #[error("invalid ML-DSA-87 operational secret key seed")]
     InvalidOpSecretKey,
+    /// The identity `ML-KEM-1024` secret key seed did not have exact length
+    /// [`IK_KEM_SECRET_KEY_SEED_LENGTH`].
+    #[error("invalid ML-KEM-1024 identity secret key seed")]
+    InvalidIkKemSecretKey,
+    /// An `ML-KEM-1024` ciphertext did not have exact length [`IK_KEM_CIPHERTEXT_LENGTH`].
+    #[error("invalid ML-KEM-1024 ciphertext")]
+    InvalidKemCiphertext,
     /// The [`AccountId`] did not have exact length [`ACCOUNT_ID_LENGTH`].
     #[error("invalid account id length")]
     InvalidAccountId,

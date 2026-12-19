@@ -349,6 +349,12 @@ impl Contact {
         true
     }
 
+    /// Whether the active deniable 1.5-RTT handshake has not yet finished sending Flight 3
+    /// (still awaiting Bob's Flight-2 challenge or holding an unsent Flight-3 `HandshakeConfirm`).
+    pub(super) fn is_handshake_in_progress(&self) -> bool {
+        self.session.is_awaiting_challenge() || self.state.pending_handshake_confirm.is_some()
+    }
+
     /// Accept a chat request.
     pub(super) fn accept_request(&mut self, name: &str) -> Result<(), String> {
         accept_contact_request_state(&mut self.state, name)
@@ -641,7 +647,10 @@ impl Contact {
 
     /// How deleting this contact should handle farewell transmission.
     pub(super) fn farewell_mode(&self) -> FarewellMode {
-        if self.state.request || self.state.greeting_delivery == GREETING_DELIVERY_UNSENT {
+        if self.state.request
+            || self.state.greeting_delivery == GREETING_DELIVERY_UNSENT
+            || self.is_handshake_in_progress()
+        {
             FarewellMode::Suppress
         } else if self.state.greeting_delivery == GREETING_DELIVERY_UNCERTAIN {
             FarewellMode::WithoutInitial

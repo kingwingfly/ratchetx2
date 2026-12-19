@@ -1,3 +1,5 @@
+#![allow(deprecated)]
+
 mod common;
 
 #[cfg(feature = "prost")]
@@ -415,12 +417,17 @@ async fn persistence_parity_duplicate_replacement_sequence_and_grant_lifecycle()
     bad_wm_json["max_batch_id"] = serde_json::json!(999);
     assert!(serde_json::from_value::<session::ClientState>(bad_wm_json).is_err());
 
-    // 2. Unconfirmed initiator with empty initial_message rejected in BOTH prost and serde,
-    //    and `Sealed::try_push_v3_request` / `Sealed::from_persisted_parts` reject corrupt carried initials.
-    let (mut alice_sess, mut bob_sess, _) =
-        env.establish_session(&mut alice, &mut bob, b"hi").await;
-    let mut empty_init_pb = proto::SessionState::from(alice_sess.state());
+    // 2. Pending initiator (`pending_outbound.is_some()`) with empty initial_message rejected in
+    //    BOTH prost and serde, and `Sealed::try_push_v3_request` / `Sealed::from_persisted_parts`
+    //    reject corrupt carried initials.
+    let pending_alice = alice
+        .prepare_initiate_v3(AUDIENCE, &bob.root_pk(), b"pending-hi", env.mailbox.clone())
+        .await
+        .unwrap()
+        .session;
+    let mut empty_init_pb = proto::SessionState::from(pending_alice.state());
     assert!(!empty_init_pb.known_by_peer);
+    assert!(empty_init_pb.pending_outbound_handshake.is_some());
     empty_init_pb.initial_message.clear();
     assert_eq!(
         session::SessionState::try_from(&empty_init_pb)
@@ -428,9 +435,13 @@ async fn persistence_parity_duplicate_replacement_sequence_and_grant_lifecycle()
             .kind(),
         ErrorKind::MalformedState
     );
-    let mut empty_init_json: serde_json::Value = serde_json::to_value(alice_sess.state()).unwrap();
+    let mut empty_init_json: serde_json::Value =
+        serde_json::to_value(pending_alice.state()).unwrap();
     empty_init_json["active"]["initial_message"] = serde_json::json!([]);
     assert!(serde_json::from_value::<session::SessionState>(empty_init_json).is_err());
+
+    let (mut alice_sess, mut bob_sess, _) =
+        env.establish_session(&mut alice, &mut bob, b"hi").await;
 
     let sealed_ok = alice_sess.encrypt(b"hello-world").unwrap();
     assert!(sealed_ok.try_push_v3_request(&bob.account_id()).is_ok());
@@ -884,6 +895,7 @@ async fn pending_mutation_validation_and_x3dh_persistence_errors() {
     let competing_cert = pq_identity::DelegationCert::sign_with_default_ttl(
         alice_root(),
         &pq_identity::OpSecretKey::from_seed(&[0x99; 32]).public_key(),
+        &pq_identity::IkKemSecretKey::from_seed(&[0x88; 64]).public_key(),
         5,
         env.clock.now(),
     )

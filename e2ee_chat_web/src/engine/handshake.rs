@@ -5,9 +5,8 @@ use super::FarewellMode;
 use super::contact::{Contact, forget_told};
 use super::settings::{CertRecoveryNeed, CertRotationReason};
 use super::{
-    DisplayedEntry, Engine, Inner, InnerGuard, ONE_TIME_PREKEYS, ProtocolRpcScope, REFILL_USED,
-    REPUBLISH_AGE, SERVER_MAX_ONE_TIME_PREKEYS, StartChatError, VaultStore, origin, records,
-    same_server,
+    Engine, Inner, InnerGuard, ONE_TIME_PREKEYS, ProtocolRpcScope, REFILL_USED, REPUBLISH_AGE,
+    SERVER_MAX_ONE_TIME_PREKEYS, StartChatError, VaultStore, origin, same_server,
 };
 use crate::content::{Content, Deleted, Events, Kind, stamp};
 use crate::state::Delivery;
@@ -16,13 +15,13 @@ use crate::util::{describe, now, root_pk_from_text, short};
 use crate::vault::{
     CarriedDeferredTimestamp, ContactState, DeferredInitial, Farewell, GREETING_DELIVERY_CONFIRMED,
     GREETING_DELIVERY_UNCERTAIN, GREETING_DELIVERY_UNSENT, HistoryEntry, IndexRange,
-    OutgoingRecord, PendingRevoke, SECURITY_ALERT_NONE, SealedEvents,
+    OutgoingRecord, PendingRevoke, SealedEvents,
 };
-use leptos::prelude::*;
 use pq_identity::{AccountId, RootPublicKey};
 use prost::Message as _;
 use session::protocol::content::Hello;
 use session::protocol::handshake_v3::{ListedInitialV3, LocalHandshakeV3};
+use session::protocol::mailbox_v3::LocalMailboxV3;
 use session::{ErrorKind, PrekeyId, ProvisionalInitialOutcome, ReconcileOutcome, Session};
 use std::collections::{BTreeSet, HashSet};
 
@@ -422,17 +421,13 @@ pub(super) fn preserved_deferred_prekeys<V: VaultStore>(
         }
     }
 
-    (spks, digests)
-}
+    for spk_id in inner.client.pending_inbound_spk_ids() {
+        if !spks.contains(&spk_id) {
+            spks.push(spk_id);
+        }
+    }
 
-/// Private working state for one verified delivery. Only the affected contact is forked.
-struct InitialAcceptance<V> {
-    candidate: Inner<V>,
-    peer: AccountId,
-    first: (AccountId, u64, HistoryEntry),
-    requeue: Option<super::outbox::RequeueOutcome>,
-    grant: bool,
-    new_contact: bool,
+    (spks, digests)
 }
 
 fn is_valid_inbox_ack_id(id: u64) -> bool {
@@ -482,9 +477,11 @@ fn deferred_initials_contains_digest(entries: &[DeferredInitial], digest: &[u8; 
 
 /// Outcome of the lock-free 3-phase `accept_one_initial_v3` pipeline for one `InitialBodyV3`.
 enum AcceptOneOutcome {
-    /// Accepted, committed into `inner`, and ready to be saved + ACKed.
-    Accepted { peer: AccountId, grant: bool },
-    /// Already committed earlier (`SHA-512` `carried_digest` dedup); safe to ACK/drop.
+    /// Flight-2 challenge persisted in `ClientState` (OPK still unconsumed until Flight 3);
+    /// caller should flush Flight-2 challenges outside `inbox_lock`.
+    Challenged,
+    /// Already committed earlier (`SHA-512` `carried_digest` dedup) or Flight 2 already sent; safe
+    /// to ACK/drop.
     Duplicate,
     /// Delivery snapshot became stale while awaiting verification (conversation deleted/replaced
     /// or deferred item already retired); caller MUST treat as a no-op without mutating queues
@@ -492,6 +489,9 @@ enum AcceptOneOutcome {
     Stale,
     /// Permanently invalid or policy-rejected (OPK was NEVER consumed); safe to ACK/drop.
     PermanentDrop,
+    /// Per-peer or global pending-handshake capacity exhaustion (`LimitExceeded`): keep the
+    /// greeting un-ACKed without stalling unrelated peers' mailbox replay barrier.
+    CapacityBackoff(AccountId),
     /// Transient failure (e.g. relay unreachable during `GetManifestV3` or `ClockSkew`):
     /// OPK was NEVER consumed; caller MUST keep the initial un-ACKed / queued for retry.
     TransientKeep,
@@ -507,62 +507,6 @@ impl<V: VaultStore> Inner<V> {
             ));
         }
         Ok(())
-    }
-
-    fn initial_candidate(&self, peer: AccountId) -> Result<Self, String> {
-        let saved = session::proto::ClientState::from(self.client.state());
-        let state = session::ClientState::try_from(&saved).map_err(|e| describe(&e))?;
-        let client = session::Client::restore(Fetch::client(&self.server), state)
-            .with_clock(self.client.clock().clone());
-        let mut contacts = Vec::new();
-        if let Some(c) = self.contacts.iter().find(|c| c.peer == peer) {
-            let (session, state) = c.snapshot();
-            let session = session::SessionState::try_from(&session).map_err(|e| describe(&e))?;
-            contacts.push(Contact {
-                peer,
-                root_pk: c.root_pk,
-                state,
-                deferred_carried: c.deferred_carried,
-                session: Session::restore(Fetch::client(&self.server), session),
-            });
-        }
-        let mut state = self.state.clone();
-        if contacts.is_empty() {
-            state.next_conversation_gen = state.next_conversation_gen.max(
-                self.contacts
-                    .iter()
-                    .map(|c| c.state.conversation_gen)
-                    .max()
-                    .unwrap_or(0)
-                    .checked_add(1)
-                    .ok_or("conversation generation overflow")?,
-            );
-        }
-        let mut candidate = Self::new(
-            self.vault.clone(),
-            self.server.clone(),
-            self.audience.clone(),
-            state,
-            client,
-            contacts,
-            self.deferred_record(),
-        );
-        candidate.relay_opk_queue.clone_from(&self.relay_opk_queue);
-        candidate
-            .relay_claimed_opks
-            .clone_from(&self.relay_claimed_opks);
-        candidate
-            .accepted_opks_since_baseline
-            .clone_from(&self.accepted_opks_since_baseline);
-        candidate.opk_fallback_probe_pending = self.opk_fallback_probe_pending;
-        candidate.opk_fallback_probe_cooldown_until = self.opk_fallback_probe_cooldown_until;
-        if let Some(push) = self.in_flight_push.get(&peer) {
-            candidate.in_flight_push.insert(peer, *push);
-        }
-        candidate
-            .deferred_acks_after_save
-            .clone_from(&self.deferred_acks_after_save);
-        Ok(candidate)
     }
 }
 
@@ -699,18 +643,13 @@ impl<V: VaultStore> Inner<V> {
         }
     }
 
-    /// Record OPK consumption or SPK-only fallback probing for an accepted `InitialBodyV3`.
-    fn note_accepted_initial_opk(&mut self, wire: &Incoming) {
-        let Ok(wire) = wire.checked_body() else {
-            return;
-        };
+    /// Record OPK consumption or SPK-only fallback probing for a Flight-3 confirmed handshake.
+    pub(super) fn note_accepted_opk_ids(&mut self, spk_id: &PrekeyId, opk_id: Option<PrekeyId>) {
         let current_spk = self.client.current_spk_id();
-        let on_current_spk = current_spk
-            .as_ref()
-            .is_some_and(|cur| cur.as_slice() == wire.spk_id.as_ref());
+        let on_current_spk = current_spk.as_ref().is_some_and(|cur| cur == spk_id);
         let unreconciled = self.client.has_unreconciled_publish();
 
-        if let Ok(opk_id) = PrekeyId::try_from(wire.opk_id.as_ref()) {
+        if let Some(opk_id) = opk_id {
             if !self.relay_claimed_opks.remove(&opk_id) {
                 let charge_pool = if self.accepted_opks_since_baseline.contains(&opk_id) {
                     false
@@ -758,97 +697,6 @@ fn remove_deferred(entries: &mut Vec<DeferredInitial>, digest: &[u8; 64]) {
             .and_then(|w| w.checked_body().ok())
             .is_some_and(|body| &body.carried_digest() != digest)
     });
-}
-
-enum InitialPlanError {
-    Policy(session::Error),
-    Local(String),
-}
-
-impl From<String> for InitialPlanError {
-    fn from(error: String) -> Self {
-        Self::Local(error)
-    }
-}
-
-impl<V: VaultStore> InitialAcceptance<V> {
-    async fn plan(
-        mut candidate: Inner<V>,
-        accepted: session::AcceptedInitial<Connect>,
-        wire: &Incoming,
-    ) -> Result<Self, InitialPlanError> {
-        let peer = accepted.sender_account_id;
-        let root_pk = accepted.sender_root_pk;
-        let new_contact = candidate.contacts.is_empty();
-        let mut grant = false;
-        let mut needs_requeue = false;
-        if let Some(contact) = candidate.contact(&peer) {
-            if contact.root_pk != root_pk {
-                return Err(InitialPlanError::Policy(ErrorKind::UnexpectedPeer.into()));
-            }
-            let took_over = contact
-                .replace_session(accepted.session)
-                .map_err(InitialPlanError::Policy)?;
-            contact.state.security_alert = SECURITY_ALERT_NONE;
-            needs_requeue = took_over && contact.state.needs_requeue_sealed;
-            grant = !contact.state.request && !contact.state.provisional;
-            if grant {
-                candidate.stage_write_token_grant(&peer, accepted.inbound_token_hash, took_over)?;
-            }
-        } else {
-            let conversation_gen = candidate.allocate_conversation_gen();
-            if conversation_gen == u64::MAX {
-                return Err("conversation generation overflow".to_owned().into());
-            }
-            candidate.contacts.push(Contact {
-                peer,
-                root_pk,
-                session: accepted.session,
-                deferred_carried: 0,
-                state: ContactState {
-                    peer: peer.as_bytes().to_vec(),
-                    root_pk: root_pk.as_bytes().to_vec(),
-                    request: true,
-                    greeting_delivery: GREETING_DELIVERY_CONFIRMED,
-                    conversation_gen,
-                    ..Default::default()
-                },
-            });
-        }
-
-        let now = candidate.client.clock().now();
-        let contact = candidate.contact(&peer).expect("planned contact");
-        let content = Content::from_bytes(&accepted.first_message);
-        if let Some(Kind::Hello(ref hello)) = content.kind {
-            contact.session.check_peer_hello(hello);
-        }
-        let (index, first) = contact
-            .add_received_at(content, false, now)
-            .map_err(str::to_owned)?;
-        if remove_carried(&mut contact.state, &accepted.initial_digest) {
-            contact.deferred_carried = 0;
-        } else {
-            contact.deferred_carried = contact
-                .deferred_carried
-                .min(contact.state.pending_carried_initials.len());
-        }
-        remove_deferred(&mut candidate.deferred_initials, &accepted.initial_digest);
-        candidate.note_accepted_initial_opk(wire);
-        stage_inbox_ack(&mut candidate.state.pending_inbox_acks, wire.id);
-        let requeue = if needs_requeue {
-            Some(candidate.requeue_sealed(&peer).await?)
-        } else {
-            None
-        };
-        Ok(Self {
-            candidate,
-            peer,
-            first: (peer, index, first),
-            requeue,
-            grant,
-            new_contact,
-        })
-    }
 }
 
 impl<V: VaultStore> Engine<V> {
@@ -1056,12 +904,13 @@ impl<V: VaultStore> Engine<V> {
         Ok(true)
     }
 
-    /// Unified lock-free 3-phase initial receive pipeline (standalone inbox, deferred inbox, or
-    /// carried mailbox `InitialBodyV3`):
+    /// Unified lock-free 3-phase deniable Flight-1 -> Flight-2 challenge pipeline (standalone
+    /// inbox, deferred inbox, or carried mailbox `InitialBodyV3`):
     ///
     /// 1. Under `self.inner`: `begin_accept_initial_v3` (zero mutations; OPK unconsumed).
-    /// 2. Outside ALL locks: `fetch_and_verify_sender_cert_v3` (all 6 §5.2 checks).
-    /// 3. Under `self.inner`: `commit_accept_initial_v3` and persist the prospective state and history atomically.
+    /// 2. Outside ALL locks: `fetch_and_verify_sender_cert_v3` (sender cert checks + implicit KEM).
+    /// 3. Under `self.inner`: `issue_handshake_challenge_v3` (persists `PendingInboundHandshake`
+    ///    and Flight-2 `PushV3Request` without consuming any OPK until Flight 3 confirms).
     async fn accept_one_initial_v3(
         &self,
         vgen: u64,
@@ -1072,9 +921,9 @@ impl<V: VaultStore> Engine<V> {
         loop {
             let wire = &delivery;
             // The carried copy can acquire an earlier trusted stamp while the manifest is in flight.
-            // Reverify at that time before consuming its prekey or retiring the queue entry.
+            // Reverify at that time before persisting its challenge or retiring the queue entry.
 
-            let (prov, server, clock, existing_pin) = {
+            let (prov, server, clock, existing_pin, pre_live_contact_gen) = {
                 let guard = self.lock_inner().await;
                 if !self.is_live(vgen) {
                     return Ok(AcceptOneOutcome::Aborted);
@@ -1086,6 +935,16 @@ impl<V: VaultStore> Engine<V> {
                     Ok(ProvisionalInitialOutcome::Duplicate { .. }) => {
                         return Ok(AcceptOneOutcome::Duplicate);
                     }
+                    Ok(ProvisionalInitialOutcome::PendingChallenge { handshake_id, .. }) => {
+                        if inner
+                            .client
+                            .pending_inbound_challenge_by_id(&handshake_id)
+                            .is_some()
+                        {
+                            return Ok(AcceptOneOutcome::Challenged);
+                        }
+                        return Ok(AcceptOneOutcome::Duplicate);
+                    }
                     Ok(ProvisionalInitialOutcome::Provisional(prov)) => {
                         let sender_id = prov.sender_account_id();
                         if sender_id == inner.client.account_id() {
@@ -1093,6 +952,11 @@ impl<V: VaultStore> Engine<V> {
                                 .log("ignored incoming initial message from own account");
                             return Ok(AcceptOneOutcome::PermanentDrop);
                         }
+                        let pre_live_contact_gen = inner
+                            .contacts
+                            .iter()
+                            .find(|c| c.peer == sender_id)
+                            .map(|c| c.state.conversation_gen);
                         match source {
                             InitialDeliverySource::LiveInbox => {}
                             InitialDeliverySource::DeferredInbox { expected_conv_gen } => {
@@ -1137,7 +1001,7 @@ impl<V: VaultStore> Engine<V> {
                         let existing_pin = inner.client.peer_pin(&sender_id).cloned();
                         let server = inner.server.clone();
                         let clock = inner.client.clock().clone();
-                        (prov, server, clock, existing_pin)
+                        (prov, server, clock, existing_pin, pre_live_contact_gen)
                     }
                     Err(e) => {
                         if e.is_transient_inbox_error() {
@@ -1181,7 +1045,21 @@ impl<V: VaultStore> Engine<V> {
                         .map(|(_, w)| (c.state.conversation_gen, w.enqueued_at))
                 });
             match source {
-                InitialDeliverySource::LiveInbox => {}
+                InitialDeliverySource::LiveInbox => {
+                    // If `sender_id` had an active conversation when verification began and that
+                    // conversation was deleted or replaced while the network fetch was in flight,
+                    // ACK/drop this superseded live-inbox greeting so the next drain cannot
+                    // resurrect the deleted conversation.
+                    if let Some(expected_gen) = pre_live_contact_gen
+                        && inner
+                            .contacts
+                            .iter()
+                            .find(|c| c.peer == sender_id)
+                            .is_none_or(|c| c.state.conversation_gen != expected_gen)
+                    {
+                        return Ok(AcceptOneOutcome::PermanentDrop);
+                    }
+                }
                 InitialDeliverySource::DeferredInbox { expected_conv_gen } => {
                     // Revalidate deferred queue membership and original conversation generation
                     // after network verification so deleting a conversation mid-verification can
@@ -1223,24 +1101,46 @@ impl<V: VaultStore> Engine<V> {
                     return self.reject_initial(vgen, inner, sender_id, e).await;
                 }
             };
-            let mut candidate = inner.initial_candidate(sender_id)?;
-            let accepted = match candidate
-                .client
-                .commit_accept_initial_v3(verified, Fetch::client(&server))
-            {
-                Ok(a) => a,
+            let client_snapshot = session::proto::ClientState::from(inner.client.state());
+            let prepared = match inner.client.issue_handshake_challenge_v3(verified) {
+                Ok(p) => p,
                 Err(e) => return self.reject_initial(vgen, inner, sender_id, e).await,
             };
-            let acceptance = match InitialAcceptance::plan(candidate, accepted, wire).await {
-                Ok(plan) => plan,
-                Err(InitialPlanError::Local(error)) => return Err(error),
-                Err(InitialPlanError::Policy(error)) => {
-                    return self.reject_initial(vgen, inner, sender_id, error).await;
+            let mut state = inner.app_state();
+            stage_inbox_ack(&mut state.pending_inbox_acks, wire.id);
+            let mut deferred = inner.deferred_record();
+            let mut carried_removed = false;
+            if let Some(pos) = state
+                .contacts
+                .iter()
+                .position(|c| c.peer.as_slice() == sender_id.as_bytes())
+                && remove_carried(&mut state.contacts[pos], &prepared.initial_digest)
+            {
+                carried_removed = true;
+            }
+            remove_deferred(&mut deferred.entries, &prepared.initial_digest);
+            prune_carried_timestamps_for_contacts(
+                &mut deferred.carried_timestamps,
+                &state.contacts,
+            );
+            if let Err(e) = inner.save_snapshot(state, &deferred, &[], &[]).await {
+                if let Ok(restored) = session::ClientState::try_from(&client_snapshot) {
+                    inner.client = session::Client::restore(Fetch::client(&inner.server), restored)
+                        .with_clock(inner.client.clock().clone());
                 }
-            };
-            let (peer, grant) = (acceptance.peer, acceptance.grant);
-            self.commit_initial(vgen, inner, acceptance).await?;
-            return Ok(AcceptOneOutcome::Accepted { peer, grant });
+                return Err(describe(&e));
+            }
+            if !self.is_live(vgen) {
+                return Ok(AcceptOneOutcome::Aborted);
+            }
+            inner.deferred_initials = deferred.entries;
+            inner.carried_deferred_timestamps = deferred.carried_timestamps;
+            if carried_removed && let Some(contact) = inner.contact(&sender_id) {
+                remove_carried(&mut contact.state, &prepared.initial_digest);
+                contact.deferred_carried = 0;
+                self.queue.clear_carried_backoff(&sender_id);
+            }
+            return Ok(AcceptOneOutcome::Challenged);
         }
     }
 
@@ -1253,6 +1153,13 @@ impl<V: VaultStore> Engine<V> {
     ) -> Result<AcceptOneOutcome, String> {
         if error.kind() == ErrorKind::DuplicateMessage {
             return Ok(AcceptOneOutcome::Duplicate);
+        }
+        if error.kind() == ErrorKind::LimitExceeded {
+            self.ui.log(format!(
+                "deferring initial message from {} (pending handshake capacity reached)",
+                short(&sender)
+            ));
+            return Ok(AcceptOneOutcome::CapacityBackoff(sender));
         }
         if error.is_transient_inbox_error() {
             self.ui.log(format!(
@@ -1287,172 +1194,160 @@ impl<V: VaultStore> Engine<V> {
         Ok(AcceptOneOutcome::PermanentDrop)
     }
 
-    async fn commit_initial(
+    /// Deliver all buffered Flight-2 `HandshakeChallenge`s persisted in `ClientState`:
+    /// for each unsent challenge, registers Bob's Flight-3 inbound write token (`pin_active = false`)
+    /// and transmits the encrypted Flight-2 `PushV3` to Alice's mailbox.
+    pub(super) async fn flush_pending_inbound_challenges(&self, vgen: u64) -> Result<bool, String> {
+        self.flush_pending_inbound_challenges_mode(vgen, false)
+            .await
+    }
+
+    async fn flush_pending_inbound_challenges_mode(
         &self,
         vgen: u64,
-        live: &mut Inner<V>,
-        acceptance: InitialAcceptance<V>,
-    ) -> Result<(), String> {
-        let InitialAcceptance {
-            mut candidate,
-            peer,
-            first,
-            requeue,
-            grant: _,
-            new_contact,
-        } = acceptance;
-        let mut state = candidate.app_state();
-        let mut contacts = super::stored_contacts(&live.contacts);
-        let prospective = state.contacts.pop().expect("planned contact");
-        if let Some(pos) = live.contacts.iter().position(|c| c.peer == peer) {
-            contacts[pos] = prospective;
-            contacts.extend(live.preserved_invalid_contacts.iter().cloned());
-        } else {
-            contacts.push(prospective);
-            contacts.extend(
-                live.preserved_invalid_contacts
-                    .iter()
-                    .filter(|preserved| preserved.peer.as_slice() != peer.as_bytes())
-                    .cloned(),
-            );
-        }
-        state.contacts = contacts;
-        let mut deferred = candidate.deferred_record();
-        let mut entries = crate::vault::ZeroizingHistoryRecords(vec![first]);
-        let mut outbox = &[][..];
-        if let Some(outcome) = &requeue {
-            entries.extend(records(&peer, &outcome.history));
-            outbox = &outcome.outbox;
-        }
-        if !self.is_live(vgen) {
-            return Err("locked".into());
-        }
-        // Round 8e M2 + DR #1, #4, #5, #8: When a new incoming contact replaces one or more
-        // skipped/quarantined records for `peer`, stage peerless relay deletes for the quarantined
-        // generation(s), filter `deferred` consistently, bump `conversation_gen` past the maximum
-        // quarantined generation, and commit forget + replacement in ONE atomic Vault v4 tx!
-        let max_quarantined_gen = if new_contact {
-            live.max_quarantined_contact_gen(&peer)
-        } else {
-            None
-        };
-        if let Some(max_q_gen) = max_quarantined_gen {
-            let mut staged_deletes = state.pending_attachment_deletes.clone();
-            self.stage_peerless_deletes_for_quarantined_peer(live, &peer, &mut staged_deletes)
-                .await?;
+        non_blocking: bool,
+    ) -> Result<bool, String> {
+        let (server, challenges) = {
+            let guard = self.lock_inner().await;
             if !self.is_live(vgen) {
-                return Err("locked".into());
+                return Ok(false);
             }
-            state.pending_attachment_deletes = staged_deletes.clone();
-            candidate.state.pending_attachment_deletes = staged_deletes;
-            let min_fresh_gen = max_q_gen
-                .checked_add(1)
-                .ok_or_else(|| "conversation generation overflow".to_string())?;
-            let state_next_gen = state.next_conversation_gen;
-            if let Some(prospective) = state
-                .contacts
-                .iter_mut()
-                .find(|c| c.peer.as_slice() == peer.as_bytes())
-                && prospective.conversation_gen < min_fresh_gen
-            {
-                let fresh_gen = live
-                    .state
-                    .next_conversation_gen
-                    .max(state_next_gen)
-                    .max(min_fresh_gen);
-                let next_after = fresh_gen
-                    .checked_add(1)
-                    .ok_or_else(|| "conversation generation overflow".to_string())?;
-                prospective.conversation_gen = fresh_gen;
-                if let Some(planned) = candidate.contacts.last_mut() {
-                    planned.state.conversation_gen = fresh_gen;
-                }
-                candidate.state.next_conversation_gen =
-                    candidate.state.next_conversation_gen.max(next_after);
-                state.next_conversation_gen = state.next_conversation_gen.max(next_after);
+            let Some(inner) = guard.as_ref() else {
+                return Ok(false);
+            };
+            let list = inner.client.pending_inbound_challenges_to_send();
+            if list.is_empty() {
+                return Ok(false);
             }
-            deferred
-                .envelopes
-                .retain(|env| env.peer.as_slice() != peer.as_bytes());
-            prune_carried_timestamps_for_contacts(
-                &mut deferred.carried_timestamps,
-                &state.contacts,
-            );
-            live.save_snapshot_replacing_quarantined_peer(
-                state, &deferred, &peer, max_q_gen, &entries, outbox,
-            )
-            .await
-            .map_err(|e| describe(&e))?;
-        } else {
-            prune_carried_timestamps_for_contacts(
-                &mut deferred.carried_timestamps,
-                &state.contacts,
-            );
-            live.save_snapshot(state, &deferred, &entries, outbox)
-                .await
-                .map_err(|e| describe(&e))?;
-        }
-        if !self.is_live(vgen) {
-            return Err("locked".into());
-        }
+            (inner.server.clone(), list)
+        };
 
-        // The writer guard still excludes every other save. Installation is now infallible.
-        candidate.state.pending_inbox_acks = std::mem::take(&mut live.state.pending_inbox_acks);
-        live.state = candidate.state;
-        live.client = candidate.client;
-        live.relay_opk_queue = candidate.relay_opk_queue;
-        live.relay_claimed_opks = candidate.relay_claimed_opks;
-        live.accepted_opks_since_baseline = candidate.accepted_opks_since_baseline;
-        live.opk_fallback_probe_pending = candidate.opk_fallback_probe_pending;
-        live.deferred_initials = deferred.entries;
-        live.carried_deferred_timestamps = deferred.carried_timestamps;
-        live.deferred_envelopes = deferred.envelopes;
-        let contact = candidate.contacts.pop().expect("planned contact");
-        let carried_cleared = contact.deferred_carried == 0;
-        if let Some(existing) = live.contact(&peer) {
-            *existing = contact;
-        } else {
-            live.contacts.push(contact);
-            live.preserved_invalid_contacts
-                .retain(|raw| raw.peer.as_slice() != peer.as_bytes());
+        let mut any_progress = false;
+        for ch in challenges {
+            if !self.is_live(vgen) {
+                return Ok(false);
+            }
+            match self
+                .register_ephemeral_write_token(
+                    vgen,
+                    &ch.sender_account_id,
+                    &ch.handshake_id,
+                    &ch.inbound_token_hash,
+                    ch.grant_version,
+                    non_blocking,
+                )
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    if non_blocking && self.is_live(vgen) {
+                        self.wake();
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    self.ui.log(format!(
+                        "deferring Flight-2 challenge for {}: {e}",
+                        short(&ch.sender_account_id)
+                    ));
+                    continue;
+                }
+            }
+            if !self.is_live(vgen) {
+                return Ok(false);
+            }
+            // Revalidate after async grant registration so a concurrent conversation deletion or
+            // completion never transmits an obsolete Flight-2 challenge.
+            let still_pending = {
+                let guard = self.lock_inner().await;
+                if !self.is_live(vgen) {
+                    return Ok(false);
+                }
+                guard.as_ref().is_some_and(|inner| {
+                    inner
+                        .client
+                        .pending_inbound_challenge_by_id(&ch.handshake_id)
+                        .is_some()
+                })
+            };
+            if !still_pending {
+                continue;
+            }
+            let push_res = Fetch::client(&server)
+                .push_v3(ch.push_request.clone())
+                .await
+                .map(|_| ())
+                .map_err(session::Error::from);
+            if !self.is_live(vgen) {
+                return Ok(false);
+            }
+            match push_res {
+                Ok(()) => {
+                    let mut guard = self.lock_inner().await;
+                    if !self.is_live(vgen) {
+                        return Ok(false);
+                    }
+                    if let Some(inner) = guard.as_mut()
+                        && inner.client.mark_inbound_challenge_sent(&ch.handshake_id)
+                    {
+                        inner.save_state().await.map_err(|e| describe(&e))?;
+                        any_progress = true;
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::WriteTokenRejected => {
+                    let mut guard = self.lock_inner().await;
+                    if !self.is_live(vgen) {
+                        return Ok(false);
+                    }
+                    if let Some(inner) = guard.as_mut()
+                        && inner.client.discard_inbound_challenge(&ch.handshake_id)
+                    {
+                        // Only stage a peer-slot wildcard revoke when this peer has neither an
+                        // existing conversation NOR another live pending inbound handshake (so a
+                        // sibling challenge's Flight-3 grant is never revoked).
+                        if inner.contact(&ch.sender_account_id).is_none()
+                            && !inner
+                                .client
+                                .has_pending_inbound_for_peer(&ch.sender_account_id)
+                            && let Ok(revoke_ver) = inner.client.allocate_grant_version()
+                        {
+                            let peer_slot_id = inner.client.peer_slot_id(&ch.sender_account_id);
+                            if let Some(existing) = inner
+                                .state
+                                .pending_revokes
+                                .iter_mut()
+                                .find(|r| r.peer_slot_id.as_slice() == peer_slot_id.as_slice())
+                            {
+                                existing.min_grant_version =
+                                    existing.min_grant_version.max(revoke_ver);
+                            } else {
+                                inner
+                                    .state
+                                    .pending_revokes
+                                    .push(crate::vault::PendingRevoke {
+                                        peer_slot_id: peer_slot_id.to_vec(),
+                                        min_grant_version: revoke_ver,
+                                    });
+                            }
+                        }
+                        let _ = inner.save_state().await;
+                    }
+                    self.ui.log(format!(
+                        "discarded unaccepted Flight-1 handshake from {} (write token rejected)",
+                        short(&ch.sender_account_id)
+                    ));
+                }
+                Err(e) => {
+                    self.check_protocol_error(ProtocolRpcScope::CoreV3, &e);
+                    self.ui.log(format!(
+                        "deferring Flight-2 challenge push to {}: {}",
+                        short(&ch.sender_account_id),
+                        describe(&e)
+                    ));
+                }
+            }
         }
-        if carried_cleared {
-            self.queue.clear_carried_backoff(&peer);
-        }
-        if new_contact {
-            self.ui.log(format!("chat request from {}", short(&peer)));
-        }
-        if let Some(outcome) = &requeue {
-            outcome.log_missing(&self.ui, &peer);
-            self.show_changes(live, &peer, &outcome.history);
-            self.finalize_requeue_gone(vgen, live, &peer, outcome).await;
-        }
-        if self.is_live(vgen) && self.ui.open.get_untracked() == Some(peer) {
-            let (_, index, entry) = &entries[0];
-            let server_now = live.client.clock().now();
-            let view = live.contact(&peer).expect("installed contact").message_at(
-                *index,
-                entry.clone(),
-                server_now,
-            );
-            let (counts_unread, clock) = entry_read_tracking(entry);
-            self.show_new(live, &peer, vec![view]);
-            self.acknowledge_appended_displayed(
-                vgen,
-                live,
-                &peer,
-                &[DisplayedEntry {
-                    index: *index,
-                    counts_unread,
-                    clock,
-                }],
-            )
-            .await;
-        }
-        if self.is_live(vgen) {
-            self.refresh_contacts(live);
-        }
-        Ok(())
+        Ok(any_progress)
     }
 
     /// Persist ACKs and retirement of already processed or permanently rejected deliveries.
@@ -1551,10 +1446,10 @@ impl<V: VaultStore> Engine<V> {
         let mut any_progress = false;
         let mut drained_all = false;
         let mut any_transient_unacked = false;
+        let mut capacity_backed_off_peers: BTreeSet<AccountId> = BTreeSet::new();
         let mut pre_final_list_cursor = 0u64;
         let mut after_id = 0u64;
-        let mut all_grant_peers: BTreeSet<AccountId> = BTreeSet::new();
-        let mut inbox_peers: BTreeSet<AccountId> = BTreeSet::new();
+        let mut any_challenged = false;
         let mut all_replayed: BTreeSet<AccountId> = BTreeSet::new();
 
         let Some(first_guard) = self.acquire_inbox_lock(&mut cancel).await else {
@@ -1791,17 +1686,17 @@ impl<V: VaultStore> Engine<V> {
                     .accept_one_initial_v3(vgen, wire, InitialDeliverySource::LiveInbox)
                     .await?
                 {
-                    AcceptOneOutcome::Accepted { peer, grant } => {
+                    AcceptOneOutcome::Challenged => {
                         dirty = true;
-                        inbox_peers.insert(peer);
-                        if grant {
-                            all_grant_peers.insert(peer);
-                        }
+                        any_challenged = true;
                     }
                     AcceptOneOutcome::Duplicate | AcceptOneOutcome::PermanentDrop => {
                         ids_to_ack.push(wire.id)
                     }
                     AcceptOneOutcome::Stale => {}
+                    AcceptOneOutcome::CapacityBackoff(peer) => {
+                        capacity_backed_off_peers.insert(peer);
+                    }
                     AcceptOneOutcome::TransientKeep => any_transient_unacked = true,
                     AcceptOneOutcome::Aborted => return Ok((false, BTreeSet::new(), false)),
                 }
@@ -1838,13 +1733,14 @@ impl<V: VaultStore> Engine<V> {
             }
         }
 
-        let mut replay_peers = inbox_peers.clone();
+        let clean_inbox = drained_all && capacity_backed_off_peers.is_empty();
+        let mut replay_peers: BTreeSet<AccountId> = BTreeSet::new();
         if drained_all && self.is_live(vgen) {
             let guard = self.lock_inner().await;
             if self.is_live(vgen)
                 && let Some(inner) = guard.as_ref()
             {
-                if inner.state.pending_inbox_acks.is_empty() {
+                if clean_inbox && inner.state.pending_inbox_acks.is_empty() {
                     self.inbox_drained_clean.set(true);
                 }
                 // After every clean inbox drain (even an empty one), collect all persisted
@@ -1853,6 +1749,7 @@ impl<V: VaultStore> Engine<V> {
                 for env in &inner.deferred_envelopes {
                     if env.sequence <= pre_final_list_cursor
                         && let Ok(peer) = AccountId::from_slice(env.peer.as_slice())
+                        && !capacity_backed_off_peers.contains(&peer)
                         && inner.contacts.iter().any(|c| c.peer == peer)
                     {
                         replay_peers.insert(peer);
@@ -1860,17 +1757,13 @@ impl<V: VaultStore> Engine<V> {
                 }
             }
         }
-        // Release `inbox_lock` BEFORE grant flushes and deferred-envelope replay.
+        // Release `inbox_lock` BEFORE Flight-2 challenge delivery and deferred-envelope replay.
         drop(inbox_guard.take());
 
-        for peer in all_grant_peers {
-            if !self.is_live(vgen) {
-                return Ok((false, BTreeSet::new(), false));
-            }
-            let _ = self.flush_pending_grants_for_peer(&peer).await;
+        if any_challenged && self.is_live(vgen) {
+            let _ = self.flush_pending_inbound_challenges_mode(vgen, true).await;
         }
 
-        let drop_up_to = drained_all.then_some(pre_final_list_cursor);
         let unconfirmed_max_seq = drained_all.then_some(pre_final_list_cursor);
         let mut replay_grants = BTreeSet::new();
         if !replay_peers.is_empty() && self.is_live(vgen) {
@@ -1878,11 +1771,10 @@ impl<V: VaultStore> Engine<V> {
                 if !self.is_live(vgen) {
                     return Ok((false, BTreeSet::new(), false));
                 }
-                let peer_drop_up_to = inbox_peers.contains(&peer).then_some(drop_up_to).flatten();
                 if let Ok((replayed_peers, grants)) = Box::pin(self.replay_deferred_envelopes(
                     vgen,
                     Some(&peer),
-                    peer_drop_up_to,
+                    None,
                     None,
                     unconfirmed_max_seq,
                 ))
@@ -1905,7 +1797,7 @@ impl<V: VaultStore> Engine<V> {
             }
             let _ = self.flush_pending_grants_for_peer(&peer).await;
         }
-        Ok((any_progress, all_replayed, drained_all))
+        Ok((any_progress, all_replayed, clean_inbox))
     }
 
     /// Lock-free replay of any deferred inbox initials persisted locally. Returns peers whose
@@ -1948,7 +1840,7 @@ impl<V: VaultStore> Engine<V> {
                 .collect();
             snapshot
         };
-        let mut grants = BTreeSet::new();
+        let mut any_challenged = false;
         for (wire, expected_conv_gen) in &entries {
             match self
                 .accept_one_initial_v3(
@@ -1960,19 +1852,22 @@ impl<V: VaultStore> Engine<V> {
                 )
                 .await?
             {
-                AcceptOneOutcome::Accepted { peer, grant } => {
-                    if grant {
-                        grants.insert(peer);
-                    }
+                AcceptOneOutcome::Challenged => {
+                    any_challenged = true;
                 }
                 AcceptOneOutcome::Duplicate | AcceptOneOutcome::PermanentDrop => {
                     self.retire_initials(vgen, &[], Some(wire), None).await?;
                 }
-                AcceptOneOutcome::Stale | AcceptOneOutcome::TransientKeep => (),
+                AcceptOneOutcome::Stale
+                | AcceptOneOutcome::CapacityBackoff(_)
+                | AcceptOneOutcome::TransientKeep => (),
                 AcceptOneOutcome::Aborted => break,
             }
         }
-        Ok(grants)
+        if any_challenged && self.is_live(vgen) {
+            let _ = self.flush_pending_inbound_challenges_mode(vgen, true).await;
+        }
+        Ok(BTreeSet::new())
     }
 
     /// Verify queued bodies without removing them from snapshots taken during the fetch.
@@ -2006,6 +1901,7 @@ impl<V: VaultStore> Engine<V> {
         };
         let mut result = JoinCarriedOutcome::default();
         let mut deferred = HashSet::new();
+        let mut any_challenged = false;
         for raw in queue {
             let Some((digest, wire)) = queued_carried(&raw) else {
                 continue;
@@ -2021,21 +1917,22 @@ impl<V: VaultStore> Engine<V> {
                 )
                 .await?
             {
-                AcceptOneOutcome::Accepted { peer, grant } => {
-                    if grant {
-                        result.grant_peers.insert(peer);
-                    }
+                AcceptOneOutcome::Challenged => {
+                    any_challenged = true;
                 }
                 AcceptOneOutcome::Duplicate | AcceptOneOutcome::PermanentDrop => {
                     self.retire_initials(vgen, &[], Some(&wire), Some((peer, expected_conv_gen)))
                         .await?;
                 }
                 AcceptOneOutcome::Stale => return Ok(result),
-                AcceptOneOutcome::TransientKeep => {
+                AcceptOneOutcome::CapacityBackoff(_) | AcceptOneOutcome::TransientKeep => {
                     deferred.insert(digest);
                 }
                 AcceptOneOutcome::Aborted => return Ok(result),
             }
+        }
+        if any_challenged && self.is_live(vgen) {
+            let _ = self.flush_pending_inbound_challenges_mode(vgen, true).await;
         }
         if let Some(contact) = self
             .lock_inner()

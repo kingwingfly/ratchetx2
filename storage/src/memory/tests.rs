@@ -27,11 +27,13 @@ fn test_root_pk(seed: u8) -> pq_identity::RootPublicKey {
 async fn register_account(store: &MemoryStore, root_pk: pq_identity::RootPublicKey, now_ms: u64) {
     let account_id = root_pk.account_id();
     let op_pk = vec![0x22u8; pq_identity::OP_PUBLIC_KEY_LENGTH];
+    let ik_kem_pk = vec![0x02u8; pq_identity::IK_KEM_PUBLIC_KEY_LENGTH];
     let sig = vec![0x33u8; pq_identity::ROOT_SIGNATURE_LENGTH];
     let cert = pq_identity::DelegationCert::from_raw_parts(
         V3_PROTOCOL_VERSION,
         root_pk.as_bytes(),
         &op_pk,
+        &ik_kem_pk,
         1,
         now_ms,
         now_ms + DEFAULT_CERT_TTL_MS,
@@ -815,10 +817,13 @@ fn real_crypto_end_to_end_publish_resign_and_merkle_claim_verification() {
         let op_pk_1 = op_sk_1.public_key();
         let op_sk_2 = OpSecretKey::from_seed(&[0x55; 32]);
         let op_pk_2 = op_sk_2.public_key();
+        let ik_pk_1 = pq_identity::IkKemSecretKey::from_seed(&[0x66; 64]).public_key();
+        let ik_pk_2 = pq_identity::IkKemSecretKey::from_seed(&[0x77; 64]).public_key();
 
         let cert_1 = pq_identity::DelegationCert::sign_with_opt_rand(
             &root_sk,
             &op_pk_1,
+            &ik_pk_1,
             1,
             now,
             now + DEFAULT_CERT_TTL_MS,
@@ -931,6 +936,7 @@ fn real_crypto_end_to_end_publish_resign_and_merkle_claim_verification() {
         let cert_2 = pq_identity::DelegationCert::sign_with_opt_rand(
             &root_sk,
             &op_pk_2,
+            &ik_pk_2,
             2,
             rot_now,
             rot_now + DEFAULT_CERT_TTL_MS,

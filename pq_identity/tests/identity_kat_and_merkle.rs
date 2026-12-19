@@ -4,7 +4,8 @@
 use pq_identity::{
     ACCOUNT_ID_DOMAIN, AccountId, CERT_BODY_LENGTH, CERT_DIGEST_DOMAIN, CERT_RENEWAL_AGE_MS,
     CertPinOutcome, DEFAULT_CERT_TTL_MS, DELEGATION_CERT_CONTEXT, DELEGATION_CERT_VERSION,
-    DelegationCert, DelegationCertBody, Error, MAX_CERT_TTL_MS, MAX_CLOCK_SKEW_MS,
+    DelegationCert, DelegationCertBody, Error, IK_KEM_PUBLIC_KEY_LENGTH,
+    IK_KEM_SECRET_KEY_SEED_LENGTH, IkKemSecretKey, MAX_CERT_TTL_MS, MAX_CLOCK_SKEW_MS,
     MAX_CONTEXT_LENGTH, MAX_OPK_BATCH_SIZE, MAX_SAFE_INTEGER, MERKLE_HASH_LENGTH,
     MERKLE_LEAF_PREFIX, MERKLE_NODE_PREFIX, MIN_INITIAL_RUNWAY_MS, ML_KEM_1024_EK_LENGTH,
     OP_PUBLIC_KEY_LENGTH, OP_SECRET_KEY_SEED_LENGTH, OP_SIGNATURE_LENGTH, OPK_BATCH_SIGN_CONTEXT,
@@ -16,7 +17,7 @@ use pq_identity::{
     verify_opk_batch_claim,
 };
 #[cfg(feature = "serde")]
-use pq_identity::{CertPin, RootPublicKey, RootSignature};
+use pq_identity::{CertPin, IkKemPublicKey, RootPublicKey, RootSignature};
 use sha2::{Digest, Sha512};
 
 fn deterministic_root_key(tag: u8) -> RootSecretKey {
@@ -28,6 +29,10 @@ fn deterministic_root_key(tag: u8) -> RootSecretKey {
 
 fn deterministic_op_key(tag: u8) -> OpSecretKey {
     OpSecretKey::from_seed(&[tag; OP_SECRET_KEY_SEED_LENGTH])
+}
+
+fn deterministic_ik_kem_key(tag: u8) -> IkKemSecretKey {
+    IkKemSecretKey::from_seed(&[tag; IK_KEM_SECRET_KEY_SEED_LENGTH])
 }
 
 fn fake_kem_ek(tag: u8) -> [u8; ML_KEM_1024_EK_LENGTH] {
@@ -355,21 +360,40 @@ fn delegation_cert_canonical_layout_and_cheap_checks_precede_slh_verify() {
     let root_pk = root_sk.public_key();
     let account_id = root_pk.account_id();
     let op_pk = deterministic_op_key(0x20).public_key();
+    let ik_kem_sk = deterministic_ik_kem_key(0x21);
+    let ik_kem_pk = ik_kem_sk.public_key();
+
+    // Verify IkKemSecretKey / IkKemPublicKey roundtrip.
+    let (ct, ss_enc) = ik_kem_pk.encapsulate().expect("ik kem encapsulate");
+    let ss_dec = ik_kem_sk
+        .decapsulate(ct.as_slice())
+        .expect("ik kem decapsulate");
+    assert_eq!(ss_enc.as_slice(), ss_dec.as_slice());
 
     let issued_at: u64 = 1_750_000_000_000;
     let expires_at = issued_at + DEFAULT_CERT_TTL_MS;
     let cert_seq = 7u64;
 
-    let body = DelegationCertBody::new(root_pk, &op_pk, cert_seq, issued_at, expires_at)
-        .expect("valid cert body");
+    let body =
+        DelegationCertBody::new(root_pk, &op_pk, &ik_kem_pk, cert_seq, issued_at, expires_at)
+            .expect("valid cert body");
     let body_bytes = body.to_body_bytes();
     assert_eq!(body_bytes.len(), CERT_BODY_LENGTH);
     assert_eq!(&body_bytes[0..4], &DELEGATION_CERT_VERSION.to_be_bytes());
     assert_eq!(&body_bytes[4..68], root_pk.as_bytes());
     assert_eq!(&body_bytes[68..2660], op_pk.as_slice());
-    assert_eq!(&body_bytes[2660..2668], &cert_seq.to_be_bytes());
-    assert_eq!(&body_bytes[2668..2676], &issued_at.to_be_bytes());
-    assert_eq!(&body_bytes[2676..2684], &expires_at.to_be_bytes());
+    assert_eq!(&body_bytes[2660..4228], ik_kem_pk.as_slice());
+    assert_eq!(&body_bytes[4228..4236], &cert_seq.to_be_bytes());
+    assert_eq!(&body_bytes[4236..4244], &issued_at.to_be_bytes());
+    assert_eq!(&body_bytes[4244..4252], &expires_at.to_be_bytes());
+
+    // Malformed ML-KEM-1024 modulus in cert_body_bytes rejected cheaply.
+    let mut bad_body_bytes = *body_bytes;
+    bad_body_bytes[2660..2663].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
+    assert_eq!(
+        validate_cert_body_bytes(bad_body_bytes.as_slice()).unwrap_err(),
+        Error::InvalidKemPublicKey
+    );
 
     let reparsed = validate_cert_body_bytes(body_bytes.as_slice()).expect("reparse body");
     assert_eq!(reparsed, body);
@@ -391,6 +415,7 @@ fn delegation_cert_canonical_layout_and_cheap_checks_precede_slh_verify() {
             bad_ver,
             root_pk.as_bytes(),
             op_pk.as_slice(),
+            ik_kem_pk.as_slice(),
             cert_seq,
             issued_at,
             expires_at,
@@ -420,6 +445,7 @@ fn delegation_cert_canonical_layout_and_cheap_checks_precede_slh_verify() {
             DELEGATION_CERT_VERSION,
             root_pk.as_bytes(),
             op_pk.as_slice(),
+            ik_kem_pk.as_slice(),
             bad_seq,
             issued_at,
             expires_at,
@@ -447,6 +473,7 @@ fn delegation_cert_canonical_layout_and_cheap_checks_precede_slh_verify() {
             DELEGATION_CERT_VERSION,
             root_pk.as_bytes(),
             op_pk.as_slice(),
+            ik_kem_pk.as_slice(),
             cert_seq,
             bad_iss,
             bad_exp,
@@ -466,6 +493,7 @@ fn delegation_cert_canonical_layout_and_cheap_checks_precede_slh_verify() {
         DELEGATION_CERT_VERSION,
         root_pk.as_bytes(),
         op_pk.as_slice(),
+        ik_kem_pk.as_slice(),
         cert_seq,
         issued_at,
         issued_at + MAX_CERT_TTL_MS + 1,
@@ -484,6 +512,7 @@ fn delegation_cert_canonical_layout_and_cheap_checks_precede_slh_verify() {
         DELEGATION_CERT_VERSION,
         root_pk.as_bytes(),
         op_pk.as_slice(),
+        ik_kem_pk.as_slice(),
         cert_seq,
         issued_at,
         issued_at + MAX_CERT_TTL_MS,
@@ -497,11 +526,30 @@ fn delegation_cert_canonical_layout_and_cheap_checks_precede_slh_verify() {
         Error::Signature
     );
 
+    // 4b. Invalid ML-KEM-1024 modulus in `ik_kem_pk` rejected cheaply before SLH verify.
+    let bad_ik_kem = [0xFFu8; IK_KEM_PUBLIC_KEY_LENGTH];
+    let bad_kem_cert = DelegationCert::from_raw_parts(
+        DELEGATION_CERT_VERSION,
+        root_pk.as_bytes(),
+        op_pk.as_slice(),
+        &bad_ik_kem,
+        cert_seq,
+        issued_at,
+        expires_at,
+        &zero_sig,
+    )
+    .expect("raw parts");
+    assert_eq!(
+        bad_kem_cert.verify_signature(),
+        Err(Error::InvalidKemPublicKey)
+    );
+
     // 5. AccountId / RootPublicKey mismatch rejected cheaply.
     let valid_shape_bad_sig = DelegationCert::from_raw_parts(
         DELEGATION_CERT_VERSION,
         root_pk.as_bytes(),
         op_pk.as_slice(),
+        ik_kem_pk.as_slice(),
         cert_seq,
         issued_at,
         expires_at,
@@ -627,9 +675,12 @@ fn delegation_cert_full_crypto_lifecycle_anti_equivocation_and_revocation() {
 
     let op1 = deterministic_op_key(0x01).public_key();
     let op2 = deterministic_op_key(0x02).public_key();
+    let ik1 = deterministic_ik_kem_key(0x03).public_key();
+    let ik2 = deterministic_ik_kem_key(0x04).public_key();
 
     let t0: u64 = 1_760_000_000_000;
-    let cert1 = DelegationCert::sign_with_default_ttl(&root_sk, &op1, 1, t0).expect("sign cert1");
+    let cert1 =
+        DelegationCert::sign_with_default_ttl(&root_sk, &op1, &ik1, 1, t0).expect("sign cert1");
 
     // Verify independent digest formulas match spec §3.2 verbatim.
     let expected_body_digest = Sha512::digest(cert1.cert_body_bytes().as_slice());
@@ -675,7 +726,7 @@ fn delegation_cert_full_crypto_lifecycle_anti_equivocation_and_revocation() {
 
     // Equivocation A: same `cert_seq = 1` with DIFFERENT `op_pk` (validly signed by `root_sk`!).
     let equiv_op =
-        DelegationCert::sign_with_default_ttl(&root_sk, &op2, 1, t0).expect("sign equiv op");
+        DelegationCert::sign_with_default_ttl(&root_sk, &op2, &ik1, 1, t0).expect("sign equiv op");
     assert_eq!(
         equiv_op
             .verify_live(
@@ -689,10 +740,27 @@ fn delegation_cert_full_crypto_lifecycle_anti_equivocation_and_revocation() {
         Error::CertEquivocation { cert_seq: 1 }
     );
 
-    // Equivocation B (silent validity-date equivocation): same `cert_seq = 1`, SAME `op_pk`,
-    // `expires_at` shifted by +1 ms (validly signed by `root_sk`!).
-    let equiv_date = DelegationCert::sign(&root_sk, &op1, 1, t0, t0 + DEFAULT_CERT_TTL_MS + 1)
-        .expect("sign equiv date");
+    // Equivocation A2: same `cert_seq = 1`, SAME `op_pk`, DIFFERENT `ik_kem_pk`.
+    let equiv_ik =
+        DelegationCert::sign_with_default_ttl(&root_sk, &op1, &ik2, 1, t0).expect("sign equiv ik");
+    assert_eq!(
+        equiv_ik
+            .verify_live(
+                &account_id,
+                Some(&root_pk),
+                Some(&pin1),
+                t0 + 2_000,
+                MAX_CLOCK_SKEW_MS
+            )
+            .unwrap_err(),
+        Error::CertEquivocation { cert_seq: 1 }
+    );
+
+    // Equivocation B (silent validity-date equivocation): same `cert_seq = 1`, SAME `op_pk` &
+    // `ik_kem_pk`, `expires_at` shifted by +1 ms (validly signed by `root_sk`!).
+    let equiv_date =
+        DelegationCert::sign(&root_sk, &op1, &ik1, 1, t0, t0 + DEFAULT_CERT_TTL_MS + 1)
+            .expect("sign equiv date");
     assert_eq!(
         equiv_date
             .verify_live(
@@ -708,7 +776,8 @@ fn delegation_cert_full_crypto_lifecycle_anti_equivocation_and_revocation() {
 
     // Graceful rotation to `cert_seq = 2` at `t1`.
     let t1 = t0 + 50 * 86_400_000;
-    let cert2 = DelegationCert::sign_with_default_ttl(&root_sk, &op2, 2, t1).expect("sign cert2");
+    let cert2 =
+        DelegationCert::sign_with_default_ttl(&root_sk, &op2, &ik2, 2, t1).expect("sign cert2");
     let pin2 = match cert2
         .verify_live(
             &account_id,
@@ -1189,8 +1258,10 @@ fn serde_roundtrips_and_deserialization_validation() {
     let aid = root_pk.account_id();
     let op_sk = deterministic_op_key(0x72);
     let op_pk = op_sk.public_key();
+    let ik_kem_sk = deterministic_ik_kem_key(0x73);
+    let ik_kem_pk = ik_kem_sk.public_key();
     let t0 = 1_760_000_000_000u64;
-    let cert = DelegationCert::sign_with_default_ttl(&root_sk, &op_pk, 1, t0).unwrap();
+    let cert = DelegationCert::sign_with_default_ttl(&root_sk, &op_pk, &ik_kem_pk, 1, t0).unwrap();
     let pin = CertPin::from_cert(&cert);
     let tree =
         OpkMerkleTree::from_opk_eks(&[fake_kem_ek(1), fake_kem_ek(2), fake_kem_ek(3)]).unwrap();
@@ -1208,6 +1279,11 @@ fn serde_roundtrips_and_deserialization_validation() {
     assert_eq!(
         postcard::from_bytes::<OpPublicKey>(&postcard::to_allocvec(&op_pk).unwrap()).unwrap(),
         op_pk
+    );
+    assert_eq!(
+        postcard::from_bytes::<IkKemPublicKey>(&postcard::to_allocvec(&ik_kem_pk).unwrap())
+            .unwrap(),
+        ik_kem_pk
     );
     assert_eq!(
         postcard::from_bytes::<DelegationCert>(&postcard::to_allocvec(&cert).unwrap()).unwrap(),

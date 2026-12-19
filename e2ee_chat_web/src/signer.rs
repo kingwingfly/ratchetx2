@@ -8,7 +8,7 @@
 //! - `"slh_keygen"` — generate a 128-byte `SLH-DSA-SHA2-256f` root key and 64-byte
 //!   [`RootPublicKey`].
 //! - `"slh_validate_root"` — verify the serialized root and return its public key.
-//! - `"slh_sign_cert"` — sign a validated 2,684-byte v3 `DelegationCertBody` under FIPS 205
+//! - `"slh_sign_cert"` — sign a validated 4,252-byte v3 `DelegationCertBody` under FIPS 205
 //!   context `b"ratchetx2.delegation.v3"`, returning a heap-boxed 49,856-byte [`RootSignature`].
 //!
 //! On `wasm32`, all request/response `Uint8Array` buffers transfer their backing `ArrayBuffer`s
@@ -553,9 +553,11 @@ mod tests {
         assert_eq!(active_signer_count(), 0);
 
         let op_sk = OpSecretKey::try_generate().expect("op key");
+        let ik_kem_sk = pq_identity::IkKemSecretKey::try_generate().expect("ik kem key");
         let body = DelegationCertBody::new_with_default_ttl(
             root_pk,
             &op_sk.public_key(),
+            &ik_kem_sk.public_key(),
             1,
             1_700_000_000_000,
         )
@@ -645,7 +647,7 @@ mod wasm_tests {
             self.onmessage = (event) => {
                 const [id, op, sk, body] = event.data;
                 if (op === "slh_sign_cert") {
-                    if (!(sk instanceof Uint8Array) || sk.length !== 128 || !(body instanceof Uint8Array) || body.length !== 2684) {
+                    if (!(sk instanceof Uint8Array) || sk.length !== 128 || !(body instanceof Uint8Array) || body.length !== 4252) {
                         self.postMessage([id, false, "invalid sign args"]);
                         return;
                     }
@@ -664,9 +666,11 @@ mod wasm_tests {
         );
         let root_sk = RootSecretKey::from_seeds(&[0x11; 32], &[0x22; 32], &[0x33; 32]);
         let op_sk = OpSecretKey::from_seed(&[0x44; 32]);
+        let ik_kem_sk = pq_identity::IkKemSecretKey::from_seed(&[0x55; 64]);
         let body = DelegationCertBody::new_with_default_ttl(
             root_sk.public_key(),
             &op_sk.public_key(),
+            &ik_kem_sk.public_key(),
             1,
             1_700_000_000_000,
         )

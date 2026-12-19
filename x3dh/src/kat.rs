@@ -1,23 +1,27 @@
 //! Known-answer tests for FIPS 203 `ML-KEM-1024` (including official NIST ACVP vectors) and the
-//! complete Pure-PQC v3 2-stage handshake (`TH_pre`, `HKDF-SHA512`, `AD`, `TH_full`, `sig_A`),
-//! both with an OPK and SPK-only.
+//! complete Pure-PQC v3 deniable implicit-KEM 3-flight handshake (`TH_pre`, `TH_auth`,
+//! `HKDF-SHA512`, `HMAC-SHA512`, `AD`), both with an OPK and SPK-only.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use hkdf::Hkdf;
+use hmac::{Hmac, KeyInit, Mac};
 use ml_kem::kem::Decapsulate;
 use pq_identity::{
-    DEFAULT_CERT_TTL_MS, DelegationCert, OPK_BATCH_SIGN_CONTEXT, OpSecretKey, OpkMerkleTree,
-    RootSecretKey, SPK_SIGN_CONTEXT, opk_batch_signing_bytes, opk_id, spk_id, spk_signing_bytes,
+    DEFAULT_CERT_TTL_MS, DelegationCert, IkKemSecretKey, OPK_BATCH_SIGN_CONTEXT, OpSecretKey,
+    OpkMerkleTree, RootSecretKey, SPK_SIGN_CONTEXT, opk_batch_signing_bytes, opk_id, spk_id,
+    spk_signing_bytes,
 };
 use sha2::{Digest, Sha256, Sha512};
 use zeroize::Zeroizing;
 
 use crate::{
-    ClaimedOpk, Generation, HANDSHAKE_ID_DOMAIN, HKDF_INFO_CK_A1, HKDF_INFO_HK_A1,
-    HKDF_INFO_NHK_B1, HKDF_INFO_RK0, HKDF_INFO_WT_INIT, HKDF_INFO_WT_RESP, INITIATOR_AUTH_CONTEXT,
-    LocalPrekeys, OpkBatchState, PrekeySecret, PublishedSpk, RawPrekeyBundle, TH_FULL_DOMAIN,
-    TH_PRE_DOMAIN, kem,
+    CONFIRM_TAG_A_DOMAIN, CONFIRM_TAG_B_DOMAIN, ClaimedOpk, Generation, HANDSHAKE_ID_DOMAIN,
+    HKDF_INFO_AUTH_CK, HKDF_INFO_AUTH_HK, HKDF_INFO_AUTH_NHK, HKDF_INFO_AUTH_RK0,
+    HKDF_INFO_AUTH_WT_CONFIRM, HKDF_INFO_AUTH_WT_INIT, HKDF_INFO_AUTH_WT_RESP, HKDF_INFO_CK_A1,
+    HKDF_INFO_CONFIRM_KEY_A, HKDF_INFO_CONFIRM_KEY_B, HKDF_INFO_HK_A1, HKDF_INFO_NHK_B1,
+    HKDF_INFO_PMS, HKDF_INFO_RK0, HKDF_INFO_WT_INIT, HKDF_INFO_WT_RESP, LocalPrekeys,
+    OpkBatchState, PrekeySecret, PublishedSpk, RawPrekeyBundle, TH_AUTH_DOMAIN, TH_PRE_DOMAIN, kem,
 };
 
 fn hex<const N: usize>(input: &str) -> [u8; N] {
@@ -139,6 +143,8 @@ fn run_v3_handshake_kat(with_opk: bool) {
     let alice_root_sk = RootSecretKey::from_seeds(&[0x11; 32], &[0x12; 32], &[0x13; 32]);
     let alice_op_sk = OpSecretKey::from_seed(&[0x14; 32]);
     let alice_op_pk = alice_op_sk.public_key();
+    let alice_ik_kem_sk = IkKemSecretKey::from_seed(&sequential_seed(0x16));
+    let alice_ik_kem_pk = alice_ik_kem_sk.public_key();
     let alice_aid = alice_root_sk.account_id();
 
     let bob_root_sk = RootSecretKey::from_seeds(&[0x21; 32], &[0x22; 32], &[0x23; 32]);
@@ -151,6 +157,7 @@ fn run_v3_handshake_kat(with_opk: bool) {
     let alice_cert = DelegationCert::sign_with_opt_rand(
         &alice_root_sk,
         &alice_op_pk,
+        &alice_ik_kem_pk,
         1,
         issued_at,
         issued_at + DEFAULT_CERT_TTL_MS,
@@ -249,7 +256,9 @@ fn run_v3_handshake_kat(with_opk: bool) {
     let m_spk = [0x51u8; 32];
     let m_opk = [0x52u8; 32];
     let dk_a1_seed = sequential_seed(0x90);
-    let sig_rnd = [0x53u8; 32];
+    let m_ik_a = [0x54u8; 32];
+    let m_eph = [0x55u8; 32];
+    let dk_b2_seed = sequential_seed(0xA0);
 
     let bundle = RawPrekeyBundle {
         root_pk: bob_root_pk,
@@ -269,14 +278,12 @@ fn run_v3_handshake_kat(with_opk: bool) {
     let init = bundle
         .initiate_deterministic_for_kat(
             &alice_cert,
-            &alice_op_sk,
             &bob_root_pk,
             audience,
             user_payload,
             &m_spk,
             with_opk.then_some(&m_opk),
             &dk_a1_seed,
-            Some(&sig_rnd),
         )
         .unwrap();
 
@@ -339,23 +346,13 @@ fn run_v3_handshake_kat(with_opk: bool) {
     let exp_nhk_b1 = expand(HKDF_INFO_NHK_B1);
     let exp_wt_init = expand(HKDF_INFO_WT_INIT);
     let exp_wt_resp = expand(HKDF_INFO_WT_RESP);
+    let exp_pms = expand(HKDF_INFO_PMS);
     let mut exp_ad = [0u8; 128];
     exp_ad[0..32].copy_from_slice(alice_aid.as_bytes());
     exp_ad[32..64].copy_from_slice(bob_aid.as_bytes());
     exp_ad[64..128].copy_from_slice(&exp_th_pre);
 
-    let mut th_full_hash = Sha512::new();
-    th_full_hash.update(TH_FULL_DOMAIN);
-    th_full_hash.update(exp_th_pre);
-    th_full_hash.update(alice_cert.cert_seq().to_be_bytes());
-    th_full_hash.update(alice_cert.cert_digest());
-    th_full_hash.update(Sha512::digest(user_payload));
-    let exp_th_full: [u8; 64] = th_full_hash.finalize().into();
-    let exp_sig = alice_op_sk
-        .sign_with_randomizer(INITIATOR_AUTH_CONTEXT, &exp_th_full, Some(&sig_rnd))
-        .unwrap();
-
-    // Check Alice's outputs against independent recomputation.
+    // Check Alice's Stage-1 outputs against independent recomputation.
     assert_eq!(init.agreement.handshake_id, exp_hid);
     assert_eq!(init.agreement.transcript_hash_pre, exp_th_pre);
     assert_eq!(init.agreement.associated_data, exp_ad);
@@ -365,9 +362,9 @@ fn run_v3_handshake_kat(with_opk: bool) {
     assert_eq!(*init.agreement.nhk_b1, exp_nhk_b1);
     assert_eq!(*init.agreement.wt_a_to_b, exp_wt_init);
     assert_eq!(*init.agreement.wt_b_to_a, exp_wt_resp);
-    assert_eq!(init.inner_payload.sig_a, exp_sig);
+    assert_eq!(*init.agreement.pre_master_secret, exp_pms);
 
-    // Check Bob's provisional accept + Stage-2 verification agree bit-for-bit.
+    // Check Bob's Stage-1 provisional accept agrees bit-for-bit.
     let provisional = bob_prekeys
         .accept_provisional(&bob_root_pk, audience, &init.message)
         .unwrap();
@@ -380,20 +377,105 @@ fn run_v3_handshake_kat(with_opk: bool) {
     assert_eq!(*provisional.agreement.nhk_b1, exp_nhk_b1);
     assert_eq!(*provisional.agreement.wt_a_to_b, exp_wt_init);
     assert_eq!(*provisional.agreement.wt_b_to_a, exp_wt_resp);
+    assert_eq!(*provisional.agreement.pre_master_secret, exp_pms);
     assert_eq!(provisional.peer_ek_a1, exp_ek_a1);
 
+    // Stage 2: Bob issues Flight-2 implicit-KEM challenge; independently recompute TH_auth & keys.
     let encoded_inner = init.inner_payload.encode().unwrap();
     let decoded_inner = crate::InitialInnerPayload::decode(&encoded_inner).unwrap();
     assert_eq!(decoded_inner, init.inner_payload);
     let cert =
         crate::CertAtEnqueue::verify(&alice_cert, &alice_aid, None, None, issued_at, 0, None)
             .unwrap();
-    bob_prekeys
-        .confirm(provisional.authenticate(decoded_inner, &cert).unwrap())
+    let bob_challenge = provisional
+        .issue_challenge_deterministic_for_kat(decoded_inner, &cert, &m_ik_a, &m_eph, &dk_b2_seed)
         .unwrap();
 
-    // Pin every independently-derived golden vector (both with-OPK and SPK-only).
-    let sig_sha = const_hex::encode(Sha512::digest(exp_sig.as_slice()));
+    let (exp_ct_ik_a, exp_ss_ik_a) =
+        kem::encapsulate_deterministic(alice_ik_kem_pk.as_slice(), &m_ik_a).unwrap();
+    let (exp_ct_eph, exp_ss_eph) =
+        kem::encapsulate_deterministic(exp_ek_a1.as_slice(), &m_eph).unwrap();
+    let exp_ek_b2 = kem::derive_ek(&dk_b2_seed);
+    let mut th_auth_hash = Sha512::new();
+    th_auth_hash.update(TH_AUTH_DOMAIN);
+    th_auth_hash.update(exp_th_pre);
+    th_auth_hash.update(alice_cert.cert_seq().to_be_bytes());
+    th_auth_hash.update(alice_cert.cert_digest());
+    th_auth_hash.update(Sha512::digest(user_payload));
+    th_auth_hash.update(exp_ct_ik_a.as_slice());
+    th_auth_hash.update(exp_ct_eph.as_slice());
+    th_auth_hash.update(exp_ek_b2.as_slice());
+    let exp_th_auth: [u8; 64] = th_auth_hash.finalize().into();
+
+    let mut ikm_auth = Vec::with_capacity(96);
+    ikm_auth.extend_from_slice(&exp_pms);
+    ikm_auth.extend_from_slice(exp_ss_eph.as_slice());
+    ikm_auth.extend_from_slice(exp_ss_ik_a.as_slice());
+    let hk_auth = Hkdf::<Sha512>::new(Some(&exp_th_auth), &ikm_auth);
+    let expand_auth = |info: &[u8]| -> [u8; 32] {
+        let mut out = [0u8; 32];
+        hk_auth.expand(info, &mut out).unwrap();
+        out
+    };
+    let exp_auth_rk0 = expand_auth(HKDF_INFO_AUTH_RK0);
+    let exp_auth_ck = expand_auth(HKDF_INFO_AUTH_CK);
+    let exp_auth_hk = expand_auth(HKDF_INFO_AUTH_HK);
+    let exp_auth_nhk = expand_auth(HKDF_INFO_AUTH_NHK);
+    let exp_auth_wt_init = expand_auth(HKDF_INFO_AUTH_WT_INIT);
+    let exp_auth_wt_confirm = expand_auth(HKDF_INFO_AUTH_WT_CONFIRM);
+    let exp_auth_wt_resp = expand_auth(HKDF_INFO_AUTH_WT_RESP);
+    let exp_confirm_key_b = expand_auth(HKDF_INFO_CONFIRM_KEY_B);
+    let exp_confirm_key_a = expand_auth(HKDF_INFO_CONFIRM_KEY_A);
+    let mac_tag = |key: &[u8; 32], domain: &[u8]| -> [u8; 32] {
+        let mut m = <Hmac<Sha512> as KeyInit>::new_from_slice(key).unwrap();
+        m.update(domain);
+        m.update(&exp_th_auth);
+        let bytes = m.finalize().into_bytes();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&bytes[..32]);
+        out
+    };
+    let exp_tag_b = mac_tag(&exp_confirm_key_b, CONFIRM_TAG_B_DOMAIN);
+    let exp_tag_a = mac_tag(&exp_confirm_key_a, CONFIRM_TAG_A_DOMAIN);
+
+    // Stage 3: Alice decodes Flight 2, verifies confirm_tag_b, derives identical Stage-2 keys,
+    // and produces Flight-3 confirm_tag_a.
+    let decoded_challenge =
+        crate::HandshakeChallenge::decode(&bob_challenge.challenge.encode()).unwrap();
+    let alice_done = init
+        .pending
+        .complete_challenge(&alice_ik_kem_sk, &decoded_challenge)
+        .unwrap();
+
+    assert_eq!(bob_challenge.agreement.transcript_hash_auth, exp_th_auth);
+    assert_eq!(alice_done.agreement.transcript_hash_auth, exp_th_auth);
+    assert_eq!(*bob_challenge.agreement.rk_0, exp_auth_rk0);
+    assert_eq!(*alice_done.agreement.rk_0, exp_auth_rk0);
+    assert_eq!(*alice_done.agreement.ck_b1, exp_auth_ck);
+    assert_eq!(*alice_done.agreement.hk_b1, exp_auth_hk);
+    assert_eq!(*alice_done.agreement.nhk_a2, exp_auth_nhk);
+    assert_eq!(*alice_done.agreement.wt_a_to_b, exp_auth_wt_init);
+    assert_eq!(*alice_done.agreement.wt_confirm_a_to_b, exp_auth_wt_confirm);
+    assert_eq!(
+        *bob_challenge.agreement.wt_confirm_a_to_b,
+        exp_auth_wt_confirm
+    );
+    assert_ne!(exp_auth_wt_confirm, exp_auth_wt_init);
+    assert_eq!(*alice_done.agreement.wt_b_to_a, exp_auth_wt_resp);
+    assert_eq!(bob_challenge.challenge.confirm_tag_b, exp_tag_b);
+    assert_eq!(alice_done.confirm.confirm_tag_a, exp_tag_a);
+
+    // Stage 4: Bob verifies Flight 3 and confirms OPK / SPK-only replay state.
+    let decoded_confirm = crate::HandshakeConfirm::decode(&alice_done.confirm.encode()).unwrap();
+    let accepted = bob_challenge
+        .pending
+        .verify_confirm(&decoded_confirm)
+        .unwrap();
+    let confirmed = bob_prekeys.confirm(accepted).unwrap();
+    assert_eq!(confirmed.transcript_hash_auth(), &exp_th_auth);
+    assert_eq!(confirmed.into_user_payload(), user_payload);
+
+    // Pin every independently-derived Stage-1 golden vector (both with-OPK and SPK-only).
     if with_opk {
         assert_eq!(
             const_hex::encode(exp_hid),
@@ -427,10 +509,6 @@ fn run_v3_handshake_kat(with_opk: bool) {
             const_hex::encode(exp_wt_resp),
             "a0b7e972887868a4de0136bf9e51917a1d1e94a512bfd79c7b59e36001399b88"
         );
-        assert_eq!(
-            sig_sha,
-            "242d9b176c7bc791eaf0513b12fa0fbfde2e013849cd9ed20d463976dfe57c0b753cdafc50f734ce23ab8530674213f282ccc53f46b44179f711aabaa5eda5f9"
-        );
     } else {
         assert_eq!(
             const_hex::encode(exp_hid),
@@ -463,10 +541,6 @@ fn run_v3_handshake_kat(with_opk: bool) {
         assert_eq!(
             const_hex::encode(exp_wt_resp),
             "4cf4bd6c8bbd633044b1cdb7edcd6daef74cfe81b162918e94316afd35107711"
-        );
-        assert_eq!(
-            sig_sha,
-            "a254bd4d4a47f0483e3e222026b7fd0d747c75d2239b7899165bac6ad75507a3445b14486f85b680df61c85c3a5018e958bef692d14e413c2380c590a2e474ca"
         );
     }
 }
