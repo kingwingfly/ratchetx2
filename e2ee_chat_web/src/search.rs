@@ -1032,8 +1032,18 @@ fn is_block_tag(tag: &str, class_name: &str) -> bool {
         )
 }
 
-/// Find the logical row, cell, and inner-block ancestors of `node` within `root`.
-fn boundary_context(node: &Node, root: &Node) -> BoundaryContext<Node> {
+/// Whether an element class list identifies preview chrome (toolbar/controls) that must never be
+/// indexed as searchable document content (`Round 7d`).
+fn is_search_excluded_element(has_exclude_attr: bool, class_name: &str) -> bool {
+    has_exclude_attr
+        || class_name
+            .split_whitespace()
+            .any(|c| matches!(c, "preview-bar" | "slides-bar"))
+}
+
+/// Find the logical row, cell, and inner-block ancestors of `node` within `root`, returning
+/// `None` if `node` sits inside preview UI chrome excluded from document search.
+fn boundary_context(node: &Node, root: &Node) -> Option<BoundaryContext<Node>> {
     let mut row: Option<Node> = None;
     let mut cell: Option<Node> = None;
     let mut inner_block: Option<Node> = None;
@@ -1043,6 +1053,10 @@ fn boundary_context(node: &Node, root: &Node) -> BoundaryContext<Node> {
             break;
         }
         if let Some(el) = parent.dyn_ref::<web_sys::Element>() {
+            let class_name = el.class_name();
+            if is_search_excluded_element(el.has_attribute("data-search-exclude"), &class_name) {
+                return None;
+            }
             let tag = el.tag_name();
             if tag == "TR" {
                 if row.is_none() {
@@ -1053,7 +1067,7 @@ fn boundary_context(node: &Node, root: &Node) -> BoundaryContext<Node> {
                 && matches!(tag.as_str(), "TD" | "TH" | "DT" | "DD")
             {
                 cell = Some(parent.clone());
-            } else if is_block_tag(tag.as_str(), &el.class_name()) {
+            } else if is_block_tag(tag.as_str(), &class_name) {
                 if cell.is_none() && row.is_none() {
                     if inner_block.is_none() {
                         inner_block = Some(parent.clone());
@@ -1066,11 +1080,11 @@ fn boundary_context(node: &Node, root: &Node) -> BoundaryContext<Node> {
         }
         cur = parent.parent_node();
     }
-    BoundaryContext {
+    Some(BoundaryContext {
         row,
         cell,
         inner_block,
-    }
+    })
 }
 
 /// The text of `root`'s text nodes, joined with logical separators across table rows (`'\n'`),
@@ -1083,8 +1097,10 @@ fn text_of(root: &Node) -> (String, Vec<TextSegment>) {
     };
     let mut prev_ctx: Option<BoundaryContext<Node>> = None;
     while let Ok(Some(node)) = walker.next_node() {
+        let Some(cur_ctx) = boundary_context(&node, root) else {
+            continue;
+        };
         let data = node.node_value().unwrap_or_default();
-        let cur_ctx = boundary_context(&node, root);
         if let Some(ref prev) = prev_ctx
             && let Some(sep) = separator_between(prev, &cur_ctx)
             && should_insert_separator(&text, &data, sep)
@@ -1222,8 +1238,8 @@ fn clear(hits: StoredValue<SearchHits, LocalStorage>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundaryContext, VirtualMatch, VirtualTextIndex, locate_range, separator_between,
-        should_insert_separator, visible_match_indices,
+        BoundaryContext, VirtualMatch, VirtualTextIndex, is_search_excluded_element, locate_range,
+        separator_between, should_insert_separator, visible_match_indices,
     };
 
     /// Convert a byte range `[byte_start, byte_end)` in `text` to UTF-16 code units, matching
@@ -1594,5 +1610,17 @@ mod tests {
         assert_eq!(visible_match_indices(&matches, 15, 25..30), [1]);
         // Empty window returns empty.
         assert!(visible_match_indices(&matches, 15, 15..15).is_empty());
+    }
+
+    #[test]
+    fn search_excludes_preview_toolbars_and_marked_chrome() {
+        assert!(is_search_excluded_element(true, ""));
+        assert!(is_search_excluded_element(
+            false,
+            "preview-bar code-view-bar"
+        ));
+        assert!(is_search_excluded_element(false, "slides-bar"));
+        assert!(!is_search_excluded_element(false, "code"));
+        assert!(!is_search_excluded_element(false, "markdown"));
     }
 }

@@ -3821,3 +3821,184 @@ fn round6b_call_ui_invariants() {
     );
     assert_eq!(CALL_CHROME_AUTO_HIDE_MS, 4_000);
 }
+
+#[test]
+fn round7d2_drag_blur_and_voice_draft_invariants() {
+    use super::composer::{
+        ComposerContextAction, MAX_PENDING_VOICE_COMMITS, VoiceCommitTracker,
+        VoiceFailureResolution, VoiceIdleReason, composer_context_action,
+        voice_recorder_transition_announcement,
+    };
+
+    let target_a = crate::engine::AttachmentTarget {
+        vault_gen: 1,
+        peer: pq_identity::AccountId::from_bytes([0x11; 32]),
+        conversation_gen: 1,
+    };
+    let target_b = crate::engine::AttachmentTarget {
+        vault_gen: 1,
+        peer: pq_identity::AccountId::from_bytes([0x22; 32]),
+        conversation_gen: 1,
+    };
+
+    // 1. Round 7d #1: Window blur mid-drag MUST preserve invalidation and depth so nested
+    //    `dragenter` over conversation B cannot acquire B and drop into it.
+    let mut drag = super::DragGestureState::default();
+    assert!(drag.is_idle());
+    drag.on_dragenter(Some((target_a, "Alice".into())));
+    assert!(!drag.is_idle());
+    assert_eq!(drag.captured(), Some((target_a, "Alice")));
+    drag.invalidate_active();
+    drag.on_blur();
+    assert!(!drag.is_idle());
+    drag.on_dragenter(Some((target_b, "Bob".into())));
+    assert_eq!(drag.captured(), None);
+    assert!(!drag.on_dragover(Some(target_b)));
+    assert_eq!(drag.on_drop(Some(target_b)), None);
+    assert!(drag.is_idle());
+
+    // Blur during an active (not yet invalidated) drag also invalidates it.
+    drag.on_dragenter(Some((target_a, "Alice".into())));
+    drag.on_blur();
+    assert_eq!(drag.captured(), None);
+    drag.on_dragenter(Some((target_b, "Bob".into())));
+    assert_eq!(drag.captured(), None);
+    assert_eq!(drag.on_drop(Some(target_b)), None);
+
+    // Unmatched dragleave from idle never goes negative; next dragenter immediately captures.
+    drag.on_dragleave();
+    drag.on_dragleave();
+    assert!(drag.is_idle());
+    drag.on_dragenter(Some((target_a, "Alice".into())));
+    assert_eq!(drag.captured(), Some((target_a, "Alice")));
+
+    // Abandoned drag after blur recovers cleanly at definitive boundary (`reset`).
+    drag.on_blur();
+    assert!(!drag.is_idle());
+    drag.reset();
+    assert!(drag.is_idle());
+    drag.on_dragenter(Some((target_b, "Bob".into())));
+    assert_eq!(drag.captured(), Some((target_b, "Bob")));
+    assert_eq!(drag.on_drop(Some(target_b)), Some(target_b));
+
+    // 2. Round 7d #2: Queued local persistence announces saving (not sent or discarded).
+    assert_eq!(
+        voice_recorder_transition_announcement(
+            RecorderPhase::Preview,
+            RecorderPhase::Idle,
+            VoiceIdleReason::Queued
+        ),
+        Some("Saving voice message…")
+    );
+    assert_eq!(
+        voice_recorder_transition_announcement(
+            RecorderPhase::Finishing,
+            RecorderPhase::Idle,
+            VoiceIdleReason::Queued
+        ),
+        Some("Saving voice message…")
+    );
+    assert_eq!(
+        voice_recorder_transition_announcement(
+            RecorderPhase::Preview,
+            RecorderPhase::Idle,
+            VoiceIdleReason::Discarded
+        ),
+        Some("Voice recording discarded.")
+    );
+    assert_eq!(
+        voice_recorder_transition_announcement(
+            RecorderPhase::Starting,
+            RecorderPhase::Idle,
+            VoiceIdleReason::Queued
+        ),
+        None
+    );
+
+    // 3. Round 7d #4: Calls preserve completed previews (pausing playback only), let in-flight
+    //    `Stopping` / `Finishing` finalizations settle safely into preview, cancel only live mic
+    //    capture (`Starting | Recording | Paused`), and hard-clear on lock / chat switch / disabled.
+    assert_eq!(
+        composer_context_action(true, true, false, true, RecorderPhase::Preview, true),
+        ComposerContextAction::PausePreviewOnly
+    );
+    assert_eq!(
+        composer_context_action(true, true, false, true, RecorderPhase::Starting, false),
+        ComposerContextAction::CancelActiveCapture
+    );
+    assert_eq!(
+        composer_context_action(true, true, false, true, RecorderPhase::Recording, false),
+        ComposerContextAction::CancelActiveCapture
+    );
+    assert_eq!(
+        composer_context_action(true, true, false, true, RecorderPhase::Paused, false),
+        ComposerContextAction::CancelActiveCapture
+    );
+    assert_eq!(
+        composer_context_action(true, true, false, true, RecorderPhase::Stopping, false),
+        ComposerContextAction::Keep
+    );
+    assert_eq!(
+        composer_context_action(true, true, false, true, RecorderPhase::Finishing, false),
+        ComposerContextAction::Keep
+    );
+    assert_eq!(
+        composer_context_action(true, true, false, true, RecorderPhase::Idle, false),
+        ComposerContextAction::Keep
+    );
+    assert_eq!(
+        composer_context_action(false, true, false, false, RecorderPhase::Preview, true),
+        ComposerContextAction::CancelAll
+    );
+    assert_eq!(
+        composer_context_action(true, false, false, false, RecorderPhase::Preview, true),
+        ComposerContextAction::CancelAll
+    );
+    assert_eq!(
+        composer_context_action(true, true, true, false, RecorderPhase::Preview, true),
+        ComposerContextAction::CancelAll
+    );
+    assert_eq!(
+        composer_context_action(true, true, false, false, RecorderPhase::Preview, true),
+        ComposerContextAction::Keep
+    );
+
+    // 4. Round 7d #2 (P1 diff catch): VoiceCommitTracker applies strict capacity backpressure
+    //    (never silently evicting older recordings) and retains failed saves while the user is
+    //    recording/previewing another clip until explicitly restored or dismissed.
+    assert_eq!(MAX_PENDING_VOICE_COMMITS, 2);
+    let mut tracker = VoiceCommitTracker::<&'static str>::default();
+    assert_eq!(tracker.reserve(1, 7, 1500, "clip-a"), Ok(()));
+    assert_eq!(tracker.reserve(2, 7, 2500, "clip-b"), Ok(()));
+    assert_eq!(tracker.reserve(3, 7, 3500, "clip-c"), Err("clip-c"));
+
+    // Clip A fails while composer is busy -> retained as Failed (not dropped!).
+    assert_eq!(
+        tracker.on_commit_failed(1, true, false, "quota exceeded".into()),
+        VoiceFailureResolution::RetainedAsFailed
+    );
+    let summaries = tracker.failed_summaries();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].token, 1);
+    assert_eq!(summaries[0].duration_ms, 1500);
+    assert_eq!(summaries[0].error, "quota exceeded");
+    // Capacity still full because clip A is retained + clip B is pending.
+    assert_eq!(tracker.reserve(3, 7, 3500, "clip-c"), Err("clip-c"));
+
+    // Clip B fails while composer is idle -> immediately popped for preview restoration.
+    assert_eq!(
+        tracker.on_commit_failed(2, true, true, "tx aborted".into()),
+        VoiceFailureResolution::RestoreNow("clip-b")
+    );
+    // Restoring clip A later recovers its exact payload and frees its slot.
+    assert_eq!(tracker.take(1), Some((7, "clip-a")));
+    assert!(tracker.failed_summaries().is_empty());
+    assert_eq!(tracker.reserve(3, 7, 3500, "clip-c"), Ok(()));
+
+    // Failing after chat switch removes the stale entry without retaining or restoring.
+    assert_eq!(
+        tracker.on_commit_failed(3, false, true, "gone".into()),
+        VoiceFailureResolution::Missing
+    );
+    assert!(tracker.failed_summaries().is_empty());
+}

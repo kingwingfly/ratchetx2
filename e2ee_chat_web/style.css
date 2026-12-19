@@ -2365,6 +2365,7 @@ html[data-theme="pure-oled-black"] .call-dock { box-shadow: none; border-color: 
   .preview-bar .btn.icon.small,
   .slides-bar .btn.icon.small,
   .btn.icon.small.delete-remote { width: 44px; height: 44px; }
+  .code-view-btn { min-height: 40px; padding: 8px 12px; font-size: 13px; }
   .call-panel-head .btn.icon.small { width: 40px; height: 40px; }
   .call-mini-actions .btn.icon.small { width: 38px; height: 38px; }
   .call-mini-actions .btn.small { min-height: 38px; padding: 4px 12px; }
@@ -2731,6 +2732,8 @@ html[data-theme="pure-oled-black"] .call-dock { box-shadow: none; border-color: 
   .shelves .btn.toggle[aria-pressed="true"] { border: 2px solid Highlight; background: Highlight; color: HighlightText; }
   .search .btn.toggle.on,
   .search-opts-btn.on { border: 2px solid Highlight; }
+  .code-view-btn[aria-pressed="true"] { border: 2px solid Highlight; background: Highlight; color: HighlightText; }
+  .code-view-btn:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
   .diff-viewport:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
   .pdf-page-error { border: 2px solid CanvasText; }
 }

@@ -9255,6 +9255,40 @@ mod cert_rotation_recovery_tests {
         futures::executor::block_on(alice_engine.mark_read(bob_id));
         assert_eq!(alice_unread(), (1, 1));
 
+        // Round 7d #3: An ignored open (missing peer or self-peer) must NOT obsolete the surviving
+        // transcript's `current_open_gen()`, settled target, or subsequent visibility/read updates.
+        let unknown_peer = pq_identity::AccountId::from_bytes([0xee; 32]);
+        assert_eq!(
+            futures::executor::block_on(alice_engine.open(Some(unknown_peer))),
+            crate::engine::OpenOutcome::Ignored
+        );
+        assert_eq!(
+            futures::executor::block_on(alice_engine.open(Some(alice_id))),
+            crate::engine::OpenOutcome::Ignored
+        );
+        assert_eq!(
+            alice_engine.current_open_gen(),
+            live_open_gen,
+            "ignored open must preserve surviving displayed open generation"
+        );
+        assert!(
+            alice_engine
+                .open_chat
+                .is_settled_on(alice_engine.ui.open.get_untracked(), bob_id),
+            "ignored open must keep open_chat settled on surviving peer"
+        );
+        assert!(
+            alice_engine.update_visible_message_indices_for_gen(
+                bob_id,
+                live_open_gen,
+                &[last_two[1]],
+                &[]
+            ),
+            "surviving transcript visibility updates must continue succeeding after ignored open"
+        );
+        futures::executor::block_on(alice_engine.mark_read(bob_id));
+        assert_eq!(alice_unread(), (0, 0));
+
         // Same-peer refresh preserves scroll follow by emitting `MessagesChangeKind::Refresh`.
         let refreshed = futures::executor::block_on(async {
             let mut guard = alice_engine.lock_inner().await;

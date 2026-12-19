@@ -462,7 +462,7 @@ pub(super) enum DragGesture {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct DragGestureState {
-    depth: i32,
+    depth: usize,
     gesture: DragGesture,
 }
 
@@ -491,7 +491,7 @@ impl DragGestureState {
     }
 
     pub(super) fn on_dragover(&mut self, live_target: Option<AttachmentTarget>) -> bool {
-        if self.depth <= 0 {
+        if self.depth == 0 {
             return false;
         }
         match &self.gesture {
@@ -519,6 +519,20 @@ impl DragGestureState {
         }
     }
 
+    /// Handle window blur: invalidate any active drag while preserving nested `depth` and any
+    /// existing `Invalidated` rejection so a blur mid-drag cannot re-enable destination capture
+    /// on a subsequent nested `dragenter`.
+    pub(super) fn on_blur(&mut self) {
+        if self.depth > 0 || !matches!(self.gesture, DragGesture::Idle) {
+            self.gesture = DragGesture::Invalidated;
+        }
+    }
+
+    /// Whether no drag gesture is currently active or invalidated.
+    pub(super) fn is_idle(&self) -> bool {
+        self.depth == 0 && matches!(self.gesture, DragGesture::Idle)
+    }
+
     /// Finish a drop and return the validated destination only if the gesture remained captured
     /// and still matches `live_target`.
     pub(super) fn on_drop(
@@ -542,7 +556,7 @@ impl DragGestureState {
     }
 
     pub(super) fn captured(&self) -> Option<(AttachmentTarget, &str)> {
-        if self.depth <= 0 {
+        if self.depth == 0 {
             return None;
         }
         match &self.gesture {
@@ -584,7 +598,10 @@ fn Dropzone() -> impl IntoView {
             transfer.set_drop_effect("none");
         }
     });
-    let dragleave_listener = window_event_listener(ev::dragleave, move |_| {
+    let dragleave_listener = window_event_listener(ev::dragleave, move |event| {
+        if !drag_has_files(&event) {
+            return;
+        }
         drag_state.update(DragGestureState::on_dragleave);
     });
     let drop_listener = window_event_listener(ev::drop, move |event| {
@@ -607,10 +624,23 @@ fn Dropzone() -> impl IntoView {
         }
     });
     let blur_listener = window_event_listener(ev::blur, move |_| {
-        drag_state.update(DragGestureState::reset);
+        drag_state.update(DragGestureState::on_blur);
     });
     let dragend_listener = window_event_listener(ev::dragend, move |_| {
         drag_state.update(DragGestureState::reset);
+    });
+    // Native OS file drags suppress pointermove/pointerdown until the physical drag ends, so
+    // pointer activity inside the window is a definitive post-drag boundary that recovers from
+    // drags abandoned outside the browser window without re-enabling invalidated in-progress drags.
+    let pointermove_listener = window_event_listener(ev::pointermove, move |_| {
+        if drag_state.try_with_untracked(DragGestureState::is_idle) == Some(false) {
+            drag_state.update(DragGestureState::reset);
+        }
+    });
+    let pointerdown_listener = window_event_listener(ev::pointerdown, move |_| {
+        if drag_state.try_with_untracked(DragGestureState::is_idle) == Some(false) {
+            drag_state.update(DragGestureState::reset);
+        }
     });
     on_cleanup(move || {
         dragenter_listener.remove();
@@ -619,6 +649,8 @@ fn Dropzone() -> impl IntoView {
         drop_listener.remove();
         blur_listener.remove();
         dragend_listener.remove();
+        pointermove_listener.remove();
+        pointerdown_listener.remove();
     });
 
     // Invalidate an active captured drag immediately if the open chat, conversation generation,

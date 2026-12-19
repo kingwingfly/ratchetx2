@@ -1580,9 +1580,35 @@ pub(super) struct SendQueue {
     /// allowing upload workers waiting on a pointer push to start chunk uploads without waiting for
     /// trailing messages held by an unrestricted flusher.
     outbox_index_waiters: RefCell<OutboxIndexWaiters>,
+    /// Monotonic submission ID counter correlating queued `Sending::VoiceNote` entries with their
+    /// local pre-commit persistence result waiters.
+    next_voice_submission_id: Cell<u64>,
+    /// One-shot waiters notified once a queued `Sending::VoiceNote` either commits durably in
+    /// IndexedDB (`Ok(())`) or fails pre-commit validation/storage (`Err(message)`).
+    voice_commit_waiters: RefCell<HashMap<u64, oneshot::Sender<Result<(), String>>>>,
 }
 
 impl SendQueue {
+    /// Allocate a unique voice submission ID and register its local-persistence waiter.
+    pub(super) fn register_voice_commit_waiter(
+        &self,
+    ) -> (u64, oneshot::Receiver<Result<(), String>>) {
+        let id = self.next_voice_submission_id.get().wrapping_add(1).max(1);
+        self.next_voice_submission_id.set(id);
+        let (tx, rx) = oneshot::channel();
+        self.voice_commit_waiters.borrow_mut().insert(id, tx);
+        (id, rx)
+    }
+
+    /// Take the waiter for a voice submission ID when the drain loop finishes local persistence.
+    pub(super) fn take_voice_commit_waiter(
+        &self,
+        submission_id: u64,
+    ) -> Option<oneshot::Sender<Result<(), String>>> {
+        self.voice_commit_waiters
+            .borrow_mut()
+            .remove(&submission_id)
+    }
     /// Push `item` onto the bounded FIFO send queue and return `Ok(true)` if the caller must spawn
     /// a drain task (transitions `draining` from `false` -> `true`), or `Err((item, msg))` if
     /// saturated (`DR-14`).
@@ -1610,16 +1636,30 @@ impl SendQueue {
     /// purged so their reserved failed-draft recovery slots can be released (`P2 #8`).
     pub(super) fn purge_peer_sending(&self, peer: &AccountId) -> usize {
         let mut purged_drafts = 0usize;
+        let mut purged_voice_ids = Vec::new();
         self.sending.borrow_mut().retain(|item| {
             if item.peer() == *peer {
                 if matches!(item, Sending::ContentTracked(t) if t.draft.is_some()) {
                     purged_drafts += 1;
+                }
+                if let Sending::VoiceNote {
+                    submission_id: Some(id),
+                    ..
+                } = item
+                {
+                    purged_voice_ids.push(*id);
                 }
                 false
             } else {
                 true
             }
         });
+        if !purged_voice_ids.is_empty() {
+            let mut waiters = self.voice_commit_waiters.borrow_mut();
+            for id in purged_voice_ids {
+                waiters.remove(&id);
+            }
+        }
         purged_drafts
     }
 
@@ -1963,6 +2003,7 @@ impl SendQueue {
         self.active_bg_greetings.borrow_mut().clear();
         self.dirty_bg_greetings.borrow_mut().clear();
         self.outbox_index_waiters.borrow_mut().clear();
+        self.voice_commit_waiters.borrow_mut().clear();
     }
 
     #[cfg(test)]
@@ -2610,11 +2651,16 @@ pub(super) struct DisplayedHistory {
     pub(super) pending_entries: Vec<DisplayedEntry>,
 }
 
-/// Tracks the latest requested chat open/close generation and target peer.
+/// Tracks both the latest requested chat open/close generation (`generation`/`target`) and the
+/// committed currently displayed generation (`displayed_generation`/`displayed_target`) so an
+/// ignored navigation attempt never invalidates the surviving displayed transcript's visibility
+/// updates or read reconciliation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct OpenTracker {
     generation: u64,
     target: Option<AccountId>,
+    displayed_generation: u64,
+    displayed_target: Option<AccountId>,
     /// If the previous target generation was invalidated by deleting that peer (rather than by a
     /// newer navigation), record that generation so its queued `Engine::open` returns
     /// [`super::OpenOutcome::Ignored`] and reconciles browser history instead of leaving the list
@@ -2630,14 +2676,40 @@ impl OpenTracker {
         self.generation
     }
 
-    pub(super) fn close(&mut self) {
+    /// Commit the currently displayed peer and advance `displayed_generation` to the committed
+    /// navigation generation.
+    pub(super) fn commit_displayed(&mut self, peer: AccountId) {
+        self.displayed_generation = self.generation;
+        self.displayed_target = Some(peer);
+    }
+
+    /// Revert an aborted/ignored `begin_open(peer)` back to the surviving displayed target when no
+    /// newer navigation superseded it, preserving `displayed_generation` intact.
+    pub(super) fn abort_open(&mut self, generation: u64) {
+        if self.generation == generation {
+            self.target = self.displayed_target;
+        }
+    }
+
+    /// Cancel any in-flight `begin_open` while preserving the surviving displayed chat's
+    /// `displayed_generation` and `displayed_target` (used when browser history keeps the current
+    /// transcript mounted across a deferred replacement navigation).
+    pub(super) fn cancel_pending_open(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.target = None;
+        self.target = self.displayed_target;
         self.deleted_generation = None;
     }
 
-    pub(super) fn generation(&self) -> u64 {
-        self.generation
+    pub(super) fn close(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.target = None;
+        self.displayed_generation = self.generation;
+        self.displayed_target = None;
+        self.deleted_generation = None;
+    }
+
+    pub(super) fn displayed_generation(&self) -> u64 {
+        self.displayed_generation
     }
 
     pub(super) fn is_current(&self, generation: u64) -> bool {
@@ -2649,15 +2721,25 @@ impl OpenTracker {
     }
 
     pub(super) fn is_settled_on(&self, displayed: Option<AccountId>, peer: AccountId) -> bool {
-        displayed == Some(peer) && self.target == Some(peer)
+        displayed == Some(peer) && self.displayed_target == Some(peer) && self.target == Some(peer)
     }
 
     pub(super) fn invalidate_peer(&mut self, peer: AccountId) {
+        let was_displayed = self.displayed_target == Some(peer);
+        if was_displayed {
+            self.displayed_target = None;
+        }
         if self.target == Some(peer) {
             let invalidated = self.generation;
             self.generation = self.generation.wrapping_add(1);
-            self.target = None;
+            self.target = self.displayed_target;
             self.deleted_generation = Some(invalidated);
+        }
+        if was_displayed {
+            self.displayed_generation = self
+                .displayed_generation
+                .wrapping_add(1)
+                .max(self.generation);
         }
     }
 }
@@ -2709,7 +2791,25 @@ impl OpenChatState {
         generation
     }
 
+    pub(super) fn abort_open(&self, generation: u64) {
+        let mut tracker = self.open_tracker.get();
+        tracker.abort_open(generation);
+        self.open_tracker.set(tracker);
+    }
+
+    pub(super) fn commit_displayed(&self, peer: AccountId) {
+        let mut tracker = self.open_tracker.get();
+        tracker.commit_displayed(peer);
+        self.open_tracker.set(tracker);
+    }
+
     pub(super) fn cancel_pending_open(&self) {
+        let mut tracker = self.open_tracker.get();
+        tracker.cancel_pending_open();
+        self.open_tracker.set(tracker);
+    }
+
+    fn close_tracker(&self) {
         let mut tracker = self.open_tracker.get();
         tracker.close();
         self.open_tracker.set(tracker);
@@ -2793,7 +2893,7 @@ impl OpenChatState {
         expected_open_gen: Option<u64>,
     ) {
         if let Some(gen_id) = expected_open_gen
-            && self.open_tracker.get().generation() != gen_id
+            && self.open_tracker.get().displayed_generation() != gen_id
         {
             return;
         }
@@ -2819,7 +2919,7 @@ impl OpenChatState {
         removed: &[u64],
     ) -> bool {
         if let Some(gen_id) = expected_open_gen
-            && self.open_tracker.get().generation() != gen_id
+            && self.open_tracker.get().displayed_generation() != gen_id
         {
             return false;
         }
@@ -2973,6 +3073,9 @@ impl OpenChatState {
         displayed.rows = next_rows;
         drop(displayed);
 
+        if open_peer {
+            self.commit_displayed(peer);
+        }
         ui.messages.set(rows);
         ui.record_messages_change(if same_peer && !open_peer {
             MessagesChangeKind::Refresh
@@ -3155,7 +3258,7 @@ impl OpenChatState {
     }
 
     pub(super) fn close(&self, ui: &Ui) {
-        self.cancel_pending_open();
+        self.close_tracker();
         *self.displayed_history.borrow_mut() = None;
         self.visible_indices.borrow_mut().clear();
         ui.has_older_messages.set(false);
@@ -3191,7 +3294,7 @@ impl OpenChatState {
         *self.displayed_history.borrow_mut() = None;
         self.viewport_tracking_active.set(false);
         self.visible_indices.borrow_mut().clear();
-        self.cancel_pending_open();
+        self.close_tracker();
         self.clear_displayed_messages(ui);
     }
 }
@@ -3514,5 +3617,91 @@ mod tests {
         assert!(!open_chat.tracker().is_current(gen_b));
         assert!(!open_chat.is_history_loaded_for(peer_b));
         assert!(ui.messages.with_untracked(Vec::is_empty));
+    }
+
+    #[test]
+    fn round7d2_open_tracker_abort_and_voice_commit_waiters() {
+        let peer_a = AccountId::from_bytes([0x11u8; 32]);
+        let peer_b = AccountId::from_bytes([0x22u8; 32]);
+        let peer_c = AccountId::from_bytes([0x33u8; 32]);
+
+        // 1. Aborting an ignored open preserves displayed_generation and settled state on peer A.
+        let mut tracker = OpenTracker::default();
+        let gen_a = tracker.begin_open(peer_a);
+        tracker.commit_displayed(peer_a);
+        assert_eq!(tracker.displayed_generation(), gen_a);
+        assert!(tracker.is_settled_on(Some(peer_a), peer_a));
+
+        let gen_b = tracker.begin_open(peer_b);
+        assert_ne!(gen_b, gen_a);
+        assert_eq!(
+            tracker.displayed_generation(),
+            gen_a,
+            "requested navigation must not invalidate committed displayed generation before commit"
+        );
+        tracker.abort_open(gen_b);
+        assert_eq!(tracker.displayed_generation(), gen_a);
+        assert!(
+            tracker.is_settled_on(Some(peer_a), peer_a),
+            "aborting ignored open must restore target to surviving displayed peer"
+        );
+
+        // 2. Stale abort_open must not clobber a newer pending navigation.
+        let gen_b2 = tracker.begin_open(peer_b);
+        let gen_c = tracker.begin_open(peer_c);
+        tracker.abort_open(gen_b2);
+        assert!(tracker.is_current(gen_c));
+        assert!(!tracker.is_settled_on(Some(peer_a), peer_a));
+
+        // 3. Deleting displayed peer A while open(C) is in-flight bumps displayed_generation so
+        //    stale A callbacks fail closed, without cancelling pending open(C).
+        tracker.invalidate_peer(peer_a);
+        assert_ne!(tracker.displayed_generation(), gen_a);
+        assert!(tracker.is_current(gen_c));
+
+        // 4. `cancel_pending_open()` supersedes an in-flight navigation while preserving the
+        //    surviving mounted chat's `displayed_generation` and `displayed_target`.
+        let mut tracker2 = OpenTracker::default();
+        let gen_a2 = tracker2.begin_open(peer_a);
+        tracker2.commit_displayed(peer_a);
+        let gen_b_pending = tracker2.begin_open(peer_b);
+        assert!(tracker2.is_current(gen_b_pending));
+        tracker2.cancel_pending_open();
+        assert!(!tracker2.is_current(gen_b_pending));
+        assert_eq!(tracker2.displayed_generation(), gen_a2);
+        assert!(tracker2.is_settled_on(Some(peer_a), peer_a));
+        // A subsequent deferred open that aborts still restores target to surviving peer A.
+        let gen_c_deferred = tracker2.begin_open(peer_c);
+        tracker2.abort_open(gen_c_deferred);
+        assert_eq!(tracker2.displayed_generation(), gen_a2);
+        assert!(tracker2.is_settled_on(Some(peer_a), peer_a));
+
+        // 5. SendQueue voice commit waiters deliver Ok/Err and cancel cleanly on teardown.
+        let queue = SendQueue::default();
+        let (id1, mut rx1) = queue.register_voice_commit_waiter();
+        let (id2, mut rx2) = queue.register_voice_commit_waiter();
+        let (id3, mut rx3) = queue.register_voice_commit_waiter();
+        assert_ne!(id1, id2);
+        assert_ne!(id2, id3);
+
+        queue
+            .take_voice_commit_waiter(id1)
+            .expect("waiter 1 registered")
+            .send(Ok(()))
+            .unwrap();
+        assert_eq!(rx1.try_recv().unwrap(), Some(Ok(())));
+
+        queue
+            .take_voice_commit_waiter(id2)
+            .expect("waiter 2 registered")
+            .send(Err("storage full".into()))
+            .unwrap();
+        assert_eq!(rx2.try_recv().unwrap(), Some(Err("storage full".into())));
+
+        queue.clear_on_teardown();
+        assert!(
+            rx3.try_recv().is_err(),
+            "teardown must drop unresolved voice commit waiters"
+        );
     }
 }

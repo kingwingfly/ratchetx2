@@ -1025,6 +1025,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn worker_call_timeouts_select_method_specific_watchdogs() {
+        assert_eq!(timeout_ms(), 60_000);
+        assert_eq!(call_timeout_ms(Worker::Search), 5_000);
+        assert_eq!(call_timeout_ms(Worker::Diagram), 10_000);
+        assert_eq!(call_timeout_ms(Worker::Pdf), 60_000);
+        assert_eq!(call_timeout_ms(Worker::Markdown), 60_000);
+    }
+
+    #[test]
     fn fifo_queue_preserves_strict_order_across_arrivals_and_cancellations() {
         use std::{
             future::Future,

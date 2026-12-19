@@ -238,9 +238,11 @@ pub enum Kind {
     },
     /// Text, highlighted as the language of this name in
     /// [`LANGUAGES`](e2ee_chat_preview::language::LANGUAGES), if any, unless too long.
+    /// When JSON was pretty-printed for display, `original` retains the verbatim source bytes.
     Code {
         text: String,
         language: Option<&'static str>,
+        original: Option<String>,
     },
     Table(Table),
     Archive(Listing),
@@ -274,10 +276,14 @@ pub fn kind(name: &str, mime: &str, data: &[u8]) -> Kind {
         },
         "csv" => Kind::Table(structured::table(text, b',')),
         "tsv" => Kind::Table(structured::table(text, b'\t')),
-        "json" => code(
-            pretty_json_bounded(text).unwrap_or_else(|| text.to_string()),
-            language::named("json"),
-        ),
+        "json" => {
+            let (display, original) = match pretty_json_bounded(text) {
+                Some(pretty) if pretty != text => (pretty, Some(text.to_string())),
+                Some(pretty) => (pretty, None),
+                None => (text.to_string(), None),
+            };
+            code_with_original(display, language::named("json"), original)
+        }
         "diff" | "patch" => Kind::Diff(structured::diff(text)),
         "vcf" | "vcard" => Kind::Cards(structured::contacts(text)),
         "ics" | "ical" => Kind::Cards(structured::events(text)),
@@ -397,10 +403,22 @@ fn format_json_tokens(text: &str, max_len: usize) -> Option<String> {
 
 /// `text`, highlighted as `language`, unless it is too long for that.
 fn code(text: String, language: Option<&'static Language>) -> Kind {
+    code_with_original(text, language, None)
+}
+
+fn code_with_original(
+    text: String,
+    language: Option<&'static Language>,
+    original: Option<String>,
+) -> Kind {
     let language = language
         .filter(|_| text.len() <= HIGHLIGHT_MAX)
         .map(|language| language.name);
-    Kind::Code { text, language }
+    Kind::Code {
+        text,
+        language,
+        original,
+    }
 }
 
 /// The MIME type of the image `data`, the file `name`, if the browser shows it: PNG, JPEG, GIF,

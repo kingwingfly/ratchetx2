@@ -303,6 +303,17 @@ mod tests {
         let oversized = "a".repeat(SEARCH_TEXT_MAX_BYTES + 1);
         assert!(find(&oversized, "a", true, false).is_err());
         assert!(find(&oversized, "", true, false).is_err());
+
+        // Exact-limit multibyte UTF-8 text (4-byte scalar values) is accepted and yields exact
+        // UTF-16 offsets, while +1 byte past the ceiling is rejected.
+        let mut exact_multibyte = "😀".repeat(SEARCH_TEXT_MAX_BYTES / 4);
+        assert_eq!(exact_multibyte.len(), SEARCH_TEXT_MAX_BYTES);
+        let ok = find(&exact_multibyte, "x", true, false).unwrap();
+        assert!(ok.matches.is_empty());
+        assert!(!ok.more);
+        exact_multibyte.push('a');
+        assert_eq!(exact_multibyte.len(), SEARCH_TEXT_MAX_BYTES + 1);
+        assert!(find(&exact_multibyte, "a", true, false).is_err());
     }
 
     #[test]

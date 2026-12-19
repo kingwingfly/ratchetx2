@@ -21,6 +21,17 @@ use super::slides::Slides;
 /// Maximum number of fenced code / Mermaid blocks enhanced per Markdown document or slide.
 pub(in crate::app) const MAX_ENHANCE_BLOCKS: usize = 64;
 
+/// Per-representation syntax-highlighting lifecycle preventing duplicate queued worker requests
+/// and isolating highlighting errors between Formatted and Original JSON views (`Round 7d`).
+#[derive(Clone, Default)]
+enum HighlightState {
+    #[default]
+    Idle,
+    Pending,
+    Ready(String),
+    Failed(String),
+}
+
 #[component]
 pub(super) fn CodeView(
     text: String,
@@ -31,9 +42,8 @@ pub(super) fn CodeView(
     let show_original = RwSignal::new(false);
     let formatted_plain = StoredValue::new(text);
     let original_plain = StoredValue::new(original);
-    let highlighted_formatted = RwSignal::new(None::<String>);
-    let highlighted_original = RwSignal::new(None::<String>);
-    let error = RwSignal::new(None::<String>);
+    let formatted_state = RwSignal::new(HighlightState::Idle);
+    let original_state = RwSignal::new(HighlightState::Idle);
     let here = StoredValue::new(());
     let cancel = StoredValue::new_local(CancelSignal::default());
     on_cleanup(move || {
@@ -42,17 +52,17 @@ pub(super) fn CodeView(
         }
     });
 
-    let highlight_lang = language.and_then(language::of_block);
     let launch_highlight = move |for_original: bool| {
-        let Some(lang) = highlight_lang else {
+        let lang_name = language.or_else(|| (for_original && has_original).then_some("json"));
+        let Some(lang) = lang_name.and_then(language::of_block) else {
             return;
         };
         let target_signal = if for_original {
-            highlighted_original
+            original_state
         } else {
-            highlighted_formatted
+            formatted_state
         };
-        if target_signal.with_untracked(Option::is_some) {
+        if !target_signal.with_untracked(|state| matches!(state, HighlightState::Idle)) {
             return;
         }
         let source = if for_original {
@@ -63,6 +73,7 @@ pub(super) fn CodeView(
         let Some(source) = source.filter(|s| s.len() <= HIGHLIGHT_MAX) else {
             return;
         };
+        target_signal.set(HighlightState::Pending);
         let req_cancel = cancel.get_value();
         spawn_local(async move {
             let result = match workers::highlight_cancellable(lang, &source, &req_cancel).await {
@@ -75,9 +86,9 @@ pub(super) fn CodeView(
             };
             if here.try_get_value().is_some() && !req_cancel.is_cancelled() {
                 match result {
-                    Ok(Some(html)) => target_signal.set(Some(html)),
-                    Ok(None) => {}
-                    Err(e) => error.set(Some(e)),
+                    Ok(Some(html)) => target_signal.set(HighlightState::Ready(html)),
+                    Ok(None) => target_signal.set(HighlightState::Idle),
+                    Err(e) => target_signal.set(HighlightState::Failed(e)),
                 }
             }
         });
@@ -85,9 +96,21 @@ pub(super) fn CodeView(
 
     launch_highlight(false);
 
+    let active_error = move || {
+        let signal = if show_original.get() {
+            original_state
+        } else {
+            formatted_state
+        };
+        signal.with(|state| match state {
+            HighlightState::Failed(e) => Some(e.clone()),
+            _ => None,
+        })
+    };
+
     view! {
         <Show when=move || has_original>
-            <div class="preview-bar code-view-bar">
+            <div class="preview-bar code-view-bar" data-search-exclude="true">
                 <span class="code-view-label">
                     {move || if show_original.get() { "Original JSON" } else { "Formatted JSON" }}
                 </span>
@@ -117,19 +140,20 @@ pub(super) fn CodeView(
                 </div>
             </div>
         </Show>
-        <pre class="code" data-error=move || error.get()>
+        <pre class="code" data-error=active_error>
             {move || {
                 let is_orig = show_original.get();
-                let html = if is_orig {
-                    highlighted_original.get()
+                let active_lang = language.or_else(|| (is_orig && has_original).then_some("json"));
+                let state = if is_orig {
+                    original_state.get()
                 } else {
-                    highlighted_formatted.get()
+                    formatted_state.get()
                 };
-                match html {
-                    Some(html) => {
-                        view! { <code data-lang=language inner_html=html></code> }.into_any()
+                match state {
+                    HighlightState::Ready(html) => {
+                        view! { <code data-lang=active_lang inner_html=html></code> }.into_any()
                     }
-                    None => {
+                    HighlightState::Idle | HighlightState::Pending | HighlightState::Failed(_) => {
                         let raw = if is_orig {
                             original_plain
                                 .with_value(|opt| opt.clone())
@@ -137,7 +161,7 @@ pub(super) fn CodeView(
                         } else {
                             formatted_plain.get_value()
                         };
-                        view! { <code data-lang=language>{raw}</code> }.into_any()
+                        view! { <code data-lang=active_lang>{raw}</code> }.into_any()
                     }
                 }
             }}

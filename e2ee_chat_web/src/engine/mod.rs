@@ -311,11 +311,14 @@ pub(crate) type ChunkOf = (AccountId, u64, bool, u64, [u8; 16], [u8; 32], u64, u
 /// Shared decrypted stream chunk buffer, zeroized on drop when the last reference clears.
 pub type DecryptedChunk = Rc<Zeroizing<Vec<u8>>>;
 
-/// Failure returned by [`Engine::send_voice_note`], handing back the recorded audio file and
-/// waveform so callers can retain the recording in preview instead of losing it (`DR-14`).
+/// Failure returned by [`Engine::send_voice_note`] and [`Engine::send_voice_note_tracked`],
+/// handing back the recorded audio file and waveform so non-tracked callers can retain the
+/// recording in preview instead of losing it (`DR-14`).
 pub struct VoiceSendError {
     pub message: String,
+    #[allow(dead_code)]
     pub file: web_sys::File,
+    #[allow(dead_code)]
     pub waveform: Vec<u8>,
 }
 
@@ -370,6 +373,8 @@ pub enum Sending {
     #[allow(dead_code)] // Consumed by Phase 2b voice-message UI.
     VoiceNote {
         peer: AccountId,
+        expected_conversation_gen: Option<u64>,
+        submission_id: Option<u64>,
         file: web_sys::File,
         duration_ms: u32,
         waveform: Vec<u8>,
@@ -1004,7 +1009,7 @@ impl<V: VaultStore> Engine<V> {
 
     /// Current monotonic open-chat generation (bumped on open, close, and active-peer deletion).
     pub fn current_open_gen(&self) -> u64 {
-        self.open_chat.tracker().generation()
+        self.open_chat.tracker().displayed_generation()
     }
 
     /// Enable or disable per-message viewport-visibility tracking (`IntersectionObserver` in the
@@ -1173,13 +1178,16 @@ impl<V: VaultStore> Engine<V> {
                 }
                 Sending::VoiceNote {
                     peer,
+                    expected_conversation_gen,
+                    submission_id,
                     file,
                     duration_ms,
                     waveform,
                 } => {
                     let sent = self
-                        .send_file_with_voice(
+                        .send_file_with_voice_for_gen(
                             peer,
+                            expected_conversation_gen,
                             file,
                             Some(VoiceNoteMeta {
                                 duration_ms,
@@ -1187,25 +1195,22 @@ impl<V: VaultStore> Engine<V> {
                             }),
                         )
                         .await;
+                    let waiter =
+                        submission_id.and_then(|id| self.queue.take_voice_commit_waiter(id));
                     if !self.is_live(vgen) {
+                        drop(waiter);
                         break;
                     }
-                    if let Err(e) = sent {
+                    if let Some(tx) = waiter {
+                        if let Err(Err(e)) = tx.send(sent) {
+                            self.ui.notify(e);
+                        }
+                    } else if let Err(e) = sent {
                         self.ui.notify(e);
                     }
                 }
             }
         }
-    }
-
-    async fn send_file_with_voice(
-        self: &Rc<Self>,
-        peer: AccountId,
-        file: web_sys::File,
-        voice: Option<VoiceNoteMeta>,
-    ) -> Result<(), String> {
-        self.send_file_with_voice_for_gen(peer, None, file, voice)
-            .await
     }
 
     async fn send_file_with_voice_for_gen(
@@ -1243,6 +1248,22 @@ impl<V: VaultStore> Engine<V> {
         duration_ms: u32,
         waveform: Vec<u8>,
     ) -> Result<(), VoiceSendError> {
+        self.send_voice_note_tracked(peer, None, file, duration_ms, waveform)
+            .map(|_| ())
+    }
+
+    /// Queue a conversation-scoped recorded voice message and return a one-shot receiver that
+    /// resolves once the local IndexedDB upload transaction commits (`Ok(())`) or fails before
+    /// commit (`Err(message)`), allowing the composer to preserve and restore the recording on
+    /// pre-commit storage failure and announce delivery only after local persistence succeeds.
+    pub fn send_voice_note_tracked(
+        &self,
+        peer: AccountId,
+        expected_conversation_gen: Option<u64>,
+        file: web_sys::File,
+        duration_ms: u32,
+        waveform: Vec<u8>,
+    ) -> Result<futures_channel::oneshot::Receiver<Result<(), String>>, VoiceSendError> {
         if waveform.len() > MAX_VOICE_WAVEFORM_BYTES {
             return Err(VoiceSendError {
                 message: format!(
@@ -1272,21 +1293,27 @@ impl<V: VaultStore> Engine<V> {
                 waveform,
             });
         };
+        let (submission_id, rx) = engine.queue.register_voice_commit_waiter();
         match engine.queue(Sending::VoiceNote {
             peer,
+            expected_conversation_gen,
+            submission_id: Some(submission_id),
             file,
             duration_ms,
             waveform,
         }) {
-            Ok(()) => Ok(()),
-            Err((rejected, msg)) => match *rejected {
-                Sending::VoiceNote { file, waveform, .. } => Err(VoiceSendError {
-                    message: msg.to_string(),
-                    file,
-                    waveform,
-                }),
-                _ => unreachable!("queue returns the exact rejected Sending variant"),
-            },
+            Ok(()) => Ok(rx),
+            Err((rejected, msg)) => {
+                let _ = engine.queue.take_voice_commit_waiter(submission_id);
+                match *rejected {
+                    Sending::VoiceNote { file, waveform, .. } => Err(VoiceSendError {
+                        message: msg.to_string(),
+                        file,
+                        waveform,
+                    }),
+                    _ => unreachable!("queue returns the exact rejected Sending variant"),
+                }
+            }
         }
     }
 
@@ -2538,6 +2565,7 @@ impl<V: VaultStore> Engine<V> {
         let generation = self.open_chat.begin_open(peer);
         let mut guard = self.lock_inner().await;
         if !self.is_live(vgen) {
+            self.open_chat.abort_open(generation);
             return OpenOutcome::Ignored;
         }
         let current = self.open_chat.tracker();
@@ -2548,17 +2576,23 @@ impl<V: VaultStore> Engine<V> {
             return OpenOutcome::Superseded;
         }
         let Some(inner) = guard.as_mut() else {
+            self.open_chat.abort_open(generation);
             return OpenOutcome::Ignored;
         };
         // Self-peer guard: never open a chat with one's own account ID.
         if peer == inner.client.account_id() {
+            self.open_chat.abort_open(generation);
             return OpenOutcome::Ignored;
         }
         let loaded = match self.load_history(inner, &peer).await {
-            LoadedHistory::Missing => return OpenOutcome::Ignored,
+            LoadedHistory::Missing => {
+                self.open_chat.abort_open(generation);
+                return OpenOutcome::Ignored;
+            }
             LoadedHistory::Loaded(page) => Some(page),
             LoadedHistory::Failed(e) => {
                 if !self.is_live(vgen) {
+                    self.open_chat.abort_open(generation);
                     return OpenOutcome::Ignored;
                 }
                 self.ui.notify(e);
@@ -2566,6 +2600,7 @@ impl<V: VaultStore> Engine<V> {
             }
         };
         if !self.is_live(vgen) {
+            self.open_chat.abort_open(generation);
             return OpenOutcome::Ignored;
         }
         let current = self.open_chat.tracker();
@@ -2576,6 +2611,7 @@ impl<V: VaultStore> Engine<V> {
             return OpenOutcome::Superseded;
         }
         if inner.contact(&peer).is_none() {
+            self.open_chat.abort_open(generation);
             return OpenOutcome::Ignored;
         }
         let (messages, has_older) = match loaded {

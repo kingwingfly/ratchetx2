@@ -84,6 +84,14 @@ pub(super) enum RecorderPhase {
     Finishing,
 }
 
+/// Reason for transitioning the voice recorder back to [`RecorderPhase::Idle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum VoiceIdleReason {
+    #[default]
+    Discarded,
+    Queued,
+}
+
 /// Polite screen-reader status announcement emitted on meaningful recorder transitions (never on
 /// 100 ms recording timer ticks) (`P2-13`).
 pub(super) fn voice_recorder_status_announcement(
@@ -108,6 +116,213 @@ pub(super) fn voice_recorder_status_announcement(
         _ => None,
     }
 }
+
+/// Screen-reader status announcement distinguishing queued local persistence from confirmed send
+/// and explicit discard (`Round 7d #2`).
+pub(super) fn voice_recorder_transition_announcement(
+    prev: RecorderPhase,
+    next: RecorderPhase,
+    reason: VoiceIdleReason,
+) -> Option<&'static str> {
+    if prev == next {
+        return None;
+    }
+    match (prev, next, reason) {
+        (RecorderPhase::Starting, RecorderPhase::Idle, _) => None,
+        (_, RecorderPhase::Idle, VoiceIdleReason::Queued) => Some("Saving voice message…"),
+        (_, RecorderPhase::Idle, VoiceIdleReason::Discarded) => {
+            voice_recorder_status_announcement(prev, next, false)
+        }
+        _ => voice_recorder_status_announcement(prev, next, false),
+    }
+}
+
+/// Action taken by the composer's context-reconciliation effect when vault lock, open chat,
+/// composer writability, or call state changes (`Round 7d #4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ComposerContextAction {
+    /// Leave recorder and preview state unchanged (also preserves already-requested `Stopping` /
+    /// `Finishing` finalization so an arriving call lets the recorded audio settle safely into
+    /// preview rather than discarding collected chunks).
+    Keep,
+    /// Preserve any completed voice preview in memory, pausing its local playback only.
+    PausePreviewOnly,
+    /// Abort active microphone capture (`Starting | Recording | Paused`) so calls never compete
+    /// with `MediaRecorder`, without discarding any unrelated preview state.
+    CancelActiveCapture,
+    /// Hard-reset everything: stop microphone capture, revoke preview URL, and clear backups.
+    CancelAll,
+}
+
+/// Decide how the voice recorder / completed preview should react to vault, chat, and call state
+/// changes (`Round 7d #4`).
+pub(super) fn composer_context_action(
+    unlocked: bool,
+    open_matches_peer: bool,
+    disabled: bool,
+    in_call: bool,
+    phase: RecorderPhase,
+    has_preview: bool,
+) -> ComposerContextAction {
+    if !unlocked || !open_matches_peer || disabled {
+        return if phase != RecorderPhase::Idle || has_preview {
+            ComposerContextAction::CancelAll
+        } else {
+            ComposerContextAction::Keep
+        };
+    }
+    if in_call {
+        return match phase {
+            RecorderPhase::Starting | RecorderPhase::Recording | RecorderPhase::Paused => {
+                ComposerContextAction::CancelActiveCapture
+            }
+            RecorderPhase::Stopping | RecorderPhase::Finishing => ComposerContextAction::Keep,
+            RecorderPhase::Preview => ComposerContextAction::PausePreviewOnly,
+            RecorderPhase::Idle if has_preview => ComposerContextAction::PausePreviewOnly,
+            RecorderPhase::Idle => ComposerContextAction::Keep,
+        };
+    }
+    ComposerContextAction::Keep
+}
+
+/// Bounded maximum number of pre-commit / unrecovered voice message backups retained per chat
+/// while awaiting local IndexedDB upload commit or explicit user recovery (`Round 7d #2`).
+pub(super) const MAX_PENDING_VOICE_COMMITS: usize = 2;
+
+/// Summary surfaced in `.draft-recovery-list` for a voice clip whose local save failed while the
+/// user was busy recording or previewing another clip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FailedVoiceSummary {
+    pub(super) token: u64,
+    pub(super) duration_ms: u32,
+    pub(super) error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum VoiceCommitState {
+    Pending,
+    Failed { error: String },
+}
+
+struct VoiceCommitEntry<T> {
+    token: u64,
+    conversation_gen: u64,
+    duration_ms: u32,
+    recorded: T,
+    state: VoiceCommitState,
+}
+
+/// Outcome of recording a pre-commit storage failure inside [`VoiceCommitTracker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum VoiceFailureResolution<T> {
+    /// Composer is currently idle; restore `T` directly into Preview.
+    RestoreNow(T),
+    /// Composer is currently busy; entry remains retained as `Failed` until restored or dismissed.
+    RetainedAsFailed,
+    /// Entry was already cleared (chat switched, vault locked, or conversation changed).
+    Missing,
+}
+
+/// Strict bounded recovery pool for queued and failed voice messages (`Round 7d #2`).
+/// Reserves slots before submission (applying backpressure rather than silently evicting older
+/// recordings) and retains failed clips until explicitly recovered, dismissed, or invalidated by
+/// conversation change / lock / unmount.
+pub(super) struct VoiceCommitTracker<T> {
+    entries: Vec<VoiceCommitEntry<T>>,
+}
+
+impl<T> Default for VoiceCommitTracker<T> {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+}
+
+impl<T> VoiceCommitTracker<T> {
+    pub(super) fn reserve(
+        &mut self,
+        token: u64,
+        conversation_gen: u64,
+        duration_ms: u32,
+        recorded: T,
+    ) -> Result<(), T> {
+        if self.entries.len() >= MAX_PENDING_VOICE_COMMITS {
+            return Err(recorded);
+        }
+        self.entries.push(VoiceCommitEntry {
+            token,
+            conversation_gen,
+            duration_ms,
+            recorded,
+            state: VoiceCommitState::Pending,
+        });
+        Ok(())
+    }
+
+    pub(super) fn take(&mut self, token: u64) -> Option<(u64, T)> {
+        self.entries
+            .iter()
+            .position(|entry| entry.token == token)
+            .map(|idx| {
+                let entry = self.entries.remove(idx);
+                (entry.conversation_gen, entry.recorded)
+            })
+    }
+
+    /// Resolve a pre-commit failure for `token` when `same_live_chat` holds: either pop it for
+    /// immediate preview restoration (when `can_restore_now` is true), or retain it in place as
+    /// `Failed` so the user can restore or dismiss it after finishing their current recording.
+    pub(super) fn on_commit_failed(
+        &mut self,
+        token: u64,
+        same_live_chat: bool,
+        can_restore_now: bool,
+        error: String,
+    ) -> VoiceFailureResolution<T> {
+        let Some(idx) = self.entries.iter().position(|entry| entry.token == token) else {
+            return VoiceFailureResolution::Missing;
+        };
+        if !same_live_chat {
+            self.entries.remove(idx);
+            return VoiceFailureResolution::Missing;
+        }
+        if can_restore_now {
+            let entry = self.entries.remove(idx);
+            VoiceFailureResolution::RestoreNow(entry.recorded)
+        } else {
+            self.entries[idx].state = VoiceCommitState::Failed { error };
+            VoiceFailureResolution::RetainedAsFailed
+        }
+    }
+
+    pub(super) fn entry_conversation_gen(&self, token: u64) -> Option<u64> {
+        self.entries
+            .iter()
+            .find(|entry| entry.token == token)
+            .map(|entry| entry.conversation_gen)
+    }
+
+    pub(super) fn failed_summaries(&self) -> Vec<FailedVoiceSummary> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match &entry.state {
+                VoiceCommitState::Failed { error } => Some(FailedVoiceSummary {
+                    token: entry.token,
+                    duration_ms: entry.duration_ms,
+                    error: error.clone(),
+                }),
+                VoiceCommitState::Pending => None,
+            })
+            .collect()
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+const VOICE_CAPACITY_BACKPRESSURE_MSG: &str = "Wait for pending voice messages to finish saving, or restore/dismiss unsent voice messages first.";
 
 /// Coarse UI layout mode derived from [`RecorderPhase`] so transitions within recording
 /// (`Starting -> Recording <-> Paused -> Stopping / Finishing`) never remount the recorder bar.
@@ -186,14 +401,6 @@ pub(super) fn Composer(
     let file_input = NodeRef::<html::Input>::new();
     let mode_focus_raf = RafSlot::new();
 
-    // Re-sync composer draft if the conversation generation changes for this peer (e.g. recreate).
-    Effect::new(move || {
-        let next_gen = current_conv_gen();
-        if draft_conv_gen.get_value() != next_gen {
-            draft_conv_gen.set_value(next_gen);
-            text.set(ui.draft(peer, next_gen));
-        }
-    });
     let set_draft_text = move |next: String| {
         text.set(next.clone());
         let conv_gen = current_conv_gen();
@@ -207,8 +414,12 @@ pub(super) fn Composer(
     let rec_bars = RwSignal::new(vec![0u8; LIVE_WAVEFORM_BARS]);
     let rec_gen = StoredValue::new(0u64);
     let preview_voice = StoredValue::new_local(None::<PreviewVoice>);
+    let voice_commits =
+        StoredValue::new_local(VoiceCommitTracker::<crate::voice::RecordedVoice>::default());
+    let failed_voice_commits = RwSignal::new(Vec::<FailedVoiceSummary>::new());
     let voice_supported = StoredValue::new(crate::voice::is_supported());
-    let last_voice_sent = StoredValue::new(false);
+    let last_voice_idle_reason = StoredValue::new(VoiceIdleReason::Discarded);
+    let next_preview_announcement = StoredValue::new(None::<&'static str>);
     let voice_status_announcement = RwSignal::new("");
 
     let in_call = move || ui.call.with(Option::is_some) || ui.incoming_call.with(Option::is_some);
@@ -236,15 +447,64 @@ pub(super) fn Composer(
         }
     };
 
+    let sync_failed_voice_summaries = move || {
+        let summaries = voice_commits
+            .try_with_value(VoiceCommitTracker::failed_summaries)
+            .unwrap_or_default();
+        let _ = failed_voice_commits.try_set(summaries);
+    };
+
+    let clear_pending_commits = move || {
+        let _ = voice_commits.try_update_value(VoiceCommitTracker::clear);
+        let _ = failed_voice_commits.try_set(Vec::new());
+    };
+
+    let take_pending_commit = move |token: u64| -> Option<(u64, crate::voice::RecordedVoice)> {
+        let taken = voice_commits
+            .try_update_value(|tracker| tracker.take(token))
+            .flatten();
+        if taken.is_some() {
+            sync_failed_voice_summaries();
+        }
+        taken
+    };
+
+    let cancel_active_capture_only = move || {
+        let _ = rec_gen.try_update_value(|g| *g = g.wrapping_add(1));
+        let _ = last_voice_idle_reason.try_set_value(VoiceIdleReason::Discarded);
+        let _ = next_preview_announcement.try_set_value(None);
+        crate::voice::cancel_active();
+        let _ = rec_phase.try_set(RecorderPhase::Idle);
+        let _ = rec_elapsed_ms.try_set(0);
+        let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
+    };
+
     let cancel_recording = move || {
         let _ = rec_gen.try_update_value(|g| *g = g.wrapping_add(1));
-        let _ = last_voice_sent.try_set_value(false);
+        let _ = last_voice_idle_reason.try_set_value(VoiceIdleReason::Discarded);
+        let _ = next_preview_announcement.try_set_value(None);
         crate::voice::cancel_active();
         clear_preview();
         let _ = rec_phase.try_set(RecorderPhase::Idle);
         let _ = rec_elapsed_ms.try_set(0);
         let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
     };
+
+    // Re-sync composer draft and drop voice drafts/backups if the conversation generation changes
+    // for this peer (e.g. contact deleted & recreated).
+    Effect::new(move || {
+        let next_gen = current_conv_gen();
+        if draft_conv_gen.get_value() != next_gen {
+            draft_conv_gen.set_value(next_gen);
+            text.set(ui.draft(peer, next_gen));
+            clear_pending_commits();
+            if rec_phase.get_untracked() != RecorderPhase::Idle
+                || preview_voice.try_with_value(Option::is_some) == Some(true)
+            {
+                cancel_recording();
+            }
+        }
+    });
 
     let toggle_pause_resume = move || match rec_phase.try_get_untracked() {
         Some(RecorderPhase::Recording) => {
@@ -269,25 +529,30 @@ pub(super) fn Composer(
 
     let enter_preview = move |recorded: crate::voice::RecordedVoice,
                               my_gen: u64,
-                              incomplete_notice: Option<&'static str>| {
+                              incomplete_notice: Option<&'static str>,
+                              status_announcement: Option<&'static str>| {
         if recorded.duration_ms < MIN_VOICE_DURATION_MS || recorded.file.size() == 0.0 {
+            let _ = next_preview_announcement.try_set_value(None);
             let _ = rec_phase.try_set(RecorderPhase::Idle);
             let _ = rec_elapsed_ms.try_set(0);
             let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
             ui.notify("Voice message was too short to preview.");
             return;
         }
+        // Allow completed recordings to enter preview even if a call just started ringing so the
+        // completed draft is preserved instead of silently lost (`Round 7d #4`).
         let still_valid = ui.open.get_untracked() == Some(peer)
             && ui.phase.get_untracked() == Phase::Unlocked
-            && !disabled.try_get_untracked().unwrap_or(true)
-            && !in_call_untracked();
+            && !disabled.try_get_untracked().unwrap_or(true);
         if !still_valid {
+            let _ = next_preview_announcement.try_set_value(None);
             let _ = rec_phase.try_set(RecorderPhase::Idle);
             let _ = rec_elapsed_ms.try_set(0);
             let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
             return;
         }
         let Some(blob_url) = file_blob_url(&recorded.file) else {
+            let _ = next_preview_announcement.try_set_value(None);
             let _ = rec_phase.try_set(RecorderPhase::Idle);
             let _ = rec_elapsed_ms.try_set(0);
             let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
@@ -295,12 +560,16 @@ pub(super) fn Composer(
             return;
         };
         clear_preview();
+        if in_call_untracked() {
+            ui.clear_active_voice(true);
+        }
         let player_id = format!("voice-preview:{}:{my_gen}", hex(peer.as_bytes()));
         let _ = preview_voice.try_set_value(Some(PreviewVoice {
             recorded,
             blob_url,
             player_id,
         }));
+        let _ = next_preview_announcement.try_set_value(status_announcement);
         let _ = rec_elapsed_ms.try_set(0);
         let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
         let _ = rec_phase.try_set(RecorderPhase::Preview);
@@ -308,6 +577,77 @@ pub(super) fn Composer(
             ui.notify(notice);
         }
     };
+
+    let await_voice_commit =
+        move |token: u64, commit_rx: futures_channel::oneshot::Receiver<Result<(), String>>| {
+            spawn_local(async move {
+                match commit_rx.await {
+                    Ok(Ok(())) => {
+                        if let Some((conv_gen, _)) = take_pending_commit(token)
+                            && ui.phase.try_get_untracked() == Some(Phase::Unlocked)
+                            && ui.open.try_get_untracked().flatten() == Some(peer)
+                            && current_conv_gen() == conv_gen
+                        {
+                            let _ = voice_status_announcement
+                                .try_set("Voice message queued for upload.");
+                        }
+                    }
+                    Ok(Err(err_msg)) => {
+                        let expected_gen = voice_commits
+                            .try_with_value(|tracker| tracker.entry_conversation_gen(token))
+                            .flatten();
+                        let same_live_chat = expected_gen.is_some_and(|conv_gen| {
+                            ui.phase.try_get_untracked() == Some(Phase::Unlocked)
+                                && ui.open.try_get_untracked().flatten() == Some(peer)
+                                && current_conv_gen() == conv_gen
+                        });
+                        let can_restore = same_live_chat
+                            && disabled.try_get_untracked() == Some(false)
+                            && rec_phase.try_get_untracked() == Some(RecorderPhase::Idle)
+                            && preview_voice.try_with_value(Option::is_none) == Some(true);
+                        let resolution = voice_commits
+                            .try_update_value(|tracker| {
+                                tracker.on_commit_failed(
+                                    token,
+                                    same_live_chat,
+                                    can_restore,
+                                    err_msg.clone(),
+                                )
+                            })
+                            .unwrap_or(VoiceFailureResolution::Missing);
+                        sync_failed_voice_summaries();
+                        match resolution {
+                            VoiceFailureResolution::RestoreNow(recorded) => {
+                                let next_gen = rec_gen
+                                    .try_update_value(|g| {
+                                        *g = g.wrapping_add(1).max(1);
+                                        *g
+                                    })
+                                    .unwrap_or(1);
+                                enter_preview(
+                                    recorded,
+                                    next_gen,
+                                    None,
+                                    Some("Voice message could not be saved. Preview restored."),
+                                );
+                            }
+                            VoiceFailureResolution::RetainedAsFailed => {
+                                let _ = voice_status_announcement.try_set(
+                                    "Voice message could not be saved. Use Restore to recover it.",
+                                );
+                            }
+                            VoiceFailureResolution::Missing => {}
+                        }
+                        if ui.phase.try_get_untracked() == Some(Phase::Unlocked) {
+                            ui.notify(err_msg);
+                        }
+                    }
+                    Err(_) => {
+                        let _ = take_pending_commit(token);
+                    }
+                }
+            });
+        };
 
     let stop_for_preview = move || {
         if !matches!(
@@ -328,7 +668,7 @@ pub(super) fn Composer(
                     let notice = recorded.is_incomplete().then_some(
                         "Voice recording stopped unexpectedly — review the partial audio before sending.",
                     );
-                    enter_preview(recorded, my_gen, notice);
+                    enter_preview(recorded, my_gen, notice, None);
                 }
                 Err(err) => {
                     let _ = rec_phase.try_set(RecorderPhase::Idle);
@@ -348,6 +688,7 @@ pub(super) fn Composer(
             return;
         }
         let my_gen = rec_gen.try_get_value().unwrap_or(0);
+        let expected_conv_gen = current_conv_gen();
         let _ = rec_phase.try_set(RecorderPhase::Finishing);
         spawn_local(async move {
             let result = crate::voice::stop_and_collect().await;
@@ -364,9 +705,10 @@ pub(super) fn Composer(
                         Some(
                             "Voice recording stopped unexpectedly — review the partial audio before sending.",
                         ),
+                        None,
                     );
                 }
-                Ok(mut recorded) => {
+                Ok(recorded) => {
                     if recorded.duration_ms < MIN_VOICE_DURATION_MS || recorded.file.size() == 0.0 {
                         let _ = rec_phase.try_set(RecorderPhase::Idle);
                         let _ = rec_elapsed_ms.try_set(0);
@@ -374,30 +716,60 @@ pub(super) fn Composer(
                         ui.notify("Voice message was too short to send.");
                         return;
                     }
-                    let waveform = std::mem::take(&mut recorded.waveform);
-                    match engine().send_voice_note(
+                    let same_chat = ui.open.get_untracked() == Some(peer)
+                        && ui.phase.get_untracked() == Phase::Unlocked
+                        && !disabled.try_get_untracked().unwrap_or(true)
+                        && expected_conv_gen != 0
+                        && current_conv_gen() == expected_conv_gen;
+                    if !same_chat {
+                        cancel_recording();
+                        return;
+                    }
+                    if in_call_untracked() {
+                        enter_preview(
+                            recorded,
+                            my_gen,
+                            Some("Call active — voice message kept in preview."),
+                            None,
+                        );
+                        return;
+                    }
+                    let token = next_draft_id();
+                    let file_clone = recorded.file.clone();
+                    let duration_ms = recorded.duration_ms;
+                    let waveform_clone = recorded.waveform.clone();
+                    let reserved = voice_commits.try_update_value(|tracker| {
+                        tracker.reserve(token, expected_conv_gen, duration_ms, recorded)
+                    });
+                    match reserved {
+                        Some(Ok(())) => {}
+                        Some(Err(recorded)) => {
+                            enter_preview(recorded, my_gen, None, None);
+                            ui.notify(VOICE_CAPACITY_BACKPRESSURE_MSG);
+                            return;
+                        }
+                        None => return,
+                    }
+                    match engine().send_voice_note_tracked(
                         peer,
-                        recorded.file,
-                        recorded.duration_ms,
-                        waveform,
+                        Some(expected_conv_gen),
+                        file_clone,
+                        duration_ms,
+                        waveform_clone,
                     ) {
-                        Ok(()) => {
-                            let _ = last_voice_sent.try_set_value(true);
+                        Ok(commit_rx) => {
+                            await_voice_commit(token, commit_rx);
+                            let _ = last_voice_idle_reason.try_set_value(VoiceIdleReason::Queued);
                             let _ = rec_phase.try_set(RecorderPhase::Idle);
                             let _ = rec_elapsed_ms.try_set(0);
                             let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
                         }
                         Err(err) => {
-                            // Keep the recording intact in Preview so saturation never discards
-                            // the user's audio (`DR-14`).
-                            let restored = crate::voice::RecordedVoice {
-                                file: err.file,
-                                duration_ms: recorded.duration_ms,
-                                waveform: err.waveform,
-                                mime: recorded.mime,
-                                stop_status: recorded.stop_status,
-                            };
-                            enter_preview(restored, my_gen, None);
+                            // Release reserved slot and keep the recording intact in Preview so
+                            // saturation never discards the user's audio (`DR-14`).
+                            if let Some((_, recorded)) = take_pending_commit(token) {
+                                enter_preview(recorded, my_gen, None, None);
+                            }
                             ui.notify(err.message);
                         }
                     }
@@ -416,55 +788,87 @@ pub(super) fn Composer(
         if rec_phase.try_get_untracked() != Some(RecorderPhase::Preview) {
             return;
         }
-        let still_valid = ui.open.get_untracked() == Some(peer)
+        let expected_conv_gen = current_conv_gen();
+        let chat_valid = ui.open.get_untracked() == Some(peer)
             && ui.phase.get_untracked() == Phase::Unlocked
             && !disabled.try_get_untracked().unwrap_or(true)
-            && !in_call_untracked();
-        if !still_valid {
+            && expected_conv_gen != 0
+            && draft_conv_gen.try_get_value() == Some(expected_conv_gen);
+        if !chat_valid {
             cancel_recording();
             return;
         }
-        let Some(mut prev) = preview_voice.try_update_value(Option::take).flatten() else {
+        if in_call_untracked() {
+            ui.notify("Finish or decline the call before sending this voice message.");
+            return;
+        }
+        let Some(prev) = preview_voice.try_update_value(Option::take).flatten() else {
             let _ = rec_phase.try_set(RecorderPhase::Idle);
             return;
         };
         if prev.recorded.duration_ms < MIN_VOICE_DURATION_MS || prev.recorded.file.size() == 0.0 {
             ui.clear_active_voice_if_key(&prev.player_id, false);
             release(&prev.blob_url);
-            let _ = last_voice_sent.try_set_value(false);
+            let _ = last_voice_idle_reason.try_set_value(VoiceIdleReason::Discarded);
             let _ = rec_phase.try_set(RecorderPhase::Idle);
             let _ = rec_elapsed_ms.try_set(0);
             let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
             ui.notify("Voice message was too short to send.");
             return;
         }
+        let token = next_draft_id();
+        let file_clone = prev.recorded.file.clone();
         let duration_ms = prev.recorded.duration_ms;
-        let mime = prev.recorded.mime;
-        let stop_status = prev.recorded.stop_status;
-        let waveform = std::mem::take(&mut prev.recorded.waveform);
-        match engine().send_voice_note(peer, prev.recorded.file, duration_ms, waveform) {
-            Ok(()) => {
+        let waveform_clone = prev.recorded.waveform.clone();
+        let reserved = voice_commits.try_update_value(|tracker| {
+            tracker.reserve(token, expected_conv_gen, duration_ms, prev.recorded)
+        });
+        match reserved {
+            Some(Ok(())) => {}
+            Some(Err(recorded)) => {
+                let _ = preview_voice.try_set_value(Some(PreviewVoice {
+                    recorded,
+                    blob_url: prev.blob_url,
+                    player_id: prev.player_id,
+                }));
+                ui.notify(VOICE_CAPACITY_BACKPRESSURE_MSG);
+                return;
+            }
+            None => {
+                ui.clear_active_voice_if_key(&prev.player_id, false);
+                release(&prev.blob_url);
+                return;
+            }
+        }
+        match engine().send_voice_note_tracked(
+            peer,
+            Some(expected_conv_gen),
+            file_clone,
+            duration_ms,
+            waveform_clone,
+        ) {
+            Ok(commit_rx) => {
                 let _ = rec_gen.try_update_value(|g| *g = g.wrapping_add(1));
                 ui.clear_active_voice_if_key(&prev.player_id, false);
                 release(&prev.blob_url);
-                let _ = last_voice_sent.try_set_value(true);
+                await_voice_commit(token, commit_rx);
+                let _ = last_voice_idle_reason.try_set_value(VoiceIdleReason::Queued);
                 let _ = rec_phase.try_set(RecorderPhase::Idle);
                 let _ = rec_elapsed_ms.try_set(0);
                 let _ = rec_bars.try_set(vec![0u8; LIVE_WAVEFORM_BARS]);
             }
             Err(err) => {
-                // Restore the preview intact when queue admission fails (`DR-14`).
-                let _ = preview_voice.try_set_value(Some(PreviewVoice {
-                    recorded: crate::voice::RecordedVoice {
-                        file: err.file,
-                        duration_ms,
-                        waveform: err.waveform,
-                        mime,
-                        stop_status,
-                    },
-                    blob_url: prev.blob_url,
-                    player_id: prev.player_id,
-                }));
+                // Release reserved slot and restore the preview intact when queue admission fails (`DR-14`).
+                if let Some((_, recorded)) = take_pending_commit(token) {
+                    let _ = preview_voice.try_set_value(Some(PreviewVoice {
+                        recorded,
+                        blob_url: prev.blob_url,
+                        player_id: prev.player_id,
+                    }));
+                } else {
+                    ui.clear_active_voice_if_key(&prev.player_id, false);
+                    release(&prev.blob_url);
+                }
                 ui.notify(err.message);
             }
         }
@@ -480,7 +884,7 @@ pub(super) fn Composer(
         }
         // Pause any active voice message bubble and clear autoplay before capturing the mic.
         ui.clear_active_voice(true);
-        let _ = last_voice_sent.try_set_value(false);
+        let _ = last_voice_idle_reason.try_set_value(VoiceIdleReason::Discarded);
         clear_preview();
         let my_gen = rec_gen.with_value(|g| g.wrapping_add(1).max(1));
         rec_gen.set_value(my_gen);
@@ -549,18 +953,41 @@ pub(super) fn Composer(
         });
     };
 
-    // Cancel any active voice recording or preview if a call starts/rings, the vault locks,
-    // the composer is disabled, or the open chat changes.
+    // Reconcile active voice recording / preview against lock, chat change, writability, and calls:
+    // lock/chat-switch/disabled hard-resets everything, whereas ringing/active calls cancel only
+    // live microphone capture while preserving completed previews with playback paused (`Round 7d #4`).
     Effect::new(move || {
         let call_now = in_call();
         let open_now = ui.open.get();
         let unlocked_now = ui.phase.get() == Phase::Unlocked;
         let disabled_now = disabled.get();
-        if (call_now || disabled_now || !unlocked_now || open_now != Some(peer))
-            && (rec_phase.get_untracked() != RecorderPhase::Idle
-                || preview_voice.try_with_value(Option::is_some) == Some(true))
-        {
-            cancel_recording();
+        if !unlocked_now || open_now != Some(peer) || disabled_now {
+            clear_pending_commits();
+        }
+        let phase_now = rec_phase.get_untracked();
+        let has_preview = preview_voice.try_with_value(Option::is_some) == Some(true);
+        match composer_context_action(
+            unlocked_now,
+            open_now == Some(peer),
+            disabled_now,
+            call_now,
+            phase_now,
+            has_preview,
+        ) {
+            ComposerContextAction::Keep => {}
+            ComposerContextAction::CancelAll => {
+                cancel_recording();
+            }
+            ComposerContextAction::PausePreviewOnly => {
+                let _ = preview_voice.try_with_value(|slot| {
+                    if let Some(prev) = slot.as_ref() {
+                        ui.clear_active_voice_if_key(&prev.player_id, true);
+                    }
+                });
+            }
+            ComposerContextAction::CancelActiveCapture => {
+                cancel_active_capture_only();
+            }
         }
     });
 
@@ -606,15 +1033,19 @@ pub(super) fn Composer(
                 .streaming
                 .try_with_untracked(Option::is_some)
                 .unwrap_or(false);
-        let call_expanded = ui
+        let call_blocking = ui
             .call
             .try_with_untracked(|c| c.as_ref().is_some_and(|c| !c.minimized))
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || ui
+                .incoming_call
+                .try_with_untracked(Option::is_some)
+                .unwrap_or(false);
         match voice_recording_shortcut_action(
             can_cancel,
             can_send,
             dialog_open,
-            call_expanded,
+            call_blocking,
             event.default_prevented(),
             interactive_target,
             &event.key(),
@@ -642,6 +1073,7 @@ pub(super) fn Composer(
 
     on_cleanup(move || {
         rec_key_listener.remove();
+        clear_pending_commits();
         if rec_phase.try_get_untracked().unwrap_or(RecorderPhase::Idle) != RecorderPhase::Idle
             || preview_voice.try_with_value(Option::is_some) == Some(true)
         {
@@ -778,14 +1210,23 @@ pub(super) fn Composer(
     });
 
     // Polite screen-reader announcements on meaningful recorder state changes (never on 100 ms
-    // elapsed ticks) (`P2-13`).
+    // elapsed ticks) (`P2-13`, `Round 7d #2`).
     Effect::new(move |prev_phase: Option<RecorderPhase>| {
         let next = rec_phase.get();
         if let Some(prev) = prev_phase {
-            let sent = last_voice_sent
-                .try_update_value(|flag| std::mem::replace(flag, false))
-                .unwrap_or(false);
-            if let Some(msg) = voice_recorder_status_announcement(prev, next, sent) {
+            let reason = last_voice_idle_reason
+                .try_update_value(|flag| std::mem::replace(flag, VoiceIdleReason::Discarded))
+                .unwrap_or(VoiceIdleReason::Discarded);
+            let custom_preview = if next == RecorderPhase::Preview {
+                next_preview_announcement
+                    .try_update_value(Option::take)
+                    .flatten()
+            } else {
+                None
+            };
+            if let Some(msg) = custom_preview
+                .or_else(|| voice_recorder_transition_announcement(prev, next, reason))
+            {
                 let _ = voice_status_announcement.try_set(msg);
             }
         }
@@ -875,8 +1316,74 @@ pub(super) fn Composer(
     };
 
     view! {
-        <Show when=move || !failed_for_chat.with(Vec::is_empty)>
+        <Show when=move || {
+            !failed_for_chat.with(Vec::is_empty) || !failed_voice_commits.with(Vec::is_empty)
+        }>
             <div class="draft-recovery-list" role="region" aria-label="Unsent messages">
+                <For
+                    each=move || failed_voice_commits.get()
+                    key=|item: &FailedVoiceSummary| item.token
+                    children=move |item: FailedVoiceSummary| {
+                        let token = item.token;
+                        let err = item.error;
+                        let summary = format!("Voice message ({})", format_duration_ms(item.duration_ms));
+                        view! {
+                            <div class="draft-recovery" role="alert">
+                                <div class="draft-recovery-copy">
+                                    <strong>"Voice message not saved"</strong>
+                                    <span class="draft-recovery-error">{err}</span>
+                                    <span class="draft-recovery-preview">{summary}</span>
+                                </div>
+                                <div class="draft-recovery-actions">
+                                    <button
+                                        type="button"
+                                        class="btn small"
+                                        disabled=disabled
+                                        on:click=move |_| {
+                                            if rec_phase.try_get_untracked() != Some(RecorderPhase::Idle)
+                                                || preview_voice.try_with_value(Option::is_some) == Some(true)
+                                            {
+                                                ui.notify(
+                                                    "Finish or discard your current voice recording before restoring.",
+                                                );
+                                                return;
+                                            }
+                                            if let Some((conv_gen, recorded)) = take_pending_commit(token)
+                                                && current_conv_gen() == conv_gen
+                                            {
+                                                let next_gen = rec_gen
+                                                    .try_update_value(|g| {
+                                                        *g = g.wrapping_add(1).max(1);
+                                                        *g
+                                                    })
+                                                    .unwrap_or(1);
+                                                enter_preview(
+                                                    recorded,
+                                                    next_gen,
+                                                    None,
+                                                    Some("Unsent voice message restored to preview."),
+                                                );
+                                            }
+                                        }
+                                    >
+                                        "Restore"
+                                    </button>
+                                    <button
+                                        type="button"
+                                        class="btn icon small quiet"
+                                        title="Dismiss unsent voice message"
+                                        aria-label="Dismiss unsent voice message"
+                                        on:click=move |_| {
+                                            let _ = take_pending_commit(token);
+                                        }
+                                    >
+                                        {icon(Icon::Close)}
+                                    </button>
+                                </div>
+                            </div>
+                        }
+                    }
+                />
                 <For
                     each=move || failed_for_chat.get()
                     key=|item: &FailedDraft| item.id
@@ -1164,8 +1671,15 @@ pub(super) fn Composer(
                             type="button"
                             class="btn icon primary"
                             data-testid="voice-send-btn"
-                            title="Send voice message (Enter)"
+                            title=move || {
+                                if in_call() {
+                                    "Finish or decline the call before sending"
+                                } else {
+                                    "Send voice message (Enter)"
+                                }
+                            }
                             aria-label="Send voice message"
+                            disabled=move || disabled.get() || in_call()
                             on:click=move |_| send_preview()
                         >
                             {icon(Icon::Send)}

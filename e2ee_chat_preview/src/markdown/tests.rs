@@ -1517,12 +1517,37 @@ fn reserved_prefix_heading_links_and_footnote_collision_precedence() {
 #[test]
 fn duplicate_heading_slugs_scale_linearly_and_preserve_collision_sequence() {
     // Collision sequence `Foo`, `Foo`, `Foo-1`, `Foo` yields distinct IDs `foo`, `foo-1`,
-    // `foo-1-1`, `foo-2`.
+    // `foo-1-1`, `foo-2` both in the allocator and in end-to-end rendered HTML + fragment links.
     let mut alloc = super::HeadingSlugAllocator::default();
     assert_eq!(alloc.allocate("foo"), "foo");
     assert_eq!(alloc.allocate("foo"), "foo-1");
     assert_eq!(alloc.allocate("foo-1"), "foo-1-1");
     assert_eq!(alloc.allocate("foo"), "foo-2");
+
+    let rendered = markdown(
+        "[a](#foo) [b](#foo-1) [c](#foo-1-1) [d](#foo-2)\n\n\
+         # Foo\n\n# Foo\n\n# Foo-1\n\n# Foo\n",
+    );
+    assert!(
+        rendered.contains(r#"<h1 id="hd-foo">Foo</h1>"#),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(r#"<h1 id="hd-foo-1">Foo</h1>"#),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(r#"<h1 id="hd-foo-1-1">Foo-1</h1>"#),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(r#"<h1 id="hd-foo-2">Foo</h1>"#),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(r##"<a href="#hd-foo-2">d</a>"##),
+        "{rendered}"
+    );
 
     // 10,000 duplicate headings MUST allocate in linear time (not ~50M quadratic probes).
     let mut doc = String::from("[jump](#dup-9999)\n\n");

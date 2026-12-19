@@ -122,7 +122,8 @@ fn kinds_come_from_contents_first() {
         kind_of("main.rs", b"fn main() {}"),
         Kind::Code {
             text: "fn main() {}".into(),
-            language: Some("rust")
+            language: Some("rust"),
+            original: None,
         }
     );
     let long = vec![b'a'; HIGHLIGHT_MAX + 1];
@@ -134,21 +135,54 @@ fn kinds_come_from_contents_first() {
         kind_of("a.json", br#"{"a":[1,2]}"#),
         Kind::Code {
             text: "{\n  \"a\": [\n    1,\n    2\n  ]\n}".into(),
-            language: Some("json")
+            language: Some("json"),
+            original: Some(r#"{"a":[1,2]}"#.into()),
         }
     );
     // Token-aware JSON formatting preserves duplicate object keys, key order, empty containers,
     // escape sequences, and exact numeric spelling verbatim.
+    let dup_raw = r#"{"z":1.00,"a":1e5,"a":-0.0,"big":9007199254740993,"empty":{},"arr":[]}"#;
     assert_eq!(
-        kind_of(
-            "dup.json",
-            br#"{"z":1.00,"a":1e5,"a":-0.0,"big":9007199254740993,"empty":{},"arr":[]}"#
-        ),
+        kind_of("dup.json", dup_raw.as_bytes()),
         Kind::Code {
             text: "{\n  \"z\": 1.00,\n  \"a\": 1e5,\n  \"a\": -0.0,\n  \"big\": 9007199254740993,\n  \"empty\": {},\n  \"arr\": []\n}".into(),
-            language: Some("json")
+            language: Some("json"),
+            original: Some(dup_raw.into()),
         }
     );
+    // Already-formatted JSON needs no duplicate Original copy.
+    let already_pretty = "{\n  \"a\": 1\n}";
+    assert_eq!(
+        kind_of("pretty.json", already_pretty.as_bytes()),
+        Kind::Code {
+            text: already_pretty.into(),
+            language: Some("json"),
+            original: None,
+        }
+    );
+    // Compact JSON that expands past `HIGHLIGHT_MAX` when formatted must STILL retain `original`
+    // independently of highlighting eligibility.
+    let mut big_json = String::from("[[[[[");
+    for i in 0..80_000 {
+        if i > 0 {
+            big_json.push(',');
+        }
+        big_json.push('0');
+    }
+    big_json.push_str("]]]]]");
+    assert!(big_json.len() <= HIGHLIGHT_MAX);
+    match kind_of("wide.json", big_json.as_bytes()) {
+        Kind::Code {
+            text,
+            language,
+            original,
+        } => {
+            assert!(text.len() > HIGHLIGHT_MAX);
+            assert_eq!(language, None);
+            assert_eq!(original.as_deref(), Some(big_json.as_str()));
+        }
+        other => panic!("expected Kind::Code, got {other:?}"),
+    }
     // Oversized non-UTF-8 data is rejected before UTF-8 scanning without panicking.
     let mut oversized_invalid = vec![0xFF; TEXT_MAX + 1];
     oversized_invalid[0] = b'x';
