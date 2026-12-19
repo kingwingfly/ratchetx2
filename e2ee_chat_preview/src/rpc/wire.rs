@@ -93,11 +93,10 @@ fn tuple<const N: usize>(value: JsValue) -> Result<[JsValue; N], String> {
     fields(&array(value)?, 0)
 }
 
-fn string(value: JsValue) -> Result<String, String> {
-    value
-        .as_string()
-        .ok_or_else(|| "expected a string".to_string())
-}
+/// Maximum byte length of an RPC method name before copying out of JS (`Round 8b #9`).
+const MAX_METHOD_NAME_BYTES: usize = 64;
+/// Maximum byte length of an audio cover MIME type before copying out of JS (`Round 8b #9`).
+const MAX_COVER_MIME_BYTES: usize = 128;
 
 fn string_capped(value: JsValue, max_bytes: usize, err_msg: &str) -> Result<String, String> {
     let js_str = value
@@ -156,13 +155,14 @@ impl RequestFrame {
         Ok(Self { id, frame })
     }
 
-    /// Decode only the method tag, allowing callers to reject unsupported or missing methods
-    /// before copying any large byte arguments out of JavaScript while preserving `self.id`.
+    /// Decode only the method tag, allowing callers to reject unsupported, oversized, or missing
+    /// methods before copying any large byte arguments out of JavaScript while preserving `self.id`
+    /// (`Round 8b #9`).
     pub fn method(&self) -> Result<Method, String> {
         if self.frame.length() < 2 {
             return Err("missing request method".into());
         }
-        let name = string(self.frame.get(1))?;
+        let name = string_capped(self.frame.get(1), MAX_METHOD_NAME_BYTES, "unknown method")?;
         Method::parse(&name).ok_or_else(|| format!("no method {name}"))
     }
 
@@ -337,10 +337,14 @@ pub enum WorkerEvent {
 }
 
 impl WorkerEvent {
-    /// Decode `MessageEvent.data()` from a worker, validating the call ID and status.
+    /// Decode `MessageEvent.data()` from a worker, validating the call ID and status without
+    /// copying arbitrary-length scalar strings when checking for [`READY`] (`Round 8b #9`).
     pub fn decode(data: JsValue) -> Result<Self, String> {
-        if data.as_string().as_deref() == Some(READY) {
-            return Ok(Self::Ready);
+        if let Some(js_str) = data.dyn_ref::<JsString>() {
+            if js_str.length() as usize == READY.len() && js_str == READY {
+                return Ok(Self::Ready);
+            }
+            return Err("expected an array".into());
         }
         let [id, ok, value] = tuple(data)?;
         let id = number(id)?;
@@ -419,23 +423,35 @@ fn nullable<T>(
     }
 }
 
-/// Decode nullable tags and their optional cover MIME type and bytes.
+/// Decode nullable tags and their optional cover MIME type and bytes, enforcing pre-copy string
+/// caps matching [`crate::audio::TAG_TEXT_MAX`] and [`MAX_COVER_MIME_BYTES`] (`Round 8b #9`).
 pub fn decode_audio_tags(value: JsValue) -> Result<Option<Tags>, String> {
     nullable(value, |value| {
         let [title, artist, album, year, mime, cover] = tuple(value)?;
         let cover = if mime.is_null() && cover.is_null() {
             None
         } else {
-            let mime = string(mime)?;
+            let mime = string_capped(
+                mime,
+                MAX_COVER_MIME_BYTES,
+                "unsupported cover image MIME type",
+            )?;
             if !is_image_mime(&mime) {
                 return Err("unsupported cover image MIME type".into());
             }
             Some((mime, bytes_capped(cover, COVER_MAX)?))
         };
+        let tag_text = |v| {
+            string_capped(
+                v,
+                crate::audio::TAG_TEXT_MAX,
+                "audio tag text exceeds limit",
+            )
+        };
         Ok(Tags {
-            title: nullable(title, string)?,
-            artist: nullable(artist, string)?,
-            album: nullable(album, string)?,
+            title: nullable(title, tag_text)?,
+            artist: nullable(artist, tag_text)?,
+            album: nullable(album, tag_text)?,
             year: nullable(year, |v| {
                 v.as_f64()
                     .and_then(whole_u16)

@@ -1563,3 +1563,58 @@ fn duplicate_heading_slugs_scale_linearly_and_preserve_collision_sequence() {
     );
     assert!(targets.headings.contains("dup-9999"));
 }
+
+#[test]
+fn round8b_preflight_bounds_deep_containers_and_canonicalizes_mixed_case_footnotes() {
+    // 1. Round 8b #1: Pathological blockquote and mixed list/blockquote prefixes truncate BEFORE
+    //    `pulldown-cmark` allocates millions of eager first-pass syntax-tree nodes, for both
+    //    Markdown and slides, with zero inline styles.
+    let deep_quotes = format!("{}hello", ">".repeat(200_000));
+    let started = std::time::Instant::now();
+    let html = markdown(&deep_quotes);
+    assert!(started.elapsed().as_secs() < 2);
+    assert!(html.contains("Preview truncated"), "{html}");
+    assert!(!html.contains("style="), "{html}");
+
+    let slide_deck = slides(&deep_quotes);
+    assert!(
+        slide_deck
+            .iter()
+            .flatten()
+            .any(|s| s.contains("Preview truncated")),
+        "{slide_deck:?}"
+    );
+    assert!(
+        slide_deck.iter().flatten().all(|s| !s.contains("style=")),
+        "{slide_deck:?}"
+    );
+
+    let mixed_prefix = format!("{}{}", "> - 1. ".repeat(30), "leaf");
+    let mixed_html = markdown(&mixed_prefix);
+    assert!(mixed_html.contains("Preview truncated"), "{mixed_html}");
+    assert!(!mixed_html.contains("style="), "{mixed_html}");
+
+    // 2. Round 8b #15: Mixed-case ASCII, Unicode case-folding, and `fn-`-prefixed footnote labels
+    //    resolve cleanly to matching `href="#fn-..."` / `id="fn-..."` pairs even with no `#` link.
+    let doc = concat!(
+        "See[^mynote], German[^straße], and prefixed[^fn-alpha].\n\n",
+        "[^MyNote]: Mixed case body.\n",
+        "[^STRASSE]: Unicode case-fold body.\n",
+        "[^FN-ALPHA]: Prefixed body.\n",
+    );
+    let rendered = markdown(doc);
+    assert!(
+        rendered.contains(r##"href="#fn-MyNote""##) && rendered.contains(r#"id="fn-MyNote""#),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(r##"href="#fn-STRASSE""##) && rendered.contains(r#"id="fn-STRASSE""#),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(r##"href="#fn-FN-ALPHA""##) && rendered.contains(r#"id="fn-FN-ALPHA""#),
+        "{rendered}"
+    );
+    // Reference numbers must align with definition order (1, 2, 3), never drifting to 4/5/6.
+    assert!(!rendered.contains(">4<"), "{rendered}");
+}

@@ -41,6 +41,14 @@ const MARKDOWN_EVENTS_MAX: usize = 100_000;
 const MARKDOWN_PREFLIGHT_LINES_MAX: usize = 25_000;
 /// Maximum `[` / `]` bracket tokens scanned in `Parser::new_ext` before truncating on a boundary.
 const MARKDOWN_PREFLIGHT_BRACKETS_MAX: usize = 50_000;
+/// Maximum consecutive blockquote/list container nesting depth on any single line before
+/// truncating prior to `pulldown-cmark`'s eager first-pass tree construction (`Round 8b #1`).
+const MARKDOWN_PREFLIGHT_CONTAINER_DEPTH_MAX: usize = 64;
+/// Maximum cumulative blockquote/list container markers scanned across a document before
+/// truncating prior to `pulldown-cmark`'s eager first-pass tree construction (`Round 8b #1`).
+const MARKDOWN_PREFLIGHT_CONTAINERS_MAX: usize = 50_000;
+/// Maximum nested block-container depth forwarded from `MarkdownEvents` to HTML/ammonia (`Round 8b #1`).
+const MARKDOWN_MAX_NESTING_DEPTH: usize = 64;
 /// Maximum byte length allowed for a single Markdown link destination URL.
 const LINK_URL_MAX: usize = 4 * 1024;
 /// Maximum byte length allowed for a link/image title attribute.
@@ -218,25 +226,105 @@ fn push_chunked_text<'a>(pending: &mut VecDeque<Event<'a>>, text: CowStr<'a>) {
     }
 }
 
-/// Bound pathological Markdown sources (e.g. millions of tiny list items or bracket runs) BEFORE
-/// `pulldown_cmark::Parser::new_ext` allocates its eager first-pass syntax tree.
+/// Bound pathological Markdown sources (e.g. millions of tiny list items, bracket runs, or deeply
+/// nested blockquote/list prefixes like `>>>>...` on a single line) BEFORE
+/// `pulldown_cmark::Parser::new_ext` allocates its eager first-pass syntax tree (`Round 8b #1`).
 fn preflight_markdown_source(source: &str) -> (&str, bool) {
     let bytes = source.as_bytes();
     let mut lines = 0usize;
     let mut brackets = 0usize;
+    let mut total_containers = 0usize;
+    let mut line_containers = 0usize;
+    let mut at_line_prefix = true;
     let mut last_line_end = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         let is_line_end = b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
         if is_line_end {
             lines += 1;
             last_line_end = i + 1;
+            line_containers = 0;
+            at_line_prefix = true;
             if lines >= MARKDOWN_PREFLIGHT_LINES_MAX {
                 if last_line_end < source.len() {
                     return (&source[..last_line_end], true);
                 }
                 return (source, false);
             }
-        } else if b == b'[' || b == b']' {
+            i += 1;
+            continue;
+        }
+        if at_line_prefix {
+            if b == b' ' || b == b'\t' || b == b'\r' {
+                i += 1;
+                continue;
+            }
+            if b == b'>' {
+                line_containers += 1;
+                total_containers += 1;
+                if line_containers > MARKDOWN_PREFLIGHT_CONTAINER_DEPTH_MAX
+                    || total_containers > MARKDOWN_PREFLIGHT_CONTAINERS_MAX
+                {
+                    let cut = if last_line_end > 0 {
+                        last_line_end
+                    } else {
+                        source.floor_char_boundary(i)
+                    };
+                    return (&source[..cut], true);
+                }
+                i += 1;
+                continue;
+            }
+            if matches!(b, b'-' | b'+' | b'*')
+                && bytes
+                    .get(i + 1)
+                    .is_none_or(|&next| matches!(next, b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                line_containers += 1;
+                total_containers += 1;
+                if line_containers > MARKDOWN_PREFLIGHT_CONTAINER_DEPTH_MAX
+                    || total_containers > MARKDOWN_PREFLIGHT_CONTAINERS_MAX
+                {
+                    let cut = if last_line_end > 0 {
+                        last_line_end
+                    } else {
+                        source.floor_char_boundary(i)
+                    };
+                    return (&source[..cut], true);
+                }
+                i += 1;
+                continue;
+            }
+            if b.is_ascii_digit() {
+                let mut j = i;
+                while j < bytes.len() && j - i < 9 && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if matches!(bytes.get(j), Some(b'.' | b')'))
+                    && bytes
+                        .get(j + 1)
+                        .is_none_or(|&next| matches!(next, b' ' | b'\t' | b'\n' | b'\r'))
+                {
+                    line_containers += 1;
+                    total_containers += 1;
+                    if line_containers > MARKDOWN_PREFLIGHT_CONTAINER_DEPTH_MAX
+                        || total_containers > MARKDOWN_PREFLIGHT_CONTAINERS_MAX
+                    {
+                        let cut = if last_line_end > 0 {
+                            last_line_end
+                        } else {
+                            source.floor_char_boundary(i)
+                        };
+                        return (&source[..cut], true);
+                    }
+                    i = j + 1;
+                    continue;
+                }
+            }
+            at_line_prefix = false;
+        }
+        if b == b'[' || b == b']' {
             brackets += 1;
             if brackets > MARKDOWN_PREFLIGHT_BRACKETS_MAX {
                 let cut = if last_line_end > 0 {
@@ -247,6 +335,7 @@ fn preflight_markdown_source(source: &str) -> (&str, bool) {
                 return (&source[..cut], true);
             }
         }
+        i += 1;
     }
     (source, false)
 }
@@ -372,7 +461,14 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Resolved internal `#fragment` targets for a Markdown document.
+/// Case-fold a footnote label consistently with `pulldown-cmark`'s Unicode case-insensitive
+/// resolution (`to_uppercase().to_lowercase()` folds ASCII case as well as `ß`/`SS` and Greek
+/// final sigma) so mixed-case references and definitions emit identical `fn-` IDs (`Round 8b #15`).
+fn fold_footnote_key(label: &str) -> String {
+    label.to_uppercase().to_lowercase()
+}
+
+/// Resolved internal `#fragment` and footnote targets for a Markdown document.
 #[derive(Default)]
 struct InternalTargets {
     /// Lowercased heading slugs that should emit `id="hd-<slug>"` and have `#<slug>` rewritten.
@@ -381,18 +477,26 @@ struct InternalTargets {
     /// emitted by `pulldown-cmark`, ensuring genuine footnotes take precedence and never dangle
     /// when linked with uppercase prefixes, mixed case, or percent-encoded characters.
     footnotes: HashMap<String, String>,
+    /// Case-folded raw footnote label -> canonical emitted `fn-<DefLabel>` ID so mixed-case
+    /// `[^mynote]` references match `[^MyNote]:` definitions and receive identical numbering
+    /// (`Round 8b #15`).
+    footnote_labels: HashMap<String, String>,
 }
 
 /// Collect internal `#fragment` targets matching heading slugs and footnote definitions in
 /// `source`, so heading IDs are emitted only when referenced, genuine footnote definitions take
-/// precedence on collisions (resolving to their exact emitted case-sensitive ID), and ordinary
-/// headings whose slugs start with `hd-` or `fn-` resolve cleanly.
+/// precedence on collisions (resolving to their exact emitted case-sensitive ID), mixed-case
+/// footnote references canonicalize to their definition spelling, and ordinary headings whose
+/// slugs start with `hd-` or `fn-` resolve cleanly.
 fn collect_internal_targets(source: &str) -> InternalTargets {
-    if !source.contains('#') {
+    let has_hash = source.contains('#');
+    let has_footnote = source.contains("[^");
+    if !has_hash && !has_footnote {
         return InternalTargets::default();
     }
     let mut heading_slugs = HeadingSlugAllocator::default();
     let mut footnotes = HashMap::new();
+    let mut footnote_labels = HashMap::new();
     let mut fragment_links = HashSet::new();
     let mut in_heading = false;
     let mut heading_text = String::new();
@@ -402,7 +506,7 @@ fn collect_internal_targets(source: &str) -> InternalTargets {
             break;
         }
         match event {
-            Event::Start(Tag::Heading { .. }) => {
+            Event::Start(Tag::Heading { .. }) if has_hash => {
                 in_heading = true;
                 heading_text.clear();
             }
@@ -415,15 +519,21 @@ fn collect_internal_targets(source: &str) -> InternalTargets {
             }
             Event::Start(Tag::FootnoteDefinition(label)) => {
                 let emitted = format!("fn-{label}");
+                let folded_raw = fold_footnote_key(&label);
+                footnote_labels
+                    .entry(folded_raw)
+                    .or_insert_with(|| emitted.clone());
                 if is_safe_footnote_id(&emitted) {
-                    footnotes.entry(emitted.to_lowercase()).or_insert(emitted);
+                    footnotes
+                        .entry(fold_footnote_key(&emitted))
+                        .or_insert(emitted);
                 }
             }
-            Event::Start(Tag::Link { dest_url, .. }) => {
+            Event::Start(Tag::Link { dest_url, .. }) if has_hash => {
                 if let Some(frag) = dest_url.strip_prefix('#')
                     && !frag.is_empty()
                 {
-                    let lower = percent_decode_fragment(frag).to_lowercase();
+                    let lower = fold_footnote_key(&percent_decode_fragment(frag));
                     if is_safe_footnote_id(&lower) {
                         fragment_links.insert(lower);
                     }
@@ -450,6 +560,7 @@ fn collect_internal_targets(source: &str) -> InternalTargets {
     InternalTargets {
         headings,
         footnotes,
+        footnote_labels,
     }
 }
 
@@ -467,6 +578,7 @@ struct MarkdownEvents<'a, 'b> {
     lookahead: VecDeque<QueuedEvent<'a>>,
     in_block_comment: bool,
     in_image_depth: usize,
+    block_nesting: usize,
     table_alignments: Vec<Alignment>,
     in_table_head: bool,
     table_col: usize,
@@ -489,6 +601,7 @@ impl<'a, 'b> MarkdownEvents<'a, 'b> {
             lookahead: VecDeque::new(),
             in_block_comment: false,
             in_image_depth: 0,
+            block_nesting: 0,
             table_alignments: Vec::new(),
             in_table_head: false,
             table_col: 0,
@@ -731,15 +844,38 @@ impl<'a> Iterator for MarkdownEvents<'a, '_> {
                 {
                     return Some(self.buffer_heading(level));
                 }
+                Event::Start(tag @ (Tag::BlockQuote(_) | Tag::List(_) | Tag::Item)) => {
+                    self.block_nesting += 1;
+                    if self.block_nesting > MARKDOWN_MAX_NESTING_DEPTH {
+                        *self.truncated = true;
+                        return None;
+                    }
+                    return Some(Event::Start(tag));
+                }
+                Event::End(tag @ (TagEnd::BlockQuote(_) | TagEnd::List(_) | TagEnd::Item)) => {
+                    self.block_nesting = self.block_nesting.saturating_sub(1);
+                    return Some(Event::End(tag));
+                }
                 Event::Start(Tag::FootnoteDefinition(label)) => {
-                    // Always prepend `fn-` unconditionally so `[^a]` (`fn-a`) and `[^fn-a]`
-                    // (`fn-fn-a`) stay distinct while preserving DOM-clobbering isolation.
-                    return Some(Event::Start(Tag::FootnoteDefinition(
-                        format!("fn-{label}").into(),
-                    )));
+                    // Canonicalize through `footnote_labels` so mixed-case references and
+                    // definitions emit identical `fn-` IDs while keeping `[^a]` (`fn-a`) and
+                    // `[^fn-a]` (`fn-fn-a`) distinct (`Round 8b #15`).
+                    let canonical = self
+                        .internal_targets
+                        .footnote_labels
+                        .get(&fold_footnote_key(&label))
+                        .cloned()
+                        .unwrap_or_else(|| format!("fn-{label}"));
+                    return Some(Event::Start(Tag::FootnoteDefinition(canonical.into())));
                 }
                 Event::FootnoteReference(label) => {
-                    return Some(Event::FootnoteReference(format!("fn-{label}").into()));
+                    let canonical = self
+                        .internal_targets
+                        .footnote_labels
+                        .get(&fold_footnote_key(&label))
+                        .cloned()
+                        .unwrap_or_else(|| format!("fn-{label}"));
+                    return Some(Event::FootnoteReference(canonical.into()));
                 }
                 Event::Start(Tag::Table(alignments)) => {
                     return Some(self.handle_table_start(alignments));
@@ -908,7 +1044,7 @@ fn safe_link<'a>(
     if let Some(frag) = url.strip_prefix('#')
         && !frag.is_empty()
     {
-        let lower = percent_decode_fragment(frag).to_lowercase();
+        let lower = fold_footnote_key(&percent_decode_fragment(frag));
         if let Some(emitted_fn) = targets.footnotes.get(&lower) {
             return (link_type, format!("#{emitted_fn}").into());
         }

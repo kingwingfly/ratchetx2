@@ -31,33 +31,47 @@ pub const MAX_OPEN_DOCS: usize = 4;
 /// it, bounding rasterized glyph-cache growth across continuous window resizes without churning
 /// when alternating between a small set of widths (e.g. viewport vs. prefetch DPR).
 const MAX_CACHED_SCALES: usize = 4;
+/// Maximum page renders served from one [`RenderCache`] instance before rotating it, ensuring
+/// long same-scale multipage documents with varying glyph transforms cannot accumulate unbounded
+/// glyph-cache memory (`Round 8b #8`).
+const MAX_CACHED_RENDERS: usize = 32;
 
-/// Tracks up to [`MAX_CACHED_SCALES`] distinct `f32::to_bits` rendering scales seen in a single
-/// [`RenderCache`]. Returns `true` when a new distinct scale exceeds the cap and the cache should
-/// be reset.
+/// Tracks up to [`MAX_CACHED_SCALES`] distinct `f32::to_bits` rendering scales and up to
+/// [`MAX_CACHED_RENDERS`] total renders seen in a single [`RenderCache`]. Returns `true` when
+/// either budget is exceeded and the cache should be reset.
 #[derive(Default)]
 struct ScaleCacheTracker {
     scales: Cell<[u32; MAX_CACHED_SCALES]>,
     count: Cell<usize>,
+    renders: Cell<usize>,
 }
 
 impl ScaleCacheTracker {
     fn record(&self, scale_bits: u32) -> bool {
+        let next_renders = self.renders.get().saturating_add(1);
         let mut scales = self.scales.get();
         let count = self.count.get();
-        if scales[..count].contains(&scale_bits) {
-            return false;
-        }
-        if count < MAX_CACHED_SCALES {
+        let reset = if next_renders > MAX_CACHED_RENDERS {
+            true
+        } else if scales[..count].contains(&scale_bits) {
+            false
+        } else if count < MAX_CACHED_SCALES {
             scales[count] = scale_bits;
             self.scales.set(scales);
             self.count.set(count + 1);
             false
         } else {
+            true
+        };
+        if reset {
             scales[0] = scale_bits;
             self.scales.set(scales);
             self.count.set(1);
+            self.renders.set(1);
             true
+        } else {
+            self.renders.set(next_renders);
+            false
         }
     }
 }
@@ -684,5 +698,26 @@ mod tests {
                 })
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn round8b_scale_cache_tracker_rotates_after_bounded_renders_at_constant_scale() {
+        let tracker = ScaleCacheTracker::default();
+        let fixed_scale = 1.5_f32.to_bits();
+        for _ in 0..MAX_CACHED_RENDERS {
+            assert!(
+                !tracker.record(fixed_scale),
+                "renders within MAX_CACHED_RENDERS should reuse cache"
+            );
+        }
+        assert!(
+            tracker.record(fixed_scale),
+            "render MAX_CACHED_RENDERS + 1 must rotate cache even at identical scale"
+        );
+        // Subsequent renders start a fresh window of MAX_CACHED_RENDERS - 1 before next rotation.
+        for _ in 1..MAX_CACHED_RENDERS {
+            assert!(!tracker.record(fixed_scale));
+        }
+        assert!(tracker.record(fixed_scale));
     }
 }

@@ -24,9 +24,9 @@ pub fn is_image_mime(mime: &str) -> bool {
     crate::sniff::is_raster_image_mime(mime)
 }
 
-/// Maximum byte length kept for a single audio text tag (title, artist, album).
-#[cfg(feature = "audio")]
-const TAG_TEXT_MAX: usize = 1024;
+/// Maximum byte length kept for a single audio text tag (title, artist, album), shared with
+/// `rpc::wire::decode_audio_tags` (`Round 8b #9`).
+pub const TAG_TEXT_MAX: usize = 1024;
 /// Maximum encoded metadata container / single-item allocation limit passed to `lofty` (8 MiB),
 /// separated from [`COVER_MAX`] (4 MiB) so Base64-encoded Vorbis `METADATA_BLOCK_PICTURE` comments
 /// (~5.33 MiB for a 4 MiB cover) and rich metadata blocks do not discard otherwise valid tags.
@@ -43,6 +43,11 @@ const ID3V2_PREFIX_SCAN_MAX: usize = 4096;
 /// Maximum nested `CHAP`/`CTOC` recursion depth allowed in an ID3v2 tag before rejecting.
 #[cfg(feature = "audio")]
 const ID3V2_MAX_DEPTH: usize = 4;
+/// Maximum cumulative ID3v2 frames permitted across all discovered tags (including nested
+/// `CHAP`/`CTOC` sub-frames) before rejecting metadata prior to invoking `lofty`, preventing
+/// quadratic `TXXX` frame insertion work (`Round 8b #2`).
+#[cfg(feature = "audio")]
+const ID3V2_MAX_FRAMES: usize = 2_048;
 /// Maximum Vorbis comment items allowed in a FLAC or Ogg comment block before rejecting
 /// (`lofty 0.25.5` calls infallible `Vec::with_capacity(number_of_items)`).
 #[cfg(feature = "audio")]
@@ -304,13 +309,22 @@ fn parse_id3v2_frame_header(hdr: &[u8; 10], major: u8) -> Id3v2FrameHeader {
 }
 
 /// Scan an ID3v2.2 tag body (6-byte frame headers: 3-byte ID + 3-byte big-endian size) with zero
-/// allocation to flag picture frames that exceed [`COVER_MAX`].
+/// allocation to enforce [`ID3V2_MAX_FRAMES`] and flag picture frames that exceed [`COVER_MAX`].
 #[cfg(feature = "audio")]
-fn scan_id3v2_2_frames(raw_body: &[u8], tag_unsynch: bool, oversized_picture: &mut bool) {
+fn scan_id3v2_2_frames(
+    raw_body: &[u8],
+    tag_unsynch: bool,
+    frame_count: &mut usize,
+    oversized_picture: &mut bool,
+) -> Id3v2ScanResult {
     let mut cursor = UnsynchCursor::new(raw_body, tag_unsynch);
     while let Some(hdr) = cursor.read_exact::<6>() {
         if hdr[0] == 0 {
             break;
+        }
+        *frame_count = frame_count.saturating_add(1);
+        if *frame_count > ID3V2_MAX_FRAMES {
+            return Id3v2ScanResult::Unsafe;
         }
         let valid_id = hdr[..3]
             .iter()
@@ -323,6 +337,7 @@ fn scan_id3v2_2_frames(raw_body: &[u8], tag_unsynch: bool, oversized_picture: &m
             break;
         }
     }
+    Id3v2ScanResult::Clean
 }
 
 /// Inspect the decoded payload of a single ID3v2.3/2.4 frame that is susceptible to recursion
@@ -333,6 +348,7 @@ fn inspect_id3v2_frame_content(
     content: &[u8],
     major: u8,
     depth: usize,
+    frame_count: &mut usize,
     oversized_picture: &mut bool,
 ) -> Id3v2ScanResult {
     if id == b"CHAP" {
@@ -350,6 +366,7 @@ fn inspect_id3v2_frame_content(
             major,
             false,
             depth + 1,
+            frame_count,
             oversized_picture,
         ) != Id3v2ScanResult::Clean
         {
@@ -372,8 +389,14 @@ fn inspect_id3v2_frame_content(
             };
             pos += rel + 1;
         }
-        if scan_id3v2_frames(&content[pos..], major, false, depth + 1, oversized_picture)
-            != Id3v2ScanResult::Clean
+        if scan_id3v2_frames(
+            &content[pos..],
+            major,
+            false,
+            depth + 1,
+            frame_count,
+            oversized_picture,
+        ) != Id3v2ScanResult::Clean
         {
             return Id3v2ScanResult::Unsafe;
         }
@@ -431,6 +454,7 @@ fn scan_id3v2_frames(
     major: u8,
     tag_unsynch: bool,
     depth: usize,
+    frame_count: &mut usize,
     oversized_picture: &mut bool,
 ) -> Id3v2ScanResult {
     if depth > ID3V2_MAX_DEPTH {
@@ -449,6 +473,10 @@ fn scan_id3v2_frames(
             } else {
                 Id3v2ScanResult::Clean
             };
+        }
+        *frame_count = frame_count.saturating_add(1);
+        if *frame_count > ID3V2_MAX_FRAMES {
+            return Id3v2ScanResult::Unsafe;
         }
         let fh = parse_id3v2_frame_header(&hdr, major);
         let id = fh.id;
@@ -482,7 +510,14 @@ fn scan_id3v2_frames(
             } else {
                 raw_content
             };
-            let res = inspect_id3v2_frame_content(&id, content, major, depth, oversized_picture);
+            let res = inspect_id3v2_frame_content(
+                &id,
+                content,
+                major,
+                depth,
+                frame_count,
+                oversized_picture,
+            );
             if res != Id3v2ScanResult::Clean {
                 return res;
             }
@@ -500,7 +535,11 @@ fn scan_id3v2_frames(
 /// bounded buffers (`<= ENCODED_METADATA_LIMIT`) for inspected frames (`CHAP`/`CTOC`/`W*`/`TIPL`/
 /// `COMM`/etc.).
 #[cfg(feature = "audio")]
-fn scan_id3v2_3_unsynch_frames(raw_body: &[u8], oversized_picture: &mut bool) -> Id3v2ScanResult {
+fn scan_id3v2_3_unsynch_frames(
+    raw_body: &[u8],
+    frame_count: &mut usize,
+    oversized_picture: &mut bool,
+) -> Id3v2ScanResult {
     let mut cursor = UnsynchCursor::new(raw_body, true);
     while let Some(hdr) = cursor.read_exact::<10>() {
         if hdr[0] == 0 {
@@ -513,6 +552,10 @@ fn scan_id3v2_3_unsynch_frames(raw_body: &[u8], oversized_picture: &mut bool) ->
                 }
             }
             return Id3v2ScanResult::Clean;
+        }
+        *frame_count = frame_count.saturating_add(1);
+        if *frame_count > ID3V2_MAX_FRAMES {
+            return Id3v2ScanResult::Unsafe;
         }
         let fh = parse_id3v2_frame_header(&hdr, 3);
         let id = fh.id;
@@ -543,6 +586,7 @@ fn scan_id3v2_3_unsynch_frames(raw_body: &[u8], oversized_picture: &mut bool) ->
                     &body[fh.payload_skip..],
                     3,
                     0,
+                    frame_count,
                     oversized_picture,
                 );
                 if res != Id3v2ScanResult::Clean {
@@ -764,6 +808,7 @@ fn preflight_id3v2(data: &[u8]) -> Id3v2Preflight {
     };
     let max_work = data.len().saturating_mul(2).max(64 * 1024);
     let mut scanned = 0usize;
+    let mut frame_count = 0usize;
     let mut oversized_picture = false;
     for &span in &spans {
         let scope = &data[..span.limit.min(data.len())];
@@ -795,7 +840,15 @@ fn preflight_id3v2(data: &[u8]) -> Id3v2Preflight {
                     spans,
                 };
             }
-            scan_id3v2_2_frames(raw_body, unsynch, &mut oversized_picture);
+            if scan_id3v2_2_frames(raw_body, unsynch, &mut frame_count, &mut oversized_picture)
+                != Id3v2ScanResult::Clean
+            {
+                return Id3v2Preflight {
+                    unsafe_tag: true,
+                    oversized_picture,
+                    spans,
+                };
+            }
             continue;
         }
         if major != 3 && major != 4 {
@@ -845,9 +898,16 @@ fn preflight_id3v2(data: &[u8]) -> Id3v2Preflight {
         }
 
         let scan_res = if major == 3 && unsynch {
-            scan_id3v2_3_unsynch_frames(raw_body, &mut oversized_picture)
+            scan_id3v2_3_unsynch_frames(raw_body, &mut frame_count, &mut oversized_picture)
         } else {
-            scan_id3v2_frames(raw_body, major, unsynch, 0, &mut oversized_picture)
+            scan_id3v2_frames(
+                raw_body,
+                major,
+                unsynch,
+                0,
+                &mut frame_count,
+                &mut oversized_picture,
+            )
         };
         if scan_res != Id3v2ScanResult::Clean {
             return Id3v2Preflight {
@@ -3546,5 +3606,53 @@ mod tests {
         huge_setup.resize(9 << 20, 0);
         let ogg_huge_setup = build_ogg_pages(1, &[vorbis_ident, tiny_comment, huge_setup]);
         assert!(has_oversized_vorbis_comments(&ogg_huge_setup));
+    }
+
+    #[test]
+    fn round8b_id3v2_preflight_enforces_cumulative_frame_budget() {
+        fn build_id3v2_3_txxx_tag(count: usize, start_idx: usize) -> Vec<u8> {
+            let mut body = Vec::new();
+            for i in 0..count {
+                let desc = format!("d{}", start_idx + i);
+                let mut payload = Vec::with_capacity(desc.len() + 3);
+                payload.push(0); // ISO-8859-1
+                payload.extend_from_slice(desc.as_bytes());
+                payload.push(0);
+                payload.push(b'v');
+                body.extend_from_slice(b"TXXX");
+                body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                body.extend_from_slice(&[0, 0]);
+                body.extend_from_slice(&payload);
+            }
+            let sz = body.len() as u32;
+            let synchsafe = [
+                ((sz >> 21) & 0x7F) as u8,
+                ((sz >> 14) & 0x7F) as u8,
+                ((sz >> 7) & 0x7F) as u8,
+                (sz & 0x7F) as u8,
+            ];
+            let mut tag = Vec::with_capacity(10 + body.len());
+            tag.extend_from_slice(b"ID3");
+            tag.push(3);
+            tag.push(0);
+            tag.push(0);
+            tag.extend_from_slice(&synchsafe);
+            tag.extend_from_slice(&body);
+            tag
+        }
+
+        // Exactly at `ID3V2_MAX_FRAMES`: accepted by preflight.
+        let at_cap = build_id3v2_3_txxx_tag(ID3V2_MAX_FRAMES, 0);
+        assert!(!preflight_id3v2(&at_cap).unsafe_tag);
+
+        // One frame over `ID3V2_MAX_FRAMES`: rejected during preflight before invoking `lofty`.
+        let over_cap = build_id3v2_3_txxx_tag(ID3V2_MAX_FRAMES + 1, 0);
+        assert!(preflight_id3v2(&over_cap).unsafe_tag);
+
+        // Frames split across two consecutive ID3v2 tags share the cumulative budget.
+        let half = ID3V2_MAX_FRAMES / 2;
+        let mut split = build_id3v2_3_txxx_tag(half, 0);
+        split.extend_from_slice(&build_id3v2_3_txxx_tag(ID3V2_MAX_FRAMES - half + 1, half));
+        assert!(preflight_id3v2(&split).unsafe_tag);
     }
 }

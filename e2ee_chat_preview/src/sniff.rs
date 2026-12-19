@@ -1622,7 +1622,10 @@ pub fn sniff_archive(data: &[u8]) -> Option<ArchiveKind> {
         || data.starts_with(b"Rar!\x1A\x07")
         || infer::archive::is_xz(prefix)
         || infer::archive::is_bz2(prefix)
-        || is_valid_zstd(prefix)
+        // Pass the full borrowed slice to `is_valid_zstd` (independently bounded to 64 skippable
+        // frames with checked offsets) so skippable-frame chains ending at or past byte 512 are
+        // still detected cleanly (`Round 8b #16`).
+        || is_valid_zstd(data)
     {
         return Some(ArchiveKind::Other);
     }
@@ -3465,5 +3468,43 @@ mod tests {
                 Some(MediaKind::Video("video/webm"))
             );
         }
+    }
+
+    #[test]
+    fn round8b_zstd_skippable_frame_chains_past_512_bytes() {
+        fn zstd_with_skip(skip_payload_len: usize) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + skip_payload_len + 4);
+            out.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+            out.extend_from_slice(&(skip_payload_len as u32).to_le_bytes());
+            out.resize(out.len() + skip_payload_len, 0xAA);
+            out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+            out
+        }
+
+        // Standard magic at offsets 508, 512, and 516 must all be detected as Zstd archives.
+        for offset in [508usize, 512, 516] {
+            let buf = zstd_with_skip(offset - 8);
+            assert_eq!(
+                sniff_archive(&buf),
+                Some(ArchiveKind::Other),
+                "expected zstd archive with standard magic at offset {offset}"
+            );
+        }
+
+        // Exactly 64 consecutive skippable frames accepted; 65 rejected.
+        fn zstd_with_skip_count(count: usize) -> Vec<u8> {
+            let mut out = Vec::with_capacity(count * 8 + 4);
+            for _ in 0..count {
+                out.extend_from_slice(&0x184D_2A50u32.to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+            }
+            out.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]);
+            out
+        }
+        assert_eq!(
+            sniff_archive(&zstd_with_skip_count(64)),
+            Some(ArchiveKind::Other)
+        );
+        assert_eq!(sniff_archive(&zstd_with_skip_count(65)), None);
     }
 }
