@@ -72,7 +72,8 @@ pub(super) use geometry::{
     ClientPoint, DEFAULT_PIP_W_STEP, MINI_PIP_PAD_STEP_PX, MiniPipGeometry, PIP_DRAG_THRESHOLD_PX,
     PIP_GRID_STEPS, PIP_W_STEPS, PipBounds, PipDragAction, PipDragState, PipResizeAction,
     PipResizeCorner, PipResizeState, RESIZE_STEP_TOLERANCE_PX, StageRect, compute_corner_resize,
-    compute_mini_pip_inset_steps, effective_pip_width_bounds, parse_css_px, quantize_pip_step,
+    compute_mini_pip_inset_steps, effective_pip_width_bounds, is_portrait_video_dimensions,
+    parse_css_px, pip_aspect_for_orient, quantize_pip_step,
 };
 #[cfg(test)]
 pub(super) use incoming::active_incoming_call_layer;
@@ -107,7 +108,10 @@ use devices::{
     CallDevicesPanel, devices_of_kind, should_show_speaker_picker as check_show_speaker,
 };
 use fullscreen::FullscreenController;
-use geometry::{MiniPipGeometry as MiniGeometry, PIP_KEY_NUDGE_STEPS, PIP_KEY_RESIZE_STEPS};
+use geometry::{
+    MiniPipGeometry as MiniGeometry, PIP_KEY_NUDGE_STEPS, PIP_KEY_RESIZE_STEPS,
+    is_portrait_video_dimensions as video_dims_are_portrait,
+};
 use gestures::{
     MiniPipLayoutSnapshot, PipDragBinding, PipResizeBinding, install_geometry_invalidation,
     install_mini_pip_layout_observer, measure_mini_pip_layout, render_resize_handles,
@@ -149,6 +153,8 @@ fn MinimizedCallBarBody() -> impl IntoView {
     let hangup_busy = RwSignal::new(false);
     let mini_bar_ref = NodeRef::<html::Div>::new();
     let mini_pip_ref = NodeRef::<html::Div>::new();
+    let mini_video_ref = NodeRef::<html::Video>::new();
+    let mini_video_portrait = RwSignal::new(false);
     let mini_geometry = RwSignal::new(MiniGeometry::default());
     let mini_pad_steps = RwSignal::new((4u8, 5u8));
     let last_mini_layout = StoredValue::new(None::<MiniPipLayoutSnapshot>);
@@ -231,13 +237,28 @@ fn MinimizedCallBarBody() -> impl IntoView {
     });
     let show_mini_video = Memo::new(move |_| mini_video_source.get().is_some());
 
+    let sync_mini_video_orient = move || {
+        let portrait = mini_video_ref
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|v| video_dims_are_portrait(v.video_width(), v.video_height()));
+        if mini_video_portrait.get_untracked() != portrait {
+            mini_video_portrait.set(portrait);
+        }
+    };
+
     Effect::new(move || {
         let _open = ui.open.get();
         let _sharing = share_state.get();
+        let _source = mini_video_source.get();
         if !show_mini_video.get() {
             cancel_mini_gestures();
+            if mini_video_portrait.get_untracked() {
+                mini_video_portrait.set(false);
+            }
         } else {
             refresh_mini_bounds();
+            sync_mini_video_orient();
         }
     });
 
@@ -363,6 +384,7 @@ fn MinimizedCallBarBody() -> impl IntoView {
             data-pip-w=move || mini_geometry.with(|g| g.w_step.to_string())
             data-pip-pad-t=move || mini_pad_steps.get().0.to_string()
             data-pip-pad-b=move || mini_pad_steps.get().1.to_string()
+            data-pip-orient=move || if mini_video_portrait.get() { "portrait" } else { "landscape" }
             hidden=move || !show_mini_video.get()
             data-testid="call-mini-pip"
             title="Click to expand · Drag to move · Drag corners to resize"
@@ -387,12 +409,20 @@ fn MinimizedCallBarBody() -> impl IntoView {
         >
             <video
                 id="call-mini-video"
+                node_ref=mini_video_ref
                 class="call-mini-video"
                 class:screen-share=move || mini_video_source.get() == Some(VideoSource::RemoteScreen)
                 autoplay
                 playsinline
                 webkit-playsinline=""
                 muted
+                on:loadedmetadata=move |_| sync_mini_video_orient()
+                on:resize=move |_| sync_mini_video_orient()
+                on:emptied=move |_| {
+                    if mini_video_portrait.get_untracked() {
+                        mini_video_portrait.set(false);
+                    }
+                }
             ></video>
             {render_resize_handles(mini_pip_resize, None, None)}
             <div class="call-pip-controls">
@@ -514,6 +544,26 @@ where
     });
 
     let swap_hit_ref = NodeRef::<html::Div>::new();
+    let video_ref = NodeRef::<html::Video>::new();
+    let video_portrait = RwSignal::new(false);
+    let sync_preview_orient = move || {
+        let portrait = video_ref
+            .try_get_untracked()
+            .flatten()
+            .is_some_and(|v| video_dims_are_portrait(v.video_width(), v.video_height()));
+        if video_portrait.get_untracked() != portrait {
+            video_portrait.set(portrait);
+        }
+    };
+    Effect::new(move || {
+        if slot_source.get().is_none() || !slot_visible.get() {
+            if video_portrait.get_untracked() {
+                video_portrait.set(false);
+            }
+        } else {
+            sync_preview_orient();
+        }
+    });
     let do_swap = move |keyboard: bool| {
         let prev_focus = keyboard.then(|| document().active_element()).flatten();
         let cur_avail = avail.get_untracked();
@@ -557,6 +607,7 @@ where
             data-pip-y=move || compositor.with(|c| c.previews[slot].y.to_string())
             data-pip-w=move || compositor.with(|c| c.previews[slot].w_step.to_string())
             data-pip-z=move || compositor.with(|c| c.previews[slot].z_rank.to_string())
+            data-pip-orient=move || if video_portrait.get() { "portrait" } else { "landscape" }
             hidden=move || !slot_visible.get()
             on:pointerdown=move |ev: ev::PointerEvent| {
                 if ev.is_primary() && ev.button() == 0 {
@@ -593,6 +644,7 @@ where
         >
             <video
                 id=PREVIEW_EL_IDS[slot]
+                node_ref=video_ref
                 data-testid=PREVIEW_EL_IDS[slot]
                 class="call-pip-video"
                 class:mirrored=move || {
@@ -604,6 +656,13 @@ where
                 webkit-playsinline=""
                 disablepictureinpicture=""
                 muted
+                on:loadedmetadata=move |_| sync_preview_orient()
+                on:resize=move |_| sync_preview_orient()
+                on:emptied=move |_| {
+                    if video_portrait.get_untracked() {
+                        video_portrait.set(false);
+                    }
+                }
             ></video>
             <div
                 class="call-pip-swap-hit"

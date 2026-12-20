@@ -12,7 +12,7 @@ use super::{
     geometry::{
         MiniPipGeometry, PIP_GRID_STEPS, PIP_W_STEPS, PipBounds, PipDragAction, PipDragState,
         PipResizeAction, PipResizeCorner, PipResizeState, StageRect, compute_mini_pip_inset_steps,
-        effective_pip_width_bounds, parse_css_px,
+        effective_pip_width_bounds, parse_css_px, pip_aspect_for_orient,
     },
 };
 
@@ -71,8 +71,25 @@ fn read_computed_pip_width_range(
     stage_box: StageRect,
     is_mini: bool,
 ) -> (f64, f64) {
+    let orient = tile.get_attribute("data-pip-orient");
+    let is_portrait = orient.as_deref() == Some("portrait");
+    let aspect = pip_aspect_for_orient(orient.as_deref());
     let (vw, vh) = viewport_size();
-    let (fallback_min, fallback_max) = if is_mini {
+    let (fallback_min, fallback_max) = if is_portrait {
+        if is_mini {
+            if vw <= 720.0 {
+                (68.0, (vw * 0.40).min(148.0))
+            } else {
+                (76.0, (vw * 0.42).min(220.0))
+            }
+        } else if vh <= 500.0 && vw > vh {
+            (64.0, (vw * 0.28).min(160.0))
+        } else if vw <= 720.0 {
+            (72.0, (vw * 0.40).min(160.0))
+        } else {
+            (76.0, (vw * 0.42).min(260.0))
+        }
+    } else if is_mini {
         if vw <= 720.0 {
             (92.0, (vw * 0.58).min(220.0))
         } else {
@@ -96,7 +113,7 @@ fn read_computed_pip_width_range(
     };
     let min_w = resolve("--pip-w-min", fallback_min);
     let max_w = resolve("--pip-w-max", fallback_max).max(min_w);
-    effective_pip_width_bounds(stage_box, 16.0 / 9.0, min_w, max_w)
+    effective_pip_width_bounds(stage_box, aspect, min_w, max_w)
 }
 
 fn stage_pip_rect(

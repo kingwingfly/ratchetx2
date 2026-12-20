@@ -2474,10 +2474,81 @@ describe("workerd Pure-PQC v3 runtime", () => {
         expect(cfErrRes.headers.get("pragma")).toBe("no-cache");
         expect(await cfErrRes.text()).not.toContain(cfToken);
         await waitOnExecutionContext(ctxErr);
-        expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+        // Fallback alias `TURN_KEY_API_TOKEN` (Cloudflare Realtime TURN docs name) also works.
+        fetchSpy.mockImplementationOnce(async (input) => {
+          const req = input instanceof Request ? input : new Request(input);
+          expect(req.url).toBe(expectedUrl);
+          expect(req.headers.get("authorization")).toBe(`Bearer ${cfToken}`);
+          return new Response(
+            JSON.stringify({
+              iceServers: [
+                {
+                  urls: ["turns:turn.cloudflare.com:5349?transport=tcp"],
+                  username: "cf-alias-user",
+                  credential: "cf-alias-cred",
+                },
+              ],
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        });
+        const aliasEnv = Object.assign(Object.create(Object.getPrototypeOf(env)), env, {
+          TURN_KEY_ID: cfKeyId,
+          TURN_KEY_API_TOKEN: cfToken,
+        });
+        const ctxAlias = createExecutionContext();
+        const workerAlias = new WorkerEntrypoint(ctxAlias, aliasEnv);
+        const aliasRes = await workerAlias.fetch(
+          new Request(`${ORIGIN}/ice`, {
+            method: "POST",
+            headers: {
+              "Sec-Fetch-Site": "same-origin",
+              Cookie: cookie,
+              "CF-Connecting-IP": "198.51.100.237",
+            },
+          }),
+        );
+        expect(aliasRes.status).toBe(200);
+        expect((await aliasRes.json()) as { relayAvailable: boolean }).toMatchObject({
+          relayAvailable: true,
+        });
+        await waitOnExecutionContext(ctxAlias);
+        expect(fetchSpy).toHaveBeenCalledTimes(3);
       } finally {
         fetchSpy.mockRestore();
       }
+    }
+
+    // 10h-2. Half-configured TURN providers fail closed with 500 instead of silently falling back
+    //        to `relayAvailable: false` (e.g., if `TURN_KEY_ID` was wiped as a plain-text var).
+    for (const [label, partialEnv, ip] of [
+      ["TURN_API_TOKEN without TURN_KEY_ID", { TURN_API_TOKEN: "orphan-token" }, "198.51.100.238"],
+      ["TURN_KEY_ID without TURN_API_TOKEN", { TURN_KEY_ID: "orphan-key-id" }, "198.51.100.239"],
+      ["TURN_SECRET without TURN_URLS", { TURN_SECRET: "orphan-secret" }, "198.51.100.240"],
+      [
+        "TURN_URLS without TURN_SECRET",
+        { TURN_URLS: "turns:turn.example.com:5349?transport=tcp" },
+        "198.51.100.241",
+      ],
+    ] as const) {
+      const ctx = createExecutionContext();
+      const envPartial = Object.assign(Object.create(Object.getPrototypeOf(env)), env, partialEnv);
+      const worker = new WorkerEntrypoint(ctx, envPartial);
+      const res = await worker.fetch(
+        new Request(`${ORIGIN}/ice`, {
+          method: "POST",
+          headers: {
+            "Sec-Fetch-Site": "same-origin",
+            Cookie: cookie,
+            "CF-Connecting-IP": ip,
+          },
+        }),
+      );
+      expect(res.status, `expected 500 for ${label}`).toBe(500);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+      expect(res.headers.get("pragma")).toBe("no-cache");
+      await waitOnExecutionContext(ctx);
     }
 
     // 10i. ICE_RATE_LIMITER (20/60s) -> 429 + Retry-After: 60, and fails closed when missing.
