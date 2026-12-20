@@ -13,7 +13,6 @@ use crate::{
 use crate::app::{common::avatar_letters, engine};
 
 use super::{
-    compositor::{CallCompositorState, resolve_video_fit_contain},
     controls::{CallOpsState, ScreenShareUiState, browser_pip_label, call_phase_label},
     fullscreen::FullscreenController,
     shortcuts::blur_clicked_button,
@@ -295,7 +294,6 @@ impl CallUiSlices {
 pub(super) fn CallTopBar<FStats, FMin>(
     slices: CallUiSlices,
     ops: CallOpsState,
-    compositor: RwSignal<CallCompositorState>,
     show_main_video: Memo<bool>,
     main_fit_contain: Memo<bool>,
     video_fit_override: RwSignal<Option<bool>>,
@@ -420,11 +418,7 @@ where
                             }
                         }
                         on:click=move |_| {
-                            let cur = resolve_video_fit_contain(
-                                compositor.with_untracked(|c| c.main),
-                                video_fit_override.get_untracked(),
-                            );
-                            video_fit_override.set(Some(!cur));
+                            video_fit_override.set(Some(!main_fit_contain.get_untracked()));
                         }
                     >
                         {move || {

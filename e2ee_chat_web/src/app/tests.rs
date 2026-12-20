@@ -2925,31 +2925,75 @@ fn call_shortcuts_auto_hide_fit_and_unread_badge_helpers() {
         false
     ));
 
-    // Video fit auto-default: contain for screen shares, cover for camera, override honored.
+    // Video fit auto-default: contain for screen shares and orientation-mismatched cameras
+    // (portrait phone on landscape laptop, or landscape laptop on portrait phone), cover for
+    // same-orientation cameras or pre-metadata camera feeds, and explicit user override wins.
     assert!(resolve_video_fit_contain(
         Some(CallVideoSource::RemoteScreen),
-        None
+        None,
+        Some(false),
+        false
     ));
     assert!(resolve_video_fit_contain(
         Some(CallVideoSource::LocalScreen),
-        None
+        None,
+        Some(true),
+        true
     ));
     assert!(!resolve_video_fit_contain(
         Some(CallVideoSource::RemoteCamera),
-        None
+        None,
+        Some(false),
+        false
     ));
     assert!(!resolve_video_fit_contain(
         Some(CallVideoSource::LocalCamera),
-        None
+        None,
+        Some(true),
+        true
     ));
-    assert!(!resolve_video_fit_contain(None, None));
+    assert!(!resolve_video_fit_contain(
+        Some(CallVideoSource::RemoteCamera),
+        None,
+        None,
+        false
+    ));
     assert!(resolve_video_fit_contain(
         Some(CallVideoSource::RemoteCamera),
-        Some(true)
+        None,
+        Some(true),
+        false
+    ));
+    assert!(resolve_video_fit_contain(
+        Some(CallVideoSource::RemoteCamera),
+        None,
+        Some(false),
+        true
+    ));
+    assert!(resolve_video_fit_contain(
+        Some(CallVideoSource::LocalCamera),
+        None,
+        Some(true),
+        false
+    ));
+    assert!(!resolve_video_fit_contain(None, None, Some(true), false));
+    assert!(resolve_video_fit_contain(
+        Some(CallVideoSource::RemoteCamera),
+        Some(true),
+        Some(false),
+        false
+    ));
+    assert!(!resolve_video_fit_contain(
+        Some(CallVideoSource::RemoteCamera),
+        Some(false),
+        Some(true),
+        false
     ));
     assert!(!resolve_video_fit_contain(
         Some(CallVideoSource::RemoteScreen),
-        Some(false)
+        Some(false),
+        Some(false),
+        false
     ));
 
     // Auto-hide chrome eligibility gates.
@@ -5478,8 +5522,22 @@ fn relay_only_mode_grays_out_and_deactivates_direct_p2p_option() {
 #[test]
 fn preview_pip_tracks_portrait_and_landscape_video_orientations() {
     use super::call::{
-        StageRect, effective_pip_width_bounds, is_portrait_video_dimensions, pip_aspect_for_orient,
+        StageRect, classify_video_portrait, effective_pip_width_bounds,
+        is_portrait_stage_dimensions, is_portrait_video_dimensions, pip_aspect_for_orient,
     };
+
+    assert_eq!(classify_video_portrait(720, 1280), Some(true));
+    assert_eq!(classify_video_portrait(480, 640), Some(true));
+    assert_eq!(classify_video_portrait(1280, 720), Some(false));
+    assert_eq!(classify_video_portrait(720, 720), Some(false));
+    assert_eq!(classify_video_portrait(0, 1280), None);
+    assert_eq!(classify_video_portrait(720, 0), None);
+
+    assert_eq!(is_portrait_stage_dimensions(390.0, 700.0), Some(true));
+    assert_eq!(is_portrait_stage_dimensions(1440.0, 800.0), Some(false));
+    assert_eq!(is_portrait_stage_dimensions(800.0, 800.0), Some(false));
+    assert_eq!(is_portrait_stage_dimensions(0.0, 800.0), None);
+    assert_eq!(is_portrait_stage_dimensions(f64::NAN, 800.0), None);
 
     assert!(is_portrait_video_dimensions(720, 1280));
     assert!(is_portrait_video_dimensions(480, 640));
@@ -5507,4 +5565,16 @@ fn preview_pip_tracks_portrait_and_landscape_video_orientations() {
     assert!(css.contains(".call-stage-pip[data-pip-orient=\"portrait\"]"));
     assert!(css.contains(".call-mini-pip[data-pip-orient=\"portrait\"]"));
     assert!(css.contains("aspect-ratio: 9 / 16;"));
+
+    let call_src = include_str!("call.rs");
+    let main_video_start = call_src
+        .find("id=\"call-remote-video\"")
+        .expect("call-remote-video video tag");
+    let main_video_end = call_src[main_video_start..]
+        .find("</video>")
+        .expect("call-remote-video closing tag");
+    let main_video_tag = &call_src[main_video_start..main_video_start + main_video_end];
+    assert!(main_video_tag.contains("on:loadedmetadata=move |_| sync_main_video_orient()"));
+    assert!(main_video_tag.contains("on:resize=move |_| sync_main_video_orient()"));
+    assert!(main_video_tag.contains("on:playing=move |_| sync_main_video_orient()"));
 }
