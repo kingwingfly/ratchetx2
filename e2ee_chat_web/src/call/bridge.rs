@@ -51,8 +51,9 @@ const SPEAKING_POLL_MS = 150;
 const MAX_PENDING_CANDIDATES = 128;
 const MAX_PENDING_CANDIDATE_UFRAGS = 8;
 const WORKER_RPC_TIMEOUT_MS = 5000;
-const ORIENTATION_RESYNC_DEBOUNCE_MS = 200;
+const ORIENTATION_RESYNC_DEBOUNCE_MS = 250;
 const POST_CAPTURE_ORIENTATION_AUDIT_MS = 350;
+const MAX_POST_CAPTURE_ORIENTATION_REPAIRS = 3;
 const VIDEO_LONG_EDGE_IDEAL = 1280;
 const VIDEO_SHORT_EDGE_IDEAL = 720;
 const VIDEO_MAX_EDGE = 1920;
@@ -61,27 +62,33 @@ const PORTRAIT_ASPECT_IDEAL = VIDEO_SHORT_EDGE_IDEAL / VIDEO_LONG_EDGE_IDEAL;
 const LANDSCAPE_ASPECT_IDEAL = VIDEO_LONG_EDGE_IDEAL / VIDEO_SHORT_EDGE_IDEAL;
 const PORTRAIT_ASPECT_MAX = 0.99;
 const LANDSCAPE_ASPECT_MIN = 1.01;
+const ORIENTATION_REPAIR_STRATEGIES = ['native', 'swapped', 'bounded', 'viewport', 'uncropped'];
 
-function getDeviceOrientation() {
-  // 1. Prefer Screen Orientation API so a narrow portrait browser window on a landscape desktop
-  //    monitor keeps landscape webcam capture, while phones & tablets report their actual
-  //    physical screen orientation (`portrait-primary`, `landscape-primary`, etc.).
-  const screenType =
-    typeof globalThis.screen !== 'undefined' &&
-    typeof globalThis.screen?.orientation?.type === 'string'
-      ? globalThis.screen.orientation.type
-      : '';
-  if (screenType.startsWith('portrait')) {
-    return 'portrait';
+function isCoarsePointerDevice() {
+  if (typeof globalThis.matchMedia === 'function') {
+    try {
+      if (
+        globalThis.matchMedia('(pointer: coarse)').matches ||
+        globalThis.matchMedia('(any-pointer: coarse)').matches
+      ) {
+        return true;
+      }
+    } catch {
+      // Ignore partial matchMedia shims.
+    }
   }
-  if (screenType.startsWith('landscape')) {
-    return 'landscape';
+  return false;
+}
+
+function getViewportOrientation() {
+  if (
+    typeof globalThis.innerWidth === 'number' &&
+    typeof globalThis.innerHeight === 'number' &&
+    globalThis.innerWidth > 0 &&
+    globalThis.innerHeight > 0
+  ) {
+    return globalThis.innerHeight > globalThis.innerWidth ? 'portrait' : 'landscape';
   }
-  // 2. Legacy iOS Safari `window.orientation` (`0` / `180` = portrait, `90` / `-90` = landscape).
-  if (typeof globalThis.orientation === 'number') {
-    return Math.abs(globalThis.orientation) === 90 ? 'landscape' : 'portrait';
-  }
-  // 3. Fallback to CSS orientation media query or viewport aspect when screen orientation is absent.
   if (typeof globalThis.matchMedia === 'function') {
     try {
       if (globalThis.matchMedia('(orientation: portrait)').matches) {
@@ -94,15 +101,63 @@ function getDeviceOrientation() {
       // Ignore partial matchMedia shims.
     }
   }
-  if (
-    typeof globalThis.innerWidth === 'number' &&
-    typeof globalThis.innerHeight === 'number' &&
-    globalThis.innerWidth > 0 &&
-    globalThis.innerHeight > 0
-  ) {
-    return globalThis.innerHeight > globalThis.innerWidth ? 'portrait' : 'landscape';
+  return null;
+}
+
+function getDeviceOrientation() {
+  // On touch/mobile devices, the viewport directly reflects the physical posture and avoids
+  // stale or inverted `screen.orientation.type` quirks seen in some iOS/Android PWAs & WebViews.
+  if (isCoarsePointerDevice()) {
+    const viewportOrient = getViewportOrientation();
+    if (viewportOrient) {
+      return viewportOrient;
+    }
   }
-  return 'landscape';
+  // On desktop browsers, prefer Screen Orientation API so a narrow portrait browser window on a
+  // landscape monitor keeps landscape webcam capture, while phones without coarse-pointer match
+  // still report their actual physical orientation (`portrait-primary`, `landscape-primary`, etc.).
+  const screenType =
+    typeof globalThis.screen !== 'undefined' &&
+    typeof globalThis.screen?.orientation?.type === 'string'
+      ? globalThis.screen.orientation.type
+      : '';
+  if (screenType.startsWith('portrait')) {
+    return 'portrait';
+  }
+  if (screenType.startsWith('landscape')) {
+    return 'landscape';
+  }
+  // Legacy iOS Safari `window.orientation` (`0` / `180` = portrait, `90` / `-90` = landscape).
+  if (typeof globalThis.orientation === 'number') {
+    return Math.abs(globalThis.orientation) === 90 ? 'landscape' : 'portrait';
+  }
+  return getViewportOrientation() || 'landscape';
+}
+
+function buildVideoUncroppedCaps(orientation = getDeviceOrientation()) {
+  // Prefer `resizeMode: 'none'` without forcing `aspectRatio` so Android Chrome does not crop an
+  // unrotated landscape sensor to `405x720` before 90° portrait rotation (which produces a
+  // `720x405` horizontal strip), while iOS Safari still receives `720x1280` vertical HD ideal caps.
+  if (orientation === 'portrait') {
+    return {
+      width: { ideal: VIDEO_SHORT_EDGE_IDEAL, max: VIDEO_MAX_EDGE },
+      height: { ideal: VIDEO_LONG_EDGE_IDEAL, max: VIDEO_MAX_EDGE },
+      resizeMode: 'none',
+      frameRate: VIDEO_FRAME_RATE_CAPS,
+    };
+  }
+  return {
+    width: { ideal: VIDEO_LONG_EDGE_IDEAL, max: VIDEO_MAX_EDGE },
+    height: { ideal: VIDEO_SHORT_EDGE_IDEAL, max: VIDEO_MAX_EDGE },
+    resizeMode: 'none',
+    frameRate: VIDEO_FRAME_RATE_CAPS,
+  };
+}
+
+function buildVideoSwappedSensorCaps(orientation = getDeviceOrientation()) {
+  // For mobile HALs that evaluate width/height in unrotated landscape sensor coordinates prior to
+  // 90° portrait rotation, requesting `1280x720` uncropped yields full `720x1280` portrait output.
+  return buildVideoUncroppedCaps(orientation === 'portrait' ? 'landscape' : 'portrait');
 }
 
 function buildVideoIdealCaps(orientation = getDeviceOrientation()) {
@@ -139,23 +194,30 @@ function buildVideoBoundedOrientationCaps(orientation = getDeviceOrientation()) 
   };
 }
 
-function buildVideoAspectOnlyCaps(orientation = getDeviceOrientation()) {
-  if (orientation === 'portrait') {
-    return {
-      aspectRatio: { ideal: PORTRAIT_ASPECT_IDEAL, max: PORTRAIT_ASPECT_MAX },
-      frameRate: VIDEO_FRAME_RATE_CAPS,
-    };
+function buildVideoCapsForStrategy(strategy, orientation = getDeviceOrientation()) {
+  switch (strategy) {
+    case 'native':
+      return { resizeMode: 'none', frameRate: VIDEO_FRAME_RATE_CAPS };
+    case 'swapped':
+      return buildVideoSwappedSensorCaps(orientation);
+    case 'viewport':
+      return buildVideoIdealCaps(orientation);
+    case 'bounded':
+      return buildVideoBoundedOrientationCaps(orientation);
+    case 'uncropped':
+    default:
+      return buildVideoUncroppedCaps(orientation);
   }
-  return {
-    aspectRatio: { ideal: LANDSCAPE_ASPECT_IDEAL, min: LANDSCAPE_ASPECT_MIN },
-    frameRate: VIDEO_FRAME_RATE_CAPS,
-  };
 }
 
-function buildSelectorVideoPresets(selector, orientation = getDeviceOrientation()) {
+function buildSelectorVideoPresets(
+  selector,
+  orientation = getDeviceOrientation(),
+  strategy = 'uncropped',
+) {
   return [
-    { ...selector, ...buildVideoBoundedOrientationCaps(orientation) },
-    { ...selector, ...buildVideoIdealCaps(orientation) },
+    { ...selector, ...buildVideoCapsForStrategy(strategy, orientation) },
+    { ...selector, frameRate: VIDEO_FRAME_RATE_CAPS },
     { ...selector },
   ];
 }
@@ -1031,6 +1093,11 @@ export class JsCallController {
     this.orientationAuditTrack = null;
     this.orientationAuditElement = null;
     this.orientationRepairedTracks = new WeakSet();
+    this.learnedOrientationStrategy = { portrait: null, landscape: null };
+    this.trackCaptureStrategy = new WeakMap();
+    this.orientationRepairFailedStrategies = new Set();
+    this.orientationRepairOrientation = null;
+    this.orientationRepairCount = 0;
 
     this.analyserCtx = null;
     this.localAnalyser = null;
@@ -2926,6 +2993,14 @@ export class JsCallController {
     }
     const localScrStream = scrLive ? this.localScreenStream : null;
 
+    const prevCamEl =
+      this.localCameraElementId &&
+      typeof document !== 'undefined' &&
+      typeof document.getElementById === 'function'
+        ? document.getElementById(this.localCameraElementId)
+        : null;
+    const camSrcChanged = Boolean(prevCamEl && prevCamEl.srcObject !== localCamStream);
+
     this._syncVideoElement(this.localCameraElementId, localCamStream, {
       muted: true,
       forcePlay,
@@ -2942,7 +3017,9 @@ export class JsCallController {
       this.localVideoTrack &&
       !this.orientationRepairedTracks.has(this.localVideoTrack)
     ) {
-      this._schedulePostCaptureOrientationAudit(this.localVideoTrack);
+      this._schedulePostCaptureOrientationAudit(this.localVideoTrack, {
+        deferElementRead: camSrcChanged,
+      });
     }
   }
 
@@ -3213,13 +3290,48 @@ export class JsCallController {
     return info;
   }
 
-  _videoConstraintPresets(videoDeviceId, facingMode, orientation = getDeviceOrientation()) {
+  _preferredCaptureStrategy(orientation = getDeviceOrientation()) {
+    return this.learnedOrientationStrategy[orientation] || 'uncropped';
+  }
+
+  _resetOrientationRepairState(orientation = getDeviceOrientation()) {
+    this.orientationRepairOrientation = orientation;
+    this.orientationRepairFailedStrategies.clear();
+    this.orientationRepairCount = 0;
+  }
+
+  _recordCaptureStrategy(track, strategy) {
+    if (track && strategy) {
+      this.trackCaptureStrategy.set(track, strategy);
+    }
+  }
+
+  _nextRepairStrategy(orientation, failedSet) {
+    const order = ORIENTATION_REPAIR_STRATEGIES;
+    for (const candidate of order) {
+      if (!failedSet.has(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  _videoConstraintPresets(
+    videoDeviceId,
+    facingMode,
+    orientation = getDeviceOrientation(),
+    strategy = this._preferredCaptureStrategy(orientation),
+  ) {
     const idealFacing = facingMode === 'environment' ? 'environment' : 'user';
     const presets = [];
     if (videoDeviceId) {
-      presets.push(...buildSelectorVideoPresets({ deviceId: { ideal: videoDeviceId } }, orientation));
+      presets.push(
+        ...buildSelectorVideoPresets({ deviceId: { ideal: videoDeviceId } }, orientation, strategy),
+      );
     }
-    presets.push(...buildSelectorVideoPresets({ facingMode: { ideal: idealFacing } }, orientation));
+    presets.push(
+      ...buildSelectorVideoPresets({ facingMode: { ideal: idealFacing } }, orientation, strategy),
+    );
     presets.push(true);
     return presets;
   }
@@ -3251,6 +3363,14 @@ export class JsCallController {
         });
       } catch {
         // Ignore partial window event shims.
+      }
+      try {
+        globalThis.addEventListener('resize', onChange);
+        this.orientationCleanupFns.push(() => {
+          globalThis.removeEventListener?.('resize', onChange);
+        });
+      } catch {
+        // Ignore partial window resize shims.
       }
     }
     if (typeof globalThis.matchMedia === 'function') {
@@ -3326,7 +3446,7 @@ export class JsCallController {
     track,
     targetOrientation,
     isActive = null,
-    { requireKnownMismatch = false } = {},
+    { requireKnownMismatch = false, excludeStrategies = null, preferredStrategy = null } = {},
   ) {
     if (
       !track ||
@@ -3345,16 +3465,22 @@ export class JsCallController {
     if (requireKnownMismatch && !initialDims) {
       return false;
     }
-    const idealAspect =
-      targetOrientation === 'portrait' ? PORTRAIT_ASPECT_IDEAL : LANDSCAPE_ASPECT_IDEAL;
-    const attempts = [
-      buildVideoBoundedOrientationCaps(targetOrientation),
-      buildVideoIdealCaps(targetOrientation),
-      buildVideoAspectOnlyCaps(targetOrientation),
-      { aspectRatio: { ideal: idealAspect }, frameRate: VIDEO_FRAME_RATE_CAPS },
-    ];
+    const candidates = [];
+    const pushStrategy = (strategy) => {
+      if (
+        strategy &&
+        !candidates.includes(strategy) &&
+        (!excludeStrategies || !excludeStrategies.has(strategy))
+      ) {
+        candidates.push(strategy);
+      }
+    };
+    pushStrategy(preferredStrategy);
+    for (const strategy of ORIENTATION_REPAIR_STRATEGIES) {
+      pushStrategy(strategy);
+    }
     let anySucceeded = false;
-    for (const caps of attempts) {
+    for (const strategy of candidates) {
       if (
         this.disposed ||
         this.mediaStopped ||
@@ -3363,6 +3489,7 @@ export class JsCallController {
       ) {
         return false;
       }
+      const caps = buildVideoCapsForStrategy(strategy, targetOrientation);
       try {
         await this._raceDisposed(track.applyConstraints(caps), 'applyConstraints');
         anySucceeded = true;
@@ -3382,6 +3509,8 @@ export class JsCallController {
         (track === this.localVideoTrack &&
           dimsMatchOrientation(this._getLiveLocalCameraDimensions(track), targetOrientation))
       ) {
+        this._recordCaptureStrategy(track, strategy);
+        this.learnedOrientationStrategy[targetOrientation] = strategy;
         return true;
       }
     }
@@ -3392,7 +3521,7 @@ export class JsCallController {
     return anySucceeded && !knownDims;
   }
 
-  _schedulePostCaptureOrientationAudit(track) {
+  _schedulePostCaptureOrientationAudit(track, { deferElementRead = false } = {}) {
     if (
       !track ||
       this.disposed ||
@@ -3422,6 +3551,27 @@ export class JsCallController {
       return;
     }
 
+    const triggerAuditRepair = (targetOrientation) => {
+      this.orientationRepairedTracks.add(track);
+      this._clearPostCaptureOrientationAudit();
+      if (this.orientationRepairOrientation !== targetOrientation) {
+        this._resetOrientationRepairState(targetOrientation);
+      }
+      const failedStrategy =
+        this.trackCaptureStrategy.get(track) || this._preferredCaptureStrategy(targetOrientation);
+      if (failedStrategy) {
+        this.orientationRepairFailedStrategies.add(failedStrategy);
+      }
+      if (this.orientationRepairCount >= MAX_POST_CAPTURE_ORIENTATION_REPAIRS) {
+        return;
+      }
+      if (!this._nextRepairStrategy(targetOrientation, this.orientationRepairFailedStrategies)) {
+        return;
+      }
+      this.orientationRepairCount += 1;
+      this._syncCameraOrientation({ force: true, failedStrategy }).catch(() => {});
+    };
+
     const evaluate = () => {
       if (
         this.disposed ||
@@ -3441,16 +3591,22 @@ export class JsCallController {
         return false;
       }
       if (dimsMatchOrientation(liveDims, targetOrientation)) {
-        return liveDims.fromElement;
+        if (liveDims.fromElement) {
+          const winningStrategy = this.trackCaptureStrategy.get(track);
+          if (winningStrategy) {
+            this.learnedOrientationStrategy[targetOrientation] = winningStrategy;
+          }
+          return true;
+        }
+        return false;
       }
-      this.orientationRepairedTracks.add(track);
-      this._clearPostCaptureOrientationAudit();
-      this._syncCameraOrientation({ force: true }).catch(() => {});
+      triggerAuditRepair(targetOrientation);
       return true;
     };
 
     const elHasDims = Boolean(
-      el &&
+      !deferElementRead &&
+        el &&
         el.srcObject === this.localCameraStream &&
         Number(el.readyState) >= 1 &&
         Number(el.videoWidth) > 0 &&
@@ -3470,9 +3626,7 @@ export class JsCallController {
       return;
     }
     if (!el && initialDims && !dimsMatchOrientation(initialDims, getDeviceOrientation())) {
-      this.orientationRepairedTracks.add(track);
-      this._clearPostCaptureOrientationAudit();
-      this._syncCameraOrientation({ force: true }).catch(() => {});
+      triggerAuditRepair(getDeviceOrientation());
       return;
     }
 
@@ -3538,7 +3692,7 @@ export class JsCallController {
     }, ORIENTATION_RESYNC_DEBOUNCE_MS);
   }
 
-  _syncCameraOrientation({ force = false } = {}) {
+  _syncCameraOrientation({ force = false, failedStrategy = null } = {}) {
     const run = async () => {
       if (this.disposed || this.mediaStopped || !this.pc || this.initialMediaInFlight) {
         return;
@@ -3554,9 +3708,27 @@ export class JsCallController {
       if (!force && targetOrientation === this.lastCameraOrientation) {
         return;
       }
+      if (!force) {
+        this._resetOrientationRepairState(targetOrientation);
+      } else {
+        if (this.orientationRepairOrientation !== targetOrientation) {
+          this._resetOrientationRepairState(targetOrientation);
+        }
+        if (failedStrategy) {
+          this.orientationRepairFailedStrategies.add(failedStrategy);
+        }
+        const trackStrat = this.trackCaptureStrategy.get(track);
+        if (trackStrat) {
+          this.orientationRepairFailedStrategies.add(trackStrat);
+        }
+      }
       const liveDims = this._getLiveLocalCameraDimensions(track);
       if (dimsMatchOrientation(liveDims, targetOrientation)) {
         this.lastCameraOrientation = targetOrientation;
+        const winningStrategy = this.trackCaptureStrategy.get(track);
+        if (winningStrategy && liveDims?.fromElement) {
+          this.learnedOrientationStrategy[targetOrientation] = winningStrategy;
+        }
         this._syncLocalElements();
         return;
       }
@@ -3578,6 +3750,10 @@ export class JsCallController {
             expectedOpGen === this.cameraOpGen &&
             this.videoEnabled &&
             this.localVideoTrack === track,
+          {
+            preferredStrategy: force ? null : this._preferredCaptureStrategy(targetOrientation),
+            excludeStrategies: force ? this.orientationRepairFailedStrategies : null,
+          },
         );
         if (
           this.disposed ||
@@ -3599,8 +3775,14 @@ export class JsCallController {
 
       // Phase 2: Mobile drivers (notably iOS Safari & some Android devices) frequently ignore or
       // reject mid-stream aspect changes on `applyConstraints`. Release the hardware lock cleanly,
-      // re-capture the same camera with updated portrait/landscape orientation presets, and swap
-      // the sender track seamlessly via `replaceTrack()` without SDP renegotiation.
+      // re-capture the same camera with the next untried orientation strategy, and swap the sender
+      // track seamlessly via `replaceTrack()` without SDP renegotiation.
+      const captureStrategy = force
+        ? this._nextRepairStrategy(targetOrientation, this.orientationRepairFailedStrategies)
+        : this._preferredCaptureStrategy(targetOrientation);
+      if (!captureStrategy) {
+        return;
+      }
       const prevDeviceId =
         this.selectedVideoDeviceId ||
         this.currentCameraInfo?.deviceId ||
@@ -3611,10 +3793,18 @@ export class JsCallController {
 
       const presets = prevDeviceId
         ? [
-            ...buildSelectorVideoPresets({ deviceId: { exact: prevDeviceId } }, targetOrientation),
-            ...buildSelectorVideoPresets({ facingMode: { ideal: prevFacing } }, targetOrientation),
+            ...buildSelectorVideoPresets(
+              { deviceId: { exact: prevDeviceId } },
+              targetOrientation,
+              captureStrategy,
+            ),
+            ...buildSelectorVideoPresets(
+              { facingMode: { ideal: prevFacing } },
+              targetOrientation,
+              captureStrategy,
+            ),
           ]
-        : this._videoConstraintPresets(null, prevFacing, targetOrientation);
+        : this._videoConstraintPresets(null, prevFacing, targetOrientation, captureStrategy);
 
       let newTrack = null;
       let committed = false;
@@ -3633,6 +3823,7 @@ export class JsCallController {
           }
           if (newTrack) {
             this._registerPendingTrack(newTrack);
+            this._recordCaptureStrategy(newTrack, captureStrategy);
           }
           if (
             this.disposed ||
@@ -3651,11 +3842,13 @@ export class JsCallController {
             );
           }
           if (this._needsImmediateOrientationEnforce(newTrack, targetOrientation)) {
+            const exclude = new Set(this.orientationRepairFailedStrategies);
+            exclude.add(captureStrategy);
             await this._enforceTrackOrientation(
               newTrack,
               targetOrientation,
               () => expectedOpGen === this.cameraOpGen && this.videoEnabled,
-              { requireKnownMismatch: true },
+              { requireKnownMismatch: true, excludeStrategies: exclude },
             );
           }
           if (
@@ -3694,7 +3887,15 @@ export class JsCallController {
           replaceSingleStreamTrack(this.localCameraStream, newTrack);
           this._wireLocalVideoTrackLifecycle(newTrack);
           this._recordCameraTrack(newTrack, prevFacing, prevDeviceId, targetOrientation);
-          if (force) {
+          const finalStrategy = this.trackCaptureStrategy.get(newTrack) || captureStrategy;
+          if (trackMatchesOrientation(newTrack, targetOrientation)) {
+            this.learnedOrientationStrategy[targetOrientation] = finalStrategy;
+          }
+          if (
+            force &&
+            (trackMatchesOrientation(newTrack, targetOrientation) ||
+              this.orientationRepairCount >= MAX_POST_CAPTURE_ORIENTATION_REPAIRS)
+          ) {
             this.orientationRepairedTracks.add(newTrack);
           }
           committed = true;
@@ -3878,10 +4079,16 @@ export class JsCallController {
     let committed = false;
     let prevToStop = null;
     const captureOrientation = getDeviceOrientation();
+    const captureStrategy = this._preferredCaptureStrategy(captureOrientation);
     try {
       const stream = await this._getUserMediaWithVideoPresets(
         false,
-        this._videoConstraintPresets(prevDeviceId, prevFacing, captureOrientation),
+        this._videoConstraintPresets(
+          prevDeviceId,
+          prevFacing,
+          captureOrientation,
+          captureStrategy,
+        ),
         () => opGen === this.cameraOpGen,
       );
       track = stream.getVideoTracks()[0] || null;
@@ -3891,6 +4098,7 @@ export class JsCallController {
       }
       if (track) {
         this._registerPendingTrack(track);
+        this._recordCaptureStrategy(track, captureStrategy);
       }
       if (
         !track ||
@@ -3907,7 +4115,7 @@ export class JsCallController {
           track,
           captureOrientation,
           () => opGen === this.cameraOpGen,
-          { requireKnownMismatch: true },
+          { requireKnownMismatch: true, excludeStrategies: new Set([captureStrategy]) },
         );
       }
       if (
@@ -4628,6 +4836,10 @@ export class JsCallController {
         : false;
       const targetVideoDevice = videoDeviceId || this.selectedVideoDeviceId || null;
       const startOrientation = getDeviceOrientation();
+      const startStrategy = this._preferredCaptureStrategy(startOrientation);
+      if (video) {
+        this._resetOrientationRepairState(startOrientation);
+      }
       let stream;
       if (video) {
         try {
@@ -4637,6 +4849,7 @@ export class JsCallController {
               targetVideoDevice,
               this.preferredFacingMode,
               startOrientation,
+              startStrategy,
             ),
             () => !audio || audioOpGen === this.audioOpGen || videoOpGen === this.cameraOpGen,
           );
@@ -4648,6 +4861,7 @@ export class JsCallController {
                 targetVideoDevice,
                 this.preferredFacingMode,
                 startOrientation,
+                startStrategy,
               ),
               () => audioOpGen === this.audioOpGen || videoOpGen === this.cameraOpGen,
             );
@@ -4692,6 +4906,7 @@ export class JsCallController {
       }
       if (newVideo) {
         this._registerPendingTrack(newVideo);
+        this._recordCaptureStrategy(newVideo, startStrategy);
       }
 
       let audioCommitted = false;
@@ -4757,7 +4972,7 @@ export class JsCallController {
               newVideo,
               startOrientation,
               () => videoOpGen === this.cameraOpGen,
-              { requireKnownMismatch: true },
+              { requireKnownMismatch: true, excludeStrategies: new Set([startStrategy]) },
             );
           }
           if (this.disposed || this.mediaStopped) {
@@ -5662,12 +5877,15 @@ export class JsCallController {
       }
 
       const captureOrientation = getDeviceOrientation();
+      const captureStrategy = this._preferredCaptureStrategy(captureOrientation);
+      this._resetOrientationRepairState(captureOrientation);
       const stream = await this._getUserMediaWithVideoPresets(
         false,
         this._videoConstraintPresets(
           this.selectedVideoDeviceId,
           this.preferredFacingMode,
           captureOrientation,
+          captureStrategy,
         ),
         () => opGen === this.cameraOpGen,
       );
@@ -5688,6 +5906,7 @@ export class JsCallController {
         throw new Error('no camera track returned');
       }
       this._registerPendingTrack(track);
+      this._recordCaptureStrategy(track, captureStrategy);
       let committed = false;
       let prevToStop = null;
       let added = false;
@@ -5700,7 +5919,7 @@ export class JsCallController {
             track,
             captureOrientation,
             () => opGen === this.cameraOpGen,
-            { requireKnownMismatch: true },
+            { requireKnownMismatch: true, excludeStrategies: new Set([captureStrategy]) },
           );
         }
         if (
@@ -6468,9 +6687,15 @@ export class JsCallController {
       this._releaseLocalCameraForSwitch();
 
       const captureOrientation = getDeviceOrientation();
+      const captureStrategy = this._preferredCaptureStrategy(captureOrientation);
+      this._resetOrientationRepairState(captureOrientation);
       const presets = deviceId
-        ? buildSelectorVideoPresets({ deviceId: { exact: deviceId } }, captureOrientation)
-        : this._videoConstraintPresets(null, prevFacing, captureOrientation);
+        ? buildSelectorVideoPresets(
+            { deviceId: { exact: deviceId } },
+            captureOrientation,
+            captureStrategy,
+          )
+        : this._videoConstraintPresets(null, prevFacing, captureOrientation, captureStrategy);
 
       let track = null;
       let committed = false;
@@ -6491,6 +6716,7 @@ export class JsCallController {
           }
           if (track) {
             this._registerPendingTrack(track);
+            this._recordCaptureStrategy(track, captureStrategy);
           }
           if (this.disposed || this.mediaStopped || opGen !== this.cameraOpGen) {
             throw new Error(
@@ -6507,7 +6733,7 @@ export class JsCallController {
               track,
               captureOrientation,
               () => opGen === this.cameraOpGen,
-              { requireKnownMismatch: true },
+              { requireKnownMismatch: true, excludeStrategies: new Set([captureStrategy]) },
             );
           }
           if (
@@ -6673,11 +6899,17 @@ export class JsCallController {
       try {
         try {
           const captureOrientation = getDeviceOrientation();
+          const captureStrategy = this._preferredCaptureStrategy(captureOrientation);
+          this._resetOrientationRepairState(captureOrientation);
           // 1. Try exact facingMode first (most reliable on iOS Safari & Android phones).
           try {
             const s = await this._getUserMediaWithVideoPresets(
               false,
-              buildSelectorVideoPresets({ facingMode: { exact: nextFacing } }, captureOrientation),
+              buildSelectorVideoPresets(
+                { facingMode: { exact: nextFacing } },
+                captureOrientation,
+                captureStrategy,
+              ),
               isCurrentOp,
             );
             track = extractTrack(s);
@@ -6711,6 +6943,7 @@ export class JsCallController {
                 buildSelectorVideoPresets(
                   { facingMode: { ideal: nextFacing } },
                   captureOrientation,
+                  captureStrategy,
                 ),
                 isCurrentOp,
               );
@@ -6738,9 +6971,11 @@ export class JsCallController {
                   }
                   track = candidate;
                   this._registerPendingTrack(track);
+                  this._recordCaptureStrategy(track, captureStrategy);
                   if (this._needsImmediateOrientationEnforce(track, captureOrientation)) {
                     await this._enforceTrackOrientation(track, captureOrientation, isCurrentOp, {
                       requireKnownMismatch: true,
+                      excludeStrategies: new Set([captureStrategy]),
                     });
                   }
                   if (
@@ -6818,7 +7053,11 @@ export class JsCallController {
             if (altId) {
               const s = await this._getUserMediaWithVideoPresets(
                 false,
-                buildSelectorVideoPresets({ deviceId: { exact: altId } }, captureOrientation),
+                buildSelectorVideoPresets(
+                  { deviceId: { exact: altId } },
+                  captureOrientation,
+                  captureStrategy,
+                ),
                 isCurrentOp,
               );
               track = extractTrack(s);
@@ -6842,10 +7081,12 @@ export class JsCallController {
             );
           }
           this._registerPendingTrack(track);
+          this._recordCaptureStrategy(track, captureStrategy);
 
           if (this._needsImmediateOrientationEnforce(track, captureOrientation)) {
             await this._enforceTrackOrientation(track, captureOrientation, isCurrentOp, {
               requireKnownMismatch: true,
+              excludeStrategies: new Set([captureStrategy]),
             });
           }
           if (

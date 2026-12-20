@@ -12,7 +12,7 @@ use super::{
     geometry::{
         MiniPipGeometry, PIP_GRID_STEPS, PIP_W_STEPS, PipBounds, PipDragAction, PipDragState,
         PipResizeAction, PipResizeCorner, PipResizeState, StageRect, compute_mini_pip_inset_steps,
-        effective_pip_width_bounds, parse_css_px, pip_aspect_for_orient,
+        effective_pip_width_bounds, parse_css_px, pip_aspect_for_attrs,
     },
 };
 
@@ -72,8 +72,9 @@ fn read_computed_pip_width_range(
     is_mini: bool,
 ) -> (f64, f64) {
     let orient = tile.get_attribute("data-pip-orient");
+    let aspect_attr = tile.get_attribute("data-pip-aspect");
     let is_portrait = orient.as_deref() == Some("portrait");
-    let aspect = pip_aspect_for_orient(orient.as_deref());
+    let aspect = pip_aspect_for_attrs(orient.as_deref(), aspect_attr.as_deref());
     let (vw, vh) = viewport_size();
     let (fallback_min, fallback_max) = if is_portrait {
         if is_mini {

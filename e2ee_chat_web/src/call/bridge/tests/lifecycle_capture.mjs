@@ -2065,7 +2065,9 @@ installEnv(doc);
   try {
     const orientationListeners = new Set();
     const windowOrientListeners = new Set();
+    const windowResizeListeners = new Set();
     const mediaQueryListeners = new Set();
+    let coarsePointer = false;
     const fakeOrientation = {
       type: 'portrait-primary',
       addEventListener(type, fn) {
@@ -2086,12 +2088,21 @@ installEnv(doc);
     });
     globalThis.addEventListener = (type, fn) => {
       if (type === 'orientationchange') windowOrientListeners.add(fn);
+      if (type === 'resize') windowResizeListeners.add(fn);
     };
     globalThis.removeEventListener = (type, fn) => {
       if (type === 'orientationchange') windowOrientListeners.delete(fn);
+      if (type === 'resize') windowResizeListeners.delete(fn);
     };
     globalThis.matchMedia = (query) => ({
-      matches: query === '(orientation: portrait)' ? fakeOrientation.type.startsWith('portrait') : false,
+      matches:
+        query === '(pointer: coarse)' || query === '(any-pointer: coarse)'
+          ? coarsePointer
+          : query === '(orientation: portrait)'
+            ? fakeOrientation.type.startsWith('portrait')
+            : query === '(orientation: landscape)'
+              ? fakeOrientation.type.startsWith('landscape')
+              : false,
       addEventListener(type, fn) {
         if (type === 'change') mediaQueryListeners.add(fn);
       },
@@ -2107,6 +2118,7 @@ installEnv(doc);
     const ctrl = new JsCallController('/worker.js', '[]', false, {});
     assert.equal(orientationListeners.size, 1, 'screen.orientation change listener installed');
     assert.equal(windowOrientListeners.size, 1, 'window orientationchange listener installed');
+    assert.equal(windowResizeListeners.size, 1, 'window resize listener installed');
     assert.equal(mediaQueryListeners.size, 1, 'matchMedia orientation listener installed');
 
     const capturedConstraints = [];
@@ -2131,7 +2143,8 @@ installEnv(doc);
       return t;
     };
 
-    // 1. Portrait phone startup requests bounded vertical 720x1280 caps (aspectRatio.max < 1, no hard fps max=30).
+    // 1. Portrait phone startup requests uncropped vertical 720x1280 caps (`resizeMode: 'none'`,
+    //    no `aspectRatio` crop that causes Android sensor-space double-rotation, no hard fps max=30).
     const mic = new FakeTrack('audio', 'rot-mic');
     const cam1 = makeOrientTrack('rot-cam-1', 720, 1280, true);
     nextUserMedia = async (c) => {
@@ -2146,9 +2159,15 @@ installEnv(doc);
       1280,
       'portrait requests height.ideal=1280',
     );
-    assert.ok(
-      capturedConstraints[0].video.aspectRatio.max < 1,
-      'portrait preset bounds aspectRatio.max < 1 so landscape hardware modes are rejected first',
+    assert.equal(
+      capturedConstraints[0].video.resizeMode,
+      'none',
+      'cold-start portrait uses resizeMode=none to avoid sensor-space cropping',
+    );
+    assert.equal(
+      capturedConstraints[0].video.aspectRatio,
+      undefined,
+      'cold-start portrait must not force aspectRatio crop before knowing browser coordinate space',
     );
     assert.equal(
       capturedConstraints[0].video.frameRate.max,
@@ -2158,7 +2177,8 @@ installEnv(doc);
     assert.equal(ctrl.lastCameraOrientation, 'portrait');
 
     // 1a. Cold-start portrait `flipCamera()` where `getUserMedia` initially returns a landscape
-    //     1280x720 back camera immediately repairs it in-place via `applyConstraints` BEFORE commit!
+    //     1280x720 back camera escalates through distinct strategies via `applyConstraints` BEFORE
+    //     commit, learns the winning strategy for portrait, and reuses it on the next flip.
     const rearCam = makeOrientTrack('rot-rear-1', 1280, 720, true);
     rearCam._deviceId = 'rear-cam';
     rearCam._facingMode = 'environment';
@@ -2172,15 +2192,21 @@ installEnv(doc);
     assert.equal(flipInfo.facingMode, 'environment');
     assert.equal(flipGumConstraints.video.width.ideal, 720, 'back camera flip requests portrait width');
     assert.equal(flipGumConstraints.video.height.ideal, 1280, 'back camera flip requests portrait height');
-    assert.ok(flipGumConstraints.video.aspectRatio.max < 1, 'back camera flip bounds portrait aspectRatio');
-    assert.equal(
-      rearCam._appliedConstraints.length,
-      1,
+    assert.equal(flipGumConstraints.video.resizeMode, 'none');
+    assert.ok(
+      rearCam._appliedConstraints.length >= 1,
       'cold-start landscape back camera immediately repaired via applyConstraints before commit',
     );
     assert.equal(rearCam.getSettings().width, 720);
     assert.equal(rearCam.getSettings().height, 1280);
     assert.equal(ctrl.localVideoTrack, rearCam);
+    assert.equal(
+      ctrl.learnedOrientationStrategy.portrait,
+      'bounded',
+      'learns winning portrait strategy from successful applyConstraints repair',
+    );
+    // Reset learned strategy for the clean rotation tests below.
+    ctrl.learnedOrientationStrategy.portrait = null;
 
     // Flip back to front camera (`cam1b`) for the rotation tests below.
     const cam1b = makeOrientTrack('rot-cam-1b', 720, 1280, true);
@@ -2217,7 +2243,7 @@ installEnv(doc);
     assert.equal(cam1b._appliedConstraints.length, 1, 'applyConstraints invoked on rotation');
     assert.equal(cam1b._appliedConstraints[0].width.ideal, 1280);
     assert.equal(cam1b._appliedConstraints[0].height.ideal, 720);
-    assert.ok(cam1b._appliedConstraints[0].aspectRatio.min > 1, 'landscape bounds aspectRatio.min > 1');
+    assert.equal(cam1b._appliedConstraints[0].resizeMode, 'none');
     assert.equal(gumCallsOnInPlaceRotate, 0, 'no re-capture needed when applyConstraints rotates track');
     assert.equal(ctrl.localVideoTrack, cam1b);
     assert.equal(ctrl.lastCameraOrientation, 'landscape');
@@ -2265,14 +2291,25 @@ installEnv(doc);
     assert.equal(ctrl.videoEnabled, false);
     assert.equal(ctrl.lastCameraOrientation, 'portrait', 'retains live disabled track orientation');
 
-    // 5. Desktop narrow window (`screen.orientation = landscape-primary`, `innerWidth < innerHeight`)
-    //    still keeps landscape constraints!
+    // 5. Desktop narrow window (`pointer: fine`, `screen.orientation = landscape-primary`,
+    //    `innerWidth < innerHeight`) keeps landscape constraints, while coarse-pointer mobile
+    //    devices trust the portrait viewport even if `screen.orientation.type` is stale!
     globalThis.innerWidth = 500;
     globalThis.innerHeight = 900;
     fakeOrientation.type = 'landscape-primary';
+    coarsePointer = false;
     const desktopPresets = ctrl._videoConstraintPresets(null, 'user');
-    assert.equal(desktopPresets[0].width.ideal, 1280, 'landscape screen stays 1280x720 in narrow window');
+    assert.equal(desktopPresets[0].width.ideal, 1280, 'landscape desktop stays 1280x720 in narrow window');
     assert.equal(desktopPresets[0].height.ideal, 720);
+    coarsePointer = true;
+    const mobileStaleScreenPresets = ctrl._videoConstraintPresets(null, 'user');
+    assert.equal(
+      mobileStaleScreenPresets[0].width.ideal,
+      720,
+      'coarse-pointer mobile trusts portrait viewport over stale screen.orientation.type',
+    );
+    assert.equal(mobileStaleScreenPresets[0].height.ideal, 1280);
+    coarsePointer = false;
 
     // 6. Disposal removes all orientation listeners and cancels any pending debounce/audit timers.
     fakeOrientation.emitChange();
@@ -2282,11 +2319,13 @@ installEnv(doc);
     assert.equal(ctrl.orientationAuditTimer, null, 'dispose clears post-capture audit timer');
     assert.equal(orientationListeners.size, 0, 'dispose removes screen.orientation listener');
     assert.equal(windowOrientListeners.size, 0, 'dispose removes window orientationchange listener');
+    assert.equal(windowResizeListeners.size, 0, 'dispose removes window resize listener');
     assert.equal(mediaQueryListeners.size, 0, 'dispose removes matchMedia orientation listener');
 
     // 7. Post-capture first-frame orientation audit: when a portrait cold-start track has empty
     //    getSettings() at t=0 and `<video>` decodes landscape 1280x720 on `loadedmetadata`,
-    //    the bridge automatically runs a one-shot forced repair (without looping!).
+    //    the bridge automatically escalates to a distinct `'native'` strategy (no forced width/
+    //    height/aspectRatio crop!) and never loops once repaired.
     fakeOrientation.type = 'portrait-primary';
     globalThis.innerWidth = 390;
     globalThis.innerHeight = 844;
@@ -2311,7 +2350,7 @@ installEnv(doc);
     const ctrl2 = new JsCallController('/worker.js', '[]', false, {});
     const mic2 = new FakeTrack('audio', 'audit-mic');
     // Simulate a cold-start track whose getSettings() initially reports 0x0 and whose
-    // applyConstraints is a no-op so Phase 2 exact-deviceId re-capture must run once!
+    // applyConstraints is a no-op so Phase 2 exact-deviceId re-capture must run with `'native'`.
     const coldCam = makeOrientTrack('audit-cold-cam', 0, 0, false);
     coldCam.applyConstraints = async () => {};
     const repairedCam = makeOrientTrack('audit-repaired-cam', 720, 1280, false);
@@ -2322,8 +2361,9 @@ installEnv(doc);
       }
       repairGumCalls += 1;
       assert.equal(c.video.deviceId?.exact, 'front-cam', 'post-capture audit re-opens exact deviceId');
-      assert.equal(c.video.width.ideal, 720);
-      assert.equal(c.video.height.ideal, 1280);
+      assert.equal(c.video.resizeMode, 'none', 'first repair escalation uses uncropped native strategy');
+      assert.equal(c.video.width, undefined, 'native repair omits asymmetric width constraint');
+      assert.equal(c.video.height, undefined, 'native repair omits asymmetric height constraint');
       return new FakeMediaStream([repairedCam]);
     };
     await ctrl2.startLocalMedia(true, true, null, null, null);
@@ -2340,6 +2380,7 @@ installEnv(doc);
     assert.equal(repairGumCalls, 1, 'post-capture audit triggered exactly one Phase-2 repair');
     assert.equal(ctrl2.localVideoTrack, repairedCam, 'repaired portrait camera committed');
     assert.equal(ctrl2.videoSender.track, repairedCam, 'repaired portrait camera sent to peer');
+    assert.equal(ctrl2.learnedOrientationStrategy.portrait, 'native', 'learns winning native strategy');
 
     // Even if the element somehow emitted another landscape resize event on the repaired track,
     // `orientationRepairedTracks` prevents an infinite re-capture loop.
@@ -2428,6 +2469,85 @@ installEnv(doc);
     assert.equal(previewListeners3.get('playing')?.size ?? 0, 0, 'camera off clears audit listeners');
     assert.equal(ctrl3.orientationAuditTimer, null, 'camera off clears audit timer');
     ctrl3.dispose();
+
+    // 9. Sensor-space mobile escalation (`uncropped` -> `native` -> `swapped`): when a driver
+    //    yields landscape-cropped frames for both `uncropped` and `native`, and ONLY produces
+    //    portrait `720x1280` when given sensor-space `1280x720` (`swapped`), the controller
+    //    escalates cleanly, learns `'swapped'` for portrait, and reuses it on `flipCamera()`!
+    const doc4 = new FakeDocument();
+    installEnv(doc4);
+    const localPreviewEl4 = new FakeMediaElement('call-preview-video-0', { muted: true });
+    localPreviewEl4.readyState = 0;
+    localPreviewEl4.videoWidth = 0;
+    localPreviewEl4.videoHeight = 0;
+    const previewListeners4 = new Map();
+    localPreviewEl4.addEventListener = (type, fn) => {
+      if (!previewListeners4.has(type)) previewListeners4.set(type, new Set());
+      previewListeners4.get(type).add(fn);
+    };
+    localPreviewEl4.removeEventListener = (type, fn) => {
+      previewListeners4.get(type)?.delete(fn);
+    };
+    localPreviewEl4.emit = (type) => {
+      for (const fn of Array.from(previewListeners4.get(type) || [])) {
+        fn();
+      }
+    };
+    doc4.register(localPreviewEl4);
+
+    const ctrl4 = new JsCallController('/worker.js', '[]', false, {});
+    const mic4 = new FakeTrack('audio', 'sensor-mic');
+    const sensorStartCam = makeOrientTrack('sensor-cam-start', 0, 0, false);
+    sensorStartCam.applyConstraints = async () => {};
+    const sensorNativeCam = makeOrientTrack('sensor-cam-native', 0, 0, false);
+    sensorNativeCam.applyConstraints = async () => {};
+    const sensorSwappedCam = makeOrientTrack('sensor-cam-swapped', 720, 1280, false);
+    const sensorRearCam = makeOrientTrack('sensor-rear-swapped', 720, 1280, false);
+    sensorRearCam._deviceId = 'rear-cam';
+    sensorRearCam._facingMode = 'environment';
+    const sensorRequests = [];
+    nextUserMedia = async (c) => {
+      sensorRequests.push(c.video);
+      if (c.audio) {
+        return new FakeMediaStream([mic4, sensorStartCam]);
+      }
+      if (c.video.facingMode?.exact === 'environment') {
+        return new FakeMediaStream([sensorRearCam]);
+      }
+      if (c.video.width === undefined) {
+        return new FakeMediaStream([sensorNativeCam]);
+      }
+      return new FakeMediaStream([sensorSwappedCam]);
+    };
+
+    await ctrl4.startLocalMedia(true, true, null, null, null);
+    ctrl4.attachMediaStreams(null, null, 'call-preview-video-0', null, null);
+    // Start track decodes landscape-cropped 720x405 -> triggers repair #1 (`native`).
+    localPreviewEl4.readyState = 2;
+    localPreviewEl4.videoWidth = 720;
+    localPreviewEl4.videoHeight = 405;
+    localPreviewEl4.emit('loadedmetadata');
+    await ctrl4.cameraOpQueue;
+    await flushMicrotasks(15);
+    assert.equal(ctrl4.localVideoTrack, sensorNativeCam, 'repair #1 tries native uncropped');
+
+    // Suppose `native` ALSO decodes 720x405 -> repair #2 escalates to `swapped` (`1280x720` uncropped)!
+    localPreviewEl4.emit('loadedmetadata');
+    await ctrl4.cameraOpQueue;
+    await flushMicrotasks(15);
+    assert.equal(ctrl4.localVideoTrack, sensorSwappedCam, 'repair #2 escalates to swapped sensor strategy');
+    assert.equal(sensorRequests[2].width.ideal, 1280, 'swapped strategy requests landscape sensor width 1280');
+    assert.equal(sensorRequests[2].height.ideal, 720, 'swapped strategy requests landscape sensor height 720');
+    assert.equal(ctrl4.learnedOrientationStrategy.portrait, 'swapped', 'learns swapped strategy for portrait');
+
+    // Now flipping to rear camera immediately uses learned `'swapped'` strategy on attempt #1!
+    await ctrl4.flipCamera();
+    const rearReq = sensorRequests[sensorRequests.length - 1];
+    assert.equal(rearReq.facingMode.exact, 'environment');
+    assert.equal(rearReq.width.ideal, 1280, 'flipCamera reuses learned swapped strategy immediately');
+    assert.equal(rearReq.height.ideal, 720);
+    assert.equal(ctrl4.localVideoTrack, sensorRearCam);
+    ctrl4.dispose();
   } finally {
     if (prevScreen === undefined) {
       delete globalThis.screen;

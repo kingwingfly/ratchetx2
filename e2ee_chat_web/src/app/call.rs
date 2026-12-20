@@ -22,7 +22,7 @@ use crate::{
     call::bridge::MediaDeviceKind,
     icon::{Icon, icon},
     state::{CallPhase, Phase, format_duration_secs},
-    util::{Timeout, monotonic_now_ms},
+    util::{Interval, Timeout, monotonic_now_ms},
 };
 
 use super::{
@@ -46,7 +46,8 @@ pub(super) use compositor::{
     AvailableVideoSources, CallCompositorState, CallVideoSource, MAIN_VIDEO_ELEMENT_ID,
     PREVIEW_VIDEO_ELEMENT_IDS, PREVIEW_WINDOW_COUNT, StreamElementIds, default_main_source,
     default_preview_corner, local_share_pill_label, resolve_minimized_video_source,
-    resolve_video_fit_contain, should_mirror_source, sync_call_compositor_state,
+    resolve_video_fit_contain, resolve_video_fit_contain_dims, should_mirror_source,
+    sync_call_compositor_state,
 };
 #[cfg(test)]
 pub(super) use controls::{
@@ -71,10 +72,11 @@ pub(super) use fullscreen::{
 pub(super) use geometry::{
     ClientPoint, DEFAULT_PIP_W_STEP, MINI_PIP_PAD_STEP_PX, MiniPipGeometry, PIP_DRAG_THRESHOLD_PX,
     PIP_GRID_STEPS, PIP_W_STEPS, PipBounds, PipDragAction, PipDragState, PipResizeAction,
-    PipResizeCorner, PipResizeState, RESIZE_STEP_TOLERANCE_PX, StageRect, classify_video_portrait,
-    compute_corner_resize, compute_mini_pip_inset_steps, effective_pip_width_bounds,
-    is_portrait_stage_dimensions, is_portrait_video_dimensions, parse_css_px,
-    pip_aspect_for_orient, quantize_pip_step,
+    PipResizeCorner, PipResizeState, RESIZE_STEP_TOLERANCE_PX, StageRect, VideoAspectPreset,
+    classify_video_aspect_preset, classify_video_portrait, compute_corner_resize,
+    compute_mini_pip_inset_steps, effective_pip_width_bounds, is_portrait_stage_dimensions,
+    is_portrait_video_dimensions, parse_css_px, pip_aspect_for_attrs, pip_aspect_for_orient,
+    quantize_pip_step,
 };
 #[cfg(test)]
 pub(super) use incoming::active_incoming_call_layer;
@@ -96,7 +98,8 @@ use compositor::{
     AvailableVideoSources as LiveVideoSources, CallCompositorState as CompositorState,
     CallVideoSource as VideoSource, PREVIEW_VIDEO_ELEMENT_IDS as PREVIEW_EL_IDS,
     PREVIEW_WINDOW_COUNT as PREVIEW_SLOTS, resolve_minimized_video_source as resolve_mini_source,
-    resolve_video_fit_contain as resolve_fit_contain, should_mirror_source as check_mirror_source,
+    resolve_video_fit_contain_dims as resolve_fit_contain_dims,
+    should_mirror_source as check_mirror_source,
     sync_call_compositor_state as sync_compositor_state,
 };
 use controls::{
@@ -111,9 +114,9 @@ use devices::{
 use fullscreen::FullscreenController;
 use geometry::{
     MiniPipGeometry as MiniGeometry, PIP_KEY_NUDGE_STEPS, PIP_KEY_RESIZE_STEPS,
+    VideoAspectPreset as AspectPreset, classify_video_aspect_preset as classify_video_aspect,
     classify_video_portrait as classify_video_dims_portrait,
     is_portrait_stage_dimensions as stage_dims_are_portrait,
-    is_portrait_video_dimensions as video_dims_are_portrait,
 };
 use gestures::{
     MiniPipLayoutSnapshot, PipDragBinding, PipResizeBinding, install_geometry_invalidation,
@@ -129,6 +132,19 @@ use shortcuts::{
     should_transfer_call_focus as check_transfer_call_focus,
 };
 use stats::CallStatsDrawer;
+
+/// Polling interval (ms) for active `<video>` intrinsic pixel dimension changes (`videoWidth ×
+/// videoHeight`), guaranteeing Safari and CVO mid-stream orientation changes always update layout
+/// even when the browser omits the DOM `resize` event.
+const VIDEO_DIM_POLL_MS: i32 = 250;
+
+fn read_video_dims(video_ref: NodeRef<html::Video>) -> Option<(u32, u32)> {
+    video_ref.try_get_untracked().flatten().and_then(|v| {
+        let w = v.video_width();
+        let h = v.video_height();
+        (w > 0 && h > 0).then_some((w, h))
+    })
+}
 
 /// Slim live call strip rendered directly beneath `<TopBar />` when a call is minimized so users
 /// can keep messaging and switching chats without dropping call audio or controls.
@@ -157,7 +173,13 @@ fn MinimizedCallBarBody() -> impl IntoView {
     let mini_bar_ref = NodeRef::<html::Div>::new();
     let mini_pip_ref = NodeRef::<html::Div>::new();
     let mini_video_ref = NodeRef::<html::Video>::new();
-    let mini_video_portrait = RwSignal::new(false);
+    let mini_video_dims = RwSignal::new(None::<(u32, u32)>);
+    let mini_video_preset = Memo::new(move |_| {
+        mini_video_dims
+            .get()
+            .and_then(|(w, h)| classify_video_aspect(w, h))
+    });
+    let mini_dim_poll = StoredValue::new_local(None::<Interval>);
     let mini_geometry = RwSignal::new(MiniGeometry::default());
     let mini_pad_steps = RwSignal::new((4u8, 5u8));
     let last_mini_layout = StoredValue::new(None::<MiniPipLayoutSnapshot>);
@@ -191,6 +213,7 @@ fn MinimizedCallBarBody() -> impl IntoView {
         }
     });
     on_cleanup(move || {
+        let _ = mini_dim_poll.try_set_value(None);
         cancel_mini_gestures();
         blur_listener.remove();
         vis_listener.remove();
@@ -241,12 +264,10 @@ fn MinimizedCallBarBody() -> impl IntoView {
     let show_mini_video = Memo::new(move |_| mini_video_source.get().is_some());
 
     let sync_mini_video_orient = move || {
-        let portrait = mini_video_ref
-            .try_get_untracked()
-            .flatten()
-            .is_some_and(|v| video_dims_are_portrait(v.video_width(), v.video_height()));
-        if mini_video_portrait.get_untracked() != portrait {
-            mini_video_portrait.set(portrait);
+        if let Some(dims) = read_video_dims(mini_video_ref)
+            && mini_video_dims.try_get_untracked() != Some(Some(dims))
+        {
+            let _ = mini_video_dims.try_set(Some(dims));
         }
     };
 
@@ -255,13 +276,20 @@ fn MinimizedCallBarBody() -> impl IntoView {
         let _sharing = share_state.get();
         let _source = mini_video_source.get();
         if !show_mini_video.get() {
+            let _ = mini_dim_poll.try_set_value(None);
             cancel_mini_gestures();
-            if mini_video_portrait.get_untracked() {
-                mini_video_portrait.set(false);
+            if mini_video_dims.try_get_untracked() != Some(None) {
+                let _ = mini_video_dims.try_set(None);
             }
         } else {
             refresh_mini_bounds();
             sync_mini_video_orient();
+            if mini_dim_poll.try_with_value(Option::is_some) != Some(true) {
+                let _ = mini_dim_poll
+                    .try_set_value(Some(Interval::new(VIDEO_DIM_POLL_MS, move || {
+                        sync_mini_video_orient()
+                    })));
+            }
         }
     });
 
@@ -387,7 +415,22 @@ fn MinimizedCallBarBody() -> impl IntoView {
             data-pip-w=move || mini_geometry.with(|g| g.w_step.to_string())
             data-pip-pad-t=move || mini_pad_steps.get().0.to_string()
             data-pip-pad-b=move || mini_pad_steps.get().1.to_string()
-            data-pip-orient=move || if mini_video_portrait.get() { "portrait" } else { "landscape" }
+            data-pip-orient=move || {
+                if mini_video_preset
+                    .get()
+                    .is_some_and(AspectPreset::is_portrait)
+                {
+                    "portrait"
+                } else {
+                    "landscape"
+                }
+            }
+            data-pip-aspect=move || {
+                mini_video_preset
+                    .get()
+                    .map(AspectPreset::as_attr)
+                    .unwrap_or("16-9")
+            }
             hidden=move || !show_mini_video.get()
             data-testid="call-mini-pip"
             title="Click to expand · Drag to move · Drag corners to resize"
@@ -421,11 +464,12 @@ fn MinimizedCallBarBody() -> impl IntoView {
                 muted
                 on:loadedmetadata=move |_| sync_mini_video_orient()
                 on:loadeddata=move |_| sync_mini_video_orient()
+                on:canplay=move |_| sync_mini_video_orient()
                 on:resize=move |_| sync_mini_video_orient()
                 on:playing=move |_| sync_mini_video_orient()
                 on:emptied=move |_| {
-                    if mini_video_portrait.get_untracked() {
-                        mini_video_portrait.set(false);
+                    if mini_video_dims.try_get_untracked() != Some(None) {
+                        let _ = mini_video_dims.try_set(None);
                     }
                 }
             ></video>
@@ -550,24 +594,46 @@ where
 
     let swap_hit_ref = NodeRef::<html::Div>::new();
     let video_ref = NodeRef::<html::Video>::new();
-    let video_portrait = RwSignal::new(false);
+    let preview_video_dims = RwSignal::new(None::<(u32, u32)>);
+    let preview_video_preset = Memo::new(move |_| {
+        preview_video_dims
+            .get()
+            .and_then(|(w, h)| classify_video_aspect(w, h))
+    });
+    let preview_dim_poll = StoredValue::new_local(None::<Interval>);
     let sync_preview_orient = move || {
-        let portrait = video_ref
-            .try_get_untracked()
-            .flatten()
-            .is_some_and(|v| video_dims_are_portrait(v.video_width(), v.video_height()));
-        if video_portrait.get_untracked() != portrait {
-            video_portrait.set(portrait);
+        if let Some(dims) = read_video_dims(video_ref)
+            && preview_video_dims.try_get_untracked() != Some(Some(dims))
+        {
+            let _ = preview_video_dims.try_set(Some(dims));
         }
     };
-    Effect::new(move || {
-        if slot_source.get().is_none() || !slot_visible.get() {
-            if video_portrait.get_untracked() {
-                video_portrait.set(false);
+    on_cleanup(move || {
+        let _ = preview_dim_poll.try_set_value(None);
+    });
+    Effect::new(move |prev_src: Option<Option<VideoSource>>| {
+        let cur_src = slot_source.get();
+        let visible = slot_visible.get();
+        if cur_src.is_none() || !visible {
+            let _ = preview_dim_poll.try_set_value(None);
+            if preview_video_dims.try_get_untracked() != Some(None) {
+                let _ = preview_video_dims.try_set(None);
             }
         } else {
+            if prev_src.is_some_and(|prev| prev != cur_src)
+                && preview_video_dims.try_get_untracked() != Some(None)
+            {
+                let _ = preview_video_dims.try_set(None);
+            }
             sync_preview_orient();
+            if preview_dim_poll.try_with_value(Option::is_some) != Some(true) {
+                let _ = preview_dim_poll
+                    .try_set_value(Some(Interval::new(VIDEO_DIM_POLL_MS, move || {
+                        sync_preview_orient()
+                    })));
+            }
         }
+        cur_src
     });
     let do_swap = move |keyboard: bool| {
         let prev_focus = keyboard.then(|| document().active_element()).flatten();
@@ -612,7 +678,22 @@ where
             data-pip-y=move || compositor.with(|c| c.previews[slot].y.to_string())
             data-pip-w=move || compositor.with(|c| c.previews[slot].w_step.to_string())
             data-pip-z=move || compositor.with(|c| c.previews[slot].z_rank.to_string())
-            data-pip-orient=move || if video_portrait.get() { "portrait" } else { "landscape" }
+            data-pip-orient=move || {
+                if preview_video_preset
+                    .get()
+                    .is_some_and(AspectPreset::is_portrait)
+                {
+                    "portrait"
+                } else {
+                    "landscape"
+                }
+            }
+            data-pip-aspect=move || {
+                preview_video_preset
+                    .get()
+                    .map(AspectPreset::as_attr)
+                    .unwrap_or("16-9")
+            }
             hidden=move || !slot_visible.get()
             on:pointerdown=move |ev: ev::PointerEvent| {
                 if ev.is_primary() && ev.button() == 0 {
@@ -663,11 +744,12 @@ where
                 muted
                 on:loadedmetadata=move |_| sync_preview_orient()
                 on:loadeddata=move |_| sync_preview_orient()
+                on:canplay=move |_| sync_preview_orient()
                 on:resize=move |_| sync_preview_orient()
                 on:playing=move |_| sync_preview_orient()
                 on:emptied=move |_| {
-                    if video_portrait.get_untracked() {
-                        video_portrait.set(false);
+                    if preview_video_dims.try_get_untracked() != Some(None) {
+                        let _ = preview_video_dims.try_set(None);
                     }
                 }
             ></video>
@@ -869,8 +951,14 @@ fn ActiveCallOverlayBody(
     let devices_open = RwSignal::new(false);
     let open_picker = RwSignal::new(None::<MediaDeviceKind>);
     let video_fit_override = RwSignal::new(None::<bool>);
-    let main_video_portrait = RwSignal::new(None::<bool>);
-    let initial_stage_portrait = {
+    let main_video_dims = RwSignal::new(None::<(u32, u32)>);
+    let main_video_preset = Memo::new(move |_| {
+        main_video_dims
+            .get()
+            .and_then(|(w, h)| classify_video_aspect(w, h))
+    });
+    let main_dim_poll = StoredValue::new_local(None::<Interval>);
+    let (initial_stage_dims, initial_stage_portrait) = {
         let win = window();
         let w = win
             .inner_width()
@@ -882,43 +970,65 @@ fn ActiveCallOverlayBody(
             .ok()
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
-        stage_dims_are_portrait(w, h).unwrap_or(false)
+        let dims = (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h));
+        (dims, stage_dims_are_portrait(w, h).unwrap_or(false))
     };
+    let stage_dims = RwSignal::new(initial_stage_dims);
     let stage_portrait = RwSignal::new(initial_stage_portrait);
     let chrome_hidden = RwSignal::new(false);
     let active_drags = RwSignal::new(0u8);
     let is_dragging = move || active_drags.get() > 0;
 
     let sync_stage_orient = move || {
-        let from_stage = stage_ref.try_get_untracked().flatten().and_then(|el| {
-            let rect = el.get_bounding_client_rect();
-            stage_dims_are_portrait(rect.width(), rect.height())
-        });
-        let portrait = from_stage.unwrap_or_else(|| {
-            let win = window();
-            let w = win
-                .inner_width()
-                .ok()
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let h = win
-                .inner_height()
-                .ok()
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            stage_dims_are_portrait(w, h).unwrap_or(false)
-        });
+        let measured = stage_ref
+            .try_get_untracked()
+            .flatten()
+            .and_then(|el| {
+                let rect = el.get_bounding_client_rect();
+                let w = rect.width();
+                let h = rect.height();
+                (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
+            })
+            .or_else(|| {
+                let win = window();
+                let w = win
+                    .inner_width()
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let h = win
+                    .inner_height()
+                    .ok()
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then_some((w, h))
+            });
+        if stage_dims.try_get_untracked() != Some(measured) {
+            let _ = stage_dims.try_set(measured);
+        }
+        let portrait = measured
+            .and_then(|(w, h)| stage_dims_are_portrait(w, h))
+            .unwrap_or(false);
         if stage_portrait.try_get_untracked() != Some(portrait) {
             let _ = stage_portrait.try_set(portrait);
         }
     };
     let sync_main_video_orient = move || {
-        let orient = main_video_ref
-            .try_get_untracked()
-            .flatten()
-            .and_then(|v| classify_video_dims_portrait(v.video_width(), v.video_height()));
-        if main_video_portrait.try_get_untracked() != Some(orient) {
-            let _ = main_video_portrait.try_set(orient);
+        let Some(dims) = read_video_dims(main_video_ref) else {
+            return;
+        };
+        let prev = main_video_dims.try_get_untracked().flatten();
+        if prev != Some(dims) {
+            let prev_portrait = prev.and_then(|(w, h)| classify_video_dims_portrait(w, h));
+            let next_portrait = classify_video_dims_portrait(dims.0, dims.1);
+            if prev_portrait.is_some()
+                && next_portrait.is_some()
+                && prev_portrait != next_portrait
+                && video_fit_override.try_get_untracked() != Some(None)
+            {
+                let _ = video_fit_override.try_set(None);
+            }
+            let _ = main_video_dims.try_set(Some(dims));
         }
     };
     Effect::new(move || {
@@ -1065,7 +1175,7 @@ fn ActiveCallOverlayBody(
             devices_open.set(false);
             open_picker.set(None);
             video_fit_override.set(None);
-            main_video_portrait.set(None);
+            main_video_dims.set(None);
             chrome_hidden.set(false);
             layout_focus_raf.cancel();
             cancel_all_gestures();
@@ -1093,20 +1203,33 @@ fn ActiveCallOverlayBody(
     let show_main_video = Memo::new(move |_| main_source.get().is_some());
     Effect::new(move |prev_src: Option<Option<VideoSource>>| {
         let cur_src = main_source.get();
-        if cur_src.is_none() || prev_src.is_some_and(|prev| prev != cur_src) {
-            if main_video_portrait.try_get_untracked() != Some(None) {
-                let _ = main_video_portrait.try_set(None);
+        if cur_src.is_none() {
+            let _ = main_dim_poll.try_set_value(None);
+            if main_video_dims.try_get_untracked() != Some(None) {
+                let _ = main_video_dims.try_set(None);
             }
         } else {
+            if prev_src.is_some_and(|prev| prev != cur_src)
+                && main_video_dims.try_get_untracked() != Some(None)
+            {
+                let _ = main_video_dims.try_set(None);
+            }
             sync_main_video_orient();
+            if main_dim_poll.try_with_value(Option::is_some) != Some(true) {
+                let _ = main_dim_poll
+                    .try_set_value(Some(Interval::new(VIDEO_DIM_POLL_MS, move || {
+                        sync_main_video_orient()
+                    })));
+            }
         }
         cur_src
     });
     let main_fit_contain = Memo::new(move |_| {
-        resolve_fit_contain(
+        resolve_fit_contain_dims(
             main_source.get(),
             video_fit_override.get(),
-            main_video_portrait.get(),
+            main_video_dims.get(),
+            stage_dims.get(),
             stage_portrait.get(),
         )
     });
@@ -1362,6 +1485,7 @@ fn ActiveCallOverlayBody(
     on_cleanup(move || {
         let _ = alive.try_set_value(false);
         let _ = chrome_timer.try_set_value(None);
+        let _ = main_dim_poll.try_set_value(None);
         mount_focus_raf.cancel();
         attach_raf.cancel();
         layout_focus_raf.cancel();
@@ -1426,6 +1550,10 @@ fn ActiveCallOverlayBody(
         )
     });
 
+    let has_any_video_stage = Memo::new(move |_| {
+        show_main_video.get() || preview_visibility.get().into_iter().any(|v| v)
+    });
+
     let on_stage_click = move |_| {
         if chrome_revealed_on_pointerdown.try_get_value() == Some(true)
             || chrome_hidden.try_get_untracked() == Some(true)
@@ -1434,12 +1562,17 @@ fn ActiveCallOverlayBody(
             reset_chrome_timer(true);
             return;
         }
+        let had_drawer = stats_open.get_untracked() || devices_open.get_untracked();
         if stats_open.get_untracked() {
             stats_open.set(false);
         }
         if devices_open.get_untracked() {
             devices_open.set(false);
             open_picker.set(None);
+        }
+        if !had_drawer && auto_hide_eligible.try_get_untracked() == Some(true) {
+            let _ = chrome_timer.try_set_value(None);
+            let _ = chrome_hidden.try_set(true);
         }
     };
 
@@ -1464,6 +1597,7 @@ fn ActiveCallOverlayBody(
     view! {
         <section
             class="call-overlay"
+            class:has-video=move || has_any_video_stage.get()
             class:fullscreen=move || fullscreen.is_fullscreen.get()
             class:chrome-hidden=move || chrome_hidden.get()
             class:manipulating=is_dragging
@@ -1547,6 +1681,18 @@ fn ActiveCallOverlayBody(
                     data-video-source=move || {
                         main_source.get().map(VideoSource::as_attr).unwrap_or("")
                     }
+                    data-video-orient=move || {
+                        main_video_preset
+                            .get()
+                            .map(|p| if p.is_portrait() { "portrait" } else { "landscape" })
+                            .unwrap_or("")
+                    }
+                    data-video-aspect=move || {
+                        main_video_preset
+                            .get()
+                            .map(AspectPreset::as_attr)
+                            .unwrap_or("")
+                    }
                     hidden=move || !show_main_video.get()
                     autoplay
                     playsinline
@@ -1555,11 +1701,12 @@ fn ActiveCallOverlayBody(
                     data-testid="call-remote-video"
                     on:loadedmetadata=move |_| sync_main_video_orient()
                     on:loadeddata=move |_| sync_main_video_orient()
+                    on:canplay=move |_| sync_main_video_orient()
                     on:resize=move |_| sync_main_video_orient()
                     on:playing=move |_| sync_main_video_orient()
                     on:emptied=move |_| {
-                        if main_video_portrait.try_get_untracked() != Some(None) {
-                            let _ = main_video_portrait.try_set(None);
+                        if main_video_dims.try_get_untracked() != Some(None) {
+                            let _ = main_video_dims.try_set(None);
                         }
                     }
                     on:dblclick=move |_| {

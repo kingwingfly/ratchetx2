@@ -196,6 +196,75 @@ pub(in crate::app) struct ClientPoint {
     pub y: f64,
 }
 
+/// Quantized strict-CSP aspect-ratio preset for floating PiP windows and video elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum VideoAspectPreset {
+    Portrait9x16,
+    Portrait3x4,
+    Square1x1,
+    Landscape4x3,
+    Landscape16x9,
+}
+
+impl VideoAspectPreset {
+    pub(in crate::app) const fn as_attr(self) -> &'static str {
+        match self {
+            Self::Portrait9x16 => "9-16",
+            Self::Portrait3x4 => "3-4",
+            Self::Square1x1 => "1-1",
+            Self::Landscape4x3 => "4-3",
+            Self::Landscape16x9 => "16-9",
+        }
+    }
+
+    pub(in crate::app) const fn is_portrait(self) -> bool {
+        matches!(self, Self::Portrait9x16 | Self::Portrait3x4)
+    }
+
+    pub(in crate::app) const fn ratio(self) -> f64 {
+        match self {
+            Self::Portrait9x16 => 9.0 / 16.0,
+            Self::Portrait3x4 => 3.0 / 4.0,
+            Self::Square1x1 => 1.0,
+            Self::Landscape4x3 => 4.0 / 3.0,
+            Self::Landscape16x9 => 16.0 / 9.0,
+        }
+    }
+
+    pub(in crate::app) fn from_attr(attr: &str) -> Option<Self> {
+        match attr {
+            "9-16" => Some(Self::Portrait9x16),
+            "3-4" => Some(Self::Portrait3x4),
+            "1-1" => Some(Self::Square1x1),
+            "4-3" => Some(Self::Landscape4x3),
+            "16-9" => Some(Self::Landscape16x9),
+            _ => None,
+        }
+    }
+}
+
+/// Classify decoded `<video>` intrinsic pixel dimensions into a strict-CSP aspect preset.
+pub(in crate::app) fn classify_video_aspect_preset(
+    width: u32,
+    height: u32,
+) -> Option<VideoAspectPreset> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let ratio = f64::from(width) / f64::from(height);
+    Some(if ratio < 0.68 {
+        VideoAspectPreset::Portrait9x16
+    } else if ratio < 0.92 {
+        VideoAspectPreset::Portrait3x4
+    } else if ratio <= 1.09 {
+        VideoAspectPreset::Square1x1
+    } else if ratio <= 1.50 {
+        VideoAspectPreset::Landscape4x3
+    } else {
+        VideoAspectPreset::Landscape16x9
+    })
+}
+
 /// Classify decoded `<video>` intrinsic pixel dimensions into portrait (`Some(true)`),
 /// landscape/square (`Some(false)`), or unknown (`None`) before metadata loads.
 pub(in crate::app) const fn classify_video_portrait(width: u32, height: u32) -> Option<bool> {
@@ -207,6 +276,7 @@ pub(in crate::app) const fn classify_video_portrait(width: u32, height: u32) -> 
 }
 
 /// Whether decoded `<video>` intrinsic pixel dimensions represent portrait orientation.
+#[cfg(test)]
 pub(in crate::app) const fn is_portrait_video_dimensions(width: u32, height: u32) -> bool {
     matches!(classify_video_portrait(width, height), Some(true))
 }
@@ -226,6 +296,16 @@ pub(in crate::app) fn pip_aspect_for_orient(orient: Option<&str>) -> f64 {
         9.0 / 16.0
     } else {
         16.0 / 9.0
+    }
+}
+
+/// Target floating PiP container aspect ratio (`width / height`) honoring `data-pip-aspect`
+/// when present and falling back to `data-pip-orient`.
+pub(in crate::app) fn pip_aspect_for_attrs(orient: Option<&str>, aspect: Option<&str>) -> f64 {
+    if let Some(preset) = aspect.and_then(VideoAspectPreset::from_attr) {
+        preset.ratio()
+    } else {
+        pip_aspect_for_orient(orient)
     }
 }
 
