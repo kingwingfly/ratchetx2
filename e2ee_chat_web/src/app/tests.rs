@@ -5453,3 +5453,24 @@ fn round8h_speaker_picker_normalization_highlight_and_confirmed_default_behavior
         "USB DAC"
     );
 }
+
+#[test]
+fn relay_only_mode_grays_out_and_deactivates_direct_p2p_option() {
+    let settings_src = include_str!("settings.rs");
+    assert!(settings_src.contains("class:disabled=move || call_transport_disabled.get()"));
+    assert!(
+        settings_src.contains("aria-disabled=move || call_transport_disabled.get().to_string()")
+    );
+    assert!(settings_src.contains("!ui.relay_only.get() && ui.allow_direct_p2p.get()"));
+    assert!(settings_src.contains("ui.relay_only.get() || !ui.allow_direct_p2p.get()"));
+
+    let css = include_str!("../../style.css");
+    assert!(css.contains(".theme-mode-toggle.disabled { filter: grayscale(1); }"));
+    assert!(css.contains(".theme-mode-btn:hover:not(.active):not(:disabled)"));
+    assert!(css.contains(".theme-mode-btn:not(:disabled):active"));
+    assert!(css.contains(
+        ".theme-mode-btn:disabled { cursor: not-allowed; color: var(--faint); opacity: .45; }"
+    ));
+    assert!(css.contains(".theme-mode-btn.active:disabled { background: var(--raised); border-color: var(--line-strong); color: var(--muted); box-shadow: none; opacity: .72; }"));
+    assert!(css.contains(".theme-mode-btn:disabled { border-color: transparent; background: Canvas; color: GrayText; opacity: 1; }"));
+}

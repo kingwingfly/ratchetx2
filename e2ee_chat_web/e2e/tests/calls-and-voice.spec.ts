@@ -1905,9 +1905,29 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       // 2. Fail-closed relay-only privacy toggle when no TURN server is configured.
       let aliceSettings = await openSettings(alice.page);
       const relayToggle = aliceSettings.getByTestId('relay-only-toggle');
+      const allowDirectBtn = aliceSettings.getByTestId('call-transport-allow-direct');
+      const preferRelayBtn = aliceSettings.getByTestId('call-transport-prefer-relay');
       await expect(relayToggle).not.toBeChecked();
+      await expect(allowDirectBtn).toBeEnabled();
       await aliceSettings.locator('label.switch-row').click();
       await expect(relayToggle).toBeChecked();
+      await expect(allowDirectBtn).toBeDisabled();
+      await expect(allowDirectBtn).toHaveAttribute('aria-pressed', 'false');
+      await expect(allowDirectBtn).not.toHaveClass(/\bactive\b/);
+      await expect(preferRelayBtn).toBeDisabled();
+      await expect(preferRelayBtn).toHaveAttribute('aria-pressed', 'true');
+      const allowDirectDisabledStyles = await allowDirectBtn.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        const toggleCs = getComputedStyle(el.closest('.theme-mode-toggle')!);
+        return {
+          cursor: cs.cursor,
+          opacity: parseFloat(cs.opacity),
+          filter: toggleCs.filter,
+        };
+      });
+      expect(allowDirectDisabledStyles.cursor).toBe('not-allowed');
+      expect(allowDirectDisabledStyles.opacity).toBeLessThan(0.6);
+      expect(allowDirectDisabledStyles.filter).toContain('grayscale(1)');
       await aliceSettings.getByRole('button', { name: 'Close', exact: true }).click();
       await expect(aliceSettings).not.toHaveAttribute('open', '');
 
@@ -1925,6 +1945,7 @@ test.describe('Pure-PQC 1:1 WebRTC calls and encrypted voice messages (chromium-
       await expect(aliceSettings.getByTestId('relay-only-toggle')).toBeChecked();
       await aliceSettings.locator('label.switch-row').click();
       await expect(aliceSettings.getByTestId('relay-only-toggle')).not.toBeChecked();
+      await expect(aliceSettings.getByTestId('call-transport-allow-direct')).toBeEnabled();
       await aliceSettings.getByRole('button', { name: 'Close', exact: true }).click();
       await expect(aliceSettings).not.toHaveAttribute('open', '');
 

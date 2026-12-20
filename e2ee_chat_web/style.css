@@ -1218,14 +1218,18 @@ dialog.modal.settings[open] { display: flex; flex-direction: column; max-height:
 
 /* Auto/Fixed mode bar & 6 pure-CSS thumbnail preview cards. */
 .theme-mode-bar { padding: 12px 14px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
-.theme-mode-toggle { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: var(--sunken); }
-.theme-mode-btn { padding: 6px 12px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--muted); font-size: 12px; font-weight: 550; line-height: 1.35; cursor: pointer; transition: background .15s ease, border-color .15s ease, color .15s ease, box-shadow .15s ease; }
+.theme-mode-toggle { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: var(--sunken); transition: filter .15s ease, opacity .15s ease; }
+.theme-mode-toggle.disabled { filter: grayscale(1); }
+.theme-mode-btn { padding: 6px 12px; border: 1px solid transparent; border-radius: 7px; background: transparent; color: var(--muted); font-size: 12px; font-weight: 550; line-height: 1.35; cursor: pointer; transition: background .15s ease, border-color .15s ease, color .15s ease, box-shadow .15s ease, opacity .15s ease; }
 @media (hover: hover) {
-  .theme-mode-btn:hover:not(.active) { background: var(--raised); color: var(--text); }
+  .theme-mode-btn:hover:not(.active):not(:disabled) { background: var(--raised); color: var(--text); }
 }
-.theme-mode-btn:active { background: var(--raised); color: var(--text); }
+.theme-mode-btn:not(:disabled):active { background: var(--raised); color: var(--text); }
 .theme-mode-btn.active { background: var(--raised-strong); border-color: var(--accent); color: var(--text-bright); box-shadow: var(--shadow-sm); }
-.modal p.theme-mode-hint { margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
+.theme-mode-btn:disabled { cursor: not-allowed; color: var(--faint); opacity: .45; }
+.theme-mode-btn.active:disabled { background: var(--raised); border-color: var(--line-strong); color: var(--muted); box-shadow: none; opacity: .72; }
+.modal p.theme-mode-hint,
+.modal p.settings-hint { margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
 
 .theme-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 12px 14px 14px; }
 .theme-card { position: relative; display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--raised); box-shadow: var(--glass-inner-shadow); overflow: hidden; transition: border-color .16s ease, box-shadow .16s ease, transform .16s ease, background .16s ease; }
@@ -2850,10 +2854,14 @@ html[data-theme="pure-oled-black"] .call-dock { box-shadow: none; border-color: 
   .theme-card.selected,
   .theme-card.selected-light,
   .theme-card.selected-dark { border: 2px solid Highlight; }
+  .theme-mode-toggle.disabled { filter: none; }
   .theme-mode-btn.active,
   .theme-mode-btn[aria-pressed="true"],
   .theme-chip.active,
   .theme-chip[aria-pressed="true"] { border: 2px solid Highlight; background: Highlight; color: HighlightText; }
+  .theme-mode-btn:disabled { border-color: transparent; background: Canvas; color: GrayText; opacity: 1; }
+  .theme-mode-btn.active:disabled,
+  .theme-mode-btn[aria-pressed="true"]:disabled { border: 2px solid GrayText; background: Canvas; color: GrayText; opacity: 1; }
   .share-option.selected,
   .share-option[aria-selected="true"] { border: 2px solid Highlight; background: Highlight; color: HighlightText; box-shadow: none; }
   .share-option.selected .share-option-text strong,

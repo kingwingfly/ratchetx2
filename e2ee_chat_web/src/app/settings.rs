@@ -461,6 +461,8 @@ pub(super) fn Settings() -> impl IntoView {
             .with(|ops| ops.rotation_error.clone().unwrap_or_default())
     });
     let actions_disabled = Signal::derive(move || ui.settings_busy_tracked());
+    let call_transport_disabled =
+        Signal::derive(move || actions_disabled.get() || ui.relay_only.get());
 
     let toggle_relay_only = move |event: ev::Event| {
         let input: web_sys::HtmlInputElement = event_target(&event);
@@ -1010,16 +1012,23 @@ pub(super) fn Settings() -> impl IntoView {
                         <div class="settings-block">
                             <div
                                 class="theme-mode-toggle"
+                                class:disabled=move || call_transport_disabled.get()
                                 role="group"
                                 aria-label="Default call transport"
+                                aria-disabled=move || call_transport_disabled.get().to_string()
                             >
                                 <button
                                     type="button"
                                     class="theme-mode-btn"
-                                    class:active=move || !ui.allow_direct_p2p.get()
-                                    aria-pressed=move || (!ui.allow_direct_p2p.get()).to_string()
+                                    class:active=move || {
+                                        ui.relay_only.get() || !ui.allow_direct_p2p.get()
+                                    }
+                                    aria-pressed=move || {
+                                        (ui.relay_only.get() || !ui.allow_direct_p2p.get())
+                                            .to_string()
+                                    }
                                     data-testid="call-transport-prefer-relay"
-                                    disabled=move || actions_disabled.get() || ui.relay_only.get()
+                                    disabled=move || call_transport_disabled.get()
                                     on:click=move |_| set_allow_direct_p2p(false)
                                 >
                                     "Prefer TURN relay"
@@ -1027,19 +1036,32 @@ pub(super) fn Settings() -> impl IntoView {
                                 <button
                                     type="button"
                                     class="theme-mode-btn"
-                                    class:active=move || ui.allow_direct_p2p.get()
-                                    aria-pressed=move || ui.allow_direct_p2p.get().to_string()
+                                    class:active=move || {
+                                        !ui.relay_only.get() && ui.allow_direct_p2p.get()
+                                    }
+                                    aria-pressed=move || {
+                                        (!ui.relay_only.get() && ui.allow_direct_p2p.get())
+                                            .to_string()
+                                    }
                                     data-testid="call-transport-allow-direct"
-                                    disabled=move || actions_disabled.get() || ui.relay_only.get()
+                                    disabled=move || call_transport_disabled.get()
                                     on:click=move |_| set_allow_direct_p2p(true)
                                 >
                                     "Allow direct P2P"
                                 </button>
                             </div>
                             <p class="settings-hint">
-                                "By default, calls automatically route through TURN whenever the \
-                                 server provides one, hiding your IP address. Direct P2P is only \
-                                 used if no TURN server is configured or you opt in above."
+                                {move || {
+                                    if ui.relay_only.get() {
+                                        "Disabled while \"Always relay calls\" is on — direct P2P \
+                                         is blocked and every call requires a TURN relay."
+                                    } else {
+                                        "By default, calls automatically route through TURN \
+                                         whenever the server provides one, hiding your IP address. \
+                                         Direct P2P is only used if no TURN server is configured \
+                                         or you opt in above."
+                                    }
+                                }}
                             </p>
                         </div>
                     </div>
