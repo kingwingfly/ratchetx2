@@ -361,7 +361,7 @@ pub(crate) fn same_origin(request: &Request, env: &Env) -> Result<bool> {
     let origin = request.headers().get("origin")?;
     let referer = request.headers().get("referer")?;
     let req_url = request.url()?;
-    let configured_server_id = env.var("SERVER_ID").ok().map(|v| v.to_string());
+    let configured_server_id = var_or_secret(env, "SERVER_ID");
     Ok(same_origin_headers(
         sec_fetch_site.as_deref(),
         origin.as_deref(),
@@ -784,6 +784,16 @@ pub(crate) fn secret(env: &Env, name: &str) -> Option<protocol::Zeroizing<String
         .as_string()
         .map(protocol::Zeroizing::new)
         .filter(|secret| !secret.is_empty())
+}
+
+/// Reads plain-text var `name`, falling back to secret `name` so deployment-specific settings
+/// (such as `SERVER_ID`) can be configured as Cloudflare Secrets and preserved across `cf deploy`.
+pub(crate) fn var_or_secret(env: &Env, name: &str) -> Option<String> {
+    env.var(name)
+        .ok()
+        .or_else(|| env.secret(name).ok())
+        .map(|v| v.to_string().trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 /// Extracts secret `name`, falling back to `env.var(name)` for non-production/test bindings.

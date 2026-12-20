@@ -7,6 +7,7 @@ export default defineConfig(({ mode }) => {
   const enableCloudflareTurn = mode === "turn-cloudflare" || mode === "turn-all";
   const enableCoturn = mode === "turn-coturn" || mode === "turn-all";
   const workerName = isTest ? "e2ee-chat-test" : "e2ee-chat";
+  const chatDomain = isTest ? undefined : process.env.CHAT_DOMAIN?.trim() || undefined;
 
   return {
     worker: {
@@ -16,9 +17,11 @@ export default defineConfig(({ mode }) => {
       workersDev: false,
       previewUrls: false,
 
-      // Attach a custom domain before deploying (`workersDev` is disabled so `__Host-` cookies and
-      // `SERVER_ID` stay bound to your own origin):
-      // domains: ["chat.example.com"],
+      // Custom domain (`workersDev` is disabled so `__Host-` cookies and `SERVER_ID` stay bound to
+      // your own origin). Keep personal domains out of public config by either attaching the Custom
+      // Domain in the Cloudflare Dashboard (preserved across `cf deploy` when `domains` is omitted)
+      // or passing `CHAT_DOMAIN=chat.example.com` when running `cf deploy`.
+      ...(chatDomain ? { domains: [chatDomain] } : {}),
 
       // The server's state, in SQLite-backed Durable Objects (Workers Paid plan 30 s DO CPU budget
       // for Pure-PQC v3 verification): an `IdentityV3` per 32-byte `account_id` (delegation
@@ -84,36 +87,29 @@ export default defineConfig(({ mode }) => {
         FILE_RETENTION_DAYS: bindings.text("90"),
         // How long a sign-in lasts.
         SESSION_DAYS: bindings.text("30"),
-        // Canonical audience (`host[:port]`) matching your custom domain in `domains` above.
-        // Defaults to the request URL origin if omitted; set explicitly in production:
-        // SERVER_ID: bindings.text("chat.example.com"),
+        // Canonical audience (`host[:port]`). Defaults to the request URL origin if omitted; set
+        // via `CHAT_DOMAIN` at deploy time or as a Cloudflare Secret (`SERVER_ID`) via `cf workers
+        // secrets update` / Dashboard (Secrets are preserved across `cf deploy`; plain-text
+        // Dashboard vars are not).
+        ...(chatDomain ? { SERVER_ID: bindings.text(chatDomain) } : {}),
         //
-        // Optional WebRTC ICE (STUN/TURN) configuration for `POST /ice` (all optional; never required).
-        // Because `bindings.secret()` emits `secrets.required` and local `cf dev` only loads `.dev.vars`
-        // keys that match declared `env` bindings, enable a TURN provider explicitly — either by
-        // uncommenting its pair below for production deploys or by running `npx cf dev --mode
-        // turn-cloudflare` / `npx cf dev --mode turn-coturn` / `npx cf dev --mode turn-all` locally:
-        // - Option A (Cloudflare Realtime TURN): set `TURN_KEY_ID` here (or in `.dev.vars`) and bind
-        //   `TURN_API_TOKEN` via `npx cf workers secrets update TURN_API_TOKEN --worker e2ee-chat --type secret_text --text ...`.
-        //   TURN_KEY_ID: bindings.text("your-cloudflare-turn-key-id"),
-        //   TURN_API_TOKEN: bindings.secret(),
-        // - Option B (Self-hosted coturn HMAC-SHA1): set `TURN_URLS` here (or in `.dev.vars`) and bind
-        //   `TURN_SECRET` via `npx cf workers secrets update TURN_SECRET --worker e2ee-chat --type secret_text --text ...`.
-        //   TURN_URLS: bindings.text("turn:turn.example.com:3478?transport=udp,turns:turn.example.com:5349?transport=tcp"),
-        //   TURN_SECRET: bindings.secret(),
-        // - Optional STUN servers (used standalone or alongside TURN):
-        //   STUN_URLS: bindings.text("stun:stun.example.com:3478"),
-        // - Optional ephemeral TURN credential lifetime in seconds (default 3600, clamped 60..=86400):
-        //   TURN_TTL_SECONDS: bindings.text("3600"),
+        // Optional WebRTC ICE (STUN/TURN) configuration for `POST /ice` (all optional; never required
+        // in local `cf dev` or tests).
+        // - Remote deploys: set `TURN_KEY_ID` + `TURN_API_TOKEN` (Cloudflare Realtime TURN) or
+        //   `TURN_URLS` + `TURN_SECRET` (coturn) as Cloudflare Secrets via `cf workers secrets
+        //   update` or the Workers Dashboard (Type: Secret). `cf deploy` sends `keepSecrets: true`,
+        //   so remote Secrets are preserved without hardcoding anything in this file.
+        // - Local dev testing with real TURN: add the keys to `.dev.vars` and run `npx cf dev
+        //   --mode turn-cloudflare`, `--mode turn-coturn`, or `--mode turn-all`.
         ...(enableCloudflareTurn
           ? {
-              TURN_KEY_ID: bindings.text(""),
+              TURN_KEY_ID: bindings.secret(),
               TURN_API_TOKEN: bindings.secret(),
             }
           : {}),
         ...(enableCoturn
           ? {
-              TURN_URLS: bindings.text(""),
+              TURN_URLS: bindings.secret(),
               TURN_SECRET: bindings.secret(),
             }
           : {}),

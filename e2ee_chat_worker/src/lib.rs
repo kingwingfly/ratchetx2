@@ -645,7 +645,7 @@ fn respond(response: connect::Response) -> Result<Response> {
 
 /// The configured relay audience, falling back to the request's origin.
 pub(crate) fn server_id(env: &Env, request: &Request) -> Result<NormalizedAudience> {
-    let configured = env.var("SERVER_ID").ok().map(|v| v.to_string());
+    let configured = auth::var_or_secret(env, "SERVER_ID");
     normalize_server_id(configured.as_deref(), &request.url()?)
 }
 
@@ -847,7 +847,7 @@ async fn subscribe(request: Request, env: &Env) -> Result<Response> {
     // Validate Origin on WebSocket upgrades whenever a browser sends one (CSWSH defense).
     let origin = request.headers().get("origin")?;
     let sec_fetch_site = request.headers().get("sec-fetch-site")?;
-    let configured_server_id = env.var("SERVER_ID").ok().map(|v| v.to_string());
+    let configured_server_id = auth::var_or_secret(env, "SERVER_ID");
     if !auth::ws_upgrade_origin_allowed(
         origin.as_deref(),
         sec_fetch_site.as_deref(),

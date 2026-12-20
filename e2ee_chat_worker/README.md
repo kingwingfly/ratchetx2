@@ -16,9 +16,9 @@ The E2EE chat server as a [Cloudflare Worker](https://developers.cloudflare.com/
   - `ICE_RATE_LIMITER` (`20 / 60s`): `POST /ice` (`429` + `Retry-After: 60`, keyed by normalized IP + hashed cookie tag).
   - A per-isolate `LargeBodyPermit` caps concurrent `PutChunk`, `GetChunk`, `FetchSignedV3`, and `ListInitialMessagesV3` calls at 4 (acquired before reading the body, returning Connect `Code::Unavailable` `503` + `Retry-After: 1`).
   - **Operational caveats**: Cloudflare `[[ratelimits]]` counters are **per-colo and eventually consistent**, so operators **MUST** use a high-entropy random `PASSWORD` (`>= 128` bits, e.g. `openssl rand -base64 24`, never a weak passphrase) and pair with [Cloudflare WAF Rate Limiting rules](https://developers.cloudflare.com/waf/rate-limiting-rules/) for global cross-colo enforcement. When `PASSWORD` is configured, `check_rate_limit` fails **closed** uniformly on missing/misconfigured bindings, runtime throws/rejections, or malformed outcomes.
-- **Stateless ICE Credentials (`POST /ice`)**: Same-origin, cookie-authenticated, rate-limited endpoint returning `{ "iceServers": [...], "relayAvailable": <bool>, "ttl": <secs> }` with `Cache-Control: no-store` and `Pragma: no-cache`. Keeps the Worker 100% zero-knowledge about calls (no `account_id`, peer, or `call_id` parameters; no Durable Object or SQLite state). All ICE variables/secrets are optional:
-  - **Cloudflare Realtime TURN**: set `TURN_KEY_ID` (var or secret) and `TURN_API_TOKEN` (secret via `npx cf workers secrets update TURN_API_TOKEN --worker e2ee-chat --type secret_text --text ...`) to mint short-lived credentials from Cloudflare Realtime TURN (`relayAvailable: true`).
-  - **Self-hosted coturn**: set `TURN_URLS` (comma-separated `turn:`/`turns:` URIs) and `TURN_SECRET` (secret via `npx cf workers secrets update TURN_SECRET --worker e2ee-chat --type secret_text --text ...`) to mint ephemeral `HMAC-SHA1` credentials (`username = "<expiry>:<16-byte-random-hex>"`, `relayAvailable: true`).
+- **Stateless ICE Credentials (`POST /ice`)**: Same-origin, cookie-authenticated, rate-limited endpoint returning `{ "iceServers": [...], "relayAvailable": <bool>, "ttl": <secs> }` with `Cache-Control: no-store` and `Pragma: no-cache`. Keeps the Worker 100% zero-knowledge about calls (no `account_id`, peer, or `call_id` parameters; no Durable Object or SQLite state). All ICE variables/secrets are optional — in remote deployments, set them as **Cloudflare Secrets** (`secret_text` / Dashboard **Type: Secret**, not plain-text Variables) so `cf deploy` preserves them automatically (`keepSecrets: true`) without hardcoding deployment values in `cloudflare.config.ts`:
+  - **Cloudflare Realtime TURN**: set `TURN_KEY_ID` and `TURN_API_TOKEN` as Secrets to mint short-lived credentials from Cloudflare Realtime TURN (`relayAvailable: true`).
+  - **Self-hosted coturn**: set `TURN_URLS` (comma-separated `turn:`/`turns:` URIs) and `TURN_SECRET` as Secrets to mint ephemeral `HMAC-SHA1` credentials (`username = "<expiry>:<16-byte-random-hex>"`, `relayAvailable: true`).
   - **STUN**: set `STUN_URLS` (comma-separated `stun:`/`stuns:` URIs) standalone or alongside TURN.
   - **TTL**: set `TURN_TTL_SECONDS` (default `3600`, clamped to `60..=86400`).
   - When none are configured (local dev / E2E), returns `200 OK` with `{ "iceServers": [], "relayAvailable": false, "ttl": 3600 }`.
@@ -36,22 +36,44 @@ printf 'PASSWORD="%s"\nAUTH_KEY="%s"\n' "$(openssl rand -base64 24)" "$(openssl 
 npx cf dev
 ```
 
-`.dev.vars` holds the secrets for `cf dev`, which warns if one is missing; git ignores it. To test optional TURN secrets locally in `.dev.vars`, run `npx cf dev --mode turn-cloudflare`, `npx cf dev --mode turn-coturn`, or `npx cf dev --mode turn-all` (or uncomment the matching provider block in `cloudflare.config.ts` for production deploys). The objects create their tables themselves.
+`.dev.vars` holds the local secrets for `cf dev` (git ignores it); no TURN credentials are required in local dev (`POST /ice` returns `relayAvailable: false` and calls fall back to direct local P2P). To test real TURN locally, add `TURN_KEY_ID`/`TURN_API_TOKEN` (or `TURN_URLS`/`TURN_SECRET`) to `.dev.vars` and run `npx cf dev --mode turn-cloudflare`, `npx cf dev --mode turn-coturn`, or `npx cf dev --mode turn-all`. The objects create their tables themselves.
 
 # Deploy
 
-`cloudflare.config.ts` sets `workersDev: false`: configure a custom domain under `domains` and matching `SERVER_ID` under `env` before deploying.
+`cloudflare.config.ts` sets `workersDev: false` and intentionally keeps personal domains, `TURN_KEY_ID`, and secrets out of the public config file.
+
+- **Custom domain**: attach your Custom Domain in the Cloudflare Dashboard (**Workers & Pages → `e2ee-chat` → Settings → Domains & Routes → Add → Custom domain**, preserved across `cf deploy` because `domains` is omitted), or pass `CHAT_DOMAIN=chat.example.com` when running `npx cf deploy`.
+- **Secrets (important)**: `cf deploy` preserves remote **Cloudflare Secrets** (`keepSecrets: true`, `secret_text`) and drops undeclared plain-text Dashboard variables (`keepVars: false`). Configure `PASSWORD`, `AUTH_KEY`, and any optional `TURN_KEY_ID`, `TURN_API_TOKEN`, `TURN_TTL_SECONDS`, `TURN_URLS`, `TURN_SECRET`, `STUN_URLS`, or `SERVER_ID` as **Secrets** (Dashboard **Type: Secret** or `cf workers secrets update ... --type secret_text`). If `SERVER_ID` is omitted, it defaults to the request's origin.
+
+First deploy (creates the R2 bucket, uploads initial required + optional secrets in one step, and deletes the temporary file):
 
 ```sh
 npx cf auth login
 npx cf r2 buckets create --name e2ee-chat
 npx cf r2 buckets lifecycle replace e2ee-chat --rules '[{"id":"attachments-v2","enabled":true,"conditions":{"prefix":"v2/attachments/"},"deleteObjectsTransition":{"condition":{"type":"Age","maxAge":8380800}}}]'
-npx cf workers secrets update PASSWORD --worker e2ee-chat --type secret_text --text "$(openssl rand -base64 24)"
-npx cf workers secrets update AUTH_KEY --worker e2ee-chat --type secret_text --text "$(openssl rand -base64 32)"
-npx cf deploy
+SECRETS_FILE="$(mktemp)"
+chmod 600 "$SECRETS_FILE"
+cat > "$SECRETS_FILE" <<EOF
+PASSWORD=$(openssl rand -base64 24)
+AUTH_KEY=$(openssl rand -base64 32)
+# Optional Cloudflare Realtime TURN (remove if not configuring TURN yet):
+# TURN_KEY_ID=<your-realtime-turn-key-id>
+# TURN_API_TOKEN=<your-realtime-turn-api-token>
+# Optional canonical host pin (defaults to request origin):
+# SERVER_ID=chat.example.com
+EOF
+npx cf deploy --secrets-file "$SECRETS_FILE"
+rm -f "$SECRETS_FILE"
 ```
 
-Without both secrets, nobody can sign in, so nobody can use the server (you can also pass `--secrets-file .dev.vars` to `npx cf deploy`). Keep the `v2/attachments/` R2 lifecycle rule at least `FILE_RETENTION_DAYS + 7` (97 days / 8,380,800 s by default) so orphaned chunks from failed alarms are garbage-collected safely after DO expiry. Changing `AUTH_KEY` signs everyone out.
+After the Worker exists, subsequent deploys are simply `npx cf deploy` (all remote Secrets and Dashboard Custom Domains are preserved automatically). Add or rotate individual secrets at any time via the Dashboard (**Type: Secret**) or:
+
+```sh
+npx cf workers secrets update TURN_KEY_ID --worker e2ee-chat --type secret_text --text "<your-turn-key-id>"
+npx cf workers secrets update TURN_API_TOKEN --worker e2ee-chat --type secret_text --text "<your-turn-api-token>"
+```
+
+Without both `PASSWORD` and `AUTH_KEY`, nobody can sign in, so nobody can use the server. Keep the `v2/attachments/` R2 lifecycle rule at least `FILE_RETENTION_DAYS + 7` (97 days / 8,380,800 s by default) so orphaned chunks from failed alarms are garbage-collected safely after DO expiry. Changing `AUTH_KEY` signs everyone out.
 
 ## Upgrading from v2 (`IdentityV2`) to Pure-PQC v3 (`IdentityV3`)
 
