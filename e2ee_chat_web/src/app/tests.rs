@@ -5474,3 +5474,37 @@ fn relay_only_mode_grays_out_and_deactivates_direct_p2p_option() {
     assert!(css.contains(".theme-mode-btn.active:disabled { background: var(--raised); border-color: var(--line-strong); color: var(--muted); box-shadow: none; opacity: .72; }"));
     assert!(css.contains(".theme-mode-btn:disabled { border-color: transparent; background: Canvas; color: GrayText; opacity: 1; }"));
 }
+
+#[test]
+fn preview_pip_tracks_portrait_and_landscape_video_orientations() {
+    use super::call::{
+        StageRect, effective_pip_width_bounds, is_portrait_video_dimensions, pip_aspect_for_orient,
+    };
+
+    assert!(is_portrait_video_dimensions(720, 1280));
+    assert!(is_portrait_video_dimensions(480, 640));
+    assert!(!is_portrait_video_dimensions(1280, 720));
+    assert!(!is_portrait_video_dimensions(720, 720));
+    assert!(!is_portrait_video_dimensions(0, 1280));
+    assert!(!is_portrait_video_dimensions(0, 0));
+
+    assert!((pip_aspect_for_orient(Some("portrait")) - (9.0 / 16.0)).abs() < 1e-9);
+    assert!((pip_aspect_for_orient(Some("landscape")) - (16.0 / 9.0)).abs() < 1e-9);
+    assert!((pip_aspect_for_orient(None) - (16.0 / 9.0)).abs() < 1e-9);
+
+    // Constrained landscape stage (820 x 240) with a portrait 9:16 preview caps width by height * 9/16.
+    let short_stage = StageRect {
+        left: 0.0,
+        top: 0.0,
+        right: 820.0,
+        bottom: 240.0,
+    };
+    let (min_w, max_w) = effective_pip_width_bounds(short_stage, 9.0 / 16.0, 64.0, 260.0);
+    assert!((min_w - 64.0).abs() < 1e-6);
+    assert!((max_w - 135.0).abs() < 1e-6);
+
+    let css = include_str!("../../style.css");
+    assert!(css.contains(".call-stage-pip[data-pip-orient=\"portrait\"]"));
+    assert!(css.contains(".call-mini-pip[data-pip-orient=\"portrait\"]"));
+    assert!(css.contains("aspect-ratio: 9 / 16;"));
+}

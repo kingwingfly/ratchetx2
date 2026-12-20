@@ -247,26 +247,33 @@ pub async fn handle(mut request: Request, env: &Env) -> Result<Response> {
     }
 
     let cf_key_id = read_var(env, "TURN_KEY_ID");
-    let cf_api_token = read_trimmed_secret(env, "TURN_API_TOKEN");
+    let cf_api_token = read_trimmed_secret(env, "TURN_API_TOKEN")
+        .or_else(|| read_trimmed_secret(env, "TURN_KEY_API_TOKEN"));
+    let coturn_secret = read_trimmed_secret(env, "TURN_SECRET");
+    let coturn_urls = read_var(env, "TURN_URLS");
+    let has_cf_key_id = cf_key_id.is_some();
+    let has_cf_api_token = cf_api_token.is_some();
+    let has_coturn_secret = coturn_secret.is_some();
+    let has_coturn_urls = coturn_urls.is_some();
 
-    if let (Some(key_id), Some(api_token)) = (cf_key_id, cf_api_token) {
+    if let (Some(key_id), Some(api_token)) = (cf_key_id.as_deref(), cf_api_token) {
         let started_ms = Date::now().as_millis();
-        match fetch_cloudflare_turn_with_deadline(&key_id, api_token, ttl).await {
+        match fetch_cloudflare_turn_with_deadline(key_id, api_token, ttl).await {
             Ok(servers) => {
                 let elapsed_secs = Date::now().as_millis().saturating_sub(started_ms) / 1000;
                 response_ttl = ttl.saturating_sub(elapsed_secs).max(1);
                 let has_relay = servers_have_relay(&servers);
                 ice_servers.extend(servers);
                 if has_relay {
+                    drop(coturn_secret);
                     relay_available = true;
-                } else if let (Some(turn_secret), Some(turn_urls_raw)) = (
-                    auth::secret_or_var(env, "TURN_SECRET"),
-                    read_var(env, "TURN_URLS"),
-                ) {
+                } else if let (Some(turn_secret), Some(turn_urls_raw)) =
+                    (coturn_secret, coturn_urls.as_deref())
+                {
                     // Cloudflare returned STUN-only (e.g., stripped unusable TURN entries), while
                     // self-hosted coturn is explicitly configured: mint coturn relay credentials so
                     // relay-only clients still receive a working relay.
-                    match mint_configured_coturn(turn_secret, &turn_urls_raw, ttl) {
+                    match mint_configured_coturn(turn_secret, turn_urls_raw, ttl) {
                         Ok(Some(server)) => {
                             ice_servers.push(server);
                             relay_available = true;
@@ -291,11 +298,10 @@ pub async fn handle(mut request: Request, env: &Env) -> Result<Response> {
                 console_error!("Cloudflare Realtime TURN fetch failed: {reason}");
                 // Optional resilience fallback to explicitly configured coturn; otherwise fail
                 // closed with 502 so relay-only clients know TURN is unavailable.
-                if let (Some(turn_secret), Some(turn_urls_raw)) = (
-                    auth::secret_or_var(env, "TURN_SECRET"),
-                    read_var(env, "TURN_URLS"),
-                ) {
-                    match mint_configured_coturn(turn_secret, &turn_urls_raw, ttl) {
+                if let (Some(turn_secret), Some(turn_urls_raw)) =
+                    (coturn_secret, coturn_urls.as_deref())
+                {
+                    match mint_configured_coturn(turn_secret, turn_urls_raw, ttl) {
                         Ok(Some(server)) => {
                             ice_servers.push(server);
                             relay_available = true;
@@ -316,11 +322,14 @@ pub async fn handle(mut request: Request, env: &Env) -> Result<Response> {
                 }
             }
         }
-    } else if let (Some(turn_secret), Some(turn_urls_raw)) = (
-        auth::secret_or_var(env, "TURN_SECRET"),
-        read_var(env, "TURN_URLS"),
-    ) {
-        match mint_configured_coturn(turn_secret, &turn_urls_raw, ttl) {
+    } else if let (Some(turn_secret), Some(turn_urls_raw)) = (coturn_secret, coturn_urls.as_deref())
+    {
+        if let Some(warn_msg) =
+            diagnose_partial_turn_config(has_cf_key_id, has_cf_api_token, false, false)
+        {
+            console_error!("{warn_msg}; falling back to coturn");
+        }
+        match mint_configured_coturn(turn_secret, turn_urls_raw, ttl) {
             Ok(Some(server)) => {
                 ice_servers.push(server);
                 relay_available = true;
@@ -333,6 +342,17 @@ pub async fn handle(mut request: Request, env: &Env) -> Result<Response> {
             }
             Err(msg) => return with_no_cache(Response::error(msg, 500)?),
         }
+    } else if let Some(err_msg) = diagnose_partial_turn_config(
+        has_cf_key_id,
+        has_cf_api_token,
+        has_coturn_secret,
+        has_coturn_urls,
+    ) {
+        console_error!("{err_msg}");
+        return with_no_cache(Response::error(
+            "TURN credential provider is misconfigured",
+            500,
+        )?);
     }
 
     let payload = IceResponse {
@@ -376,6 +396,46 @@ fn read_trimmed_secret(env: &Env, name: &str) -> Option<Zeroizing<String>> {
         return None;
     }
     Some(raw)
+}
+
+/// Detects partially configured TURN credentials so half-configured deployments (for example,
+/// `TURN_KEY_ID` added as a plain-text Dashboard variable and wiped on `cf deploy` while
+/// `TURN_API_TOKEN` survived as a Secret) fail closed with HTTP `500` instead of silently
+/// downgrading clients to `relayAvailable: false` / direct P2P.
+pub(crate) fn diagnose_partial_turn_config(
+    has_cf_key_id: bool,
+    has_cf_api_token: bool,
+    has_coturn_secret: bool,
+    has_coturn_urls: bool,
+) -> Option<&'static str> {
+    match (has_cf_key_id, has_cf_api_token) {
+        (true, false) => {
+            return Some(
+                "incomplete Cloudflare Realtime TURN configuration: TURN_KEY_ID is set, but \
+                 TURN_API_TOKEN (or TURN_KEY_API_TOKEN) is missing; configure both as Cloudflare \
+                 Secrets",
+            );
+        }
+        (false, true) => {
+            return Some(
+                "incomplete Cloudflare Realtime TURN configuration: TURN_API_TOKEN is set, but \
+                 TURN_KEY_ID is missing (configure both as Cloudflare Secrets, not plain-text \
+                 Dashboard Variables which `cf deploy` removes)",
+            );
+        }
+        _ => {}
+    }
+    match (has_coturn_secret, has_coturn_urls) {
+        (true, false) => Some(
+            "incomplete coturn configuration: TURN_SECRET is set, but TURN_URLS is missing \
+             (configure both as Cloudflare Secrets, not plain-text Dashboard Variables)",
+        ),
+        (false, true) => Some(
+            "incomplete coturn configuration: TURN_URLS is set, but TURN_SECRET is missing; \
+             configure both as Cloudflare Secrets",
+        ),
+        _ => None,
+    }
 }
 
 /// Parses `TURN_TTL_SECONDS`, defaulting to [`DEFAULT_TURN_TTL_SECONDS`] (3600) and clamping to
@@ -1457,6 +1517,39 @@ mod tests {
                 username: None,
                 credential: None,
             }]
+        );
+    }
+
+    #[test]
+    fn partial_turn_config_diagnosis_catches_half_configured_providers() {
+        // Neither configured -> Ok (None) so local dev / E2E / STUN-only works.
+        assert_eq!(
+            diagnose_partial_turn_config(false, false, false, false),
+            None
+        );
+        // Complete providers -> Ok (None).
+        assert_eq!(diagnose_partial_turn_config(true, true, false, false), None);
+        assert_eq!(diagnose_partial_turn_config(false, false, true, true), None);
+        assert_eq!(diagnose_partial_turn_config(true, true, true, true), None);
+
+        // Partial Cloudflare TURN.
+        assert!(
+            diagnose_partial_turn_config(true, false, false, false)
+                .is_some_and(|m| m.contains("TURN_API_TOKEN"))
+        );
+        assert!(
+            diagnose_partial_turn_config(false, true, false, false)
+                .is_some_and(|m| m.contains("TURN_KEY_ID"))
+        );
+
+        // Partial coturn.
+        assert!(
+            diagnose_partial_turn_config(false, false, true, false)
+                .is_some_and(|m| m.contains("TURN_URLS"))
+        );
+        assert!(
+            diagnose_partial_turn_config(false, false, false, true)
+                .is_some_and(|m| m.contains("TURN_SECRET"))
         );
     }
 }

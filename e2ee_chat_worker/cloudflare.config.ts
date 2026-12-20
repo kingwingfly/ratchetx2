@@ -97,8 +97,12 @@ export default defineConfig(({ mode }) => {
         // in local `cf dev` or tests).
         // - Remote deploys: set `TURN_KEY_ID` + `TURN_API_TOKEN` (Cloudflare Realtime TURN) or
         //   `TURN_URLS` + `TURN_SECRET` (coturn) as Cloudflare Secrets via `cf workers secrets
-        //   update` or the Workers Dashboard (Type: Secret). `cf deploy` sends `keepSecrets: true`,
-        //   so remote Secrets are preserved without hardcoding anything in this file.
+        //   update` / `cf deploy --secrets-file` or the Workers Dashboard (Type: Secret, NOT Text).
+        //   `cf deploy` sends `keepSecrets: true` and `keepVars: false`, so Secrets are preserved
+        //   while undeclared plain-text Dashboard Variables are removed and `.dev.vars` is ignored
+        //   unless passed via `--secrets-file`. Run `npx cf deploy --mode turn-cloudflare` (or
+        //   `--mode turn-coturn` / `--mode turn-all`) to verify at deploy time that the TURN
+        //   secrets exist remotely.
         // - Local dev testing with real TURN: add the keys to `.dev.vars` and run `npx cf dev
         //   --mode turn-cloudflare`, `--mode turn-coturn`, or `--mode turn-all`.
         ...(enableCloudflareTurn

@@ -2051,6 +2051,168 @@ installEnv(doc);
   ctrl.dispose();
 }
 
+// ===========================================================================
+// Mobile camera orientation: portrait/landscape capture constraints + live
+// device rotation via `applyConstraints` and clean `replaceTrack` fallback.
+// ===========================================================================
+{
+  const prevScreen = globalThis.screen;
+  const prevInnerW = globalThis.innerWidth;
+  const prevInnerH = globalThis.innerHeight;
+  try {
+    const orientationListeners = new Set();
+    const fakeOrientation = {
+      type: 'portrait-primary',
+      addEventListener(type, fn) {
+        if (type === 'change') orientationListeners.add(fn);
+      },
+      removeEventListener(type, fn) {
+        if (type === 'change') orientationListeners.delete(fn);
+      },
+      emitChange() {
+        for (const fn of Array.from(orientationListeners)) {
+          fn();
+        }
+      },
+    };
+    Object.defineProperty(globalThis, 'screen', {
+      configurable: true,
+      value: { orientation: fakeOrientation },
+    });
+    globalThis.innerWidth = 390;
+    globalThis.innerHeight = 844;
+
+    const doc = new FakeDocument();
+    installEnv(doc);
+    const ctrl = new JsCallController('/worker.js', '[]', false, {});
+    assert.equal(orientationListeners.size, 1, 'orientation change listener installed');
+
+    const capturedConstraints = [];
+    const makeOrientTrack = (id, width, height, applyUpdatesDims = true) => {
+      const t = new FakeTrack('video', id, 'front-cam', 'user');
+      t._w = width;
+      t._h = height;
+      t._appliedConstraints = [];
+      t.getSettings = () => ({
+        deviceId: t._deviceId,
+        facingMode: t._facingMode,
+        width: t._w,
+        height: t._h,
+      });
+      t.applyConstraints = async (c) => {
+        t._appliedConstraints.push(c);
+        if (applyUpdatesDims && c?.width?.ideal && c?.height?.ideal) {
+          t._w = c.width.ideal;
+          t._h = c.height.ideal;
+        }
+      };
+      return t;
+    };
+
+    // 1. Portrait phone startup requests vertical 720x1280 ideal caps.
+    const mic = new FakeTrack('audio', 'rot-mic');
+    const cam1 = makeOrientTrack('rot-cam-1', 720, 1280, true);
+    nextUserMedia = async (c) => {
+      capturedConstraints.push(c);
+      return new FakeMediaStream([mic, cam1]);
+    };
+    await ctrl.startLocalMedia(true, true, null, null, null);
+    assert.equal(capturedConstraints.length, 1);
+    assert.equal(capturedConstraints[0].video.width.ideal, 720, 'portrait requests width.ideal=720');
+    assert.equal(
+      capturedConstraints[0].video.height.ideal,
+      1280,
+      'portrait requests height.ideal=1280',
+    );
+    assert.equal(ctrl.lastCameraOrientation, 'portrait');
+
+    // 2. Live rotation portrait -> landscape uses seamless in-place `applyConstraints` when it updates dims.
+    fakeOrientation.type = 'landscape-primary';
+    globalThis.innerWidth = 844;
+    globalThis.innerHeight = 390;
+    let gumCallsOnInPlaceRotate = 0;
+    nextUserMedia = async (c) => {
+      gumCallsOnInPlaceRotate += 1;
+      capturedConstraints.push(c);
+      return new FakeMediaStream([makeOrientTrack('unexpected', 1280, 720)]);
+    };
+    await ctrl._syncCameraOrientation();
+    assert.equal(cam1._appliedConstraints.length, 1, 'applyConstraints invoked on rotation');
+    assert.equal(cam1._appliedConstraints[0].width.ideal, 1280);
+    assert.equal(cam1._appliedConstraints[0].height.ideal, 720);
+    assert.equal(gumCallsOnInPlaceRotate, 0, 'no re-capture needed when applyConstraints rotates track');
+    assert.equal(ctrl.localVideoTrack, cam1);
+    assert.equal(ctrl.lastCameraOrientation, 'landscape');
+
+    // 3. Live rotation landscape -> portrait when `applyConstraints` does NOT update track dims
+    //    (e.g., iOS Safari / rigid mobile driver) cleanly releases & re-captures + replaceTrack().
+    cam1.applyConstraints = async () => {
+      // Simulate silent no-op (dimensions remain landscape 1280x720).
+    };
+    fakeOrientation.type = 'portrait-primary';
+    globalThis.innerWidth = 390;
+    globalThis.innerHeight = 844;
+    const cam2 = makeOrientTrack('rot-cam-2', 720, 1280, false);
+    const recapConstraints = [];
+    nextUserMedia = async (c) => {
+      recapConstraints.push(c);
+      assert.equal(
+        cam1.readyState,
+        'ended',
+        'previous camera track stopped before getUserMedia (mobile hardware lock)',
+      );
+      return new FakeMediaStream([cam2]);
+    };
+    await ctrl._syncCameraOrientation();
+    assert.equal(recapConstraints.length, 1, 're-captured camera on rotation fallback');
+    assert.equal(recapConstraints[0].video.width.ideal, 720);
+    assert.equal(recapConstraints[0].video.height.ideal, 1280);
+    assert.equal(ctrl.localVideoTrack, cam2);
+    assert.equal(ctrl.videoSender.track, cam2);
+    assert.equal(ctrl.lastCameraOrientation, 'portrait');
+
+    // 4. Rotation while camera is OFF does NOT call getUserMedia or re-enable camera;
+    //    re-enabling camera triggers orientation sync cleanly.
+    await ctrl.setVideoEnabled(false);
+    fakeOrientation.type = 'landscape-primary';
+    globalThis.innerWidth = 844;
+    globalThis.innerHeight = 390;
+    let gumWhileOff = 0;
+    nextUserMedia = async () => {
+      gumWhileOff += 1;
+      return new FakeMediaStream([makeOrientTrack('rot-cam-3', 1280, 720, true)]);
+    };
+    await ctrl._syncCameraOrientation();
+    assert.equal(gumWhileOff, 0, 'rotation while camera off does not re-open camera');
+    assert.equal(ctrl.videoEnabled, false);
+    assert.equal(ctrl.lastCameraOrientation, 'portrait', 'retains live disabled track orientation');
+
+    // 5. Desktop narrow window (`screen.orientation = landscape-primary`, `innerWidth < innerHeight`)
+    //    still keeps landscape constraints!
+    globalThis.innerWidth = 500;
+    globalThis.innerHeight = 900;
+    fakeOrientation.type = 'landscape-primary';
+    const desktopPresets = ctrl._videoConstraintPresets(null, 'user');
+    assert.equal(desktopPresets[0].width.ideal, 1280, 'landscape screen stays 1280x720 in narrow window');
+    assert.equal(desktopPresets[0].height.ideal, 720);
+
+    // 6. Disposal removes orientation listener and cancels any pending debounce timer.
+    fakeOrientation.emitChange();
+    assert.notEqual(ctrl.orientationSyncTimer, null, 'debounced sync scheduled');
+    ctrl.dispose();
+    assert.equal(ctrl.orientationSyncTimer, null, 'dispose clears orientation debounce timer');
+    assert.equal(orientationListeners.size, 0, 'dispose removes screen.orientation listener');
+  } finally {
+    if (prevScreen === undefined) {
+      delete globalThis.screen;
+    } else {
+      Object.defineProperty(globalThis, 'screen', { configurable: true, value: prevScreen });
+    }
+    globalThis.innerWidth = prevInnerW;
+    globalThis.innerHeight = prevInnerH;
+  }
+}
+
 await flushMicrotasks(20);
 
 console.log('ALL_LIFECYCLE_CAPTURE_TESTS_PASSED');

@@ -196,6 +196,20 @@ pub(in crate::app) struct ClientPoint {
     pub y: f64,
 }
 
+/// Whether decoded `<video>` intrinsic pixel dimensions represent portrait orientation.
+pub(in crate::app) const fn is_portrait_video_dimensions(width: u32, height: u32) -> bool {
+    width > 0 && height > width
+}
+
+/// Target floating PiP container aspect ratio (`width / height`) for a `data-pip-orient` value.
+pub(in crate::app) fn pip_aspect_for_orient(orient: Option<&str>) -> f64 {
+    if orient == Some("portrait") {
+        9.0 / 16.0
+    } else {
+        16.0 / 9.0
+    }
+}
+
 /// Compute effective `(min_w, max_w)` bounded by both stage width and `stage_height * aspect` so
 /// previews in constrained landscape viewports (`600 × 256`) never exceed vertical bounds (`P2.1`).
 pub(in crate::app) fn effective_pip_width_bounds(
