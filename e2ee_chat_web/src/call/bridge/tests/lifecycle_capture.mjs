@@ -2131,7 +2131,7 @@ installEnv(doc);
       return t;
     };
 
-    // 1. Portrait phone startup requests vertical 720x1280 ideal caps.
+    // 1. Portrait phone startup requests bounded vertical 720x1280 caps (aspectRatio.max < 1, no hard fps max=30).
     const mic = new FakeTrack('audio', 'rot-mic');
     const cam1 = makeOrientTrack('rot-cam-1', 720, 1280, true);
     nextUserMedia = async (c) => {
@@ -2146,22 +2146,62 @@ installEnv(doc);
       1280,
       'portrait requests height.ideal=1280',
     );
+    assert.ok(
+      capturedConstraints[0].video.aspectRatio.max < 1,
+      'portrait preset bounds aspectRatio.max < 1 so landscape hardware modes are rejected first',
+    );
+    assert.equal(
+      capturedConstraints[0].video.frameRate.max,
+      undefined,
+      'frameRate cap must not enforce a brittle max=30 cliff',
+    );
     assert.equal(ctrl.lastCameraOrientation, 'portrait');
+
+    // 1a. Cold-start portrait `flipCamera()` where `getUserMedia` initially returns a landscape
+    //     1280x720 back camera immediately repairs it in-place via `applyConstraints` BEFORE commit!
+    const rearCam = makeOrientTrack('rot-rear-1', 1280, 720, true);
+    rearCam._deviceId = 'rear-cam';
+    rearCam._facingMode = 'environment';
+    let flipGumConstraints = null;
+    nextUserMedia = async (c) => {
+      flipGumConstraints = c;
+      return new FakeMediaStream([rearCam]);
+    };
+    const flipJson = await ctrl.flipCamera();
+    const flipInfo = JSON.parse(flipJson);
+    assert.equal(flipInfo.facingMode, 'environment');
+    assert.equal(flipGumConstraints.video.width.ideal, 720, 'back camera flip requests portrait width');
+    assert.equal(flipGumConstraints.video.height.ideal, 1280, 'back camera flip requests portrait height');
+    assert.ok(flipGumConstraints.video.aspectRatio.max < 1, 'back camera flip bounds portrait aspectRatio');
+    assert.equal(
+      rearCam._appliedConstraints.length,
+      1,
+      'cold-start landscape back camera immediately repaired via applyConstraints before commit',
+    );
+    assert.equal(rearCam.getSettings().width, 720);
+    assert.equal(rearCam.getSettings().height, 1280);
+    assert.equal(ctrl.localVideoTrack, rearCam);
+
+    // Flip back to front camera (`cam1b`) for the rotation tests below.
+    const cam1b = makeOrientTrack('rot-cam-1b', 720, 1280, true);
+    nextUserMedia = async () => new FakeMediaStream([cam1b]);
+    await ctrl.flipCamera();
+    assert.equal(ctrl.localVideoTrack, cam1b);
 
     // 1b. Spurious orientation event when orientation has NOT changed is a no-op even if a mobile
     //     driver reports raw landscape sensor dims via `getSettings()` alongside CVO metadata.
-    cam1._w = 1280;
-    cam1._h = 720;
+    cam1b._w = 1280;
+    cam1b._h = 720;
     let spuriousGumCalls = 0;
     nextUserMedia = async () => {
       spuriousGumCalls += 1;
       return new FakeMediaStream([makeOrientTrack('unexpected-spurious', 720, 1280)]);
     };
     await ctrl._syncCameraOrientation();
-    assert.equal(cam1._appliedConstraints.length, 0, 'no-op when orientation did not change');
+    assert.equal(cam1b._appliedConstraints.length, 0, 'no-op when orientation did not change');
     assert.equal(spuriousGumCalls, 0, 'no re-capture on spurious same-orientation event');
-    cam1._w = 720;
-    cam1._h = 1280;
+    cam1b._w = 720;
+    cam1b._h = 1280;
 
     // 2. Live rotation portrait -> landscape uses seamless in-place `applyConstraints` when it updates dims.
     fakeOrientation.type = 'landscape-primary';
@@ -2174,16 +2214,17 @@ installEnv(doc);
       return new FakeMediaStream([makeOrientTrack('unexpected', 1280, 720)]);
     };
     await ctrl._syncCameraOrientation();
-    assert.equal(cam1._appliedConstraints.length, 1, 'applyConstraints invoked on rotation');
-    assert.equal(cam1._appliedConstraints[0].width.ideal, 1280);
-    assert.equal(cam1._appliedConstraints[0].height.ideal, 720);
+    assert.equal(cam1b._appliedConstraints.length, 1, 'applyConstraints invoked on rotation');
+    assert.equal(cam1b._appliedConstraints[0].width.ideal, 1280);
+    assert.equal(cam1b._appliedConstraints[0].height.ideal, 720);
+    assert.ok(cam1b._appliedConstraints[0].aspectRatio.min > 1, 'landscape bounds aspectRatio.min > 1');
     assert.equal(gumCallsOnInPlaceRotate, 0, 'no re-capture needed when applyConstraints rotates track');
-    assert.equal(ctrl.localVideoTrack, cam1);
+    assert.equal(ctrl.localVideoTrack, cam1b);
     assert.equal(ctrl.lastCameraOrientation, 'landscape');
 
     // 3. Live rotation landscape -> portrait when `applyConstraints` does NOT update track dims
     //    (e.g., iOS Safari / rigid mobile driver) cleanly releases & re-captures + replaceTrack().
-    cam1.applyConstraints = async () => {
+    cam1b.applyConstraints = async () => {
       // Simulate silent no-op (dimensions remain landscape 1280x720).
     };
     fakeOrientation.type = 'portrait-primary';
@@ -2194,7 +2235,7 @@ installEnv(doc);
     nextUserMedia = async (c) => {
       recapConstraints.push(c);
       assert.equal(
-        cam1.readyState,
+        cam1b.readyState,
         'ended',
         'previous camera track stopped before getUserMedia (mobile hardware lock)',
       );
@@ -2233,14 +2274,160 @@ installEnv(doc);
     assert.equal(desktopPresets[0].width.ideal, 1280, 'landscape screen stays 1280x720 in narrow window');
     assert.equal(desktopPresets[0].height.ideal, 720);
 
-    // 6. Disposal removes all orientation listeners and cancels any pending debounce timer.
+    // 6. Disposal removes all orientation listeners and cancels any pending debounce/audit timers.
     fakeOrientation.emitChange();
     assert.notEqual(ctrl.orientationSyncTimer, null, 'debounced sync scheduled');
     ctrl.dispose();
     assert.equal(ctrl.orientationSyncTimer, null, 'dispose clears orientation debounce timer');
+    assert.equal(ctrl.orientationAuditTimer, null, 'dispose clears post-capture audit timer');
     assert.equal(orientationListeners.size, 0, 'dispose removes screen.orientation listener');
     assert.equal(windowOrientListeners.size, 0, 'dispose removes window orientationchange listener');
     assert.equal(mediaQueryListeners.size, 0, 'dispose removes matchMedia orientation listener');
+
+    // 7. Post-capture first-frame orientation audit: when a portrait cold-start track has empty
+    //    getSettings() at t=0 and `<video>` decodes landscape 1280x720 on `loadedmetadata`,
+    //    the bridge automatically runs a one-shot forced repair (without looping!).
+    fakeOrientation.type = 'portrait-primary';
+    globalThis.innerWidth = 390;
+    globalThis.innerHeight = 844;
+    const doc2 = new FakeDocument();
+    installEnv(doc2);
+    const localPreviewEl = new FakeMediaElement('call-preview-video-0', { muted: true });
+    const previewListeners = new Map();
+    localPreviewEl.addEventListener = (type, fn) => {
+      if (!previewListeners.has(type)) previewListeners.set(type, new Set());
+      previewListeners.get(type).add(fn);
+    };
+    localPreviewEl.removeEventListener = (type, fn) => {
+      previewListeners.get(type)?.delete(fn);
+    };
+    localPreviewEl.emit = (type) => {
+      for (const fn of Array.from(previewListeners.get(type) || [])) {
+        fn();
+      }
+    };
+    doc2.register(localPreviewEl);
+
+    const ctrl2 = new JsCallController('/worker.js', '[]', false, {});
+    const mic2 = new FakeTrack('audio', 'audit-mic');
+    // Simulate a cold-start track whose getSettings() initially reports 0x0 and whose
+    // applyConstraints is a no-op so Phase 2 exact-deviceId re-capture must run once!
+    const coldCam = makeOrientTrack('audit-cold-cam', 0, 0, false);
+    coldCam.applyConstraints = async () => {};
+    const repairedCam = makeOrientTrack('audit-repaired-cam', 720, 1280, false);
+    let repairGumCalls = 0;
+    nextUserMedia = async (c) => {
+      if (c.audio) {
+        return new FakeMediaStream([mic2, coldCam]);
+      }
+      repairGumCalls += 1;
+      assert.equal(c.video.deviceId?.exact, 'front-cam', 'post-capture audit re-opens exact deviceId');
+      assert.equal(c.video.width.ideal, 720);
+      assert.equal(c.video.height.ideal, 1280);
+      return new FakeMediaStream([repairedCam]);
+    };
+    await ctrl2.startLocalMedia(true, true, null, null, null);
+    ctrl2.attachMediaStreams(null, null, 'call-preview-video-0', null, null);
+    assert.equal(repairGumCalls, 0, 'no premature re-capture before video metadata decodes');
+
+    // First decoded frame on `<video>` reveals landscape 1280x720 while phone is portrait!
+    localPreviewEl.videoWidth = 1280;
+    localPreviewEl.videoHeight = 720;
+    localPreviewEl.emit('loadedmetadata');
+    await ctrl2.cameraOpQueue;
+    await flushMicrotasks(15);
+
+    assert.equal(repairGumCalls, 1, 'post-capture audit triggered exactly one Phase-2 repair');
+    assert.equal(ctrl2.localVideoTrack, repairedCam, 'repaired portrait camera committed');
+    assert.equal(ctrl2.videoSender.track, repairedCam, 'repaired portrait camera sent to peer');
+
+    // Even if the element somehow emitted another landscape resize event on the repaired track,
+    // `orientationRepairedTracks` prevents an infinite re-capture loop.
+    localPreviewEl.emit('resize');
+    await ctrl2.cameraOpQueue;
+    await flushMicrotasks(10);
+    assert.equal(repairGumCalls, 1, 'repaired track never loops post-capture repair');
+    ctrl2.dispose();
+    assert.equal(previewListeners.get('loadedmetadata')?.size ?? 0, 0, 'loadedmetadata listener cleaned up');
+    assert.equal(previewListeners.get('loadeddata')?.size ?? 0, 0, 'loadeddata listener cleaned up');
+    assert.equal(previewListeners.get('resize')?.size ?? 0, 0, 'resize listener cleaned up');
+    assert.equal(previewListeners.get('playing')?.size ?? 0, 0, 'playing listener cleaned up');
+
+    // 8. Decoded `<video>` disagreement with `track.getSettings()` (e.g., driver claims 720x1280
+    //    while decoded pixels on `playing` are actually landscape 1280x720) skips Phase-1
+    //    `applyConstraints` and runs one Phase-2 exact-deviceId re-capture; disabling video clears
+    //    any pending audit listeners immediately.
+    const doc3 = new FakeDocument();
+    installEnv(doc3);
+    const localPreviewEl3 = new FakeMediaElement('call-preview-video-0', { muted: true });
+    localPreviewEl3.readyState = 0;
+    localPreviewEl3.videoWidth = 0;
+    localPreviewEl3.videoHeight = 0;
+    const previewListeners3 = new Map();
+    localPreviewEl3.addEventListener = (type, fn) => {
+      if (!previewListeners3.has(type)) previewListeners3.set(type, new Set());
+      previewListeners3.get(type).add(fn);
+    };
+    localPreviewEl3.removeEventListener = (type, fn) => {
+      previewListeners3.get(type)?.delete(fn);
+    };
+    localPreviewEl3.emit = (type) => {
+      for (const fn of Array.from(previewListeners3.get(type) || [])) {
+        fn();
+      }
+    };
+    doc3.register(localPreviewEl3);
+
+    const ctrl3 = new JsCallController('/worker.js', '[]', false, {});
+    const mic3 = new FakeTrack('audio', 'audit-mic-3');
+    const cvoLieCam = makeOrientTrack('audit-cvo-lie-cam', 720, 1280, true);
+    const cvoFixedCam = makeOrientTrack('audit-cvo-fixed-cam', 720, 1280, true);
+    let cvoRepairGumCalls = 0;
+    nextUserMedia = async (c) => {
+      if (c.audio) {
+        return new FakeMediaStream([mic3, cvoLieCam]);
+      }
+      cvoRepairGumCalls += 1;
+      assert.equal(c.video.deviceId?.exact, 'front-cam');
+      return new FakeMediaStream([cvoFixedCam]);
+    };
+    await ctrl3.startLocalMedia(true, true, null, null, null);
+    ctrl3.attachMediaStreams(null, null, 'call-preview-video-0', null, null);
+    assert.equal(cvoRepairGumCalls, 0);
+
+    // Even if `loadedmetadata` fires before `readyState >= 1`, audit stays armed until `playing`!
+    localPreviewEl3.emit('loadedmetadata');
+    assert.equal(cvoRepairGumCalls, 0, 'audit waits for readyState >= 1');
+
+    localPreviewEl3.readyState = 2;
+    localPreviewEl3.videoWidth = 1280;
+    localPreviewEl3.videoHeight = 720;
+    localPreviewEl3.emit('playing');
+    await ctrl3.cameraOpQueue;
+    await flushMicrotasks(15);
+
+    assert.equal(
+      cvoLieCam._appliedConstraints.length,
+      0,
+      'skips Phase-1 applyConstraints when track.getSettings() already falsely claimed portrait',
+    );
+    assert.equal(cvoRepairGumCalls, 1, 'CVO mismatch triggers one Phase-2 exact-deviceId repair');
+    assert.equal(ctrl3.localVideoTrack, cvoFixedCam);
+
+    // Flip to back camera, then turn camera off before first frame: audit listeners clear immediately.
+    const rearPendingCam = makeOrientTrack('audit-rear-pending', 0, 0, false);
+    rearPendingCam._deviceId = 'rear-cam';
+    rearPendingCam._facingMode = 'environment';
+    localPreviewEl3.readyState = 0;
+    localPreviewEl3.videoWidth = 0;
+    localPreviewEl3.videoHeight = 0;
+    nextUserMedia = async () => new FakeMediaStream([rearPendingCam]);
+    await ctrl3.flipCamera();
+    assert.equal(previewListeners3.get('playing')?.size ?? 0, 1, 'audit armed on flipped rear camera');
+    await ctrl3.setVideoEnabled(false);
+    assert.equal(previewListeners3.get('playing')?.size ?? 0, 0, 'camera off clears audit listeners');
+    assert.equal(ctrl3.orientationAuditTimer, null, 'camera off clears audit timer');
+    ctrl3.dispose();
   } finally {
     if (prevScreen === undefined) {
       delete globalThis.screen;
