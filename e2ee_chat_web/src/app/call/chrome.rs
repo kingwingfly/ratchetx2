@@ -384,7 +384,7 @@ where
                 on:click=on_toggle_stats
             >
                 {icon(Icon::ShieldCheck)}
-                <span>"Pure-PQC E2EE"</span>
+                <span class="call-sas-label">"Pure-PQC E2EE"</span>
                 {move || {
                     slices.sas_digits.get().map(|sas| {
                         view! {

@@ -656,6 +656,37 @@ impl Timeout {
     }
 }
 
+/// RAII repeating browser timer backed by `gloo_timers::callback::Interval` on `wasm32` (no-op
+/// stub on native targets so host tests compile cleanly without target-only dependencies).
+pub(crate) struct Interval {
+    #[cfg(target_arch = "wasm32")]
+    _inner: gloo_timers::callback::Interval,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Interval {
+    fn drop(&mut self) {}
+}
+
+impl Interval {
+    pub(crate) fn new(millis: i32, callback: impl FnMut() + 'static) -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self {
+                _inner: gloo_timers::callback::Interval::new(
+                    clamp_timeout_ms(millis).max(1),
+                    callback,
+                ),
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (millis, callback);
+            Self {}
+        }
+    }
+}
+
 /// RAII DOM event listener backed by `gloo_events::EventListener` on `wasm32` (no-op stub on
 /// native targets so host tests compile cleanly without target-only dependencies).
 pub(crate) struct EventListener {

@@ -583,6 +583,7 @@ pub(in crate::app) fn local_share_pill_label(
 /// laptop stage, or a landscape laptop webcam on a portrait phone stage) so `object-fit: cover`
 /// does not crop away most of the frame. Same-orientation camera feeds default to `cover`, while
 /// any explicit user toggle via `fit_override` always wins.
+#[cfg(test)]
 pub(in crate::app) fn resolve_video_fit_contain(
     main_source: Option<CallVideoSource>,
     fit_override: Option<bool>,
@@ -597,4 +598,43 @@ pub(in crate::app) fn resolve_video_fit_contain(
     }
     main_source.is_some()
         && main_video_portrait.is_some_and(|video_portrait| video_portrait != stage_portrait)
+}
+
+/// Aspect-ratio-aware extension of [`resolve_video_fit_contain`]: in addition to opposing
+/// orientations (portrait vs. landscape), defaults to `contain` when same-orientation camera and
+/// stage aspect ratios diverge heavily (`> 1.38×`, e.g., a `3:4` mobile camera on a tall `9:20`
+/// phone screen or a `16:9` webcam on a near-square window) so faces are never heavily cropped.
+pub(in crate::app) fn resolve_video_fit_contain_dims(
+    main_source: Option<CallVideoSource>,
+    fit_override: Option<bool>,
+    video_dims: Option<(u32, u32)>,
+    stage_dims: Option<(f64, f64)>,
+    stage_portrait_fallback: bool,
+) -> bool {
+    if let Some(contain) = fit_override {
+        return contain;
+    }
+    if main_source.is_some_and(CallVideoSource::is_screen) {
+        return true;
+    }
+    if main_source.is_none() {
+        return false;
+    }
+    let Some((vw, vh)) = video_dims.filter(|(w, h)| *w > 0 && *h > 0) else {
+        return false;
+    };
+    let video_portrait = vh > vw;
+    let Some((sw, sh)) =
+        stage_dims.filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0.0 && *h > 0.0)
+    else {
+        return video_portrait != stage_portrait_fallback;
+    };
+    let stage_portrait = sh > sw;
+    if video_portrait != stage_portrait {
+        return true;
+    }
+    let video_ar = f64::from(vw) / f64::from(vh);
+    let stage_ar = sw / sh;
+    let divergence = (video_ar / stage_ar).max(stage_ar / video_ar);
+    divergence > 1.38
 }

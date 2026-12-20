@@ -3105,9 +3105,15 @@ fn call_preview_css_keeps_uniform_16_9_aspect_ratio_across_viewports() {
         !css.contains(".call-stage-pip.is-local-camera"),
         "source-specific .call-stage-pip.is-local-camera CSS rule would break mobile swap invariance"
     );
+    // Viewport media queries must never force a hardcoded aspect-ratio override onto preview slots
+    // independent of the decoded video's intrinsic `data-pip-orient` / `data-pip-aspect` attributes.
+    let mobile_start = css
+        .find("@media (max-width: 720px)")
+        .expect("mobile 720px media query");
+    let mobile_section = &css[mobile_start..];
     assert!(
-        !css.contains("aspect-ratio: 3 / 4"),
-        "preview slots must never override aspect-ratio to 3 / 4 on mobile portrait"
+        !mobile_section.contains("aspect-ratio:"),
+        "mobile viewport media queries must never hardcode aspect-ratio overrides on preview slots"
     );
 }
 
@@ -5577,4 +5583,94 @@ fn preview_pip_tracks_portrait_and_landscape_video_orientations() {
     assert!(main_video_tag.contains("on:loadedmetadata=move |_| sync_main_video_orient()"));
     assert!(main_video_tag.contains("on:resize=move |_| sync_main_video_orient()"));
     assert!(main_video_tag.contains("on:playing=move |_| sync_main_video_orient()"));
+    assert!(main_video_tag.contains("data-video-orient="));
+    assert!(main_video_tag.contains("data-video-aspect="));
+}
+
+#[test]
+fn video_aspect_presets_auto_contain_and_full_bleed_overlay_invariants() {
+    use super::call::{
+        CallVideoSource, VideoAspectPreset, classify_video_aspect_preset, pip_aspect_for_attrs,
+        resolve_video_fit_contain_dims,
+    };
+
+    assert_eq!(
+        classify_video_aspect_preset(720, 1280),
+        Some(VideoAspectPreset::Portrait9x16)
+    );
+    assert_eq!(
+        classify_video_aspect_preset(480, 640),
+        Some(VideoAspectPreset::Portrait3x4)
+    );
+    assert_eq!(
+        classify_video_aspect_preset(720, 720),
+        Some(VideoAspectPreset::Square1x1)
+    );
+    assert_eq!(
+        classify_video_aspect_preset(640, 480),
+        Some(VideoAspectPreset::Landscape4x3)
+    );
+    assert_eq!(
+        classify_video_aspect_preset(1280, 720),
+        Some(VideoAspectPreset::Landscape16x9)
+    );
+    assert_eq!(classify_video_aspect_preset(0, 720), None);
+    assert!((pip_aspect_for_attrs(Some("portrait"), Some("3-4")) - 0.75).abs() < 1e-9);
+    assert!((pip_aspect_for_attrs(Some("landscape"), Some("1-1")) - 1.0).abs() < 1e-9);
+    assert!((pip_aspect_for_attrs(Some("landscape"), Some("4-3")) - (4.0 / 3.0)).abs() < 1e-9);
+
+    // Opposing orientations always auto-contain.
+    assert!(resolve_video_fit_contain_dims(
+        Some(CallVideoSource::RemoteCamera),
+        None,
+        Some((720, 1280)),
+        Some((1440.0, 900.0)),
+        false,
+    ));
+    assert!(resolve_video_fit_contain_dims(
+        Some(CallVideoSource::RemoteCamera),
+        None,
+        Some((1280, 720)),
+        Some((390.0, 844.0)),
+        true,
+    ));
+    // Extreme same-orientation aspect divergence (3:4 camera on 9:20 tall phone) auto-contains.
+    assert!(resolve_video_fit_contain_dims(
+        Some(CallVideoSource::RemoteCamera),
+        None,
+        Some((480, 640)),
+        Some((390.0, 844.0)),
+        true,
+    ));
+    // Matching desktop 16:9 camera on 16:9 / 16:10 landscape stage defaults to cover.
+    assert!(!resolve_video_fit_contain_dims(
+        Some(CallVideoSource::RemoteCamera),
+        None,
+        Some((1280, 720)),
+        Some((1440.0, 900.0)),
+        false,
+    ));
+    // Explicit override always wins.
+    assert!(!resolve_video_fit_contain_dims(
+        Some(CallVideoSource::RemoteCamera),
+        Some(false),
+        Some((720, 1280)),
+        Some((1440.0, 900.0)),
+        false,
+    ));
+
+    let css = include_str!("../../style.css");
+    assert!(css.contains(
+        ".call-overlay.has-video .call-stage { position: absolute; inset: 0; padding: 0; }"
+    ));
+    assert!(css.contains(".call-overlay.has-video .call-topbar { position: absolute;"));
+    assert!(css.contains(".call-overlay.has-video .call-dock-wrap { position: absolute;"));
+    assert!(css.contains(".call-mini-pip[data-pip-aspect=\"3-4\"]"));
+    assert!(css.contains(".call-stage-pip[data-pip-aspect=\"3-4\"]"));
+
+    let call_src = include_str!("call.rs");
+    assert!(call_src.contains("VIDEO_DIM_POLL_MS"));
+    assert!(call_src.contains("Interval::new("));
+    assert!(call_src.contains("class:has-video="));
+    assert!(call_src.contains("data-pip-aspect="));
 }
