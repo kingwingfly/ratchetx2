@@ -196,9 +196,28 @@ pub(in crate::app) struct ClientPoint {
     pub y: f64,
 }
 
+/// Classify decoded `<video>` intrinsic pixel dimensions into portrait (`Some(true)`),
+/// landscape/square (`Some(false)`), or unknown (`None`) before metadata loads.
+pub(in crate::app) const fn classify_video_portrait(width: u32, height: u32) -> Option<bool> {
+    if width == 0 || height == 0 {
+        None
+    } else {
+        Some(height > width)
+    }
+}
+
 /// Whether decoded `<video>` intrinsic pixel dimensions represent portrait orientation.
 pub(in crate::app) const fn is_portrait_video_dimensions(width: u32, height: u32) -> bool {
-    width > 0 && height > width
+    matches!(classify_video_portrait(width, height), Some(true))
+}
+
+/// Whether a measured call stage or viewport box is portrait (`height > width`).
+pub(in crate::app) fn is_portrait_stage_dimensions(width: f64, height: f64) -> Option<bool> {
+    if width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0 {
+        Some(height > width)
+    } else {
+        None
+    }
 }
 
 /// Target floating PiP container aspect ratio (`width / height`) for a `data-pip-orient` value.

@@ -576,14 +576,25 @@ pub(in crate::app) fn local_share_pill_label(
 }
 
 /// Whether the main stage `<video>` should use `object-fit: contain` (showing the full uncropped
-/// frame) rather than `object-fit: cover`. Defaults to `contain` for screen shares and `cover` for
-/// camera feeds while honoring any explicit user toggle override.
+/// frame) rather than `object-fit: cover`.
+///
+/// Defaults to `contain` for screen shares and whenever a camera stream's decoded orientation
+/// opposes the stage's orientation (for example, a portrait phone camera displayed on a landscape
+/// laptop stage, or a landscape laptop webcam on a portrait phone stage) so `object-fit: cover`
+/// does not crop away most of the frame. Same-orientation camera feeds default to `cover`, while
+/// any explicit user toggle via `fit_override` always wins.
 pub(in crate::app) fn resolve_video_fit_contain(
     main_source: Option<CallVideoSource>,
     fit_override: Option<bool>,
+    main_video_portrait: Option<bool>,
+    stage_portrait: bool,
 ) -> bool {
     if let Some(contain) = fit_override {
         return contain;
     }
-    main_source.is_some_and(CallVideoSource::is_screen)
+    if main_source.is_some_and(CallVideoSource::is_screen) {
+        return true;
+    }
+    main_source.is_some()
+        && main_video_portrait.is_some_and(|video_portrait| video_portrait != stage_portrait)
 }

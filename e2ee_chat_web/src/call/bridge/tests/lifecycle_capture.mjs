@@ -2059,8 +2059,13 @@ installEnv(doc);
   const prevScreen = globalThis.screen;
   const prevInnerW = globalThis.innerWidth;
   const prevInnerH = globalThis.innerHeight;
+  const prevAddEventListener = globalThis.addEventListener;
+  const prevRemoveEventListener = globalThis.removeEventListener;
+  const prevMatchMedia = globalThis.matchMedia;
   try {
     const orientationListeners = new Set();
+    const windowOrientListeners = new Set();
+    const mediaQueryListeners = new Set();
     const fakeOrientation = {
       type: 'portrait-primary',
       addEventListener(type, fn) {
@@ -2079,13 +2084,30 @@ installEnv(doc);
       configurable: true,
       value: { orientation: fakeOrientation },
     });
+    globalThis.addEventListener = (type, fn) => {
+      if (type === 'orientationchange') windowOrientListeners.add(fn);
+    };
+    globalThis.removeEventListener = (type, fn) => {
+      if (type === 'orientationchange') windowOrientListeners.delete(fn);
+    };
+    globalThis.matchMedia = (query) => ({
+      matches: query === '(orientation: portrait)' ? fakeOrientation.type.startsWith('portrait') : false,
+      addEventListener(type, fn) {
+        if (type === 'change') mediaQueryListeners.add(fn);
+      },
+      removeEventListener(type, fn) {
+        if (type === 'change') mediaQueryListeners.delete(fn);
+      },
+    });
     globalThis.innerWidth = 390;
     globalThis.innerHeight = 844;
 
     const doc = new FakeDocument();
     installEnv(doc);
     const ctrl = new JsCallController('/worker.js', '[]', false, {});
-    assert.equal(orientationListeners.size, 1, 'orientation change listener installed');
+    assert.equal(orientationListeners.size, 1, 'screen.orientation change listener installed');
+    assert.equal(windowOrientListeners.size, 1, 'window orientationchange listener installed');
+    assert.equal(mediaQueryListeners.size, 1, 'matchMedia orientation listener installed');
 
     const capturedConstraints = [];
     const makeOrientTrack = (id, width, height, applyUpdatesDims = true) => {
@@ -2125,6 +2147,21 @@ installEnv(doc);
       'portrait requests height.ideal=1280',
     );
     assert.equal(ctrl.lastCameraOrientation, 'portrait');
+
+    // 1b. Spurious orientation event when orientation has NOT changed is a no-op even if a mobile
+    //     driver reports raw landscape sensor dims via `getSettings()` alongside CVO metadata.
+    cam1._w = 1280;
+    cam1._h = 720;
+    let spuriousGumCalls = 0;
+    nextUserMedia = async () => {
+      spuriousGumCalls += 1;
+      return new FakeMediaStream([makeOrientTrack('unexpected-spurious', 720, 1280)]);
+    };
+    await ctrl._syncCameraOrientation();
+    assert.equal(cam1._appliedConstraints.length, 0, 'no-op when orientation did not change');
+    assert.equal(spuriousGumCalls, 0, 'no re-capture on spurious same-orientation event');
+    cam1._w = 720;
+    cam1._h = 1280;
 
     // 2. Live rotation portrait -> landscape uses seamless in-place `applyConstraints` when it updates dims.
     fakeOrientation.type = 'landscape-primary';
@@ -2196,12 +2233,14 @@ installEnv(doc);
     assert.equal(desktopPresets[0].width.ideal, 1280, 'landscape screen stays 1280x720 in narrow window');
     assert.equal(desktopPresets[0].height.ideal, 720);
 
-    // 6. Disposal removes orientation listener and cancels any pending debounce timer.
+    // 6. Disposal removes all orientation listeners and cancels any pending debounce timer.
     fakeOrientation.emitChange();
     assert.notEqual(ctrl.orientationSyncTimer, null, 'debounced sync scheduled');
     ctrl.dispose();
     assert.equal(ctrl.orientationSyncTimer, null, 'dispose clears orientation debounce timer');
     assert.equal(orientationListeners.size, 0, 'dispose removes screen.orientation listener');
+    assert.equal(windowOrientListeners.size, 0, 'dispose removes window orientationchange listener');
+    assert.equal(mediaQueryListeners.size, 0, 'dispose removes matchMedia orientation listener');
   } finally {
     if (prevScreen === undefined) {
       delete globalThis.screen;
@@ -2210,6 +2249,9 @@ installEnv(doc);
     }
     globalThis.innerWidth = prevInnerW;
     globalThis.innerHeight = prevInnerH;
+    globalThis.addEventListener = prevAddEventListener;
+    globalThis.removeEventListener = prevRemoveEventListener;
+    globalThis.matchMedia = prevMatchMedia;
   }
 }
 

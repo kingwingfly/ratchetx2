@@ -979,8 +979,7 @@ export class JsCallController {
     this.initialMediaInFlight = false;
     this.lastCameraOrientation = getDeviceOrientation();
     this.orientationSyncTimer = null;
-    this.boundOnOrientationChange = null;
-    this.boundOrientationTarget = null;
+    this.orientationCleanupFns = [];
 
     this.analyserCtx = null;
     this.localAnalyser = null;
@@ -3167,7 +3166,7 @@ export class JsCallController {
   }
 
   _installOrientationListener() {
-    if (this.disposed || this.mediaStopped || this.boundOnOrientationChange) {
+    if (this.disposed || this.mediaStopped || this.orientationCleanupFns.length > 0) {
       return;
     }
     const onChange = () => this._scheduleOrientationSync();
@@ -3178,20 +3177,39 @@ export class JsCallController {
     ) {
       try {
         globalThis.screen.orientation.addEventListener('change', onChange);
-        this.boundOnOrientationChange = onChange;
-        this.boundOrientationTarget = 'screen';
-        return;
+        this.orientationCleanupFns.push(() => {
+          globalThis.screen?.orientation?.removeEventListener?.('change', onChange);
+        });
       } catch {
-        // Fall through to window orientationchange listener.
+        // Ignore partial screen.orientation shims.
       }
     }
     if (typeof globalThis.addEventListener === 'function') {
       try {
         globalThis.addEventListener('orientationchange', onChange);
-        this.boundOnOrientationChange = onChange;
-        this.boundOrientationTarget = 'window';
+        this.orientationCleanupFns.push(() => {
+          globalThis.removeEventListener?.('orientationchange', onChange);
+        });
       } catch {
-        // Ignore partial test shims.
+        // Ignore partial window event shims.
+      }
+    }
+    if (typeof globalThis.matchMedia === 'function') {
+      try {
+        const mql = globalThis.matchMedia('(orientation: portrait)');
+        if (mql && typeof mql.addEventListener === 'function') {
+          mql.addEventListener('change', onChange);
+          this.orientationCleanupFns.push(() => {
+            mql.removeEventListener?.('change', onChange);
+          });
+        } else if (mql && typeof mql.addListener === 'function') {
+          mql.addListener(onChange);
+          this.orientationCleanupFns.push(() => {
+            mql.removeListener?.(onChange);
+          });
+        }
+      } catch {
+        // Ignore partial matchMedia shims.
       }
     }
   }
@@ -3201,29 +3219,13 @@ export class JsCallController {
       clearTimeout(this.orientationSyncTimer);
       this.orientationSyncTimer = null;
     }
-    const handler = this.boundOnOrientationChange;
-    const target = this.boundOrientationTarget;
-    this.boundOnOrientationChange = null;
-    this.boundOrientationTarget = null;
-    if (!handler) {
-      return;
-    }
-    try {
-      if (
-        target === 'screen' &&
-        typeof globalThis.screen !== 'undefined' &&
-        globalThis.screen?.orientation &&
-        typeof globalThis.screen.orientation.removeEventListener === 'function'
-      ) {
-        globalThis.screen.orientation.removeEventListener('change', handler);
-      } else if (
-        target === 'window' &&
-        typeof globalThis.removeEventListener === 'function'
-      ) {
-        globalThis.removeEventListener('orientationchange', handler);
+    const cleanups = this.orientationCleanupFns.splice(0);
+    for (const cleanup of cleanups) {
+      try {
+        cleanup();
+      } catch {
+        // Ignore cleanup errors.
       }
-    } catch {
-      // Ignore cleanup errors.
     }
   }
 
@@ -3257,10 +3259,7 @@ export class JsCallController {
         }
         return;
       }
-      if (
-        targetOrientation === this.lastCameraOrientation &&
-        trackMatchesOrientation(track, targetOrientation)
-      ) {
+      if (targetOrientation === this.lastCameraOrientation) {
         return;
       }
       if (trackMatchesOrientation(track, targetOrientation)) {
@@ -3566,10 +3565,11 @@ export class JsCallController {
     let track = null;
     let committed = false;
     let prevToStop = null;
+    const captureOrientation = getDeviceOrientation();
     try {
       const stream = await this._getUserMediaWithVideoPresets(
         false,
-        this._videoConstraintPresets(prevDeviceId, prevFacing),
+        this._videoConstraintPresets(prevDeviceId, prevFacing, captureOrientation),
         () => opGen === this.cameraOpGen,
       );
       track = stream.getVideoTracks()[0] || null;
@@ -3614,9 +3614,12 @@ export class JsCallController {
       }
       replaceSingleStreamTrack(this.localCameraStream, track);
       this._wireLocalVideoTrackLifecycle(track);
-      this._recordCameraTrack(track, prevFacing, prevDeviceId);
+      this._recordCameraTrack(track, prevFacing, prevDeviceId, captureOrientation);
       committed = true;
       this._syncLocalElements();
+      if (wasVideoEnabled && getDeviceOrientation() !== this.lastCameraOrientation) {
+        this._scheduleOrientationSync();
+      }
       return true;
     } catch {
       if (!this.disposed && !this.mediaStopped && opGen === this.cameraOpGen) {
@@ -5308,9 +5311,14 @@ export class JsCallController {
         return added;
       }
 
+      const captureOrientation = getDeviceOrientation();
       const stream = await this._getUserMediaWithVideoPresets(
         false,
-        this._videoConstraintPresets(this.selectedVideoDeviceId, this.preferredFacingMode),
+        this._videoConstraintPresets(
+          this.selectedVideoDeviceId,
+          this.preferredFacingMode,
+          captureOrientation,
+        ),
         () => opGen === this.cameraOpGen,
       );
       const track = stream.getVideoTracks()[0] || null;
@@ -5367,10 +5375,18 @@ export class JsCallController {
         }
         replaceSingleStreamTrack(this.localCameraStream, track);
         this._wireLocalVideoTrackLifecycle(track);
-        this._recordCameraTrack(track, this.preferredFacingMode, this.selectedVideoDeviceId);
+        this._recordCameraTrack(
+          track,
+          this.preferredFacingMode,
+          this.selectedVideoDeviceId,
+          captureOrientation,
+        );
         committed = true;
         this._syncLocalElements();
         this._syncMediaSessionStates();
+        if (getDeviceOrientation() !== this.lastCameraOrientation) {
+          this._scheduleOrientationSync();
+        }
         return added;
       } finally {
         this._unregisterPendingTrack(track);
@@ -6079,13 +6095,14 @@ export class JsCallController {
       // single-camera hardware locks do not reject with `NotReadableError`/`AbortError`.
       this._releaseLocalCameraForSwitch();
 
-      const caps = buildVideoIdealCaps();
+      const captureOrientation = getDeviceOrientation();
+      const caps = buildVideoIdealCaps(captureOrientation);
       const presets = deviceId
         ? [
             { deviceId: { exact: deviceId }, ...caps },
             { deviceId: { exact: deviceId } },
           ]
-        : this._videoConstraintPresets(null, prevFacing);
+        : this._videoConstraintPresets(null, prevFacing, captureOrientation);
 
       let track = null;
       let committed = false;
@@ -6146,9 +6163,12 @@ export class JsCallController {
           }
           replaceSingleStreamTrack(this.localCameraStream, track);
           this._wireLocalVideoTrackLifecycle(track);
-          this._recordCameraTrack(track, prevFacing, deviceId || null);
+          this._recordCameraTrack(track, prevFacing, deviceId || null, captureOrientation);
           committed = true;
           this._syncLocalElements();
+          if (getDeviceOrientation() !== this.lastCameraOrientation) {
+            this._scheduleOrientationSync();
+          }
         } finally {
           if (track) {
             this._unregisterPendingTrack(track);
@@ -6262,7 +6282,8 @@ export class JsCallController {
 
       try {
         try {
-          const caps = buildVideoIdealCaps();
+          const captureOrientation = getDeviceOrientation();
+          const caps = buildVideoIdealCaps(captureOrientation);
           // 1. Try exact facingMode first (most reliable on iOS Safari & Android phones).
           try {
             const s = await this._getUserMediaWithVideoPresets(
@@ -6360,7 +6381,7 @@ export class JsCallController {
                   }
                   replaceSingleStreamTrack(this.localCameraStream, track);
                   this._wireLocalVideoTrackLifecycle(track);
-                  this._recordCameraTrack(track, prevFacing, prevDeviceId);
+                  this._recordCameraTrack(track, prevFacing, prevDeviceId, captureOrientation);
                   committed = true;
                   restoredInPlace = true;
                   this._syncLocalElements();
@@ -6449,9 +6470,17 @@ export class JsCallController {
           }
           replaceSingleStreamTrack(this.localCameraStream, track);
           this._wireLocalVideoTrackLifecycle(track);
-          const info = this._recordCameraTrack(track, fallbackFacing, explicitDeviceId);
+          const info = this._recordCameraTrack(
+            track,
+            fallbackFacing,
+            explicitDeviceId,
+            captureOrientation,
+          );
           committed = true;
           this._syncLocalElements();
+          if (getDeviceOrientation() !== this.lastCameraOrientation) {
+            this._scheduleOrientationSync();
+          }
           return JSON.stringify(info);
         } finally {
           if (track) {

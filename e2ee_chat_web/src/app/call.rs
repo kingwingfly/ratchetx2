@@ -71,9 +71,10 @@ pub(super) use fullscreen::{
 pub(super) use geometry::{
     ClientPoint, DEFAULT_PIP_W_STEP, MINI_PIP_PAD_STEP_PX, MiniPipGeometry, PIP_DRAG_THRESHOLD_PX,
     PIP_GRID_STEPS, PIP_W_STEPS, PipBounds, PipDragAction, PipDragState, PipResizeAction,
-    PipResizeCorner, PipResizeState, RESIZE_STEP_TOLERANCE_PX, StageRect, compute_corner_resize,
-    compute_mini_pip_inset_steps, effective_pip_width_bounds, is_portrait_video_dimensions,
-    parse_css_px, pip_aspect_for_orient, quantize_pip_step,
+    PipResizeCorner, PipResizeState, RESIZE_STEP_TOLERANCE_PX, StageRect, classify_video_portrait,
+    compute_corner_resize, compute_mini_pip_inset_steps, effective_pip_width_bounds,
+    is_portrait_stage_dimensions, is_portrait_video_dimensions, parse_css_px,
+    pip_aspect_for_orient, quantize_pip_step,
 };
 #[cfg(test)]
 pub(super) use incoming::active_incoming_call_layer;
@@ -110,6 +111,8 @@ use devices::{
 use fullscreen::FullscreenController;
 use geometry::{
     MiniPipGeometry as MiniGeometry, PIP_KEY_NUDGE_STEPS, PIP_KEY_RESIZE_STEPS,
+    classify_video_portrait as classify_video_dims_portrait,
+    is_portrait_stage_dimensions as stage_dims_are_portrait,
     is_portrait_video_dimensions as video_dims_are_portrait,
 };
 use gestures::{
@@ -417,7 +420,9 @@ fn MinimizedCallBarBody() -> impl IntoView {
                 webkit-playsinline=""
                 muted
                 on:loadedmetadata=move |_| sync_mini_video_orient()
+                on:loadeddata=move |_| sync_mini_video_orient()
                 on:resize=move |_| sync_mini_video_orient()
+                on:playing=move |_| sync_mini_video_orient()
                 on:emptied=move |_| {
                     if mini_video_portrait.get_untracked() {
                         mini_video_portrait.set(false);
@@ -657,7 +662,9 @@ where
                 disablepictureinpicture=""
                 muted
                 on:loadedmetadata=move |_| sync_preview_orient()
+                on:loadeddata=move |_| sync_preview_orient()
                 on:resize=move |_| sync_preview_orient()
+                on:playing=move |_| sync_preview_orient()
                 on:emptied=move |_| {
                     if video_portrait.get_untracked() {
                         video_portrait.set(false);
@@ -854,6 +861,7 @@ fn ActiveCallOverlayBody(
     let slices = CallUiSlices::new(ui);
     let overlay_ref = NodeRef::<html::Section>::new();
     let stage_ref = NodeRef::<html::Div>::new();
+    let main_video_ref = NodeRef::<html::Video>::new();
     let stats_trigger_ref = NodeRef::<html::Button>::new();
     let devices_trigger_ref = NodeRef::<html::Button>::new();
 
@@ -861,9 +869,63 @@ fn ActiveCallOverlayBody(
     let devices_open = RwSignal::new(false);
     let open_picker = RwSignal::new(None::<MediaDeviceKind>);
     let video_fit_override = RwSignal::new(None::<bool>);
+    let main_video_portrait = RwSignal::new(None::<bool>);
+    let initial_stage_portrait = {
+        let win = window();
+        let w = win
+            .inner_width()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let h = win
+            .inner_height()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        stage_dims_are_portrait(w, h).unwrap_or(false)
+    };
+    let stage_portrait = RwSignal::new(initial_stage_portrait);
     let chrome_hidden = RwSignal::new(false);
     let active_drags = RwSignal::new(0u8);
     let is_dragging = move || active_drags.get() > 0;
+
+    let sync_stage_orient = move || {
+        let from_stage = stage_ref.try_get_untracked().flatten().and_then(|el| {
+            let rect = el.get_bounding_client_rect();
+            stage_dims_are_portrait(rect.width(), rect.height())
+        });
+        let portrait = from_stage.unwrap_or_else(|| {
+            let win = window();
+            let w = win
+                .inner_width()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let h = win
+                .inner_height()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            stage_dims_are_portrait(w, h).unwrap_or(false)
+        });
+        if stage_portrait.try_get_untracked() != Some(portrait) {
+            let _ = stage_portrait.try_set(portrait);
+        }
+    };
+    let sync_main_video_orient = move || {
+        let orient = main_video_ref
+            .try_get_untracked()
+            .flatten()
+            .and_then(|v| classify_video_dims_portrait(v.video_width(), v.video_height()));
+        if main_video_portrait.try_get_untracked() != Some(orient) {
+            let _ = main_video_portrait.try_set(orient);
+        }
+    };
+    Effect::new(move || {
+        if stage_ref.get().is_some() {
+            sync_stage_orient();
+        }
+    });
 
     // Move focus into the expanded overlay on mount (while `.app` is inert, `P1.5`) and restore
     // focus to the previously focused background element on unmount (minimize/hangup).
@@ -925,7 +987,10 @@ fn ActiveCallOverlayBody(
         }
     };
 
-    install_geometry_invalidation(Some(stage_ref), cancel_all_gestures);
+    install_geometry_invalidation(Some(stage_ref), move || {
+        cancel_all_gestures();
+        sync_stage_orient();
+    });
     let fullscreen = FullscreenController::install(overlay_ref);
 
     let alive = StoredValue::new(true);
@@ -1000,6 +1065,7 @@ fn ActiveCallOverlayBody(
             devices_open.set(false);
             open_picker.set(None);
             video_fit_override.set(None);
+            main_video_portrait.set(None);
             chrome_hidden.set(false);
             layout_focus_raf.cancel();
             cancel_all_gestures();
@@ -1025,8 +1091,25 @@ fn ActiveCallOverlayBody(
 
     let main_source = Memo::new(move |_| compositor.with(|c| c.main));
     let show_main_video = Memo::new(move |_| main_source.get().is_some());
-    let main_fit_contain =
-        Memo::new(move |_| resolve_fit_contain(main_source.get(), video_fit_override.get()));
+    Effect::new(move |prev_src: Option<Option<VideoSource>>| {
+        let cur_src = main_source.get();
+        if cur_src.is_none() || prev_src.is_some_and(|prev| prev != cur_src) {
+            if main_video_portrait.try_get_untracked() != Some(None) {
+                let _ = main_video_portrait.try_set(None);
+            }
+        } else {
+            sync_main_video_orient();
+        }
+        cur_src
+    });
+    let main_fit_contain = Memo::new(move |_| {
+        resolve_fit_contain(
+            main_source.get(),
+            video_fit_override.get(),
+            main_video_portrait.get(),
+            stage_portrait.get(),
+        )
+    });
     let has_any_local_video =
         Memo::new(move |_| slices.video_enabled.get() || slices.screen_sharing.get());
     let has_hidden_previews = Memo::new(move |_| {
@@ -1404,7 +1487,6 @@ fn ActiveCallOverlayBody(
             <CallTopBar
                 slices=slices
                 ops=ops
-                compositor=compositor
                 show_main_video=show_main_video
                 main_fit_contain=main_fit_contain
                 video_fit_override=video_fit_override
@@ -1455,6 +1537,7 @@ fn ActiveCallOverlayBody(
 
                 <video
                     id="call-remote-video"
+                    node_ref=main_video_ref
                     class="call-remote-video"
                     class:fit-contain=move || main_fit_contain.get()
                     class:fit-cover=move || !main_fit_contain.get()
@@ -1470,6 +1553,15 @@ fn ActiveCallOverlayBody(
                     webkit-playsinline=""
                     muted
                     data-testid="call-remote-video"
+                    on:loadedmetadata=move |_| sync_main_video_orient()
+                    on:loadeddata=move |_| sync_main_video_orient()
+                    on:resize=move |_| sync_main_video_orient()
+                    on:playing=move |_| sync_main_video_orient()
+                    on:emptied=move |_| {
+                        if main_video_portrait.try_get_untracked() != Some(None) {
+                            let _ = main_video_portrait.try_set(None);
+                        }
+                    }
                     on:dblclick=move |_| {
                         if fullscreen.supported {
                             fullscreen.toggle();
