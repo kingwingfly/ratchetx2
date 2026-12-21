@@ -197,9 +197,12 @@ pub(super) fn VaultDialog() -> impl IntoView {
                     (ModalScreen::Identity, ModalScreen::InviteQr)
                         | (ModalScreen::Contact(_), ModalScreen::ShareContact(_))
                 ) {
-                    let _ = controls
-                        .return_scroll_top
-                        .try_set_value(Some(dialog_el.scroll_top()));
+                    let top = dialog_el
+                        .query_selector(".modal-body")
+                        .ok()
+                        .flatten()
+                        .map_or_else(|| dialog_el.scroll_top(), |el| el.scroll_top());
+                    let _ = controls.return_scroll_top.try_set_value(Some(top));
                 }
                 let returning_to_parent = matches!(
                     (prev, next),
@@ -227,7 +230,13 @@ pub(super) fn VaultDialog() -> impl IntoView {
                         return;
                     }
                     if let Some(top) = return_scroll {
-                        dialog_el.set_scroll_top(top);
+                        if let Ok(Some(body)) = dialog_el.query_selector(".modal-body") {
+                            body.set_scroll_top(top);
+                        } else {
+                            dialog_el.set_scroll_top(top);
+                        }
+                    } else if let Ok(Some(body)) = dialog_el.query_selector(".modal-body") {
+                        body.set_scroll_top(0);
                     }
                     if let Some(ref selector) = return_selector
                         && let Ok(Some(el)) = dialog_el.query_selector(selector)
@@ -726,61 +735,81 @@ fn NewChat(key: String, name: String, server: Option<String>) -> impl IntoView {
             }
         });
     };
+    let dismiss = move |_| {
+        if progress.working.get_untracked() {
+            return;
+        }
+        history::cancel_retained_reservation();
+        close_dialog();
+    };
     view! {
-        <form on:submit=submit>
-            <h2 id=MODAL_HEADING_ID tabindex="-1">"New chat"</h2>
-            <p>
-                "Paste their root identity key. Their prekeys come from the server, and a chat \
-                 request with your name starts a pure post-quantum session; messages you send \
-                 deliver once they accept."
-            </p>
-            <label for="peer-key">"Their root identity key"</label>
-            <input
-                id="peer-key"
-                required
-                autocomplete="off"
-                spellcheck="false"
-                disabled=move || progress.working.get()
-                bind:value=key
-            />
-            <label for="peer-name">"Their name, for you"</label>
-            <input
-                id="peer-name"
-                autocomplete="off"
-                maxlength=NAME_MAX
-                disabled=move || progress.working.get()
-                bind:value=name
-            />
-            {move || {
-                elsewhere.get().map(|(theirs, yours)| {
-                    view! {
-                        <p class="warning" role="alert">
-                            "They are on " {theirs} ", and your vault on " {yours}
-                            ": a chat needs both of you on one server, so it cannot start here."
-                        </p>
-                    }
-                })
-            }}
-            {progress.view()}
-            <div class="actions">
+        <form class="modal-shell" on:submit=submit>
+            <div class="modal-header">
+                <h2 id=MODAL_HEADING_ID tabindex="-1">"New chat"</h2>
                 <button
                     type="button"
-                    class="btn"
+                    class="btn icon quiet modal-close"
+                    aria-label="Close"
+                    title="Close"
                     disabled=move || progress.working.get()
-                    on:click=move |_| {
-                        history::cancel_retained_reservation();
-                        close_dialog();
-                    }
+                    on:click=dismiss
                 >
-                    "Cancel"
+                    {icon(Icon::Close)}
                 </button>
-                <button
-                    class="btn primary"
-                    type="submit"
-                    disabled=move || progress.working.get() || elsewhere.with(Option::is_some)
-                >
-                    "Start"
-                </button>
+            </div>
+            <div class="modal-body">
+                <p>
+                    "Paste their root identity key. Their prekeys come from the server, and a chat \
+                     request with your name starts a pure post-quantum session; messages you send \
+                     deliver once they accept."
+                </p>
+                <label for="peer-key">"Their root identity key"</label>
+                <input
+                    id="peer-key"
+                    required
+                    autocomplete="off"
+                    spellcheck="false"
+                    disabled=move || progress.working.get()
+                    bind:value=key
+                />
+                <label for="peer-name">"Their name, for you"</label>
+                <input
+                    id="peer-name"
+                    autocomplete="off"
+                    maxlength=NAME_MAX
+                    disabled=move || progress.working.get()
+                    bind:value=name
+                />
+                {move || {
+                    elsewhere.get().map(|(theirs, yours)| {
+                        view! {
+                            <p class="warning" role="alert">
+                                "They are on " {theirs} ", and your vault on " {yours}
+                                ": a chat needs both of you on one server, so it cannot start here."
+                            </p>
+                        }
+                    })
+                }}
+                {progress.view()}
+            </div>
+            <div class="modal-footer">
+                <div class="actions">
+                    <button
+                        type="button"
+                        class="btn"
+                        disabled=move || progress.working.get()
+                        on:click=dismiss
+                    >
+                        "Cancel"
+                    </button>
+                    <button
+                        class="btn primary"
+                        type="submit"
+                        disabled=move || progress.working.get() || elsewhere.with(Option::is_some)
+                    >
+                        "Start"
+                    </button>
+                </div>
             </div>
         </form>
     }
@@ -840,64 +869,84 @@ fn Identity() -> impl IntoView {
             Ok(())
         });
     };
+    let dismiss = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        if let Some(c) = controls {
+            c.clear_identity_draft_if(owner_id, None);
+        }
+        close_dialog();
+    };
     view! {
-        <form on:submit=submit>
-            <h2 id=MODAL_HEADING_ID tabindex="-1">"Your identity"</h2>
-            <p>
-                "Others start a chat with your identity key, or by opening or scanning your "
-                "invitation link. Both are public: only this browser can answer."
-            </p>
-            <label>"Root identity key (SLH-DSA-SHA2-256f)"</label>
-            <Copyable
-                text=Signal::stored(root_pk_to_text(&me.root_pk))
-                what="your root identity key"
-            />
-            <label>"Account ID (relay routing handle)"</label>
-            <Copyable
-                text=Signal::stored(account_id_hex(&me.account_id))
-                what="your account ID"
-            />
-            <label>"Invitation link"</label>
-            <InvitationLink from_identity=true />
-            <label for="my-name">"Your name, which new chats see"</label>
-            <input
-                id="my-name"
-                autocomplete="nickname"
-                maxlength=NAME_MAX
-                bind:value=name
-                on:input=move |ev| {
-                    if let Some(c) = controls {
-                        let rev = c.set_identity_draft(owner_id, event_target_value(&ev));
-                        draft_rev.set_value(Some(rev));
-                    }
-                }
-            />
-            <div class="actions">
+        <form class="modal-shell" on:submit=submit>
+            <div class="modal-header">
+                <h2 id=MODAL_HEADING_ID tabindex="-1">"Your identity"</h2>
                 <button
                     type="button"
-                    class="btn aside"
-                    title="publish a new signed prekey and one-time prekeys"
+                    class="btn icon quiet modal-close"
+                    aria-label="Close"
+                    title="Close"
                     disabled=move || busy.get()
-                    on:click=publish
+                    on:click=dismiss
                 >
-                    "New prekeys"
+                    {icon(Icon::Close)}
                 </button>
-                <button
-                    type="button"
-                    class="btn"
-                    disabled=move || busy.get()
-                    on:click=move |_| {
+            </div>
+            <div class="modal-body">
+                <p>
+                    "Others start a chat with your identity key, or by opening or scanning your "
+                    "invitation link. Both are public: only this browser can answer."
+                </p>
+                <label>"Root identity key (SLH-DSA-SHA2-256f)"</label>
+                <Copyable
+                    text=Signal::stored(root_pk_to_text(&me.root_pk))
+                    what="your root identity key"
+                />
+                <label>"Account ID (relay routing handle)"</label>
+                <Copyable
+                    text=Signal::stored(account_id_hex(&me.account_id))
+                    what="your account ID"
+                />
+                <label>"Invitation link"</label>
+                <InvitationLink from_identity=true />
+                <label for="my-name">"Your name, which new chats see"</label>
+                <input
+                    id="my-name"
+                    autocomplete="nickname"
+                    maxlength=NAME_MAX
+                    bind:value=name
+                    on:input=move |ev| {
                         if let Some(c) = controls {
-                            c.clear_identity_draft_if(owner_id, None);
+                            let rev = c.set_identity_draft(owner_id, event_target_value(&ev));
+                            draft_rev.set_value(Some(rev));
                         }
-                        close_dialog();
                     }
-                >
-                    "Cancel"
-                </button>
-                <button type="submit" class="btn primary" disabled=move || busy.get()>
-                    "Save"
-                </button>
+                />
+            </div>
+            <div class="modal-footer">
+                <div class="actions">
+                    <button
+                        type="button"
+                        class="btn aside"
+                        title="publish a new signed prekey and one-time prekeys"
+                        disabled=move || busy.get()
+                        on:click=publish
+                    >
+                        "New prekeys"
+                    </button>
+                    <button
+                        type="button"
+                        class="btn"
+                        disabled=move || busy.get()
+                        on:click=dismiss
+                    >
+                        "Cancel"
+                    </button>
+                    <button type="submit" class="btn primary" disabled=move || busy.get()>
+                        "Save"
+                    </button>
+                </div>
             </div>
         </form>
     }
@@ -1024,143 +1073,158 @@ fn ContactInfo(peer: AccountId) -> impl IntoView {
         Some(c) => format!("Your chat with {}.", c.label()),
         None => String::new(),
     };
+    let dismiss = move |_| {
+        if busy.get_untracked() {
+            return;
+        }
+        if let Some(c) = controls {
+            c.clear_contact_draft_if(Some(owner_id), peer, initial_conv_gen, None);
+        }
+        close_dialog();
+    };
     view! {
-        <form on:submit=submit>
-            <h2 id=MODAL_HEADING_ID tabindex="-1">
-                {move || if is_request() { "Chat request" } else { "Chat" }}
-            </h2>
-            <p>
-                {intro}
-                " To be sure it is them, compare the safety number with them in person or over "
-                "another channel: it is the same on both sides only if neither root key was swapped."
-            </p>
-            <label>"Encryption"</label>
-            {move || {
-                live_contact().map(|c| {
-                    let conv_gen = c.conversation_gen;
-                    let has_alert = c.alert != SecurityAlert::None;
-                    view! {
-                        <div class="contact-security">
-                            <div class="contact-security-row">
-                                {security_badge(&c, true)}
-                                {(c.cert_seq > 0).then(|| {
+        <form class="modal-shell" on:submit=submit>
+            <div class="modal-header">
+                <h2 id=MODAL_HEADING_ID tabindex="-1">
+                    {move || if is_request() { "Chat request" } else { "Chat" }}
+                </h2>
+                <button
+                    type="button"
+                    class="btn icon quiet modal-close"
+                    aria-label="Close"
+                    title="Close"
+                    disabled=move || busy.get()
+                    on:click=dismiss
+                >
+                    {icon(Icon::Close)}
+                </button>
+            </div>
+            <div class="modal-body">
+                <p>
+                    {intro}
+                    " To be sure it is them, compare the safety number with them in person or over "
+                    "another channel: it is the same on both sides only if neither root key was swapped."
+                </p>
+                <label>"Encryption"</label>
+                {move || {
+                    live_contact().map(|c| {
+                        let conv_gen = c.conversation_gen;
+                        let has_alert = c.alert != SecurityAlert::None;
+                        view! {
+                            <div class="contact-security">
+                                <div class="contact-security-row">
+                                    {security_badge(&c, true)}
+                                    {(c.cert_seq > 0).then(|| {
+                                        view! {
+                                            <span class="sec-meta">{format!("Cert #{}", c.cert_seq)}</span>
+                                        }
+                                    })}
+                                </div>
+                                {has_alert.then(|| {
                                     view! {
-                                        <span class="sec-meta">{format!("Cert #{}", c.cert_seq)}</span>
+                                        <div class="banner-actions">
+                                            <button
+                                                type="button"
+                                                class="btn small"
+                                                disabled=move || busy.get()
+                                                on:click=move |_| {
+                                                    act_while(busy, async move {
+                                                        engine()
+                                                            .dismiss_security_alert_for_gen(
+                                                                peer, conv_gen,
+                                                            )
+                                                            .await
+                                                    });
+                                                }
+                                            >
+                                                "Dismiss alert"
+                                            </button>
+                                        </div>
                                     }
                                 })}
                             </div>
-                            {has_alert.then(|| {
-                                view! {
-                                    <div class="banner-actions">
-                                        <button
-                                            type="button"
-                                            class="btn small"
-                                            disabled=move || busy.get()
-                                            on:click=move |_| {
-                                                act_while(busy, async move {
-                                                    engine()
-                                                        .dismiss_security_alert_for_gen(
-                                                            peer, conv_gen,
-                                                        )
-                                                        .await
-                                                });
-                                            }
-                                        >
-                                            "Dismiss alert"
-                                        </button>
-                                    </div>
-                                }
-                            })}
-                        </div>
+                        }
+                    })
+                }}
+                <label>"Safety number"</label>
+                <div class="key safety">
+                    {safety_number(&me.root_pk, &peer_root_pk)
+                        .as_bytes()
+                        .chunks(5)
+                        .map(|group| view! { <span>{String::from_utf8_lossy(group).into_owned()}</span> })
+                        .collect_view()}
+                </div>
+                <label>"Their root identity key"</label>
+                <ContactKey
+                    peer
+                    root_pk=peer_root_pk
+                    can_share=Signal::derive(move || !is_request())
+                />
+                <label for="contact-name">"Their name, for you"</label>
+                <input
+                    id="contact-name"
+                    autocomplete="off"
+                    maxlength=NAME_MAX
+                    bind:value=name
+                    on:input=move |ev| {
+                        if let Some(c) = controls {
+                            let rev = c.set_contact_draft(
+                                owner_id,
+                                peer,
+                                initial_conv_gen,
+                                event_target_value(&ev),
+                            );
+                            draft_rev.set_value(Some(rev));
+                        }
                     }
-                })
-            }}
-            <label>"Safety number"</label>
-            <div class="key safety">
-                {safety_number(&me.root_pk, &peer_root_pk)
-                    .as_bytes()
-                    .chunks(5)
-                    .map(|group| view! { <span>{String::from_utf8_lossy(group).into_owned()}</span> })
-                    .collect_view()}
+                />
             </div>
-            <label>"Their root identity key"</label>
-            <ContactKey
-                peer
-                root_pk=peer_root_pk
-                can_share=Signal::derive(move || !is_request())
-            />
-            <label>"Their account ID"</label>
-            <Copyable
-                text=Signal::stored(account_id_hex(&peer))
-                what="their account ID"
-            />
-            <label for="contact-name">"Their name, for you"</label>
-            <input
-                id="contact-name"
-                autocomplete="off"
-                maxlength=NAME_MAX
-                bind:value=name
-                on:input=move |ev| {
-                    if let Some(c) = controls {
-                        let rev = c.set_contact_draft(
-                            owner_id,
-                            peer,
-                            initial_conv_gen,
-                            event_target_value(&ev),
-                        );
-                        draft_rev.set_value(Some(rev));
-                    }
-                }
-            />
-            <DestructiveConfirm
-                guard=confirm_delete
-                desc_id="contact-delete-confirm-desc"
-                description=Signal::derive(move || {
-                    if is_request() {
-                        "Deleting permanently removes this chat request and its received messages \
-                         from this browser."
-                            .to_string()
-                    } else {
-                        "Deleting permanently removes this chat, its session keys, and its local \
-                         message history from this browser."
-                            .to_string()
-                    }
-                })
-                cancel_label="Keep chat"
-                confirm_label=Signal::stored("Delete it and its history?")
-                disabled=busy.into()
-                on_confirm=execute_delete
-                return_focus_to=delete_trigger_ref
-            />
-            <div class="actions">
-                <Show when=move || !confirm_delete.is_armed()>
+            <div class="modal-footer">
+                <DestructiveConfirm
+                    guard=confirm_delete
+                    desc_id="contact-delete-confirm-desc"
+                    description=Signal::derive(move || {
+                        if is_request() {
+                            "Deleting permanently removes this chat request and its received messages \
+                             from this browser."
+                                .to_string()
+                        } else {
+                            "Deleting permanently removes this chat, its session keys, and its local \
+                             message history from this browser."
+                                .to_string()
+                        }
+                    })
+                    cancel_label="Keep chat"
+                    confirm_label=Signal::stored("Delete it and its history?")
+                    disabled=busy.into()
+                    on_confirm=execute_delete
+                    return_focus_to=delete_trigger_ref
+                />
+                <div class="actions">
+                    <Show when=move || !confirm_delete.is_armed()>
+                        <button
+                            type="button"
+                            class="btn danger"
+                            node_ref=delete_trigger_ref
+                            disabled=move || busy.get()
+                            on:keydown=ignore_repeated_activation
+                            on:click=arm_delete
+                        >
+                            {move || if is_request() { "Delete request" } else { "Delete chat" }}
+                        </button>
+                    </Show>
                     <button
                         type="button"
-                        class="btn danger"
-                        node_ref=delete_trigger_ref
+                        class="btn"
                         disabled=move || busy.get()
-                        on:keydown=ignore_repeated_activation
-                        on:click=arm_delete
+                        on:click=dismiss
                     >
-                        {move || if is_request() { "Delete request" } else { "Delete chat" }}
+                        "Cancel"
                     </button>
-                </Show>
-                <button
-                    type="button"
-                    class="btn"
-                    disabled=move || busy.get()
-                    on:click=move |_| {
-                        if let Some(c) = controls {
-                            c.clear_contact_draft_if(Some(owner_id), peer, initial_conv_gen, None);
-                        }
-                        close_dialog();
-                    }
-                >
-                    "Cancel"
-                </button>
-                <button class="btn primary" type="submit" disabled=move || busy.get()>
-                    {move || if is_request() { "Accept" } else { "Save" }}
-                </button>
+                    <button class="btn primary" type="submit" disabled=move || busy.get()>
+                        {move || if is_request() { "Accept" } else { "Save" }}
+                    </button>
+                </div>
             </div>
         </form>
     }
@@ -1319,140 +1383,155 @@ fn ShareContact(subject: AccountId) -> impl IntoView {
     };
 
     view! {
-        <form on:submit=submit>
-            <h2 id=MODAL_HEADING_ID tabindex="-1">"Share this contact"</h2>
-            <p>{intro}</p>
-            {move || {
-                ui.contact(&subject).map(|contact| {
-                    let letters = avatar_letters(&contact.name, &contact.peer);
-                    view! {
-                        <div class="share-preview">
-                            <span class="avatar" aria-hidden="true">{letters}</span>
-                            <div class="share-option-text">
-                                <strong dir="auto">{contact.label()}</strong>
-                                <span>{short(&contact.peer)}</span>
-                            </div>
-                        </div>
-                    }
-                })
-            }}
-            <label id="share-list-label">"Send to"</label>
-            <Show when=move || {
-                candidates.with(|list| list.len() > 5) || !query.with(String::is_empty)
-            }>
-                <label for="share-filter" class="sr-only">"Filter chats"</label>
-                <input
-                    id="share-filter"
-                    type="search"
-                    placeholder="Filter chats…"
-                    autocomplete="off"
-                    bind:value=query
-                    on:keydown=move |ev: ev::KeyboardEvent| {
-                        if ev.key() == "Enter" && !ev.is_composing() {
-                            ev.prevent_default();
-                        }
-                    }
-                />
-            </Show>
-            <Show
-                when=move || !filtered_peers.with(Vec::is_empty)
-                fallback=move || {
-                    view! {
-                        <p class="share-empty" role="status">
-                            {move || {
-                                if !candidates.with(Vec::is_empty) {
-                                    "No matching chats."
-                                } else {
-                                    "No eligible chats to share with yet."
-                                }
-                            }}
-                        </p>
-                    }
-                }
-            >
-                <div
-                    class="share-list"
-                    role="listbox"
-                    aria-labelledby="share-list-label"
-                    node_ref=listbox_ref
-                    on:keydown=on_listbox_keydown
+        <form class="modal-shell" on:submit=submit>
+            <div class="modal-header">
+                <h2 id=MODAL_HEADING_ID tabindex="-1">"Share this contact"</h2>
+                <button
+                    type="button"
+                    class="btn icon quiet modal-close"
+                    aria-label="Close"
+                    title="Close"
+                    on:click=move |_| close_dialog()
                 >
-                    <For
-                        each=move || filtered_peers.get()
-                        key=|peer| *peer
-                        children=move |peer| {
-                            let live = Memo::new(move |_| ui.contact(&peer));
-                            let peer_hex = hex(peer.as_bytes());
-                            let is_selected = move || selected_recipient.get() == Some(peer);
-                            let is_tabbable = move || active_option.get() == Some(peer);
-                            view! {
-                                <button
-                                    type="button"
-                                    class="share-option"
-                                    class:selected=is_selected
-                                    role="option"
-                                    data-peer-hex=peer_hex
-                                    tabindex=move || if is_tabbable() { "0" } else { "-1" }
-                                    aria-selected=move || if is_selected() { "true" } else { "false" }
-                                    on:focus=move |_| focused_peer.set(Some(peer))
-                                    on:click=move |_| {
-                                        focused_peer.set(Some(peer));
-                                        picked.set(Some(peer));
-                                    }
-                                >
-                                    <span class="avatar" aria-hidden="true">
-                                        {move || {
-                                            live.with(|c| {
-                                                c.as_ref()
-                                                    .map(|c| avatar_letters(&c.name, &c.peer))
-                                                    .unwrap_or_else(|| hex(&peer.as_bytes()[..1]))
-                                            })
-                                        }}
-                                    </span>
-                                    <span class="share-option-text">
-                                        <strong dir="auto">
-                                            {move || {
-                                                live.with(|c| {
-                                                    c.as_ref()
-                                                        .map(ContactView::label)
-                                                        .unwrap_or_else(|| short(&peer))
-                                                })
-                                            }}
-                                        </strong>
-                                        <span>{short(&peer)}</span>
-                                    </span>
-                                    {move || live.get().map(|c| security_badge(&c, false))}
-                                    <span class="share-option-check" aria-hidden="true">
-                                        {icon(Icon::Tick)}
-                                    </span>
-                                </button>
+                    {icon(Icon::Close)}
+                </button>
+            </div>
+            <div class="modal-body">
+                <p>{intro}</p>
+                {move || {
+                    ui.contact(&subject).map(|contact| {
+                        let letters = avatar_letters(&contact.name, &contact.peer);
+                        view! {
+                            <div class="share-preview">
+                                <span class="avatar" aria-hidden="true">{letters}</span>
+                                <div class="share-option-text">
+                                    <strong dir="auto">{contact.label()}</strong>
+                                    <span>{short(&contact.peer)}</span>
+                                </div>
+                            </div>
+                        }
+                    })
+                }}
+                <label id="share-list-label">"Send to"</label>
+                <Show when=move || {
+                    candidates.with(|list| list.len() > 5) || !query.with(String::is_empty)
+                }>
+                    <label for="share-filter" class="sr-only">"Filter chats"</label>
+                    <input
+                        id="share-filter"
+                        type="search"
+                        placeholder="Filter chats…"
+                        autocomplete="off"
+                        bind:value=query
+                        on:keydown=move |ev: ev::KeyboardEvent| {
+                            if ev.key() == "Enter" && !ev.is_composing() {
+                                ev.prevent_default();
                             }
                         }
                     />
-                </div>
-            </Show>
-            <label for="share-name">"Name to share (optional)"</label>
-            <input
-                id="share-name"
-                autocomplete="off"
-                maxlength=NAME_MAX
-                placeholder="Leave blank to share key only"
-                bind:value=shared_name
-            />
-            <div class="actions">
-                <button
-                    type="button"
-                    class="btn aside"
-                    on:click=move |_| ui.dialog.set(Some(Dialog::Contact(subject)))
+                </Show>
+                <Show
+                    when=move || !filtered_peers.with(Vec::is_empty)
+                    fallback=move || {
+                        view! {
+                            <p class="share-empty" role="status">
+                                {move || {
+                                    if !candidates.with(Vec::is_empty) {
+                                        "No matching chats."
+                                    } else {
+                                        "No eligible chats to share with yet."
+                                    }
+                                }}
+                            </p>
+                        }
+                    }
                 >
-                    "Back"
-                </button>
-                <button type="button" class="btn" on:click=move |_| close_dialog()>
-                    "Cancel"
-                </button>
-                <button type="submit" class="btn primary" disabled=move || !can_submit()>
-                    "Share"
-                </button>
+                    <div
+                        class="share-list"
+                        role="listbox"
+                        aria-labelledby="share-list-label"
+                        node_ref=listbox_ref
+                        on:keydown=on_listbox_keydown
+                    >
+                        <For
+                            each=move || filtered_peers.get()
+                            key=|peer| *peer
+                            children=move |peer| {
+                                let live = Memo::new(move |_| ui.contact(&peer));
+                                let peer_hex = hex(peer.as_bytes());
+                                let is_selected = move || selected_recipient.get() == Some(peer);
+                                let is_tabbable = move || active_option.get() == Some(peer);
+                                view! {
+                                    <button
+                                        type="button"
+                                        class="share-option"
+                                        class:selected=is_selected
+                                        role="option"
+                                        data-peer-hex=peer_hex
+                                        tabindex=move || if is_tabbable() { "0" } else { "-1" }
+                                        aria-selected=move || if is_selected() { "true" } else { "false" }
+                                        on:focus=move |_| focused_peer.set(Some(peer))
+                                        on:click=move |_| {
+                                            focused_peer.set(Some(peer));
+                                            picked.set(Some(peer));
+                                        }
+                                    >
+                                        <span class="avatar" aria-hidden="true">
+                                            {move || {
+                                                live.with(|c| {
+                                                    c.as_ref()
+                                                        .map(|c| avatar_letters(&c.name, &c.peer))
+                                                        .unwrap_or_else(|| hex(&peer.as_bytes()[..1]))
+                                                })
+                                            }}
+                                        </span>
+                                        <span class="share-option-text">
+                                            <strong dir="auto">
+                                                {move || {
+                                                    live.with(|c| {
+                                                        c.as_ref()
+                                                            .map(ContactView::label)
+                                                            .unwrap_or_else(|| short(&peer))
+                                                    })
+                                                }}
+                                            </strong>
+                                            <span>{short(&peer)}</span>
+                                        </span>
+                                        {move || live.get().map(|c| security_badge(&c, false))}
+                                        <span class="share-option-check" aria-hidden="true">
+                                            {icon(Icon::Tick)}
+                                        </span>
+                                    </button>
+                                }
+                            }
+                        />
+                    </div>
+                </Show>
+                <label for="share-name">"Name to share (optional)"</label>
+                <input
+                    id="share-name"
+                    autocomplete="off"
+                    maxlength=NAME_MAX
+                    placeholder="Leave blank to share key only"
+                    bind:value=shared_name
+                />
+            </div>
+            <div class="modal-footer">
+                <div class="actions">
+                    <button
+                        type="button"
+                        class="btn aside"
+                        on:click=move |_| ui.dialog.set(Some(Dialog::Contact(subject)))
+                    >
+                        "Back"
+                    </button>
+                    <button type="button" class="btn" on:click=move |_| close_dialog()>
+                        "Cancel"
+                    </button>
+                    <button type="submit" class="btn primary" disabled=move || !can_submit()>
+                        "Share"
+                    </button>
+                </div>
             </div>
         </form>
     }
@@ -1539,95 +1618,110 @@ fn InviteQr(from_identity: bool) -> impl IntoView {
     };
 
     view! {
-        <div class="qr-dialog">
-            <h2 id=MODAL_HEADING_ID tabindex="-1">"Invitation QR code"</h2>
-            <p>"Scan this code to open your invitation link and start an encrypted chat."</p>
-            <div class="qr-stage">
-                {move || match qr.get() {
-                    Some(Ok(code)) => {
-                        let total = code.total_size(QUIET_ZONE);
-                        let view_box = format!("0 0 {total} {total}");
-                        let path = code.svg_path(QUIET_ZONE);
-                        view! {
-                            <div class="qr-card">
-                                <svg
-                                    class="qr-svg"
-                                    viewBox=view_box
-                                    shape-rendering="crispEdges"
-                                    role="img"
-                                    aria-label="QR code for your invitation link"
-                                >
-                                    <rect class="qr-bg" width=total height=total />
-                                    <path class="qr-fg" d=path />
-                                </svg>
-                            </div>
-                        }
-                        .into_any()
-                    }
-                    Some(Err(_)) => view! {
-                        <p class="error" role="alert">
-                            "Your invitation link is too long to encode as a QR code."
-                        </p>
-                    }
-                    .into_any(),
-                    None => ().into_any(),
-                }}
-                {move || {
-                    ui.me.get().map(|me| {
-                        let who = if me.name.is_empty() {
-                            short(&me.account_id)
-                        } else {
-                            format!("{} · {}", me.name, short(&me.account_id))
-                        };
-                        view! {
-                            <div class="qr-caption">
-                                <span class="qr-who">{who}</span>
-                                <span class="sec-badge pq">"Pure PQC · Cat-5"</span>
-                            </div>
-                        }
-                    })
-                }}
-            </div>
-            <div class="qr-actions">
-                <CopyButton
-                    text=link.into()
-                    what="your invitation link"
-                    failure_notice="The browser would not copy your invitation link; copy it from Your identity instead."
-                    label=("Copy link", "Copied link")
-                    disabled=Some(link_empty)
-                />
-                <CopyFeedbackButton
-                    copied_gen=copied_image_gen
-                    label=Some(("Copy image", "Copied image"))
-                    disabled=Some(Signal::derive(move || !has_qr.get()))
-                    on_click=on_copy_image
-                />
+        <div class="qr-dialog modal-shell">
+            <div class="modal-header">
+                <h2 id=MODAL_HEADING_ID tabindex="-1">"Invitation QR code"</h2>
                 <button
                     type="button"
-                    class="btn small"
-                    disabled=move || !has_qr.get()
-                    on:click=on_download
+                    class="btn icon quiet modal-close"
+                    aria-label="Close"
+                    title="Close"
+                    on:click=move |_| close_dialog()
                 >
-                    {icon(Icon::Download)}
-                    "Download PNG"
+                    {icon(Icon::Close)}
                 </button>
             </div>
-            <a hidden node_ref=download_anchor></a>
-            <div class="actions">
-                {from_identity.then(|| {
-                    view! {
-                        <button
-                            type="button"
-                            class="btn aside"
-                            on:click=move |_| ui.dialog.set(Some(Dialog::Identity))
-                        >
-                            "Back"
-                        </button>
-                    }
-                })}
-                <button type="button" class="btn primary" on:click=move |_| close_dialog()>
-                    "Close"
-                </button>
+            <div class="modal-body">
+                <p>"Scan this code to open your invitation link and start an encrypted chat."</p>
+                <div class="qr-stage">
+                    {move || match qr.get() {
+                        Some(Ok(code)) => {
+                            let total = code.total_size(QUIET_ZONE);
+                            let view_box = format!("0 0 {total} {total}");
+                            let path = code.svg_path(QUIET_ZONE);
+                            view! {
+                                <div class="qr-card">
+                                    <svg
+                                        class="qr-svg"
+                                        viewBox=view_box
+                                        shape-rendering="crispEdges"
+                                        role="img"
+                                        aria-label="QR code for your invitation link"
+                                    >
+                                        <rect class="qr-bg" width=total height=total />
+                                        <path class="qr-fg" d=path />
+                                    </svg>
+                                </div>
+                            }
+                            .into_any()
+                        }
+                        Some(Err(_)) => view! {
+                            <p class="error" role="alert">
+                                "Your invitation link is too long to encode as a QR code."
+                            </p>
+                        }
+                        .into_any(),
+                        None => ().into_any(),
+                    }}
+                    {move || {
+                        ui.me.get().map(|me| {
+                            let who = if me.name.is_empty() {
+                                short(&me.account_id)
+                            } else {
+                                format!("{} · {}", me.name, short(&me.account_id))
+                            };
+                            view! {
+                                <div class="qr-caption">
+                                    <span class="qr-who">{who}</span>
+                                    <span class="sec-badge pq">"Pure PQC · Cat-5"</span>
+                                </div>
+                            }
+                        })
+                    }}
+                </div>
+                <div class="qr-actions">
+                    <CopyButton
+                        text=link.into()
+                        what="your invitation link"
+                        failure_notice="The browser would not copy your invitation link; copy it from Your identity instead."
+                        label=("Copy link", "Copied link")
+                        disabled=Some(link_empty)
+                    />
+                    <CopyFeedbackButton
+                        copied_gen=copied_image_gen
+                        label=Some(("Copy image", "Copied image"))
+                        disabled=Some(Signal::derive(move || !has_qr.get()))
+                        on_click=on_copy_image
+                    />
+                    <button
+                        type="button"
+                        class="btn small"
+                        disabled=move || !has_qr.get()
+                        on:click=on_download
+                    >
+                        {icon(Icon::Download)}
+                        "Download PNG"
+                    </button>
+                </div>
+                <a hidden node_ref=download_anchor></a>
+            </div>
+            <div class="modal-footer">
+                <div class="actions">
+                    {from_identity.then(|| {
+                        view! {
+                            <button
+                                type="button"
+                                class="btn aside"
+                                on:click=move |_| ui.dialog.set(Some(Dialog::Identity))
+                            >
+                                "Back"
+                            </button>
+                        }
+                    })}
+                    <button type="button" class="btn primary" on:click=move |_| close_dialog()>
+                        "Done"
+                    </button>
+                </div>
             </div>
         </div>
     }
@@ -1636,14 +1730,29 @@ fn InviteQr(from_identity: bool) -> impl IntoView {
 #[component]
 fn ActivityDialog() -> impl IntoView {
     view! {
-        <div>
-            <h2 id=MODAL_HEADING_ID tabindex="-1">"Activity"</h2>
-            <p>"Recent vault, sync, and encryption events in this browser session."</p>
-            <ActivityList />
-            <div class="actions">
-                <button type="button" class="btn primary" on:click=move |_| close_dialog()>
-                    "Close"
+        <div class="modal-shell">
+            <div class="modal-header">
+                <h2 id=MODAL_HEADING_ID tabindex="-1">"Activity"</h2>
+                <button
+                    type="button"
+                    class="btn icon quiet modal-close"
+                    aria-label="Close"
+                    title="Close"
+                    on:click=move |_| close_dialog()
+                >
+                    {icon(Icon::Close)}
                 </button>
+            </div>
+            <div class="modal-body">
+                <p>"Recent vault, sync, and encryption events in this browser session."</p>
+                <ActivityList />
+            </div>
+            <div class="modal-footer">
+                <div class="actions">
+                    <button type="button" class="btn primary" on:click=move |_| close_dialog()>
+                        "Done"
+                    </button>
+                </div>
             </div>
         </div>
     }

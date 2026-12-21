@@ -976,12 +976,15 @@ pub(super) fn capture_writable_attachment_target(
 
 /// Send `files` to a previously captured [`AttachmentTarget`], verifying generation & vault
 /// identity before queueing each file and reporting partial admission cleanly (`P1 #2`, `DR-14`).
-pub(super) fn send_files_to_target(target: AttachmentTarget, files: FileList) -> usize {
+pub(super) fn send_file_vec_to_target(
+    target: AttachmentTarget,
+    files: Vec<web_sys::File>,
+) -> usize {
     let engine = engine();
-    let total = files.length() as usize;
+    let total = files.len();
     let mut queued = 0usize;
     let mut last_err: Option<&'static str> = None;
-    for file in (0..files.length()).filter_map(|i| files.get(i)) {
+    for file in files {
         match engine.queue(Sending::FileForGen { target, file }) {
             Ok(()) => queued += 1,
             Err((_, err)) => {
@@ -1001,6 +1004,13 @@ pub(super) fn send_files_to_target(target: AttachmentTarget, files: FileList) ->
         }
     }
     queued
+}
+
+/// Send a `FileList` to a previously captured [`AttachmentTarget`], verifying generation & vault
+/// identity before queueing each file and reporting partial admission cleanly (`P1 #2`, `DR-14`).
+pub(super) fn send_files_to_target(target: AttachmentTarget, files: FileList) -> usize {
+    let list: Vec<web_sys::File> = (0..files.length()).filter_map(|i| files.get(i)).collect();
+    send_file_vec_to_target(target, list)
 }
 
 /// Closes the page's dialog.

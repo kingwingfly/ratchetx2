@@ -4,6 +4,7 @@ use leptos::{ev, html, prelude::*, task::spawn_local};
 
 use crate::{
     engine::{StartChatError, VaultOpenError, origin, same_server},
+    icon::{Icon, icon},
     kdf_worker::KdfCancelToken,
     state::{Dialog, SignInSuccessAction, UnavailableReason},
     util::{NAME_MAX, day, validate_relay_url},
@@ -250,46 +251,70 @@ pub(super) fn SignInDialog() -> impl IntoView {
             }
         });
     };
+    let dismiss = move |_| {
+        if progress.working.get_untracked() {
+            return;
+        }
+        password_input.clear();
+        if engine().dismiss_sign_in() {
+            history::retain_active_reservation();
+        } else {
+            history::cancel_active_reservation();
+        }
+    };
     view! {
-        <form on:submit=submit>
-            <h2 id=MODAL_HEADING_ID tabindex="-1">"Sign in to this server"</h2>
-            <p>
-                "This server is only for those signed in to it, as all that goes through it "
-                "costs it storage. Enter the password its owner gave you; this browser stays "
-                "signed in for a while. What you sent waits until then, unless you cancel it in "
-                "its chat."
-            </p>
-            {pending_hint.map(|hint| view! { <p class="hint">{hint}</p> })}
-            <label for="server-password">"The server's password"</label>
-            <input
-                id="server-password"
-                node_ref=password_input.node
-                type="password"
-                autocomplete="current-password"
-                required
-                autofocus
-                disabled=move || progress.working.get()
-            />
-            {progress.view()}
-            <div class="actions">
+        <form class="modal-shell" on:submit=submit>
+            <div class="modal-header">
+                <h2 id=MODAL_HEADING_ID tabindex="-1">"Sign in to this server"</h2>
                 <button
                     type="button"
-                    class="btn"
+                    class="btn icon quiet modal-close"
+                    aria-label="Close"
+                    title="Close"
                     disabled=move || progress.working.get()
-                    on:click=move |_| {
-                        password_input.clear();
-                        if engine().dismiss_sign_in() {
-                            history::retain_active_reservation();
-                        } else {
-                            history::cancel_active_reservation();
-                        }
-                    }
+                    on:click=dismiss
                 >
-                    "Not now"
+                    {icon(Icon::Close)}
                 </button>
-                <button type="submit" class="btn primary" disabled=move || progress.working.get()>
-                    "Sign in"
-                </button>
+            </div>
+            <div class="modal-body">
+                <p>
+                    "This server is only for those signed in to it, as all that goes through it "
+                    "costs it storage. Enter the password its owner gave you; this browser stays "
+                    "signed in for a while. What you sent waits until then, unless you cancel it in "
+                    "its chat."
+                </p>
+                {pending_hint.map(|hint| view! { <p class="hint">{hint}</p> })}
+                <label for="server-password">"The server's password"</label>
+                <input
+                    id="server-password"
+                    node_ref=password_input.node
+                    type="password"
+                    autocomplete="current-password"
+                    required
+                    autofocus
+                    disabled=move || progress.working.get()
+                />
+                {progress.view()}
+            </div>
+            <div class="modal-footer">
+                <div class="actions">
+                    <button
+                        type="button"
+                        class="btn"
+                        disabled=move || progress.working.get()
+                        on:click=dismiss
+                    >
+                        "Not now"
+                    </button>
+                    <button
+                        type="submit"
+                        class="btn primary"
+                        disabled=move || progress.working.get()
+                    >
+                        "Sign in"
+                    </button>
+                </div>
             </div>
         </form>
     }
@@ -386,90 +411,100 @@ pub(super) fn CreateVault() -> impl IntoView {
         !current.trim().is_empty() && !same_server(&current, &page_origin_for_check)
     };
     view! {
-        <form on:submit=submit>
-            <h2 id=MODAL_HEADING_ID tabindex="-1">"Create your vault"</h2>
-            <p>
-                "A new identity key is made here and kept in this browser with your chats, "
-                "sealed by a passphrase. There is no recovery: forget the passphrase, and the "
-                "vault is lost."
-            </p>
-            <label for="name">"Your name, which new chats see"</label>
-            <input
-                id="name"
-                autocomplete="nickname"
-                maxlength=NAME_MAX
-                disabled=move || progress.working.get()
-                bind:value=name
-            />
-            <label for="password">"Passphrase"</label>
-            <input
-                id="password"
-                type="password"
-                autocomplete="new-password"
-                minlength="8"
-                aria-describedby="create-passphrase-hint"
-                required
-                disabled=move || progress.working.get()
-                node_ref=passphrase_input.node
-            />
-            <p id="create-passphrase-hint" class="hint">"At least 8 characters."</p>
-            <label for="repeat">"Passphrase, again"</label>
-            <input
-                id="repeat"
-                type="password"
-                autocomplete="new-password"
-                required
-                disabled=move || progress.working.get()
-                node_ref=repeat_input.node
-            />
-            <label for="server">"Server"</label>
-            <input
-                id="server"
-                type="url"
-                required
-                disabled=move || progress.working.get()
-                bind:value=server
-            />
-            <Show when=is_third_party>
-                <p class="warning">
-                    <span role="alert">
-                        {move || {
-                            let cur = server.get();
-                            if invited_third_party.with_value(|inv| {
-                                inv.as_ref().is_some_and(|inv| same_server(&cur, inv))
-                            }) {
-                                "Warning: this invitation link pre-filled a third-party relay server."
-                            } else {
-                                "Warning: this is a third-party relay server."
-                            }
-                        }}
-                    </span>
-                    " ("
-                    <span aria-live="off">{move || server.get()}</span>
-                    ") Creating your vault permanently binds your identity to that relay and cannot be changed later. "
-                    <button
-                        type="button"
-                        class="link"
-                        disabled=move || progress.working.get()
-                        on:click={
-                            let page_origin = page_origin.clone();
-                            move |_| server.set(page_origin.clone())
-                        }
-                    >
-                        "Use this page's server instead"
-                    </button>
+        <form class="modal-shell" on:submit=submit>
+            <div class="modal-header">
+                <h2 id=MODAL_HEADING_ID tabindex="-1">"Create your vault"</h2>
+            </div>
+            <div class="modal-body">
+                <p>
+                    "A new identity key is made here and kept in this browser with your chats, "
+                    "sealed by a passphrase. There is no recovery: forget the passphrase, and the "
+                    "vault is lost."
                 </p>
-            </Show>
-            {progress.view()}
-            <div class="actions">
-                <Show when=move || progress.working.get()>
-                    <button type="button" class="btn" on:click=move |_| cancel_kdf()>
-                        "Cancel"
-                    </button>
+                <label for="name">"Your name, which new chats see"</label>
+                <input
+                    id="name"
+                    autocomplete="nickname"
+                    maxlength=NAME_MAX
+                    disabled=move || progress.working.get()
+                    bind:value=name
+                />
+                <label for="password">"Passphrase"</label>
+                <input
+                    id="password"
+                    type="password"
+                    autocomplete="new-password"
+                    minlength="8"
+                    aria-describedby="create-passphrase-hint"
+                    required
+                    disabled=move || progress.working.get()
+                    node_ref=passphrase_input.node
+                />
+                <p id="create-passphrase-hint" class="hint">"At least 8 characters."</p>
+                <label for="repeat">"Passphrase, again"</label>
+                <input
+                    id="repeat"
+                    type="password"
+                    autocomplete="new-password"
+                    required
+                    disabled=move || progress.working.get()
+                    node_ref=repeat_input.node
+                />
+                <label for="server">"Server"</label>
+                <input
+                    id="server"
+                    type="url"
+                    required
+                    disabled=move || progress.working.get()
+                    bind:value=server
+                />
+                <Show when=is_third_party>
+                    <p class="warning">
+                        <span role="alert">
+                            {move || {
+                                let cur = server.get();
+                                if invited_third_party.with_value(|inv| {
+                                    inv.as_ref().is_some_and(|inv| same_server(&cur, inv))
+                                }) {
+                                    "Warning: this invitation link pre-filled a third-party relay server."
+                                } else {
+                                    "Warning: this is a third-party relay server."
+                                }
+                            }}
+                        </span>
+                        " ("
+                        <span aria-live="off">{move || server.get()}</span>
+                        ") Creating your vault permanently binds your identity to that relay and cannot be changed later. "
+                        <button
+                            type="button"
+                            class="link"
+                            disabled=move || progress.working.get()
+                            on:click={
+                                let page_origin = page_origin.clone();
+                                move |_| server.set(page_origin.clone())
+                            }
+                        >
+                            "Use this page's server instead"
+                        </button>
+                    </p>
                 </Show>
-                <button class="btn primary" type="submit" disabled=move || progress.working.get()>
-                    "Create"
-                </button>
+                {progress.view()}
+            </div>
+            <div class="modal-footer">
+                <div class="actions">
+                    <Show when=move || progress.working.get()>
+                        <button type="button" class="btn" on:click=move |_| cancel_kdf()>
+                            "Cancel"
+                        </button>
+                    </Show>
+                    <button
+                        class="btn primary"
+                        type="submit"
+                        disabled=move || progress.working.get()
+                    >
+                        "Create"
+                    </button>
+                </div>
             </div>
         </form>
     }
@@ -551,60 +586,70 @@ pub(super) fn UnlockVault() -> impl IntoView {
         });
     });
     view! {
-        <form on:submit=submit>
-            <h2 id=MODAL_HEADING_ID tabindex="-1">"Unlock your vault"</h2>
-            <p>"Your identity key and chats are sealed in this browser by your passphrase."</p>
-            <label for="password">"Passphrase"</label>
-            <input
-                id="password"
-                type="password"
-                autocomplete="current-password"
-                required
-                autofocus
-                disabled=move || progress.working.get()
-                node_ref=passphrase_input.node
-            />
-            {progress.view()}
-            <DestructiveConfirm
-                guard=confirm_reset
-                desc_id="unlock-reset-confirm-desc"
-                description=Signal::stored(
-                    "Starting over permanently deletes your local vault, identity keys, and chat \
-                     history from this browser. This cannot be undone."
-                        .to_string(),
-                )
-                confirm_label=Signal::stored("Delete it all, for good?")
-                disabled=progress.working.into()
-                on_confirm=execute_reset
-                return_focus_to=reset_trigger_ref
-            />
-            <div class="actions">
-                <Show
-                    when=move || deriving.get()
-                    fallback=move || {
-                        view! {
-                            <Show when=move || !confirm_reset.is_armed()>
-                                <button
-                                    type="button"
-                                    class="btn danger"
-                                    node_ref=reset_trigger_ref
-                                    disabled=move || progress.working.get()
-                                    on:keydown=ignore_repeated_activation
-                                    on:click=arm_reset
-                                >
-                                    "Forgot it: start over"
-                                </button>
-                            </Show>
+        <form class="modal-shell" on:submit=submit>
+            <div class="modal-header">
+                <h2 id=MODAL_HEADING_ID tabindex="-1">"Unlock your vault"</h2>
+            </div>
+            <div class="modal-body">
+                <p>"Your identity key and chats are sealed in this browser by your passphrase."</p>
+                <label for="password">"Passphrase"</label>
+                <input
+                    id="password"
+                    type="password"
+                    autocomplete="current-password"
+                    required
+                    autofocus
+                    disabled=move || progress.working.get()
+                    node_ref=passphrase_input.node
+                />
+                {progress.view()}
+            </div>
+            <div class="modal-footer">
+                <DestructiveConfirm
+                    guard=confirm_reset
+                    desc_id="unlock-reset-confirm-desc"
+                    description=Signal::stored(
+                        "Starting over permanently deletes your local vault, identity keys, and chat \
+                         history from this browser. This cannot be undone."
+                            .to_string(),
+                    )
+                    confirm_label=Signal::stored("Delete it all, for good?")
+                    disabled=progress.working.into()
+                    on_confirm=execute_reset
+                    return_focus_to=reset_trigger_ref
+                />
+                <div class="actions">
+                    <Show
+                        when=move || deriving.get()
+                        fallback=move || {
+                            view! {
+                                <Show when=move || !confirm_reset.is_armed()>
+                                    <button
+                                        type="button"
+                                        class="btn danger"
+                                        node_ref=reset_trigger_ref
+                                        disabled=move || progress.working.get()
+                                        on:keydown=ignore_repeated_activation
+                                        on:click=arm_reset
+                                    >
+                                        "Forgot it: start over"
+                                    </button>
+                                </Show>
+                            }
                         }
-                    }
-                >
-                    <button type="button" class="btn" on:click=move |_| cancel_kdf()>
-                        "Cancel"
+                    >
+                        <button type="button" class="btn" on:click=move |_| cancel_kdf()>
+                            "Cancel"
+                        </button>
+                    </Show>
+                    <button
+                        class="btn primary"
+                        type="submit"
+                        disabled=move || progress.working.get()
+                    >
+                        "Unlock"
                     </button>
-                </Show>
-                <button class="btn primary" type="submit" disabled=move || progress.working.get()>
-                    "Unlock"
-                </button>
+                </div>
             </div>
         </form>
     }
@@ -634,48 +679,54 @@ pub(super) fn IncompatibleVault(version: u32) -> impl IntoView {
         });
     });
     view! {
-        <div>
-            <h2 id=MODAL_HEADING_ID tabindex="-1">"Incompatible vault format"</h2>
-            <p>
-                {format!(
-                    "This browser holds a vault from format version {version}, which is \
-                     incompatible with the current vault format (v{}). Automatic migration is \
-                     not supported; reset the vault to create a new identity and start fresh.",
-                    crate::vault::VAULT_VERSION_V4
-                )}
-            </p>
-            <p class="warning" role="alert">
-                "Resetting permanently deletes the incompatible local vault, keys, and chat \
-                 history from this browser."
-            </p>
-            {progress.view()}
-            <DestructiveConfirm
-                guard=confirm_reset
-                desc_id="incompatible-reset-confirm-desc"
-                description=Signal::stored(
-                    "Confirm permanent deletion of the incompatible local vault, keys, and chat \
+        <div class="modal-shell">
+            <div class="modal-header">
+                <h2 id=MODAL_HEADING_ID tabindex="-1">"Incompatible vault format"</h2>
+            </div>
+            <div class="modal-body">
+                <p>
+                    {format!(
+                        "This browser holds a vault from format version {version}, which is \
+                         incompatible with the current vault format (v{}). Automatic migration is \
+                         not supported; reset the vault to create a new identity and start fresh.",
+                        crate::vault::VAULT_VERSION_V4
+                    )}
+                </p>
+                <p class="warning" role="alert">
+                    "Resetting permanently deletes the incompatible local vault, keys, and chat \
                      history from this browser."
-                        .to_string(),
-                )
-                confirm_label=Signal::stored("Delete old vault, for good?")
-                disabled=progress.working.into()
-                on_confirm=execute_reset
-                return_focus_to=reset_trigger_ref
-            />
-            <Show when=move || !confirm_reset.is_armed()>
-                <div class="actions">
-                    <button
-                        type="button"
-                        class="btn danger"
-                        node_ref=reset_trigger_ref
-                        disabled=move || progress.working.get()
-                        on:keydown=ignore_repeated_activation
-                        on:click=arm_reset
-                    >
-                        "Reset vault and start over"
-                    </button>
-                </div>
-            </Show>
+                </p>
+                {progress.view()}
+            </div>
+            <div class="modal-footer">
+                <DestructiveConfirm
+                    guard=confirm_reset
+                    desc_id="incompatible-reset-confirm-desc"
+                    description=Signal::stored(
+                        "Confirm permanent deletion of the incompatible local vault, keys, and chat \
+                         history from this browser."
+                            .to_string(),
+                    )
+                    confirm_label=Signal::stored("Delete old vault, for good?")
+                    disabled=progress.working.into()
+                    on_confirm=execute_reset
+                    return_focus_to=reset_trigger_ref
+                />
+                <Show when=move || !confirm_reset.is_armed()>
+                    <div class="actions">
+                        <button
+                            type="button"
+                            class="btn danger"
+                            node_ref=reset_trigger_ref
+                            disabled=move || progress.working.get()
+                            on:keydown=ignore_repeated_activation
+                            on:click=arm_reset
+                        >
+                            "Reset vault and start over"
+                        </button>
+                    </div>
+                </Show>
+            </div>
         </div>
     }
 }
@@ -683,17 +734,23 @@ pub(super) fn IncompatibleVault(version: u32) -> impl IntoView {
 #[component]
 pub(super) fn Elsewhere() -> impl IntoView {
     view! {
-        <div>
-            <h2 id=MODAL_HEADING_ID tabindex="-1">"Open in another tab"</h2>
-            <p>
-                "The vault is open in another tab or window of this browser. Two pages on one "
-                "vault would tangle its sessions, so close the other one — this page will "
-                "continue automatically, or you can reload it."
-            </p>
-            <div class="actions">
-                <button class="btn primary" on:click=move |_| lock()>
-                    "Reload"
-                </button>
+        <div class="modal-shell">
+            <div class="modal-header">
+                <h2 id=MODAL_HEADING_ID tabindex="-1">"Open in another tab"</h2>
+            </div>
+            <div class="modal-body">
+                <p>
+                    "The vault is open in another tab or window of this browser. Two pages on one "
+                    "vault would tangle its sessions, so close the other one — this page will "
+                    "continue automatically, or you can reload it."
+                </p>
+            </div>
+            <div class="modal-footer">
+                <div class="actions">
+                    <button class="btn primary" on:click=move |_| lock()>
+                        "Reload"
+                    </button>
+                </div>
             </div>
         </div>
     }
@@ -747,46 +804,52 @@ pub(super) fn Unavailable(reason: UnavailableReason, error: String) -> impl Into
         ),
     };
     view! {
-        <div>
-            <h2 id=MODAL_HEADING_ID tabindex="-1">{heading}</h2>
-            <p>{copy}</p>
-            <p class="error">{error}</p>
-            {progress.view()}
-            <Show when=move || allow_reset>
-                <DestructiveConfirm
-                    guard=confirm_reset
-                    desc_id="corrupt-reset-confirm-desc"
-                    description=Signal::stored(
-                        "Resetting permanently discards the remaining local vault records and \
-                         rollback metadata from this browser so you can create a fresh vault."
-                            .to_string(),
-                    )
-                    confirm_label=Signal::stored("Delete incomplete vault, for good?")
-                    disabled=progress.working.into()
-                    on_confirm=execute_reset
-                    return_focus_to=reset_trigger_ref
-                />
-            </Show>
-            <div class="actions">
-                <Show when=move || allow_reset && !confirm_reset.is_armed()>
-                    <button
-                        type="button"
-                        class="btn danger"
-                        node_ref=reset_trigger_ref
-                        disabled=move || progress.working.get()
-                        on:keydown=ignore_repeated_activation
-                        on:click=arm_reset
-                    >
-                        "Reset vault and start over"
-                    </button>
+        <div class="modal-shell">
+            <div class="modal-header">
+                <h2 id=MODAL_HEADING_ID tabindex="-1">{heading}</h2>
+            </div>
+            <div class="modal-body">
+                <p>{copy}</p>
+                <p class="error">{error}</p>
+                {progress.view()}
+            </div>
+            <div class="modal-footer">
+                <Show when=move || allow_reset>
+                    <DestructiveConfirm
+                        guard=confirm_reset
+                        desc_id="corrupt-reset-confirm-desc"
+                        description=Signal::stored(
+                            "Resetting permanently discards the remaining local vault records and \
+                             rollback metadata from this browser so you can create a fresh vault."
+                                .to_string(),
+                        )
+                        confirm_label=Signal::stored("Delete incomplete vault, for good?")
+                        disabled=progress.working.into()
+                        on_confirm=execute_reset
+                        return_focus_to=reset_trigger_ref
+                    />
                 </Show>
-                <button
-                    class="btn primary"
-                    disabled=move || progress.working.get()
-                    on:click=move |_| lock()
-                >
-                    "Reload"
-                </button>
+                <div class="actions">
+                    <Show when=move || allow_reset && !confirm_reset.is_armed()>
+                        <button
+                            type="button"
+                            class="btn danger"
+                            node_ref=reset_trigger_ref
+                            disabled=move || progress.working.get()
+                            on:keydown=ignore_repeated_activation
+                            on:click=arm_reset
+                        >
+                            "Reset vault and start over"
+                        </button>
+                    </Show>
+                    <button
+                        class="btn primary"
+                        disabled=move || progress.working.get()
+                        on:click=move |_| lock()
+                    >
+                        "Reload"
+                    </button>
+                </div>
             </div>
         </div>
     }

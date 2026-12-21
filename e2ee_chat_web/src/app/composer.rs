@@ -13,7 +13,8 @@ use crate::{
 
 use super::{
     common::{
-        RafSlot, capture_writable_attachment_target, send_files_to_target, send_tracked_text,
+        RafSlot, capture_writable_attachment_target, send_file_vec_to_target, send_files_to_target,
+        send_tracked_text,
     },
     engine,
     media::release,
@@ -561,6 +562,7 @@ pub(super) fn Composer(
     let text = RwSignal::new(ui.draft(peer, initial_conv_gen));
     let draft_conv_gen = StoredValue::new(initial_conv_gen);
     let picker_target = StoredValue::new(None::<AttachmentTarget>);
+    let native_picker_open = StoredValue::new(false);
     let textarea = NodeRef::<html::Textarea>::new();
     let voice_record_btn = NodeRef::<html::Button>::new();
     let rec_bar_ref = NodeRef::<html::Div>::new();
@@ -1850,11 +1852,52 @@ pub(super) fn Composer(
                         aria-label="Attach files"
                         disabled=disabled
                         on:click=move |_| {
+                            if native_picker_open.try_get_value() == Some(true) {
+                                return;
+                            }
                             if let Some((target, _)) = capture_writable_attachment_target(
                                 ui,
                                 engine().current_vault_gen(),
                                 Some(peer),
                             ) {
+                                if let Some(promise) =
+                                    crate::glue::start_open_file_picker(is_touch_device(), true)
+                                {
+                                    let _ = native_picker_open.try_set_value(true);
+                                    spawn_local(async move {
+                                        let picked =
+                                            crate::glue::collect_open_file_picker(promise).await;
+                                        let _ = native_picker_open.try_set_value(false);
+                                        match picked {
+                                            Ok(files) if files.is_empty() => {}
+                                            Ok(files) => {
+                                                let matches_live =
+                                                    capture_writable_attachment_target(
+                                                        ui,
+                                                        engine().current_vault_gen(),
+                                                        Some(peer),
+                                                    )
+                                                    .is_some_and(|(live, _)| live == target);
+                                                if matches_live
+                                                    && disabled.try_get_untracked() == Some(false)
+                                                {
+                                                    send_file_vec_to_target(target, files);
+                                                } else {
+                                                    ui.notify(
+                                                        "That chat changed before the selected files could be attached.",
+                                                    );
+                                                }
+                                            }
+                                            Err(crate::glue::OpenFilePickerError::Cancelled) => {}
+                                            Err(crate::glue::OpenFilePickerError::Unavailable) => {
+                                                ui.notify(
+                                                    "Could not open the file picker; tap Attach again to use the browser fallback.",
+                                                );
+                                            }
+                                        }
+                                    });
+                                    return;
+                                }
                                 picker_target.set_value(Some(target));
                                 if let Some(input) = file_input.get_untracked() {
                                     input.click();

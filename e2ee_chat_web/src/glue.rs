@@ -168,6 +168,9 @@ thread_local! {
     /// Once-per-page guard ensuring [`teardown_and_release_lock`] runs at most once even when
     /// manual Lock triggers `location.reload()` followed by browser `pagehide` (`Round 8f L7`).
     static TEARDOWN_COMPLETED: Cell<bool> = const { Cell::new(false) };
+    /// Remember if `window.showOpenFilePicker` failed with a non-abort error (e.g. blocked by
+    /// browser privacy shields) so subsequent attachment taps fall back immediately to `<input>`.
+    static OPEN_FILE_PICKER_DISABLED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether `pagehide` has fired for this page (releasing or forfeiting its exclusive vault lock).
@@ -1311,9 +1314,263 @@ pub fn set_launch_consumer(on_target_url: impl Fn(String) + 'static) {
     }
 }
 
+/// Whether the root window scroll offset should be snapped back to `(0, 0)` to eliminate mobile
+/// browser / iOS Safari post-keyboard viewport drift without fighting an active `resizes-visual`
+/// virtual-keyboard pan (`visual_viewport_height < inner_height - 60`).
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn should_reset_window_scroll(
+    scroll_x: f64,
+    scroll_y: f64,
+    inner_height: f64,
+    visual_viewport_height: Option<f64>,
+) -> bool {
+    if !scroll_x.is_finite() || !scroll_y.is_finite() {
+        return false;
+    }
+    if scroll_x.abs() < 0.5 && scroll_y.abs() < 0.5 {
+        return false;
+    }
+    if let Some(vv_h) = visual_viewport_height
+        && inner_height.is_finite()
+        && vv_h.is_finite()
+        && inner_height > 0.0
+        && vv_h < inner_height - 60.0
+    {
+        return false;
+    }
+    true
+}
+
+/// RAII handle keeping mobile viewport scroll-drift guard listeners alive until `App` unmounts.
+pub struct ViewportScrollGuard {
+    #[cfg(target_arch = "wasm32")]
+    _listeners: Vec<EventListener>,
+}
+
+/// Guard against mobile browsers (especially iOS Safari after dismissing the virtual keyboard)
+/// leaving a stale non-zero `window.scrollY` that opens an empty gap beneath `.composer`.
+pub fn install_viewport_scroll_guard() -> ViewportScrollGuard {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut listeners = Vec::new();
+        let Some(window) = web_sys::window() else {
+            return ViewportScrollGuard {
+                _listeners: listeners,
+            };
+        };
+        let reset_if_needed = move || {
+            let Some(win) = web_sys::window() else {
+                return;
+            };
+            let scroll_x = win.scroll_x().unwrap_or(0.0);
+            let scroll_y = win.scroll_y().unwrap_or(0.0);
+            let inner_height = win
+                .inner_height()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let vv_height = Reflect::get(&win, &JsValue::from_str("visualViewport"))
+                .ok()
+                .filter(|v| v.is_object() && !v.is_null())
+                .and_then(|vv| Reflect::get(&vv, &JsValue::from_str("height")).ok())
+                .and_then(|v| v.as_f64());
+            if should_reset_window_scroll(scroll_x, scroll_y, inner_height, vv_height) {
+                win.scroll_to_with_x_and_y(0.0, 0.0);
+            }
+        };
+        listeners.push(EventListener::new(&window, "scroll", move |_| {
+            reset_if_needed();
+        }));
+        listeners.push(EventListener::new(&window, "focusout", move |_| {
+            reset_if_needed();
+        }));
+        if let Ok(vv) = Reflect::get(&window, &JsValue::from_str("visualViewport"))
+            && let Ok(vv_target) = vv.dyn_into::<web_sys::EventTarget>()
+        {
+            listeners.push(EventListener::new(&vv_target, "resize", move |_| {
+                reset_if_needed();
+            }));
+            listeners.push(EventListener::new(&vv_target, "scroll", move |_| {
+                reset_if_needed();
+            }));
+        }
+        ViewportScrollGuard {
+            _listeners: listeners,
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ViewportScrollGuard {}
+    }
+}
+
+/// Outcome failure of an async `window.showOpenFilePicker()` invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenFilePickerError {
+    /// The user dismissed the system file picker without selecting a file (`AbortError`).
+    Cancelled,
+    /// The browser rejected or could not complete `showOpenFilePicker`; subsequent taps fall back
+    /// to `<input type="file">`.
+    Unavailable,
+}
+
+/// Whether to prefer the File System Access API (`window.showOpenFilePicker`) over a hidden
+/// `<input type="file">`.
+///
+/// Used on touch/mobile browsers (e.g. Chrome/Edge/Samsung Internet/WebView on Android 132+) so
+/// tapping Attach opens Android's pure `ACTION_OPEN_DOCUMENT` file picker directly instead of an
+/// unrestricted `<input type="file">` chooser that bundles camera, camcorder, and sound-recorder
+/// capture intents and triggers unrelated camera/microphone permissions.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+pub fn should_prefer_open_file_picker(
+    is_touch: bool,
+    api_present: bool,
+    previously_failed: bool,
+) -> bool {
+    is_touch && api_present && !previously_failed
+}
+
+/// Whether a JS rejection error from `showOpenFilePicker` represents user cancellation
+/// (`AbortError`).
+pub fn is_picker_abort_error_name(name: Option<&str>) -> bool {
+    name == Some("AbortError")
+}
+
+/// Synchronously invoke `window.showOpenFilePicker({ multiple })` inside a click gesture on touch
+/// devices when available, returning `None` if unavailable or if the call throws synchronously so
+/// callers can fall back immediately to `<input type="file">` within the same user activation.
+pub fn start_open_file_picker(is_touch: bool, multiple: bool) -> Option<Promise> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if !is_touch || !is_secure_context() || OPEN_FILE_PICKER_DISABLED.with(Cell::get) {
+            return None;
+        }
+        let window = web_sys::window()?;
+        let picker_fn = Reflect::get(&window, &JsValue::from_str("showOpenFilePicker"))
+            .ok()?
+            .dyn_into::<Function>()
+            .ok()?;
+        if !should_prefer_open_file_picker(is_touch, true, false) {
+            return None;
+        }
+        let options = Object::new();
+        let _ = Reflect::set(
+            &options,
+            &JsValue::from_str("multiple"),
+            &JsValue::from_bool(multiple),
+        );
+        match picker_fn.call1(&window, &options) {
+            Ok(val) => match val.dyn_into::<Promise>() {
+                Ok(promise) => Some(promise),
+                Err(_) => {
+                    OPEN_FILE_PICKER_DISABLED.with(|flag| flag.set(true));
+                    None
+                }
+            },
+            Err(_) => {
+                OPEN_FILE_PICKER_DISABLED.with(|flag| flag.set(true));
+                None
+            }
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (is_touch, multiple);
+        None
+    }
+}
+
+/// Resolve a pending `showOpenFilePicker` promise into `web_sys::File` values via `handle.getFile()`.
+pub async fn collect_open_file_picker(
+    promise: Promise,
+) -> Result<Vec<web_sys::File>, OpenFilePickerError> {
+    let raw = match JsFuture::from(promise).await {
+        Ok(val) => val,
+        Err(err) => {
+            let name = Reflect::get(&err, &JsValue::from_str("name"))
+                .ok()
+                .and_then(|v| v.as_string());
+            if is_picker_abort_error_name(name.as_deref()) {
+                return Err(OpenFilePickerError::Cancelled);
+            }
+            OPEN_FILE_PICKER_DISABLED.with(|flag| flag.set(true));
+            return Err(OpenFilePickerError::Unavailable);
+        }
+    };
+    let handles = Array::from(&raw);
+    let mut files = Vec::with_capacity(handles.length() as usize);
+    for i in 0..handles.length() {
+        let handle = handles.get(i);
+        let Ok(get_file) = Reflect::get(&handle, &JsValue::from_str("getFile"))
+            .and_then(|v| v.dyn_into::<Function>())
+        else {
+            OPEN_FILE_PICKER_DISABLED.with(|flag| flag.set(true));
+            return Err(OpenFilePickerError::Unavailable);
+        };
+        let Ok(file_promise) = get_file
+            .call0(&handle)
+            .and_then(|v| v.dyn_into::<Promise>())
+        else {
+            OPEN_FILE_PICKER_DISABLED.with(|flag| flag.set(true));
+            return Err(OpenFilePickerError::Unavailable);
+        };
+        let Ok(file_val) = JsFuture::from(file_promise).await else {
+            return Err(OpenFilePickerError::Unavailable);
+        };
+        let Ok(file) = file_val.dyn_into::<web_sys::File>() else {
+            OPEN_FILE_PICKER_DISABLED.with(|flag| flag.set(true));
+            return Err(OpenFilePickerError::Unavailable);
+        };
+        files.push(file);
+    }
+    Ok(files)
+}
+
 #[cfg(test)]
 mod pwa_tests {
-    use super::extract_same_origin_invitation_hash;
+    use super::{
+        extract_same_origin_invitation_hash, is_picker_abort_error_name,
+        should_prefer_open_file_picker, should_reset_window_scroll,
+    };
+
+    #[test]
+    fn mobile_viewport_scroll_guard_and_open_file_picker_policy() {
+        // Zero / subpixel / non-finite offsets need no reset.
+        assert!(!should_reset_window_scroll(0.0, 0.0, 844.0, Some(844.0)));
+        assert!(!should_reset_window_scroll(0.2, 0.4, 844.0, Some(844.0)));
+        assert!(!should_reset_window_scroll(
+            f64::NAN,
+            10.0,
+            844.0,
+            Some(844.0)
+        ));
+        assert!(!should_reset_window_scroll(
+            0.0,
+            f64::INFINITY,
+            844.0,
+            Some(844.0)
+        ));
+
+        // Active `resizes-visual` keyboard (e.g. iOS Safari): do not fight Safari's pan.
+        assert!(!should_reset_window_scroll(0.0, 260.0, 844.0, Some(500.0)));
+
+        // Post-keyboard dismiss (iOS Safari) or `resizes-content` Android drift: snap back to (0, 0).
+        assert!(should_reset_window_scroll(0.0, 120.0, 844.0, Some(844.0)));
+        assert!(should_reset_window_scroll(0.0, 40.0, 500.0, Some(500.0)));
+        assert!(should_reset_window_scroll(12.0, 0.0, 844.0, None));
+
+        // Prefer `showOpenFilePicker` strictly on touch devices when available and unblocked.
+        assert!(should_prefer_open_file_picker(true, true, false));
+        assert!(!should_prefer_open_file_picker(false, true, false));
+        assert!(!should_prefer_open_file_picker(true, false, false));
+        assert!(!should_prefer_open_file_picker(true, true, true));
+
+        // Only `AbortError` counts as silent user cancellation.
+        assert!(is_picker_abort_error_name(Some("AbortError")));
+        assert!(!is_picker_abort_error_name(Some("SecurityError")));
+        assert!(!is_picker_abort_error_name(Some("NotAllowedError")));
+        assert!(!is_picker_abort_error_name(None));
+    }
 
     #[test]
     fn extract_same_origin_invitation_hash_validates_origin_and_fragment() {

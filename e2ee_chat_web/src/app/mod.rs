@@ -102,6 +102,11 @@ pub fn App() -> impl IntoView {
             let _ = mql_listener.try_set_value(None);
         });
     }
+    let viewport_scroll_guard =
+        StoredValue::new_local(Some(crate::glue::install_viewport_scroll_guard()));
+    on_cleanup(move || {
+        let _ = viewport_scroll_guard.try_set_value(None);
+    });
     Effect::new(move || {
         crate::theme::apply_preference(ui.theme.get(), ui.os_dark.get());
     });
