@@ -5674,3 +5674,102 @@ fn video_aspect_presets_auto_contain_and_full_bleed_overlay_invariants() {
     assert!(call_src.contains("class:has-video="));
     assert!(call_src.contains("data-pip-aspect="));
 }
+
+#[test]
+fn mobile_composer_gap_attachment_picker_contact_info_and_pinned_modals_invariants() {
+    // 1. Mobile viewport + zero root overflow so `.sr-only` inside messages cannot inflate
+    //    document scrollHeight and open a growing gap beneath `.composer`.
+    let index_html = include_str!("../../index.html");
+    assert!(
+        index_html.contains("interactive-widget=resizes-content"),
+        "viewport meta must request interactive-widget=resizes-content for mobile keyboards"
+    );
+
+    let css = include_str!("../../style.css");
+    assert!(css.contains(
+        "html:has(> body > .app), body:has(> .app) { overflow: hidden; overscroll-behavior: none; }"
+    ));
+    assert!(css.contains(".app { position: relative; height: 100%; overflow: hidden;"));
+    assert!(css.contains("grid-template-rows: minmax(0, 1fr); overflow: hidden;"));
+    assert!(
+        css.contains(".pane { position: relative; min-height: 0; min-width: 0; overflow: hidden;")
+    );
+    assert!(css.contains(".pane-head { flex: none;"));
+    assert!(css.contains(".messages { position: relative; flex: 1; min-height: 0;"));
+    assert!(css.contains(".message { position: relative;"));
+    assert!(css.contains(".uploads { flex: none;"));
+    assert!(css.contains(".composer { position: relative; flex: none;"));
+    assert!(css.contains(".chats { position: relative;"));
+    assert!(css.contains(".chat-item { position: relative;"));
+
+    let mod_src = include_str!("mod.rs");
+    assert!(mod_src.contains("install_viewport_scroll_guard()"));
+
+    // 2. Touch attachment picker prefers `showOpenFilePicker` (Android ACTION_OPEN_DOCUMENT, zero
+    //    camera/mic permissions) with hidden `<input type="file">` fallback and never sets capture.
+    let composer_src = include_str!("composer.rs");
+    assert!(composer_src.contains("start_open_file_picker(is_touch_device(), true)"));
+    assert!(composer_src.contains("collect_open_file_picker(promise)"));
+    assert!(!composer_src.contains("capture="));
+
+    let chat_src = include_str!("chat.rs");
+    assert!(chat_src.contains("start_open_file_picker(is_touch_device(), false)"));
+
+    // 3. Peer detail (`ContactInfo`): compact 4-column safety number on mobile, no redundant
+    //    `"Their account ID"` field, and truthful ML-DSA-87 badge preserved.
+    assert!(css.contains(
+        ".key.safety { grid-template-columns: repeat(4, minmax(0, 1fr)); justify-content: normal;"
+    ));
+    assert!(!css.contains(".key.safety { grid-template-columns: repeat(2, max-content);"));
+
+    let dialogs_src = include_str!("dialogs.rs");
+    assert!(
+        !dialogs_src.contains("Their account ID"),
+        "ContactInfo must not display redundant relay account ID"
+    );
+    assert!(
+        dialogs_src.contains("Account ID (relay routing handle)"),
+        "Identity dialog keeps own relay account ID for diagnostics & E2E"
+    );
+
+    // 4. Unified pinned modal headers (with easy Close button), scrollable bodies, and pinned
+    //    footers across dialogs, Files, call drawers, and fullscreen slides with zero inline styles.
+    assert!(css.contains("dialog.modal[open] { display: flex; flex-direction: column;"));
+    assert!(css.contains(".modal form.modal-shell, .modal > div.modal-shell {"));
+    assert!(css.contains(".modal-header { flex: none;"));
+    assert!(css.contains(".modal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto;"));
+    assert!(css.contains(".modal-footer { flex: none;"));
+    assert!(css.contains(".files-body { flex: 1 1 auto; min-height: 0;"));
+    assert!(css.contains(".call-stats-body { flex: 1 1 auto; min-height: 0; overflow-y: auto;"));
+    assert!(css.contains(".call-devices-panel > .call-panel-head { position: sticky; top: 0;"));
+    assert!(css.contains(".slides-bar { flex: none;"));
+
+    let auth_src = include_str!("auth.rs");
+    let files_src = include_str!("files.rs");
+    let stats_src = include_str!("call/stats.rs");
+
+    assert!(dialogs_src.contains("query_selector(\".modal-body\")"));
+    assert!(dialogs_src.matches("class=\"modal-header\"").count() >= 6);
+    assert!(dialogs_src.matches("class=\"modal-footer\"").count() >= 6);
+    assert!(dialogs_src.matches("modal-close").count() >= 6);
+    assert!(auth_src.matches("class=\"modal-header\"").count() >= 6);
+    assert!(auth_src.matches("class=\"modal-footer\"").count() >= 6);
+    assert!(auth_src.contains("modal-close"));
+    assert!(files_src.contains("class=\"files modal-shell\""));
+    assert!(files_src.contains("class=\"modal-header\""));
+    assert!(files_src.contains("modal-close"));
+    assert!(files_src.contains("class=\"files-body\""));
+    assert!(stats_src.contains("class=\"call-stats-body\""));
+
+    for (name, src) in [
+        ("dialogs.rs", dialogs_src),
+        ("auth.rs", auth_src),
+        ("files.rs", files_src),
+        ("call/stats.rs", stats_src),
+    ] {
+        assert!(
+            !src.contains("style=") && !src.contains("style:"),
+            "{name} must emit zero inline styles under strict CSP"
+        );
+    }
+}

@@ -691,24 +691,32 @@ pub(super) fn FileBrowser(peer: AccountId) -> impl IntoView {
         .into_any(),
     };
     view! {
-        <div class="files">
-            <h2 id=super::common::MODAL_HEADING_ID tabindex="-1">"Files"</h2>
-            <p>
-                {format!(
-                    "What you and {label} sent each other, newest first, sorted by what they are."
-                )}
-            </p>
-            <p class="hint">
-                "All files are sent as end-to-end encrypted attachments stored temporarily on the \
-                 server, cached locally once downloaded, and deletable from the server by either \
-                 peer."
-            </p>
-            <div class="shelves" role="group" aria-label="Filter files by type">{shelves}</div>
-            <div class="file-months">{months}</div>
-            <div class="actions">
-                <button type="button" class="btn" on:click=move |_| close_dialog()>
-                    "Close"
+        <div class="files modal-shell">
+            <div class="modal-header">
+                <h2 id=super::common::MODAL_HEADING_ID tabindex="-1">"Files"</h2>
+                <button
+                    type="button"
+                    class="btn icon quiet modal-close"
+                    aria-label="Close"
+                    title="Close"
+                    on:click=move |_| close_dialog()
+                >
+                    {icon(Icon::Close)}
                 </button>
+            </div>
+            <div class="files-body">
+                <p>
+                    {format!(
+                        "What you and {label} sent each other, newest first, sorted by what they are."
+                    )}
+                </p>
+                <p class="hint">
+                    "All files are sent as end-to-end encrypted attachments stored temporarily on the \
+                     server, cached locally once downloaded, and deletable from the server by either \
+                     peer."
+                </p>
+                <div class="shelves" role="group" aria-label="Filter files by type">{shelves}</div>
+                <div class="file-months">{months}</div>
             </div>
         </div>
     }

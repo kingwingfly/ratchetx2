@@ -24,7 +24,7 @@ use crate::{
 use super::{
     call::call_disabled_reason,
     common::{RafSlot, act, act_while, avatar_letters, extension, open_new_chat_for_shared},
-    composer::Composer,
+    composer::{Composer, is_touch_device},
     engine, history,
     media::{InlineMedia, Source, file_card, inline_media},
     ui,
@@ -1624,16 +1624,44 @@ fn upload_row(attempt_id: [u8; 16]) -> impl IntoView {
     let paused =
         move || display_state.with(|entry| matches!(entry, Some((_, UploadState::Paused(_)))));
     let resuming = RwSignal::new(false);
+    let native_picker_open = StoredValue::new(false);
     let file_input = NodeRef::<html::Input>::new();
-    // Without the file, which went with the page that chose it, the file is chosen again via a
+    // Without the file, which went with the page that chose it, the file is chosen again via
+    // `showOpenFilePicker` on touch devices (avoiding Android camera/mic chooser intents) or the
     // declarative hidden `<input type="file">`.
     let resume = move |_| {
-        if resuming.get_untracked() {
+        if resuming.get_untracked() || native_picker_open.try_get_value() == Some(true) {
             return;
         }
         if engine().has_file_for_attempt(&attempt_id) {
             act_while(resuming, async move {
                 engine().resume_upload_attempt(attempt_id, None).await
+            });
+        } else if let Some(promise) = crate::glue::start_open_file_picker(is_touch_device(), false)
+        {
+            let _ = native_picker_open.try_set_value(true);
+            spawn_local(async move {
+                let picked = crate::glue::collect_open_file_picker(promise).await;
+                let _ = native_picker_open.try_set_value(false);
+                match picked {
+                    Ok(mut files) => {
+                        if !resuming.is_disposed()
+                            && let Some(file) = files.drain(..).next()
+                        {
+                            act_while(resuming, async move {
+                                engine().resume_upload_attempt(attempt_id, Some(file)).await
+                            });
+                        }
+                    }
+                    Err(crate::glue::OpenFilePickerError::Cancelled) => {}
+                    Err(crate::glue::OpenFilePickerError::Unavailable) => {
+                        if !resuming.is_disposed() {
+                            ui.notify(
+                                "Could not open the file picker; tap Resume again to use the browser fallback.",
+                            );
+                        }
+                    }
+                }
             });
         } else if let Some(input) = file_input.get_untracked() {
             input.click();
